@@ -678,6 +678,21 @@ impl SlotSampler {
             .unwrap_or(0)
     }
 
+    /// Rank 1 has committed through the accepted draft. Its emitted bonus is
+    /// already in the reply, but will enter the target's history on the next verify.
+    pub(super) fn penalize_root_candidates(
+        &self,
+        logits: &mut [f32],
+        mapped_ids: &[i32],
+        bonus: i64,
+    ) {
+        for (logit, &id) in logits.iter_mut().zip(mapped_ids) {
+            if i64::from(id) == bonus || self.committed_count(id) > 0 {
+                *logit -= self.sampling.presence_penalty;
+            }
+        }
+    }
+
     /// Committed reply-token count for `id` plus occurrences among a branch's ancestor
     /// `ancestor_tokens` (starting at absolute index `base_position`), isolating siblings.
     pub fn count_with_ancestor_prefix(
@@ -1659,6 +1674,48 @@ mod tests {
             }
             .fits_presence_topk_fast(20)
         );
+    }
+
+    #[test]
+    fn fork5_root_presence_uses_mapped_reply_ids_and_records_both_adjusted_proposals() {
+        let sampling = Sampling {
+            temperature: 1.0,
+            top_k: 4,
+            top_p: 1.0,
+            presence_penalty: 2.0,
+            ..Sampling::GREEDY
+        };
+        let mut history = SlotSampler::new(sampling, 2);
+        history.commit(&[73, 19, 1703, 1703], 0);
+        let ids = [1703, 73, 901, 19];
+        let mut logits = [3.0, 2.0, 1.0, 0.0];
+        history.penalize_root_candidates(&mut logits, &ids, 901);
+        assert_eq!(logits, [1.0, 2.0, -1.0, 0.0]);
+        let draws = draft_tree_children(&logits, &ids, &sampling, 8, 2);
+        assert_eq!(draws.len(), 2);
+        for (j, draw) in draws.iter().enumerate() {
+            let remaining = |id| j == 0 || id != draws[0].token;
+            let mass: f64 = logits
+                .iter()
+                .zip(ids)
+                .filter(|(_, id)| remaining(*id))
+                .map(|(l, _)| f64::from(*l).exp())
+                .sum();
+            for (&l, id) in logits.iter().zip(ids) {
+                let p = draw
+                    .q
+                    .iter()
+                    .find(|(i, _)| *i == id)
+                    .map_or(0.0, |(_, p)| *p);
+                let expected = if remaining(id) {
+                    f64::from(l).exp() / mass
+                } else {
+                    0.0
+                };
+                assert!((p - expected).abs() < 1e-12);
+            }
+        }
+        assert_eq!(history.committed_count(901), 0);
     }
 
     #[test]

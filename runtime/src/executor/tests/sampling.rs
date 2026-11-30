@@ -498,12 +498,7 @@ fn mtp_round_of(
     if !pipeline {
         return backend.mtp_round(&inputs, &[]).unwrap().remove(0);
     }
-    assert!(
-        backend
-            .mtp_round_pipelined(&inputs, &[])
-            .unwrap()
-            .is_empty()
-    );
+    assert!(!backend.mtp_pipeline_pending());
     backend
         .mtp_round_pipelined(&inputs, &[])
         .unwrap()
@@ -5834,6 +5829,109 @@ fn wave_d12_fast_presence_topk20_dispatches_graphs_avoids_double_penalty_and_fal
 }
 
 #[test]
+fn prefill_dequant_cache_accounts_resident_and_peak_and_only_dequants_misses() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let dense = marlin_dense_kernels_with_p1();
+    let options = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        marlin_dense_dequant_cublas: true,
+        int8_projections: vec![Int8ProjectionFamily::GdnOut],
+        int8_projections_replace: true,
+        max_step_tokens: Some(512),
+        ..ExecutorOptions::default()
+    };
+    let dequants = || {
+        mock::launches()
+            .into_iter()
+            .filter(|l| l.name == marlin_dense::DEQUANT_BF16)
+            .collect::<Vec<_>>()
+    };
+    let peak = |opts: &ExecutorOptions| {
+        mock::set_memory_info(0, 64 << 30);
+        let allocated = mock::allocated_bytes();
+        let error = load_with(&ctx, &package, &directory, opts).err().unwrap();
+        assert_eq!(mock::allocated_bytes(), allocated);
+        mock::set_memory_info(64 << 30, 64 << 30);
+        let ExecutorError::DeviceMemory { footprint, .. } = error else {
+            panic!("{error}")
+        };
+        footprint.total()
+    };
+    let base_peak = peak(&options);
+    let base = load_with(&ctx, &package, &directory, &options).unwrap();
+    let base_resident = base.footprint().allocated();
+    let base_allocated = mock::allocated_bytes();
+    assert_eq!(base.prefill_dequant_cache_bytes(), 0);
+    drop(base);
+
+    // qkvz is 80 MiB and gdn_out is 30 MiB. Unused allowance never incurs a charge.
+    for (mib, used, hits) in [
+        (0, 0, 0),
+        (29, 0, 0),
+        (31, 30, 1),
+        (81, 80, 1),
+        (110, 110, 2),
+    ] {
+        let opts = ExecutorOptions {
+            prefill_dequant_cache_mib: mib,
+            ..options.clone()
+        };
+        assert_eq!(peak(&opts), base_peak + (used << 20));
+        mock::clear_launches();
+        let allocated_before_load = mock::allocated_bytes();
+        let mut exec = load_with(&ctx, &package, &directory, &opts).unwrap();
+        assert_eq!(dequants().len(), hits);
+        assert_eq!(exec.prefill_dequant_cache_bytes(), used << 20);
+        assert_eq!(exec.footprint().allocated(), base_resident + (used << 20));
+        assert_eq!(
+            mock::allocated_bytes() - allocated_before_load,
+            base_allocated + (used << 20)
+        );
+        let request = exec.acquire().unwrap();
+        exec.initialize_fresh(request).unwrap();
+        mock::clear_launches();
+        exec.bench_step_prefill(&[decode(request, 512)]).unwrap();
+        let misses = dequants();
+        assert_eq!(misses.len(), 2 - hits);
+        if hits == 1 {
+            assert_eq!(
+                misses[0].grid[0],
+                if used == 30 { 16384 / 64 } else { 2560 / 64 }
+            );
+        }
+    }
+    // A peer can use an odd number of bytes on the same physical device. Do
+    // not round its usage down to a whole MiB and overcommit the remaining 30 MiB.
+    for (reserved, expected) in [(80 << 20, 30 << 20), ((80 << 20) + 1, 0)] {
+        let opts = ExecutorOptions {
+            prefill_dequant_cache_mib: 110,
+            ..options.clone()
+        };
+        let (peer, _) = Layer0Executor::load_validated_impl(
+            &ctx,
+            ExecutionPackage::parse(&package)
+                .unwrap()
+                .validate()
+                .unwrap(),
+            &directory.0,
+            false,
+            &opts,
+            0.0,
+            None,
+            None,
+            reserved,
+        )
+        .unwrap();
+        assert_eq!(peer.prefill_dequant_cache_bytes(), expected);
+    }
+}
+
+#[test]
 fn wave_p1_marlin_dense_dequant_cublas_and_batch_decode() {
     mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
@@ -5989,6 +6087,7 @@ fn wave_p1_marlin_dense_dequant_cublas_and_batch_decode() {
         0.0,
         None,
         Some(shared_scratch),
+        0,
     )
     .unwrap();
     assert_eq!(
@@ -6693,7 +6792,7 @@ fn wave_p4a_mtp_batch_fast_gather_last_rows_uneven_graphs_and_batch_chain() {
         mtp_single_graph: true,
         mtp_batch_fast: false,
         max_decode_tokens: Some(8),
-        max_context: Some(1024),
+        max_context: Some(8192),
         slots: Some(8),
         ..ple_options(&package, &glue_dir)
     };
@@ -6751,6 +6850,7 @@ fn wave_p4a_mtp_batch_fast_gather_last_rows_uneven_graphs_and_batch_chain() {
     // ON with v8 pack.
     let p4a_opts = ExecutorOptions {
         mtp_batch_fast: true,
+        mtp_reuse_qsa_selection: true,
         ..base_opts.clone()
     };
     let host = p4a_opts.host_tensors.clone().expect("glue hosts");
@@ -7002,6 +7102,90 @@ fn wave_p4a_mtp_batch_fast_gather_last_rows_uneven_graphs_and_batch_chain() {
         assert_eq!(row.len(), draft_count, "slot {b} mixed batch draft length");
     }
 
+    // At eight slots one shallow member must disable reuse for the entire chain.
+    while slots.len() < 8 {
+        slots.push(drafter.admit().unwrap());
+    }
+    let lens = [2, 3, 1, 4, 2, 3, 1, 2];
+    let accepted = make_accepted(&lens);
+    let tokens = vec![21; slots.len() * draft_count];
+    let selection = drafter
+        .executor()
+        .states
+        .iter()
+        .find_map(LayerPools::qsa)
+        .unwrap()
+        .selection
+        .raw_address();
+    let stride = SELECTION_STRIDE * size_of::<i32>();
+    for (fused_chain, all_deep) in [(true, false), (true, true), (false, false), (false, true)] {
+        drafter.executor_mut().mtp_batch_fast = fused_chain;
+        for (b, &slot) in slots.iter().enumerate() {
+            drafter.set_sampling(slot, Sampling::GREEDY).unwrap();
+            drafter.set_base_position_for_test(slot, if !all_deep && b == 7 { 500 } else { 3000 });
+        }
+        if fused_chain {
+            queue_batch_tokens(&drafter, &tokens);
+        }
+        mock::clear_device_copies();
+        drafter
+            .draft_next_round(
+                &make_rounds(&slots, &prev_drafts, &accepted, verify_multi),
+                draft_count,
+            )
+            .unwrap();
+        let copies: Vec<_> = mock::device_copies()
+            .into_iter()
+            .filter(|c| {
+                c.bytes == stride
+                    && (selection..selection + (slots.len() * stride) as u64)
+                        .contains(&c.destination)
+            })
+            .map(|c| (c.source, c.destination))
+            .collect();
+        let mut end = 0;
+        let mut expected = Vec::new();
+        for (b, len) in lens.iter().enumerate() {
+            end += len;
+            if all_deep {
+                expected.push((
+                    selection + ((end - 1) * stride) as u64,
+                    selection + (b * stride) as u64,
+                ));
+            }
+        }
+        assert_eq!(copies, expected, "fused={fused_chain} all_deep={all_deep}");
+        let executor = drafter.executor();
+        let captured = if fused_chain {
+            executor
+                .mtp_chain_graphs
+                .keys()
+                .any(|k| k.batch == 8 && k.qsa_reuse_selection == all_deep)
+        } else {
+            executor.graphs.keys().any(|k| {
+                k.batch == 8 && k.tokens_per_request == 1 && k.qsa_reuse_selection == all_deep
+            })
+        };
+        assert!(captured, "fused={fused_chain} all_deep={all_deep}");
+    }
+
+    mock::clear_device_copies();
+    drafter
+        .executor()
+        .copy_batch_draft_selections(&[1, 0])
+        .unwrap();
+    let moves: Vec<_> = mock::device_copies()
+        .into_iter()
+        .filter(|c| c.bytes == stride)
+        .map(|c| {
+            (
+                (c.source - selection) / stride as u64,
+                (c.destination - selection) / stride as u64,
+            )
+        })
+        .collect();
+    assert_eq!(moves, [(1, 2), (0, 3), (2, 0), (3, 1)]);
+
     for s in slots {
         drafter.release(s).unwrap();
     }
@@ -7183,6 +7367,7 @@ fn wave_v4a_prefill_w8a8_int8_tc_vram_dispatch_tiling_and_fallbacks() {
         0.0,
         None,
         Some(shared_scratch),
+        0,
     )
     .unwrap();
     assert_eq!(

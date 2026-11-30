@@ -392,6 +392,18 @@ class TokenizeTests(unittest.TestCase):
                          {"text": "a " + tokenize.MARK + "/think> b"})
         self.assertEqual(tokenize.serve_one(MarkerTokenizer(), '{"op": "decode_marked", "ids": []}'), {"text": ""})
 
+    def test_batched_marked_decode_matches_scalar_and_isolates_errors(self):
+        tok = MarkerTokenizer()
+        rows = [ids_of("a" + tokenize.MARK + tokenize.ESC), [-1], [MARKERS["</think>"]], []]
+        def request(op, **fields):
+            return tokenize.serve_one(tok, json.dumps(dict(op=op, **fields)))
+
+        results = request("decode_marked_batch", rows=rows)["rows"]
+        self.assertEqual(results, [request("decode_marked", ids=row) for row in rows])
+        self.assertIn("error", results[1])
+        for oversized in [[[]] * 17, [[1] * 4097]]:
+            self.assertIn("error", request("decode_marked_batch", rows=oversized))
+
     def test_serve_token_ids_gives_the_added_token_and_plain_encodings(self):
         ask = lambda added, plain: tokenize.serve_one(
             MarkerTokenizer(), json.dumps({"op": "token_ids", "added": added, "plain": plain}))
@@ -457,6 +469,45 @@ class TokenizeTests(unittest.TestCase):
         self.assertFalse(m2.changed)
         self.assertIs(m1.find, m2.find)
         self.assertIs(m1.atoms, m2.atoms)
+
+    def test_one_entry_learns_shared_boundary_and_then_advances(self):
+        calls = []
+
+        def byte_tokenizer(text, **kwargs):
+            calls.append(text)
+            return {"input_ids": list(text.encode())}
+
+        cache = tokenize.PromptEncodingCache(byte_tokenizer, max_entries=1, advance_on_hit=True)
+        common = "Common conversation line.\n" * 530
+        first = common + "First specific line.\n" * 420
+        sibling = common + "Sibling line.\n" * 450
+
+        def encode(text):
+            calls.clear()
+            self.assertEqual(cache.encode(text), list(text.encode()))
+            return list(calls)
+
+        encode(first)
+        self.assertEqual(encode(sibling), [common, sibling[len(common):]])
+        for prompt in [first, sibling, first]:
+            self.assertEqual(encode(prompt), [prompt[len(common):]])
+        advanced = sibling + "Next turn.\n" * 900
+        self.assertEqual(len(encode(advanced)), 2)
+        self.assertLess(len(encode(advanced)[0]), 3000)
+
+    def test_sibling_boundary_at_shorter_leaf_end_stays_reusable(self):
+        cache = tokenize.PromptEncodingCache(
+            lambda text, **kwargs: {"input_ids": list(text.encode())},
+            max_entries=1, advance_on_hit=True,
+        )
+        common = "Common conversation line.\n" * 530
+        leaf = common + "Longer reply.\n" * 1000
+        # The short sibling's usual safe cut is also the deepest shared safe cut.
+        short = common + "s" * 2048
+        for prompt in [leaf, short, leaf, short]:
+            self.assertEqual(cache.encode(prompt), list(prompt.encode()))
+        self.assertEqual(cache.entries[0].prefix, common)
+        self.assertTrue(cache.entries[0].learned)
 
     def test_prompt_encoding_cache_exact_hit_and_multiturn_advance(self):
         calls = []

@@ -1068,7 +1068,7 @@ impl<'a> ExecutionPackage<'a> {
                 .map(|(name, _)| name.as_str()),
             "tolerance",
         )?;
-        ensure_unique(
+        let all_tensors = ensure_unique(
             self.manifest
                 .tensors
                 .iter()
@@ -1087,31 +1087,13 @@ impl<'a> ExecutionPackage<'a> {
                 ),
             "tensor",
         )?;
-        ensure_unique(
+        let provenance_tensors = ensure_unique(
             self.manifest
                 .provenance
                 .iter()
                 .map(|provenance| provenance.tensor.as_str()),
             "provenance",
         )?;
-        let all_tensors: HashSet<&str> = self
-            .manifest
-            .tensors
-            .iter()
-            .map(|tensor| tensor.name.as_str())
-            .chain(
-                self.manifest
-                    .host_tensors
-                    .iter()
-                    .map(|tensor| tensor.name.as_str()),
-            )
-            .chain(
-                self.manifest
-                    .device_tensors
-                    .iter()
-                    .map(|tensor| tensor.name.as_str()),
-            )
-            .collect();
         for provenance in &self.manifest.provenance {
             if !all_tensors.contains(provenance.tensor.as_str()) {
                 return Err(PackageError::UnknownProvenanceTensor(
@@ -1119,12 +1101,6 @@ impl<'a> ExecutionPackage<'a> {
                 ));
             }
         }
-        let provenance_tensors: HashSet<&str> = self
-            .manifest
-            .provenance
-            .iter()
-            .map(|provenance| provenance.tensor.as_str())
-            .collect();
         for name in self
             .manifest
             .tensors
@@ -1422,7 +1398,7 @@ fn parse_layout(value: &str) -> Result<Layout, PackageError> {
 fn ensure_unique<'a>(
     values: impl Iterator<Item = &'a str>,
     kind: &'static str,
-) -> Result<(), PackageError> {
+) -> Result<HashSet<&'a str>, PackageError> {
     let mut names = HashSet::new();
     for name in values {
         if !names.insert(name) {
@@ -1432,7 +1408,7 @@ fn ensure_unique<'a>(
             });
         }
     }
-    Ok(())
+    Ok(names)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

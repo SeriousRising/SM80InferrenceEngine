@@ -5,9 +5,12 @@
 //! Loaded only when `--moe-zero-copy-overlap` is enabled.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
+#[cfg(test)]
 use crate::execution_package::sha256;
 
 use super::ExecutorError;
@@ -85,24 +88,12 @@ impl<'ctx> RouterCudaBackend<'ctx> {
                 )));
             }
         }
-        let mut images = HashMap::new();
+        let images = super::manifest::verify_cubins(directory, specs.values())?;
         let mut modules = HashMap::new();
         let mut functions = HashMap::new();
         for spec in specs.values() {
-            if !images.contains_key(&spec.cubin) {
-                let cubin_path: PathBuf = directory.join(&spec.cubin);
-                let image = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
-                    path: cubin_path.clone(),
-                    source,
-                })?;
-                images.insert(spec.cubin.clone(), image);
-            }
-            let image = &images[&spec.cubin];
-            if sha256(image).as_bytes() != &spec.sha256 {
-                return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
-            }
             if !modules.contains_key(&spec.cubin) {
-                modules.insert(spec.cubin.clone(), ctx.load_module(image)?);
+                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
             }
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
             functions.insert(spec.name.clone(), function);

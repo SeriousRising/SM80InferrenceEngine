@@ -476,8 +476,9 @@ position included, is forked from it and prefills only the rest.
   Default 0 is off and changes nothing.
 - The least recently used entry goes first, except that a conversation's
   deeper copy replaces its own shallower entry when the cache is full.
-- If a miss confirms that two same-depth prompts share the previous chunk
-  boundary, the fresh prefill saves that shared cut for subsequent siblings.
+- On a miss, the scheduler finds the deepest common chunk boundary with an
+  ordinary retained key, including one shared lookahead token. It keeps a
+  learned cut across sibling prompts until a turn passes the deeper leaf.
 - With `--group-prefix-cache`, a synchronized group can save a shared
   prefix at its fork and reuse a compatible snapshot from an earlier
   group or ordinary request. Each member reports the previously cached
@@ -722,8 +723,14 @@ unchanged, and no field is added.
   order, draft vocab/head, peer-payload probe and fallback logging).
   `sm80-generate` now parses through the same config and loads through
   the same function, keeping only its reporting loop; `sm80-serve` adds
-  listen/model/queue flags on top. CUDA contexts are leaked to
-  `'static` in both binaries: the engine lives for the process lifetime.
+  listen/model/queue flags on top. Each native worker owns the CUDA contexts
+  until its executors finish. For Qwen, `--parallel-rank-load` loads rank 0
+  alongside rank 1 and its drafter when the devices differ and startup
+  autotuning is off. Both ranks load serially by default.
+- **Prefill projection cache.** With `--marlin-dense-dequant-cublas`,
+  `--prefill-dequant-cache-mib N` reserves up to N MiB per device for immutable
+  BF16 projections. Rank 1 and its drafter share the allowance. The default
+  of zero uses the existing dequantization scratch.
 - **Configurable prefill chunks.** `--prefill-chunk N` is shared with
   `sm80-generate`, accepts 1..=80 and defaults to 5. Larger chunks are eager,
   use final-state-only GDN/PLE kernels and leave decode/MTP at five rows. See
@@ -1210,9 +1217,10 @@ an ASCII letter is a tokenization boundary. The helper checks the boundary
 again on reuse and encodes the remaining suffix. Other tokenizer configurations
 use the full encoder. An opt-in startup line reports which path is available.
 
-Each helper can retain two prefixes. It considers text between 10,241 and
-1,048,576 characters long and stores at most 262,144 compact token IDs per
-prefix. Entries expire on eviction or helper restart. GPU prefix-cache credits
+The tokenizer prefix cache retains two prefixes by default. With
+`--fast-tokenizer-ipc` the helper can retain eight prefixes and four exact
+encodings and learns shared boundaries on misses. It considers text between
+10,241 and 2,097,152 characters and stores at most 262,144 IDs per entry. Entries expire on eviction or helper restart. GPU prefix-cache credits
 continue to report prompt rows that the engine restored from GPU state. Both
 options can be used together.
 
@@ -1307,10 +1315,11 @@ groups and checks cache counts and native output IDs as each group finishes.
   scheduler dequeues the HTTP job. It includes time waiting for encoding
   and an engine slot. Earlier batched single-request logs started when
   a slot opened. Use request-start client clocks for cross-version
-  comparisons under load. Detokenization is one decode per
-  committed batch over a ≤32-id window (O(n · window) total; see
-  Design), attributed per request in the server log as
-  `detokenize_ms`; in both modes it runs on its own thread with its
+  comparisons under load. Streaming detokenization decodes a sliding window
+  for each committed batch. With `--fast-tokenizer-ipc`, ready windows from
+  up to 16 distinct streams can share one helper call (4,096 token IDs in
+  total). Older helpers use scalar decoding. The request log records
+  `detokenize_ms`. In both modes detokenization runs on its own thread with its
   own helper (Unit MMM batched, Unit QQQ serial), behind an unbounded
   queue, so a lagging detokenizer delays text delivery (and inflight
   release) but never a GPU round. Startup therefore launches two

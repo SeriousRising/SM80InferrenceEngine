@@ -1702,8 +1702,12 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         rows: &[(Request, &[i64], TargetMulti<'_>)],
         kind: StepKind,
         skip_qsa_ring_write: bool,
+        reuse_selection: bool,
     ) -> Result<Vec<DraftStep>, ExecutorError> {
-        self.step_rows_batched_with(rows, kind, None, skip_qsa_ring_write)
+        self.executor.reuse_batch_draft_selection = reuse_selection;
+        let result = self.step_rows_batched_with(rows, kind, None, skip_qsa_ring_write);
+        self.executor.reuse_batch_draft_selection = false;
+        result
     }
 
     fn step_rows_batched_with(
@@ -2493,6 +2497,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 return Ok((drafts, phases));
             }
         }
+        let reuse_selection = draft_count > 1
+            && self
+                .executor
+                .prepare_batch_draft_selections(absorbed.iter().map(|(request, _)| *request))?;
         for step_index in 1..draft_count {
             let tokens: Vec<[i64; 1]> = drafts
                 .iter()
@@ -2533,14 +2541,23 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             let need_confidence = active_adaptive.is_some() && step_index + 1 < draft_count;
             let steps = if self.adaptive.is_some() && !need_confidence {
                 self.executor.set_draft_confidence(false)?;
-                let res =
-                    self.step_rows_batched(&rows, StepKind::GenerationDecode, skip_qsa_ring_write);
+                let res = self.step_rows_batched(
+                    &rows,
+                    StepKind::GenerationDecode,
+                    skip_qsa_ring_write,
+                    reuse_selection,
+                );
                 let restore = self.executor.set_draft_confidence(true);
                 let steps = res?;
                 restore?;
                 steps
             } else {
-                self.step_rows_batched(&rows, StepKind::GenerationDecode, skip_qsa_ring_write)?
+                self.step_rows_batched(
+                    &rows,
+                    StepKind::GenerationDecode,
+                    skip_qsa_ring_write,
+                    reuse_selection,
+                )?
             };
             phases.add_step(&steps[0]);
             let mut step_probs = Vec::with_capacity(steps.len());
@@ -2700,6 +2717,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         request: Request,
         accepted_tokens: &[i64],
+        target_history: Option<&super::sample::SlotSampler>,
         verify_multi: DeviceMultiRows,
         linear_draft_count: usize,
         on_draft: &mut dyn FnMut(Request, &[i32]),
@@ -2762,7 +2780,16 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         // linear nodes `0 -> 1 -> 2 -> 3` through Layer 48 (`draft_count = 3`) and draws
         // leaf node `4` from root `0`'s Top-K on host (`Stream::Draft` and `Stream::TreeDraft(0)`
         // share the exact same salt), replacing 3 eager steps + 3 host syncs with 1 graph + 1 sync.
+        let presence = target_history.filter(|history| {
+            config.proposal_presence
+                && planned_tree == TreeSpec::preset(MtpTreeTopology::Fork5)
+                && !history.sampling().is_greedy()
+                && history.sampling().presence_penalty != 0.0
+        });
+        // The captured chain already consumed an unpenalized primary draw. When
+        // changing Q, draw the root first so its token and recorded Q agree.
         if config.single_graph
+            && presence.is_none()
             && planned_tree == TreeSpec::preset(MtpTreeTopology::Fork5)
             && self.executor.mtp_single_graph_active()
         {
@@ -2894,7 +2921,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         let mut steps = absorb_res?;
         let absorb_step = steps.pop().expect("one absorb step");
         self.round_phases.add_step(&absorb_step);
-        let (root_logits, root_ids) = root_cands?;
+        let (mut root_logits, root_ids) = root_cands?;
 
         let sampling = self
             .executor
@@ -2939,6 +2966,13 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         // level in parallel via `step_mtp_tree_frontier`.
         let root_children = tree.children_of(0);
         let root_sample_pos = (new_base_pos + 2) as u64;
+        if let Some(history) = presence {
+            history.penalize_root_candidates(
+                &mut root_logits,
+                &root_ids,
+                *accepted_tokens.last().unwrap(),
+            );
+        }
         let root_props = super::sample::draft_tree_children(
             &root_logits,
             &root_ids,

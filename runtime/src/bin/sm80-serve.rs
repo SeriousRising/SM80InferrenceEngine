@@ -21,6 +21,7 @@ use sm80_runtime::serve::engine::{
     ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, ThinkingBudget, eos_ids, load_engine,
     load_engine_batched, native_batched_engine,
 };
+use sm80_runtime::serve::http::{spawn_worker_batched_with_contexts, spawn_worker_with_contexts};
 use sm80_runtime::serve::thinking::{ReplyFormat, close_id_for, open_id_for};
 use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer};
 use sm80_runtime::serve::tool_calls::HeaderIds;
@@ -93,6 +94,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --tool-call-header-newline   in a reply's tool call, the token after <function=NAME> is the newline whatever the model chose; each replaced token is logged (only with --max-batch > 1; default off; docs/native-serve.md)\n\
                      --thinking-budget N          a thinking reply with N reply tokens and no </think> token among them gets </think> as its next token whatever the model chose, then answers unconstrained; each forced close is logged (N >= 1; only with --max-batch > 1; default off; docs/native-serve.md)\n\
                      --allow-nongreedy-as-greedy  accept requests' sampling fields (temperature/top_p/top_k/penalties/seed) unchecked and decode greedily; overrides --temperature\n\
+                     --parallel-rank-load         load ranks concurrently on distinct devices unless tuning at startup (default off)\n\
                      --fast-tokenizer-ipc         enable tokenizer prefix+exact cache, pipelined prompt encoder queue, fast stream/non-stream detok, and TCP_NODELAY (default off; byte-identical)\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -100,6 +102,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 return Ok(None);
             }
             "--allow-nongreedy-as-greedy" => serve.allow_nongreedy_as_greedy = true,
+            "--parallel-rank-load" => engine.parallel_rank_load = true,
             "--fast-tokenizer-ipc" => {
                 serve.fast_tokenizer_ipc = true;
                 engine.fast_tokenizer_ipc = true;
@@ -848,40 +851,47 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let pipeline_decode = arguments.pipeline_decode;
         (
             vec![
-                spawn_worker_batched_with_fast_ipc(arguments.serve.fast_tokenizer_ipc, move || {
-                    // Validate tokenizer config before spawning helpers or loading the engine
-                    // so invalid `--tokenizer-command` config fails fast immediately.
-                    let tok_cmd = config.tokenizer_command()?;
-                    let tok_cmd_detok = tok_cmd.clone();
-                    let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
-                        || load_engine_batched(&config, false).map_err(|error| describe(&*error)),
-                        move || PersistentTokenizer::new(tok_cmd),
-                        move || PersistentTokenizer::new(tok_cmd_detok),
-                    )?;
-                    // Only the flag asks the helper for ids.
-                    let header = config
-                        .tool_call_header_newline
-                        .then(|| header_ids(&mut tokenizer))
-                        .flatten();
-                    let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
-                    let engine = native_batched_engine(
-                        loaded,
-                        &config,
-                        max_batch,
-                        pipeline_decode,
-                        pipeline_mtp,
-                        batched_prefill,
-                        prefix_cache,
-                        eos.clone(),
-                        header,
-                        budget,
-                    )?;
-                    Ok((
-                        engine,
-                        Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                        Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                    ))
-                })
+                spawn_worker_batched_with_contexts(
+                    arguments.serve.fast_tokenizer_ipc,
+                    move |contexts| {
+                        // Validate tokenizer config before spawning helpers or loading the engine
+                        // so invalid `--tokenizer-command` config fails fast immediately.
+                        let tok_cmd = config.tokenizer_command()?;
+                        let tok_cmd_detok = tok_cmd.clone();
+                        let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
+                            || {
+                                load_engine_batched(contexts, &config, false)
+                                    .map_err(|error| describe(&*error))
+                            },
+                            move || PersistentTokenizer::new(tok_cmd),
+                            move || PersistentTokenizer::new(tok_cmd_detok),
+                        )?;
+                        // Only the flag asks the helper for ids.
+                        let header = config
+                            .tool_call_header_newline
+                            .then(|| header_ids(&mut tokenizer))
+                            .flatten();
+                        let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
+                        let engine = native_batched_engine(
+                            loaded,
+                            &config,
+                            max_batch,
+                            pipeline_decode,
+                            pipeline_mtp,
+                            batched_prefill,
+                            prefix_cache,
+                            eos.clone(),
+                            header,
+                            budget,
+                        )?;
+                        Ok((
+                            engine,
+                            Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                            Box::new(detok_tokenizer)
+                                as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                        ))
+                    },
+                )
                 .map_err(Box::<dyn Error>::from)?,
             ],
             "native-batched".to_owned(),
@@ -892,14 +902,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let config = arguments.engine.clone();
         (
             vec![
-                spawn_worker(eos, move || {
+                spawn_worker_with_contexts(eos, move |contexts| {
                     // Validate tokenizer config before spawning helpers or loading the engine
                     // so invalid `--tokenizer-command` config fails fast immediately.
                     // Serial prompt encoding remains on the engine thread.
                     let tok_cmd = config.tokenizer_command()?;
                     let tok_cmd_detok = tok_cmd.clone();
                     let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
-                        || load_engine(&config, false).map_err(|error| describe(&*error)),
+                        || load_engine(contexts, &config, false).map_err(|error| describe(&*error)),
                         move || PersistentTokenizer::new(tok_cmd),
                         move || PersistentTokenizer::new(tok_cmd_detok),
                     )?;

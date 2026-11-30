@@ -86,6 +86,8 @@ pub struct MtpTreeConfig {
     /// Opt-in Wave v16 (`--mtp-tree-deep-sampled`): allow adaptive `Fork5` tree drafting on
     /// sampled solo requests at deep context (`>= 32k`), keeping deep greedy on linear chains.
     pub deep_sampled: bool,
+    /// Apply the target reply history to sampled Fork5 root proposal logits.
+    pub proposal_presence: bool,
 }
 
 impl Default for MtpTreeConfig {
@@ -96,6 +98,7 @@ impl Default for MtpTreeConfig {
             branch_threshold: DEFAULT_TREE_BRANCH_THRESHOLD,
             single_graph: false,
             deep_sampled: false,
+            proposal_presence: false,
         }
     }
 }

@@ -266,6 +266,13 @@ impl Context {
         self.inner.make_current()
     }
 
+    pub(crate) fn exclusively_owned(&self) -> bool {
+        Rc::strong_count(&self.inner) == 1
+            && Rc::weak_count(&self.inner) == 0
+            && Rc::strong_count(&self.inner.driver) == 1
+            && Rc::weak_count(&self.inner.driver) == 0
+    }
+
     pub(crate) fn is_capturing(&self) -> bool {
         self.inner.active_captures.get() != 0
     }

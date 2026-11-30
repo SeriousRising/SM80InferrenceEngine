@@ -2945,26 +2945,41 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// or [`Self::verify_tree_step_timed`]. Returns the host elapsed seconds spent enqueuing
     /// rank-0 commits (or `0.0` if none).
     pub fn flush_deferred_rank0_commit(&mut self) -> Result<f64, ExecutorError> {
-        let mut elapsed = 0.0;
-        if let Some(commits0) = self.pending_rank0_commits.take() {
-            let started = Instant::now();
-            if let Err(error) = self.rank0.commit_many(&commits0) {
-                for (request, _) in commits0 {
-                    let _ = self.rank0.resolve_failed_generation_step(request);
+        self.draft_ranks().1()
+    }
+
+    /// Root proposals can read rank 1's committed history while rank 0 finishes the verify commit.
+    pub(crate) fn draft_ranks(
+        &mut self,
+    ) -> (
+        &Layer0Executor<'ctx1>,
+        impl FnMut() -> Result<f64, ExecutorError> + '_,
+    ) {
+        let rank0 = &mut self.rank0;
+        let linear = &mut self.pending_rank0_commits;
+        let tree = &mut self.pending_rank0_tree_commit;
+        (&self.rank1, move || {
+            let mut elapsed = 0.0;
+            if let Some(commits0) = linear.take() {
+                let started = Instant::now();
+                if let Err(error) = rank0.commit_many(&commits0) {
+                    for (request, _) in commits0 {
+                        let _ = rank0.resolve_failed_generation_step(request);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+                elapsed += started.elapsed().as_secs_f64();
             }
-            elapsed += started.elapsed().as_secs_f64();
-        }
-        if let Some((request0, path)) = self.pending_rank0_tree_commit.take() {
-            let started = Instant::now();
-            if let Err(error) = self.rank0.commit_tree(request0, &path, false) {
-                let _ = self.rank0.resolve_failed_generation_step(request0);
-                return Err(error);
+            if let Some((request0, path)) = tree.take() {
+                let started = Instant::now();
+                if let Err(error) = rank0.commit_tree(request0, &path, false) {
+                    let _ = rank0.resolve_failed_generation_step(request0);
+                    return Err(error);
+                }
+                elapsed += started.elapsed().as_secs_f64();
             }
-            elapsed += started.elapsed().as_secs_f64();
-        }
-        Ok(elapsed)
+            Ok(elapsed)
+        })
     }
 
     #[cfg(test)]

@@ -970,7 +970,8 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     // Shared with sm80-serve (serve::engine::load_engine): ranks, drafter,
     // draft vocabulary/head, and the PP payload path load in the same order.
-    let loaded = load_engine(&arguments.engine, arguments.record_margins)?;
+    let mut contexts = sm80_runtime::serve::engine::EngineContexts::default();
+    let loaded = load_engine(&mut contexts, &arguments.engine, arguments.record_margins)?;
     let mut generator = loaded.generator;
     let mut drafter = loaded.drafter;
     let draft_vocab = loaded.draft_vocab;

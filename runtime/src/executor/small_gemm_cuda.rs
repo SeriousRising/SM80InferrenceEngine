@@ -16,9 +16,12 @@
 //! **zero global locks, zero `splitKreduce`, zero workspace VRAM (`0 B`)**.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use crate::cuda::{Context, CudaError, DeviceBuffer, Function, LaunchConfig, Stream};
+#[cfg(test)]
 use crate::execution_package::sha256;
 
 use super::ExecutorError;
@@ -102,27 +105,13 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
             }
         }
 
-        let mut images = HashMap::new();
-        for spec in specs.values() {
-            if !images.contains_key(&spec.cubin) {
-                let cubin_path: PathBuf = directory.join(&spec.cubin);
-                let image = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
-                    path: cubin_path.clone(),
-                    source,
-                })?;
-                images.insert(spec.cubin.clone(), image);
-            }
-            let image = &images[&spec.cubin];
-            if sha256(image).as_bytes() != &spec.sha256 {
-                return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
-            }
-        }
+        let images = super::manifest::verify_cubins(directory, specs.values())?;
 
         let mut modules = HashMap::new();
         let mut functions = HashMap::new();
         for spec in specs.values() {
             if !modules.contains_key(&spec.cubin) {
-                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin])?);
+                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
             }
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
             functions.insert(spec.name.clone(), function);

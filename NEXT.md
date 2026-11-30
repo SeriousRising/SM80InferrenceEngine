@@ -1,5 +1,11 @@
 # Next steps
 
+## November 30 Wave V1A startup and serving
+
+| Unit | Scope and verified evidence | State | Implementation model, effort and review rounds |
+|---|---|---|---|
+| Wave V1A | Parallel rank startup, per-device BF16 prefill cache, learned shared prefixes, batched streaming detokenization, DP routing and MTP scheduling. Formatting and all-target compilation passed. Rust passed 1,190 tests with 21 ignored. Python passed 481 tests with 49 skipped. | Implemented on `t3/wave-v1a-lossless-optimizations` from `b2cd33ac`. Local validation used CPU and mock drivers. Native SM80 numerical parity, startup latency and throughput remain unmeasured. | Codex `gpt-6.2-astra`, max effort, 0 independent review rounds |
+
 ## November 30 QSA deep decode and prefill (Wave V2B)
 
 | Unit | Local evidence | Next check | Implementation |

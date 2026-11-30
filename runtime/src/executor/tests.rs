@@ -706,6 +706,10 @@ fn load<'ctx>(ctx: &'ctx Context, package: &[u8], directory: &Directory) -> Laye
     .unwrap()
 }
 
+pub(crate) fn mock_startup_rank(ctx: &Context) -> Layer0Executor<'_> {
+    load(ctx, &tiny_package(), &kernels())
+}
+
 fn decode(request: Request, tokens: usize) -> DecodeRequest {
     DecodeRequest {
         request,
@@ -2608,6 +2612,38 @@ fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("weights.bin"), "{error}");
+}
+
+#[test]
+fn startup_cubins_share_bytes_across_ranks_and_verify_each_manifest() {
+    let directory = Directory::new();
+    let mut spec = KernelManifest::parse(REAL_MANIFEST)
+        .unwrap()
+        .kernels
+        .remove(0);
+    let path = directory.0.join(&spec.cubin);
+    std::fs::write(&path, b"first image").unwrap();
+    spec.sha256 = *sha256(b"first image").as_bytes();
+    let cache = StartupCubins::default();
+    let first = cache.during(|| manifest::verify_cubins(&directory.0, [&spec]).unwrap());
+    std::fs::write(&path, b"updated image").unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                cache.during(|| {
+                    let second = manifest::verify_cubins(&directory.0, [&spec]).unwrap();
+                    assert!(Arc::ptr_eq(&first[&spec.cubin].0, &second[&spec.cubin].0));
+                })
+            })
+            .join()
+            .unwrap();
+    });
+    spec.sha256 = *sha256(b"updated image").as_bytes();
+    assert!(matches!(
+        cache.during(|| manifest::verify_cubins(&directory.0, [&spec])),
+        Err(ExecutorError::KernelHashMismatch(_))
+    ));
+    assert!(manifest::verify_cubins(&directory.0, [&spec]).is_ok());
 }
 
 #[test]
@@ -10587,7 +10623,7 @@ fn batched_mtp_pipeline_matches_unpipelined_per_request() {
 fn pipeline_test_backend(
     peer: bool,
 ) -> (
-    crate::serve::engine::BatchedMtpBackend,
+    crate::serve::engine::BatchedMtpBackend<'static>,
     Vec<crate::serve::engine::BatchedMtpSlot>,
 ) {
     use crate::serve::engine::{BatchBackend, BatchedMtpBackend};
@@ -11064,23 +11100,20 @@ fn batched_mtp_pipeline_error_leaves_no_pending_step() {
         for slot in &slots {
             backend.release(*slot).unwrap();
         }
-        // The backend keeps working: a fresh slot runs a full
-        // staged + drained round on all three executors.
+        // The backend keeps working: a fresh slot runs an immediate solo
+        // round on all three executors.
         let fresh = backend.admit().unwrap();
         backend
             .prefill_chunk_mtp(fresh, &[1, 2], Some(3), false)
             .unwrap();
         backend.prefill_chunk_mtp(fresh, &[3], None, true).unwrap();
-        assert!(
-            backend
-                .mtp_round_pipelined(&[(fresh, 0, drafts.clone())], &[])
-                .unwrap()
-                .is_empty()
-        );
         queue_verify_argmax(backend.generator(), &[1, 2, 3, 4, 5]);
-        let drained = backend.mtp_pipeline_drain().unwrap();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].1.accepted, 4);
+        let solo = backend
+            .mtp_round_pipelined(&[(fresh, 0, drafts.clone())], &[])
+            .unwrap();
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].1.accepted, 4);
+        assert!(!backend.mtp_pipeline_pending());
         backend.release(fresh).unwrap();
 
         // Failure inside the drain itself.
@@ -16001,11 +16034,15 @@ mod overlap_prefill {
         batched_test_generator_opts(ctx0, ctx1, peer, cuda_graph, head_multi)
     }
 
-    fn mtp_backend(peer: bool, overlap: bool) -> BatchedMtpBackend {
+    fn mtp_backend(peer: bool, overlap: bool) -> BatchedMtpBackend<'static> {
         graph_mtp_backend(peer, overlap, false)
     }
 
-    fn graph_mtp_backend(peer: bool, overlap: bool, cuda_graph: bool) -> BatchedMtpBackend {
+    fn graph_mtp_backend(
+        peer: bool,
+        overlap: bool,
+        cuda_graph: bool,
+    ) -> BatchedMtpBackend<'static> {
         let mut generator = generator(peer, true, cuda_graph);
         generator.set_overlap_prefill(overlap).unwrap();
         let ctx1 = generator.rank1_executor().context;
@@ -20616,6 +20653,7 @@ fn load_validated_with_options_matches_load_with_options_on_mock_cuda() {
         0.0,
         None,
         None,
+        0,
     )
     .unwrap();
     let uploads_b = mock::upload_contents();
@@ -26154,6 +26192,7 @@ fn wave_q17_share_rank1_qsa_step_scratch_with_mtp_drafter() {
             0.0,
             shared,
             None,
+            0,
         )
         .map(|(exec, _)| exec)
     }
@@ -30427,12 +30466,7 @@ fn wave_d10d_batched_mtp_backend_pipelined_c1_adaptive_ema() {
     // 6 low-acceptance rounds (alternating 0 and 1): EMA drops directly High(7) -> Low(4).
     for want_acc in [1usize, 0, 1, 0, 1, 0] {
         let staged_len = drafts_a.len();
-        let fill = backend
-            .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
-            .unwrap();
-        assert!(fill.is_empty(), "pipeline fill must stage solo slot");
-        assert!(backend.mtp_pipeline_pending());
-
+        assert!(!backend.mtp_pipeline_pending());
         let before = backend.stats();
         let verify_rows = make_verify_rows(&drafts_a, want_acc);
         queue_verify_argmax(backend.generator(), &verify_rows);
@@ -30477,11 +30511,7 @@ fn wave_d10d_batched_mtp_backend_pipelined_c1_adaptive_ema() {
     for _ in 0..12 {
         let staged_len = drafts_a.len();
         let want_acc = staged_len; // 4 while Low, 7 once High
-        let fill = backend
-            .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
-            .unwrap();
-        assert!(fill.is_empty());
-
+        assert!(!backend.mtp_pipeline_pending());
         let before = backend.stats();
         let verify_rows = make_verify_rows(&drafts_a, want_acc);
         queue_verify_argmax(backend.generator(), &verify_rows);
@@ -30517,20 +30547,15 @@ fn wave_d10d_batched_mtp_backend_pipelined_c1_adaptive_ema() {
         "2-bucket policy must verify k=4 while Low and never k=6, verified={verified_lens:?}"
     );
 
-    // Verify mtp_pipeline_drain also observes EMA on solo c1, and fork/release reset EMA cleanly.
-    let fill = backend
-        .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a.clone())], &[])
+    // The solo bypass observes acceptance immediately and leaves the pipeline drained.
+    let ema_before = backend.c1_ema_state(slot_a).unwrap().ema();
+    queue_verify_argmax(backend.generator(), &make_verify_rows(&drafts_a, 0));
+    let solo = backend
+        .mtp_round_pipelined(&[(slot_a, i64::from(tok_a), drafts_a)], &[])
         .unwrap();
-    assert!(fill.is_empty());
-    let ema_before_drain = backend.c1_ema_state(slot_a).unwrap().ema();
-    let drain_rows = make_verify_rows(&drafts_a, 0);
-    queue_verify_argmax(backend.generator(), &drain_rows);
-    let drained = backend.mtp_pipeline_drain().unwrap();
-    assert_eq!(drained.len(), 1);
-    assert!(
-        backend.c1_ema_state(slot_a).unwrap().ema() < ema_before_drain,
-        "mtp_pipeline_drain must observe accepted count into c1_ema"
-    );
+    assert_eq!(solo.len(), 1);
+    assert!(backend.mtp_pipeline_drain().unwrap().is_empty());
+    assert!(backend.c1_ema_state(slot_a).unwrap().ema() < ema_before);
     let slot_forked = backend.fork(slot_a).unwrap();
     assert_eq!(
         backend.c1_ema_state(slot_forked).unwrap().bucket(),
@@ -30765,12 +30790,7 @@ fn wave_d13b_batched_mtp_backend_c1_deep_drafts() {
     for _ in 0..6 {
         let staged_len = drafts_s.len();
         let want_acc = 4.min(staged_len);
-        let fill = backend
-            .mtp_round_pipelined(&[(slot_short, i64::from(tok_s), drafts_s.clone())], &[])
-            .unwrap();
-        assert!(fill.is_empty());
-        assert!(backend.mtp_pipeline_pending());
-
+        assert!(!backend.mtp_pipeline_pending());
         let before = backend.stats();
         let verify_rows = make_verify_rows(&drafts_s, want_acc);
         queue_verify_argmax(backend.generator(), &verify_rows);
@@ -30828,10 +30848,6 @@ fn wave_d13b_batched_mtp_backend_c1_deep_drafts() {
         "deep solo c1 prefill_chunk_mtp must immediately draft k=4 (zero wasted k=7 rounds)"
     );
     for _ in 0..2 {
-        let fill = backend
-            .mtp_round_pipelined(&[(slot_deep, i64::from(tok_d), drafts_d.clone())], &[])
-            .unwrap();
-        assert!(fill.is_empty());
         queue_verify_argmax(backend.generator(), &make_verify_rows(&drafts_d, 2));
         let out = backend
             .mtp_round_pipelined(&[(slot_deep, i64::from(tok_d), drafts_d.clone())], &[])
@@ -30840,18 +30856,12 @@ fn wave_d13b_batched_mtp_backend_c1_deep_drafts() {
         tok_d = *out[0].1.emitted.last().unwrap();
         drafts_d = out[0].1.next_drafts.clone();
     }
-    let fill = backend
-        .mtp_round_pipelined(&[(slot_deep, i64::from(tok_d), drafts_d.clone())], &[])
-        .unwrap();
-    assert!(fill.is_empty());
     queue_verify_argmax(backend.generator(), &make_verify_rows(&drafts_d, 1));
-    let drained_d = backend.mtp_pipeline_drain().unwrap();
-    assert_eq!(drained_d.len(), 1);
-    assert_eq!(
-        drained_d[0].1.next_drafts.len(),
-        4,
-        "deep solo c1 mtp_pipeline_drain must stay on k=4"
-    );
+    let solo = backend
+        .mtp_round_pipelined(&[(slot_deep, i64::from(tok_d), drafts_d)], &[])
+        .unwrap();
+    assert_eq!(solo[0].1.next_drafts.len(), 4);
+    assert!(backend.mtp_pipeline_drain().unwrap().is_empty());
     backend.release(slot_deep).unwrap();
 
     // (3) Deep solo c1 via overlapped prefill (prefill_overlapped_with_hint + prefill_drain):

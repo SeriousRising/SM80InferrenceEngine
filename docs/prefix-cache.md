@@ -50,18 +50,16 @@ it was itself forked from the entry at `P`. A deeper entry of the same
 conversation does not stand in for it: a prompt that branches below that
 entry leaves its own copy, so the branch's next turn has one to fork.
 
-On a miss, if an ordinary retained key at the same `P` shares the full
-`Q + 1` token prefix at `Q = P - chunk > 0`, the request owes its copy at
-`Q` instead. The two requests that establish this cut both prefill from
-zero. The second takes a fresh snapshot when it reaches `Q`, allowing later
-siblings to fork it. After a failed lookup, detection compares up to
-`Q + 1` token IDs at one earlier boundary per eligible entry. A hit
-on this shared entry keeps that cut when its own `P` is just one chunk
-ahead. This costs one additional chunk on such a repeat and avoids copying
-or evicting the shared state on each sibling. A turn whose `P` is farther
-ahead takes the ordinary deeper copy. With two occupied entries, extending
-the original branch can evict the shared cut. A later sibling can learn
-that cut again when it prefills.
+On a miss, the scheduler compares the prompt with each ordinary retained
+key. For a longest common prefix of `L` tokens, the deepest usable cut is
+`min(P, floor(max(L - 1, 0) / chunk) * chunk)`. The extra token supplies
+the drafter's lookahead. The scheduler chooses the greatest positive cut
+across entries and uses the prompt's own `P` if there is none.
+
+Both prompts that establish a shared cut prefill from zero. The second
+takes a snapshot at the cut and remembers the deeper of the two leaf
+positions. Sibling hits keep that snapshot, even in a one-entry cache.
+A later turn whose `P` exceeds the remembered depth can advance the copy.
 
 The copy position is a prefill limit, the mechanism that stops a start-group
 owner at its cut. Under `--pp-overlap-prefill` the step that reaches the cut

@@ -91,16 +91,16 @@ pub fn canonical_prefix_hashes(request: &ChatRequest) -> Vec<u64> {
     if !request.tools.is_empty() {
         for tool in &request.tools {
             if hasher.is_full() {
-                return hasher.hashes;
+                break;
             }
             hasher.feed_bytes(tool.to_string().as_bytes());
             hasher.feed_bytes(&[0x1f]);
         }
         hasher.flush_boundary();
     }
-    for msg in &request.messages {
+    'messages: for msg in &request.messages {
         if hasher.is_full() {
-            return hasher.hashes;
+            break;
         }
         hasher.feed_bytes(msg.role.as_bytes());
         hasher.feed_bytes(&[0x00]);
@@ -110,11 +110,14 @@ pub fn canonical_prefix_hashes(request: &ChatRequest) -> Vec<u64> {
             keys.sort();
             for key in keys {
                 if hasher.is_full() {
-                    return hasher.hashes;
+                    break 'messages;
                 }
                 hasher.feed_bytes(&[0x01]);
                 hasher.feed_bytes(key.as_bytes());
                 hasher.feed_bytes(&[0x02]);
+                if hasher.is_full() {
+                    break 'messages;
+                }
                 hasher.feed_bytes(msg.extra[key].to_string().as_bytes());
             }
         }
@@ -388,6 +391,32 @@ impl DpRouter {
         }
     }
 
+    /// One extra in-flight request can buy a prefix hit. Beyond that, prefer the lighter replica.
+    fn choose_with_affinity(
+        &self,
+        candidates: &[usize],
+        state: &RouterState,
+        hashes: &[u64],
+    ) -> usize {
+        let min_load = candidates
+            .iter()
+            .map(|&i| self.replica_inflight(i))
+            .min()
+            .expect("healthy candidates");
+        *candidates
+            .iter()
+            .min_by_key(|&&i| {
+                let load = self.replica_inflight(i);
+                let depth = if self.prefix_affinity && load <= min_load.saturating_add(1) {
+                    state.longest_match_depth(i, hashes)
+                } else {
+                    0
+                };
+                (std::cmp::Reverse(depth), load, i)
+            })
+            .expect("healthy candidates")
+    }
+
     /// Selects a replica, reserves its admission lease, and dispatches `Job` to that replica.
     ///
     /// Guarantees Bend admission conservation (`admitted + queued == pending`, `inflight <= limit`)
@@ -520,18 +549,7 @@ impl DpRouter {
                         } else {
                             &fits
                         };
-                        let best = *candidates
-                            .iter()
-                            .min_by_key(|&&i| {
-                                let load = self.replicas[i].inflight.load(Ordering::Acquire);
-                                let depth = if self.prefix_affinity {
-                                    state.longest_match_depth(i, &hashes)
-                                } else {
-                                    0
-                                };
-                                (std::cmp::Reverse(depth), load, i)
-                            })
-                            .expect("nonempty candidates");
+                        let best = self.choose_with_affinity(candidates, &state, &hashes);
                         if self.prefix_affinity && !hashes.is_empty() {
                             state.record_hashes(best, &hashes);
                         }
@@ -571,27 +589,7 @@ impl DpRouter {
                     })
                     .collect();
                 let best = if !under_cap.is_empty() {
-                    let min_load = under_cap
-                        .iter()
-                        .map(|&i| self.replicas[i].inflight.load(Ordering::Acquire))
-                        .min()
-                        .unwrap_or(0);
-                    *under_cap
-                        .iter()
-                        .min_by_key(|&&i| {
-                            let load = self.replicas[i].inflight.load(Ordering::Acquire);
-                            // Load-aware prefix affinity: only honor affinity when the
-                            // replica is within 1 active request of the least-loaded replica,
-                            // preventing shared-prefix bursts from overloading one GPU while
-                            // a peer replica sits idle.
-                            let depth = if self.prefix_affinity && load <= min_load + 1 {
-                                state.longest_match_depth(i, &hashes)
-                            } else {
-                                0
-                            };
-                            (std::cmp::Reverse(depth), load, i)
-                        })
-                        .expect("nonempty under_cap")
+                    self.choose_with_affinity(&under_cap, &state, &hashes)
                 } else {
                     *healthy_indices
                         .iter()
@@ -1702,6 +1700,33 @@ mod tests {
         assert_eq!(router.replica_inflight(0), 2);
         assert_eq!(router.replica_inflight(1), 1);
         drop(job_c);
+        let mut group = parse_req(
+            json!([
+                {"role": "system", "content": shared_sys}, {"role": "user", "content": "group"}
+            ]),
+            false,
+        );
+        group.start_group = Some(crate::serve::openai::StartGroup {
+            id: "load-cap".into(),
+            count: 2,
+            index: 0,
+        });
+        for index in 0..2 {
+            group.start_group.as_mut().unwrap().index = index;
+            let (tx, _) = mpsc::unbounded_channel();
+            router
+                .dispatch(
+                    group.clone(),
+                    tx,
+                    Arc::new(AtomicBool::new(false)),
+                    false,
+                    ReplyFormat::Qwen,
+                )
+                .unwrap();
+        }
+        let first_member = rx1.try_recv().expect("new group chooses the idle replica");
+        let second_member = rx1.try_recv().expect("remaining member follows its group");
+        drop((first_member, second_member));
         drop(job_a);
         drop(job_b);
         assert_eq!(router.total_inflight(), 0);
