@@ -266,13 +266,15 @@ impl BatchBackend for Backend {
             results[i].next_drafts = drafts;
         }
         eprintln!(
-            "DFlash2 verify: requests={} drafted={} accepted={} target_us={} absorb_us={} draft_us={}",
+            "DFlash2 verify: requests={} drafted={} accepted={} target_us={} absorb_us={} draft_us={} next_draft_requests={} next_draft_tokens={}",
             inputs.len(),
             inputs.len() * self.verify_tokens,
             results.iter().map(|r| r.accepted).sum::<usize>(),
             target_time.as_micros(),
             absorb_time.as_micros(),
-            started.elapsed().as_micros()
+            started.elapsed().as_micros(),
+            anchors.len(),
+            anchors.len() * K
         );
         Ok(results)
     }

@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -428,6 +429,28 @@ def load_proposal_vocab(path: Path, vocab_size: int, top_k: int) -> tuple[Tensor
     return torch.tensor(ids, dtype=torch.long), hashlib.sha256(raw).hexdigest()
 
 
+def load_fused_bridge(output: Path):
+    bridge = output.with_name("libsm80_dflash2.so").resolve()
+    if not bridge.is_file():
+        raise SystemExit(f"build {bridge} with --fused-gconv before exporting")
+    # Operator registration is global. Validate this package even if another
+    # bridge in the exporter process already registered the same schema.
+    probe = """
+import sys
+import torch
+torch.ops.load_library(sys.argv[1])
+torch._C._dispatch_find_schema_or_throw(sys.argv[2], "")
+if torch.version.cuda and not torch._C._dispatch_has_kernel_for_dispatch_key(sys.argv[2], "CUDA"):
+    raise RuntimeError("the serving bridge is missing the CUDA implementation")
+"""
+    result = subprocess.run([sys.executable, "-c", probe, str(bridge), GCONV2_OP],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise SystemExit(f"cannot use {bridge} for {GCONV2_OP}: {result.stderr.strip()}")
+    if not hasattr(torch.ops.sm80_dflash2, "gconv2"):
+        torch.ops.load_library(str(bridge))
+
+
 def export(
     drafter: Path,
     target: Path,
@@ -444,12 +467,8 @@ def export(
     if native_v16:
         validate_v16_config(c)
     cfg = module_config(c, grouped_attention=grouped_attention, fused_gconv=fused_gconv)
-    if fused_gconv and not hasattr(torch.ops.sm80_dflash2, "gconv2"):
-        bridge = output.with_name("libsm80_dflash2.so")
-        if bridge.is_file():
-            torch.ops.load_library(str(bridge.resolve()))
-        if not hasattr(torch.ops.sm80_dflash2, "gconv2"):
-            raise SystemExit(f"build {bridge} with --fused-gconv to register {GCONV2_OP}")
+    if fused_gconv:
+        load_fused_bridge(output)
     shapes = expected_shapes(c)
     w = load_file(str(drafter / "model.safetensors"))
     if set(w) != set(shapes):

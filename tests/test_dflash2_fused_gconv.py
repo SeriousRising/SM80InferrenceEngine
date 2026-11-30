@@ -74,6 +74,14 @@ class DFlash2FusedGconvTest(unittest.TestCase):
             self.assertNotIn("required_ops", manifest)
             self.assertNotIn("fused_gconv", manifest["config"])
             fixture.E.export(draft, target, fused, fused_gconv=True, **options)
+            other = folder / "another-package"
+            other.mkdir()
+            with self.assertRaisesRegex(SystemExit, "libsm80_dflash2.so"):
+                fixture.E.export(draft, target, other / "draft.pt", fused_gconv=True, **options)
+            self.assertFalse((other / "draft.pt").exists())
+            (other / "libsm80_dflash2.so").write_bytes(b"invalid library")
+            with self.assertRaisesRegex(SystemExit, "libsm80_dflash2.so"):
+                fixture.E.export(draft, target, other / "draft.pt", fused_gconv=True, **options)
             extra = {"manifest.json": ""}
             a, b = torch.jit.load(str(plain)), torch.jit.load(str(fused), _extra_files=extra)
             manifest = json.loads(extra["manifest.json"])
