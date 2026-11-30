@@ -163,6 +163,7 @@ pub(crate) struct BatchedShape {
     pub(crate) m: u32,
     pub(crate) n: u32,
     pub(crate) k: u32,
+    pub(crate) output_ld: u32,
     pub(crate) batch_count: u32,
     pub(crate) stride_w: i64,
     pub(crate) stride_x: i64,
@@ -183,7 +184,13 @@ impl BatchedShape {
                 "batched GEMM strides must be non-negative",
             ));
         }
-        if count > 1 && (self.stride_y as u64) < u64::from(self.m) * u64::from(self.n) {
+        if self.output_ld < self.n {
+            return Err(CudaError::InvalidLaunch(
+                "GEMM output row stride is smaller than N",
+            ));
+        }
+        let output_span = u64::from(self.m - 1) * u64::from(self.output_ld) + u64::from(self.n);
+        if count > 1 && (self.stride_y as u64) < output_span {
             return Err(CudaError::InvalidLaunch(
                 "batched GEMM output batches overlap",
             ));
@@ -444,6 +451,7 @@ impl CublasLt {
                 shape.m,
                 shape.n,
                 shape.k,
+                shape.output_ld,
                 output_type,
             )?;
             for (layout, stride) in [
@@ -498,7 +506,7 @@ impl CublasLt {
     ) -> Result<Plan> {
         let mut plan = Plan::EMPTY;
         let result = self
-            .init_descriptors_with_output_type(&mut plan, m, n, k, output_type)
+            .init_descriptors_with_output_type(&mut plan, m, n, k, n, output_type)
             .and_then(|()| self.select_plan(&mut plan, handle, workspace_limit, false));
         if let Err(error) = result {
             let _ = self.destroy_plan(&plan);
@@ -609,7 +617,7 @@ impl CublasLt {
     }
 
     fn init_descriptors(&self, plan: &mut Plan, m: u32, n: u32, k: u32) -> Result<()> {
-        self.init_descriptors_with_output_type(plan, m, n, k, R_16BF)
+        self.init_descriptors_with_output_type(plan, m, n, k, n, R_16BF)
     }
 
     fn init_descriptors_with_output_type(
@@ -618,6 +626,7 @@ impl CublasLt {
         m: u32,
         n: u32,
         k: u32,
+        output_ld: u32,
         output_type: c_int,
     ) -> Result<()> {
         let (m, n, k) = (u64::from(m), u64::from(n), u64::from(k));
@@ -643,7 +652,7 @@ impl CublasLt {
         for (layout, data_type, rows, cols, ld) in [
             (&mut plan.weight, R_16BF, k, n, k),
             (&mut plan.input, R_16BF, k, m, k),
-            (&mut plan.output, output_type, n, m, n),
+            (&mut plan.output, output_type, n, m, u64::from(output_ld)),
         ] {
             // SAFETY: output pointer is valid; dimensions are nonzero and ld >= rows.
             self.check(
@@ -717,7 +726,7 @@ impl CublasLt {
         workspace_limit: usize,
         max_candidates: usize,
     ) -> Result<Vec<Candidate>> {
-        self.init_descriptors_with_output_type(plan, m, n, k, output_type)?;
+        self.init_descriptors_with_output_type(plan, m, n, k, n, output_type)?;
         let mut preference = ptr::null_mut();
         // SAFETY: output pointer is valid.
         self.check(

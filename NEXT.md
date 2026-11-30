@@ -6,6 +6,21 @@
 |---|---|---|---|
 | V2B | CUDA 12.9 and 13.0 compiled 29 SM80 entries with zero stack and spills. The 40-row split selector reserves 1,884,800 bytes when enabled. The fused scorer writes into that allocation. | The orchestrator will compare score bits, selection, all prep buffers and softmax against the controls and measure the deep-context cases in the combined A100 run. | `gpt-6.2-astra`, max effort, 0 independent review rounds in this worktree |
 
+## Wave V4B dense Marlin on SM80
+
+| Unit | Change and evidence | State | Model, effort and review rounds |
+|---|---|---|---|
+| V4B | Added U8 M=49–64 batch tiles and grouped W4A16 for the MTP proposal head or explicitly selected lossy target projections. CUDA 12.9 and 13 compiled all 12 new entries with zero stack bytes, spill stores and spill loads. Both legacy CUDA 12.9 cubins match the baseline byte for byte. | Rust passed 1,186 tests (21 ignored). All 26 packing and build tests passed. A100 numerical parity and timings pending. | `gpt-6.2-astra`, max, 0 independent review rounds |
+
+For the 65,664-row proposal head, packed INT4 weights use 84,049,920 bytes. Group scales and the token-ID map bring the total to 86,939,136 bytes, saving 77.90 MiB against the row-major W8A16 head. The target verifier keeps its configured weights and full vocabulary. Explicit `--int4-projections` quantizes target weights and can change model output.
+
+The A100 gate checks both M64 layouts against matching legacy M32 reductions, checks quantization and dequantization against NumPy, and compares GEMM output against PyTorch. It reports W8A16 and W4A16 timings for the draft head, target head, QKVZ and GDN output.
+
+```bash
+python3 tools/build_kernels.py --set marlin_dense
+python3 tools/test_marlin_dense.py --execute --w4a16-only --bench 50
+```
+
 ## November 29 Qwen 3.8 Flash Next NVFP4 v16 Audit, GDN Delta Replay & Lossless Perf Release (`main`) — **Merged, Qualified on VM131 (`2× CMP 170HX`), & Promoted Live on `:18420`**
 
 Receipts: `.local/sm80-audit-20261129/{astra-findings.md,neon-findings.md,triage-plan.md,colab-gpu-receipts.json}`, `.local/hillclimb-qwen38/{screen_v16_r1.json,qual_v16_final.json,qualify_v16_final.py,ledger.jsonl,vm131-rollback.md}`. Delivered validated codebase audit fixes + 8 surviving opt-in **100% lossless** SM80 performance flags across 7 versioned SM80 kernel packs (`gdn_cuda_v16`, `router_cuda_v16`, `qsa_cuda_v16`, `qsa_prefill_cuda_v16`, `gdn_chunk_cuda_v16`, `hc_cuda_v16`, `marlin_moe_fast_v16`; `95` kernels, `0 B` stack / `0 B` local spills, `0 ULP` live GPU parity), independently reviewed (`claude-fable-5-2 high`, Round-2 `APPROVED` `0/0`), merged onto local `main`, and promoted live on VM131 `:18420` (`sm80-serve-qwen38-v16`, `pid 444600`, `health 200` in `133 s`, **`60,642 / 60,522 MiB` idle = `-2.21 GiB` VRAM saved vs `v15`**, rollback preserved to `serve-18420.sh.bak-v15-20261129` + `v14`–`All-21`).

@@ -216,7 +216,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
                              // fetch pipeline
           const int group_blocks,  // number of consecutive 16x16 blocks
                                    // with a separate quantization scale
-          const bool is_zp_float   // is zero point of float16 type?
+          const bool is_zp_float,  // is zero point of float16 type?
+          const bool whole_tiles = false
           >
 __device__ inline void MarlinDevice(
     const int4* __restrict__ A0,  // fp16 input matrix of shape mxk
@@ -483,6 +484,14 @@ __device__ inline void MarlinDevice(
   };
 
   auto init_slice = [&]() {
+    if constexpr (whole_tiles) {
+      slice_iters = slice_col_par < global_mn_tiles ? k_tiles : 0;
+      par_id = slice_col_par / n_tiles;
+      slice_col = slice_col_par % n_tiles;
+      A = A0 + 16 * thread_m_blocks / 8 * par_id * lda;
+      C = C0 + 16 * thread_m_blocks / 8 * par_id * prob_n;
+      return;
+    }
     if (!in_part2 && !part1_mn_iters) {
       in_part2 = true;
       slice_col_par = (iters * blockIdx.x) / k_tiles;
@@ -757,6 +766,12 @@ __device__ inline void MarlinDevice(
 
   // Asynchronously fetch the next A, B and s tile from global to the next
   // shared memory pipeline location.
+  // A three-stage ring wraps halfway through a two-tile scale group. Give
+  // each such stage its own scale and advance the global row on K boundaries.
+  constexpr int tiles_per_scale = group_blocks > thread_k_blocks
+                                      ? group_blocks / thread_k_blocks : 1;
+  constexpr bool repeat_group_scale = stages % tiles_per_scale != 0;
+  int scale_tile = 0;
   auto fetch_to_shared = [&](int pipe, int a_off, bool pred = true) {
     if (pred) {
       int4* sh_a_stage = sh_a + a_sh_stage * pipe;
@@ -784,11 +799,12 @@ __device__ inline void MarlinDevice(
         int4* sh_s_stage = sh_s + s_sh_stage * pipe;
 
         // Only fetch scales if this tile starts a new group
-        if (pipe % div_ceil(group_blocks, thread_k_blocks) == 0) {
+        if (repeat_group_scale || pipe % div_ceil(group_blocks, thread_k_blocks) == 0) {
           if (s_sh_wr_pred) {
             cp_async4(&sh_s_stage[s_sh_wr], &scales_ptr[s_gl_rd]);
           }
-          s_gl_rd += s_gl_rd_delta * s_tb_groups;
+          if (!repeat_group_scale || ++scale_tile % tiles_per_scale == 0)
+            s_gl_rd += s_gl_rd_delta * s_tb_groups;
         }
       }
 
@@ -862,9 +878,9 @@ __device__ inline void MarlinDevice(
       }
     } else if constexpr (group_blocks >= thread_k_blocks) {
       constexpr int g = group_blocks / thread_k_blocks;
-      if (pipe % g == 0) {
+      if (repeat_group_scale || pipe % g == 0) {
         if (k % b_sh_wr_iters == 0) {
-          int4* sh_s_stage = sh_s + s_sh_stage * (g * (pipe / g));
+          int4* sh_s_stage = sh_s + s_sh_stage * pipe;
           reinterpret_cast<int4*>(&frag_s[k % 2])[0] = sh_s_stage[s_sh_rd];
         } else {
           reinterpret_cast<int4*>(&frag_s[1])[0] =
@@ -1547,6 +1563,7 @@ __device__ inline void MarlinDevice(
 
   // Start global fetch and register load pipelines.
   auto start_pipes = [&]() {
+    scale_tile = 0;
 
   #pragma unroll
     for (int i = 0; i < stages - 1; i++) {

@@ -9,6 +9,10 @@ existing Triton W8A16 kernel and a float reference at M=1..5 and 16
 for the qkvz shape [16384 x 2560] and a padded draft-head shape
 (N=1000 real rows, padded to 1024 by the pack kernels).
 
+For the V4B A100 gate, build the marlin_dense pack and run with --execute
+--w4a16-only --bench 50. This checks grouped INT4 preprocessing and GEMMs,
+bit-exact m64 layout parity, and times W4A16 and W8A16 on four model shapes.
+
 Unit SSS: at M = 17, 24, 32, 40, 48, 64, 65, 80 the wide tiles
 (upstream marlin_mm's split onto thread_m_blocks 2..4, the runtime's
 `--marlin-dense-tiles wide`) are compared against the narrow <=16-row
@@ -38,6 +42,7 @@ from tools.marlin_dense import (
     FAST_DECODE_GEMM_CONFIGS,
     N32_DECODE_GEMM_CONFIGS,
     QUANTIZE_BF16_ROWS,
+    QUANTIZE_U4, QUANTIZE_GATHER_U4, REPACK_U4, DEQUANT_U4, U4_GEMM_CONFIGS,
     SK4_DECODE_GEMM_CONFIGS,
     build_marlin_dense,
     kernel_cache_size,
@@ -95,20 +100,20 @@ BATCH_DECODE_WIDE_SHAPES = (
     ("qsa_qkv_idx", 13952, 2560),
     ("padded_n1000", 1000, 2560),
 )
-BATCH_DECODE_MS = (9, 15, 16, 20, 25, 32, 40, 48, 64)
+BATCH_DECODE_MS = (9, 15, 16, 20, 25, 32, 40, 48, 49, 64)
 MAX_M, WIDE_M = 16, 64
 
 
 def check_quantize_manifest():
-    def mock_cubin(_nvcc, source, output):
-        output.write_bytes(source.name.encode())
+    def mock_cubin(_nvcc, source, output, *flags):
+        output.write_bytes(" ".join((source.name, *flags)).encode())
 
     with tempfile.TemporaryDirectory() as tmp, patch(
         "tools.marlin_dense.compile_cubin", side_effect=mock_cubin
     ):
         directory = Path(tmp)
         manifest = build_marlin_dense(directory, nvcc="mock")
-        assert len(manifest["kernels"]) == 35
+        assert len(manifest["kernels"]) == 47
         spec, = [k for k in manifest["kernels"] if k["name"] == QUANTIZE_BF16_ROWS]
         assert spec["entry_symbol"] == QUANTIZE_BF16_ROWS
         assert spec["cubin"] == "repack.cubin"
@@ -140,7 +145,7 @@ def check_quantize_manifest():
         ):
             entry = by_name[name]
             assert entry["entry_symbol"] == name
-            assert entry["cubin"] == "marlin_dense.cubin"
+            assert entry["cubin"] == ("marlin_dense_m64.cubin" if m_blocks == 4 else "marlin_dense.cubin")
             assert entry["num_warps"] == threads // 32
             assert entry["num_stages"] == stages == 3
             assert entry["shared_memory_bytes"] == kernel_cache_size(
@@ -155,6 +160,14 @@ def check_quantize_manifest():
                 "STAGES": stages,
                 "PER_CHANNEL": 1,
             }
+        for name, k, n, threads, m8, mb, stages in U4_GEMM_CONFIGS:
+            spec = by_name[name]
+            assert spec["cubin"] == "marlin_dense_w4.cubin"
+            assert spec["constexprs"] == dict(M_BLOCK_8=int(m8), M_BLOCKS=mb, THREAD_K=k,
+                                              THREAD_N=n, THREADS=threads, STAGES=stages,
+                                              PER_CHANNEL=0, GROUP_BLOCKS=8)
+            assert spec["shared_memory_bytes"] == kernel_cache_size(k, n, mb, stages, bits=4)
+            assert spec["arguments"] == by_name[FAST_DECODE_GEMM_CONFIGS[0][0]]["arguments"]
     source = (ROOT / "kernels/marlin_dense/repack.cu").read_text()
     assert re.search(
         rf'extern "C" __global__ __launch_bounds__\(128\) void {QUANTIZE_BF16_ROWS}\(',
@@ -173,7 +186,9 @@ def check_quantize_manifest():
         assert re.search(rf"MARLIN_DENSE_U8_N64_SK4_S3_ENTRY\({name},", dense_source), name
     for name, *_ in BATCH_DECODE_GEMM_CONFIGS:
         macro = "MARLIN_DENSE_U8_N64_SK4_S3_ENTRY" if name.endswith("_sk4") else "MARLIN_DENSE_U8_S3_ENTRY"
-        assert re.search(rf"{macro}\({name},", dense_source), name
+        assert re.search(rf"(?:{macro}\({name},|void {name}\()", dense_source), name
+    for name, *_ in U4_GEMM_CONFIGS:
+        assert f"MARLIN_DENSE_U4_G128_ENTRY({name}," in dense_source
     # Wave D8: verify m8 dynamic local-array indexing is eliminated (STACK: 0).
     template_source = (ROOT / "kernels/marlin_dense/marlin_template.h").read_text()
     assert "reinterpret_cast<c_scalar_t*>(&frag_s_half2[i])[idx]" not in template_source
@@ -929,18 +944,18 @@ def check_sk4_decode(driver, functions, sms, max_shared, stream, device, bench):
 
 
 def check_p1_zero_spills(driver, functions):
-    """Wave P1: verify CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0 (0 B spills/stack)
-    on every new Wave P1 CUDA kernel (dequant + all 6 batch-decode tiles)."""
+    """Check local memory use on all P1 and V4B entry points on the device."""
     cu_func_attribute_local_size_bytes = 3
     cu_func_attribute_num_regs = 4
-    names = [DEQUANT_BF16] + [name for name, *_ in BATCH_DECODE_GEMM_CONFIGS]
+    names = [DEQUANT_BF16, QUANTIZE_U4, QUANTIZE_GATHER_U4, REPACK_U4, DEQUANT_U4]
+    names += [cfg[0] for cfg in BATCH_DECODE_GEMM_CONFIGS + U4_GEMM_CONFIGS]
     for name in names:
         _, function = functions[name]
         local_bytes = driver.func_attribute(function, cu_func_attribute_local_size_bytes)
         num_regs = driver.func_attribute(function, cu_func_attribute_num_regs)
         assert local_bytes == 0, f"{name}: non-zero local spills/stack ({local_bytes} B)"
         print(
-            f"PASS Wave P1 zero-spill {name}: LOCAL_SIZE_BYTES=0, NUM_REGS={num_regs}",
+            f"PASS zero-spill {name}: LOCAL_SIZE_BYTES=0, NUM_REGS={num_regs}",
             flush=True,
         )
 
@@ -1039,9 +1054,7 @@ def check_dequant_bf16(driver, functions, sms, stream, device, bench):
 
 
 def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench):
-    """Wave P1b: verify all 6 new M=9..48 batch-decode kernels (m16/m32/m48 s3 and sk4)
-    plus exact-smem multi-CTA m64_k64_n128_t128 at M=9,15,16,20,25,32,40,48,64 on Qwen
-    shapes + odd/boundary shapes, checking determinism, self-cleaning locks, and parity."""
+    """Exercise U8 batch tiles for M=9..64 on narrow, wide and padded Qwen shapes."""
     torch.manual_seed(20261201)
     locks = torch.zeros(sms * 4, dtype=torch.int32, device=device)
     c_tmp = torch.empty(sms * WIDE_M * 256, dtype=torch.float32, device=device)
@@ -1069,7 +1082,7 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
         )
 
     timings = []
-    # 1. Narrow-N Split-K=4 m16/m32/m48 tiles (M=9..48).
+    # Narrow-N Split-K=4 tiles.
     for label, size_n, size_k in BATCH_DECODE_SK4_SHAPES:
         weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
         scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
@@ -1078,8 +1091,8 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
         )
         dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
         sk4_grid = (padded // 64) * 4
-        for tokens in (9, 15, 16, 20, 25, 32, 40, 48):
-            tile = "m16" if tokens <= 16 else ("m32" if tokens <= 32 else "m48")
+        for tokens in BATCH_DECODE_MS:
+            tile = f"m{16 * ((tokens + 15) // 16)}"
             m_blocks = (tokens + 15) // 16
             sk4_name = f"marlin_dense_u8_{tile}_k128_n64_t128_s3_sk4"
             base_name = f"marlin_dense_u8_{tile}_k128_n64_t128"
@@ -1132,7 +1145,7 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
         del weight, marlin_weight, dequantized
         torch.cuda.empty_cache()
 
-    # 2. Mid-wide / padded k64_n128_t128_s3 (M=9..48) & exact-smem m64_k64_n128_t128 (M=64).
+    # Wide and padded N, including the m64 three-stage tile.
     for label, size_n, size_k in BATCH_DECODE_WIDE_SHAPES:
         weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
         scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
@@ -1152,8 +1165,8 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
                 kname = "marlin_dense_u8_m48_k64_n128_t128_s3"
                 base_name = "marlin_dense_u8_m48_k64_n256_t256" if padded % 256 == 0 else "marlin_dense_u8_m48_k64_n128_t128"
             else:
-                kname = "marlin_dense_u8_m64_k64_n128_t128"
-                base_name = "marlin_dense_u8_m64_k64_n256_t256" if padded % 256 == 0 else "marlin_dense_u8_m64_k64_n128_t128"
+                kname = "marlin_dense_u8_m64_k64_n128_t128_s3"
+                base_name = "marlin_dense_u8_m64_k64_n128_t128"
             kshared = functions[kname][0]["shared_memory_bytes"]
             kgrid = n_tiles if n_tiles >= sms else sms
             x = (torch.rand(tokens, size_k, dtype=torch.float32, device=device) - 0.5).to(
@@ -1206,6 +1219,215 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
             )
 
 
+def bf16_bits(values):
+    """Round finite float32 values to nearest, ties to even."""
+    import numpy as np
+
+    bits = np.ascontiguousarray(values, dtype=np.float32).view(np.uint32)
+    return ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def reference_u4(input_bits):
+    """Independent NumPy oracle for GPTQ words, Marlin tiles, scales and BF16 weights."""
+    import numpy as np
+
+    rows, k = input_bits.shape
+    assert rows > 0 and k > 0 and k % 128 == 0
+    padded = padded_n(rows)
+    src = (input_bits.astype(np.uint32) << 16).view(np.float32).reshape(rows, -1, 128)
+    maxima = np.fmax.reduce(np.abs(src), axis=2, initial=np.float32(1e-8))
+    scale_bits = bf16_bits(maxima / np.float32(7))
+    scales = (scale_bits.astype(np.uint32) << 16).view(np.float32)
+    q = np.full((padded, k), 8, dtype=np.uint32)
+    with np.errstate(invalid="ignore"):
+        signed = np.nan_to_num(np.rint(src / scales[:, :, None]), nan=0).clip(-7, 7)
+        dequant = bf16_bits(signed * scales[:, :, None]).reshape(rows, k)
+    q[:rows] = (signed + 8).reshape(rows, k).astype(np.uint32)
+    shifts = np.arange(8, dtype=np.uint32) * 4
+    packed = np.bitwise_or.reduce(q.reshape(padded, -1, 8) << shifts, axis=2).T
+    # Each physical word is one lane of one warp in a 16 K by 64 N tile.
+    physical = np.arange(128)
+    lane, warp = physical // 4, physical % 4
+    k0, n0 = lane % 4 * 2, warp * 16 + lane // 4
+    tiles = q.reshape(padded // 64, 64, k // 16, 16).transpose(2, 0, 1, 3)
+    tiled = np.zeros((k // 16, padded // 64, 128), dtype=np.uint32)
+    for i, (dk, dn) in enumerate(((0, 0), (8, 0), (0, 8), (8, 8),
+                                  (1, 0), (9, 0), (1, 8), (9, 8))):
+        tiled |= tiles[:, :, n0 + dn, k0 + dk] << (4 * i)
+    per_group = np.zeros((k // 128, padded), dtype=np.uint16)
+    per_group[:, :rows] = scale_bits.T
+    permuted = per_group.reshape(k // 128, -1, 8, 8).swapaxes(2, 3).reshape(k // 128, padded)
+    return packed, tiled, permuted, (dequant.astype(np.uint32) << 16).view(np.float32)
+
+
+def prepare_u4(driver, functions, weight, sms, stream, ids=None):
+    rows, k = weight.shape
+    if ids is not None:
+        rows = ids.numel()
+    n = padded_n(rows)
+    raw = torch.empty((k // 8, n), dtype=torch.int32, device=weight.device)
+    tiled = torch.empty_like(raw)
+    scales = torch.empty((k // 128, n), dtype=torch.bfloat16, device=weight.device)
+    args = [weight, raw, scales] + ([] if ids is None else [ids]) + [rows, k]
+    launch(driver, functions, QUANTIZE_U4 if ids is None else QUANTIZE_GATHER_U4,
+           (n // 4, k // 128, 1), 128, 0, args, stream)
+    launch(driver, functions, REPACK_U4, (sms, 1, 1), 256, 4096, [raw, tiled, k, n], stream)
+    return raw, tiled, scales
+
+
+def dense_call(driver, functions, name, grid, x, w, s, y, locks, tmp, stream):
+    spec, fn = functions[name]
+    shared = spec["shared_memory_bytes"]
+    if shared > 48 * 1024:
+        driver.check(driver.lib.cuFuncSetAttribute(fn, 8, shared))
+    m, k = x.shape
+    args = [x, w, y, tmp, w, tmp, s, tmp, w, m, y.shape[1], k, k, locks, 0, 0, 1, shared]
+    def run(on_stream=stream):
+        launch(driver, functions, name, (grid, 1, 1), spec["num_warps"] * 32, shared, args, on_stream)
+    return run
+
+
+def check_w4a16(driver, functions, sms, stream, device):
+    import numpy as np
+
+    torch.manual_seed(4128)
+    rows, k = 243, 1024
+    n = padded_n(rows)
+    # Distinct ranges in every group exercise pipeline wrap at K=192, 384, ...
+    source = torch.randn(rows, k).view(rows, -1, 128)
+    source *= torch.exp2(torch.randint(-2, 3, (rows, k // 128, 1)).float())
+    source[0, 0] = 0
+    source[1, 0] = 0
+    source[1, 0, :8] = torch.tensor([7, -7, .5, -.5, 1.5, -1.5, 2.5, -2.5])
+    source = source.reshape(rows, k).bfloat16()
+    gpu = source.to(device)
+    locks = torch.zeros(4 * sms, dtype=torch.int32, device=device)
+    tmp = torch.empty(sms * 64 * 256, dtype=torch.float32, device=device)
+    for indices in (None, torch.arange(rows - 1, 4, -1, dtype=torch.int32)):
+        selected = source if indices is None else source[indices.long()]
+        raw, w, scales = prepare_u4(driver, functions, gpu, sms, stream,
+                                    None if indices is None else indices.to(device))
+        packed, tiled, scale_bits, expected = reference_u4(selected.view(torch.int16).numpy())
+        np.testing.assert_array_equal(raw.cpu().numpy().view(np.uint32), packed)
+        np.testing.assert_array_equal(w.cpu().numpy().view(np.uint32).reshape(tiled.shape), tiled)
+        np.testing.assert_array_equal(scales.view(torch.int16).cpu().numpy().view(np.uint16), scale_bits)
+        count = selected.shape[0]
+        for start in (0, 64):  # second panel retains the original packed/group row strides
+            out = torch.full((count - start, k), float("nan"), dtype=torch.bfloat16, device=device)
+            launch(driver, functions, DEQUANT_U4, ((count - start + 63) // 64, k // 64, 1), 128, 0,
+                   [w.data_ptr() + start * 8, scales.data_ptr() + start * 2, out, count - start, k, n], stream)
+            np.testing.assert_array_equal(out.float().cpu().numpy(), expected[start:])
+        weights = torch.zeros(n, k, dtype=torch.float32, device=device)
+        weights[:count] = torch.from_numpy(expected).to(device)
+        for name, _, tn, _, m8, mb, _ in U4_GEMM_CONFIGS:
+            tile = 8 if m8 else mb * 16
+            for m in sorted({1, max(tile - 3, 1), tile, 2 * tile} if not m8 else {1, 5, 8}):
+                x = (torch.randn(m, k, device=device) / k ** .5).bfloat16()
+                out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=device)
+                run = dense_call(driver, functions, name, (n // tn) * ((m + tile - 1) // tile),
+                                 x, w, scales, out, locks, tmp, stream)
+                run()
+                ref = (x.float() @ weights.t()).bfloat16().float()
+                check_close(name, out.float(), ref, n, m)
+                repeat = out.clone()
+                run()
+                assert torch.equal(repeat, out) and bool((out[:, count:] == 0).all()), name
+        assert bool((locks == 0).all())
+    print("PASS W4A16 normal and gathered pack, group scales, repack, BF16 expansion and six GEMMs", flush=True)
+
+
+def check_m64_exact(driver, functions, sms, stream, device):
+    """Compare each new row/warp layout with two legacy m32 launches of the same reduction."""
+    torch.manual_seed(6404)
+    locks = torch.zeros(4 * sms, dtype=torch.int32, device=device)
+    tmp = torch.empty(sms * 64 * 256, dtype=torch.float32, device=device)
+    for suffix, n, k, grid in (("k64_n128_t128_s3", 1024, 2560, 8),
+                               ("k64_n128_t128_s3", 16384, 2560, 64),
+                               ("k128_n64_t128_s3_sk4", 2560, 640, 160),
+                               ("k128_n64_t128_s3_sk4", 2560, 6144, 160)):
+        weights = torch.randint(-127, 128, (n, k), dtype=torch.int8, device=device)
+        scales = torch.rand(n, device=device)
+        _, packed, permuted, _ = repack(driver, functions, weights, scales, sms, stream)
+        for m in (49, 63, 64):
+            x = torch.randn(m, k, device=device).bfloat16()
+            out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=device)
+            ref = torch.zeros_like(out)
+            ref_grid = n // 128 if suffix.endswith("_s3") else grid
+            for start in (0, 32):
+                dense_call(driver, functions, f"marlin_dense_u8_m32_{suffix}", ref_grid,
+                           x[start:start+32], packed, permuted, ref[start:start+32], locks, tmp, stream)()
+            for _ in range(2):
+                dense_call(driver, functions, f"marlin_dense_u8_m64_{suffix}", grid,
+                           x, packed, permuted, out, locks, tmp, stream)()
+                assert torch.equal(out, ref), f"{suffix} M={m} K={k}: {(out != ref).sum().item()} unequal"
+                assert bool((locks == 0).all()), suffix
+    print("PASS U8 m64 S3 and SK4 bit-for-bit against matched legacy m32 tiles", flush=True)
+
+
+def benchmark_w4a16(driver, functions, sms, stream, device, reps):
+    torch.manual_seed(804)
+    locks = torch.zeros(4 * sms, dtype=torch.int32, device=device)
+    tmp = torch.empty(sms * 64 * 256, dtype=torch.float32, device=device)
+
+    def elapsed(call):
+        for _ in range(5):
+            call()
+        # Capture the launch sequence once so Python/ctypes submission time
+        # cannot leave idle gaps between short decode kernels in the timed interval.
+        capture = torch.cuda.Stream(device=device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture):
+            for _ in range(reps):
+                call(ctypes.c_void_p(capture.cuda_stream))
+        graph.replay()
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        graph.replay()
+        end.record()
+        end.synchronize()
+        return start.elapsed_time(end) * 1000 / reps
+
+    print(f"CUDA event microseconds ({reps} repetitions), {torch.cuda.get_device_name(device)}", flush=True)
+    for label, n, k, batches in (("draft_head", 65664, 2560, (1,)), ("lm_head", 248320, 2560, (5, 8)),
+                                  ("qkvz", 16384, 2560, (5, 8)), ("gdn_out", 2560, 6144, (5, 8))):
+        source = torch.randn(n, k, dtype=torch.bfloat16, device=device)
+        raw, w4, s4 = prepare_u4(driver, functions, source, sms, stream)
+        del raw
+        q = torch.empty(n, k, dtype=torch.int8, device=device)
+        s = torch.empty(n, dtype=torch.float32, device=device)
+        launch(driver, functions, QUANTIZE_BF16_ROWS, (n, 1, 1), 128, 0, [source, q, s, n, k], stream)
+        raw, w8, s8, _ = repack(driver, functions, q, s, sms, stream)
+        del raw
+        cfg = U4_GEMM_CONFIGS[1 if n // 64 < sms else 2 if n >= 65536 else 0]
+        w4_name, _, tn, _, _, _, _ = cfg
+        w8_name = w4_name.replace("_u4_g128_", "_u8_")
+        # Both pack formats run one whole output tile per CTA on identical input.
+        for m in batches:
+            x = (torch.randn(m, k, device=device) / k ** .5).bfloat16()
+            y4 = torch.empty(m, n, dtype=torch.bfloat16, device=device)
+            y8 = torch.empty_like(y4)
+            call4 = dense_call(driver, functions, w4_name, n // tn, x, w4, s4, y4, locks, tmp, stream)
+            call8 = dense_call(driver, functions, w8_name, n // tn, x, w8, s8, y8, locks, tmp, stream)
+            call4()
+            call8()
+            # Form references in panels so the full LM head needs no FP32 weight copy.
+            for first in range(0, n, 1024):
+                panel = slice(first, min(first + 1024, n))
+                v = source[panel].float().reshape(-1, k // 128, 128)
+                scale = (v.abs().amax(2, keepdim=True).clamp_min(1e-8) / 7).bfloat16().float()
+                deq = ((v / scale).round().clamp(-7, 7) * scale).bfloat16().reshape(-1, k)
+                ref4 = (x.float() @ deq.float().T).bfloat16().float()
+                ref8 = ((x.float() @ q[panel].float().T) * s[panel].bfloat16().float()).bfloat16().float()
+                check_close(w4_name, y4[:, panel].float(), ref4, n, m)
+                check_close(w8_name, y8[:, panel].float(), ref8, n, m)
+            result = f"PASS {label} N={n} K={k} M={m} W8A16 and W4A16 vs PyTorch"
+            if reps:
+                u8, u4 = elapsed(call8), elapsed(call4)
+                result += f" {w8_name}={u8:.2f} us {w4_name}={u4:.2f} us W8/W4={u8/u4:.3f}x"
+            print(result, flush=True)
+        del source, q, w4, s4, w8, s8
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/marlin_dense")
@@ -1213,7 +1435,11 @@ def main():
     parser.add_argument("--execute", action="store_true", help="run the SM80 device checks")
     parser.add_argument("--bench", type=int, default=50,
                         help="timing reps per M for the narrow vs wide table (0 skips it)")
+    parser.add_argument("--w4a16-only", action="store_true",
+                        help="run the V4B parity checks and W4/W8 benchmarks using only PyTorch and NumPy")
     args = parser.parse_args()
+    if args.bench < 0:
+        parser.error("--bench must be non-negative")
     check_quantize_manifest()
     if not args.execute:
         return
@@ -1244,10 +1470,20 @@ def main():
         parser.error(
             f"rebuild {args.kernels} to test Wave P1b batch-decode kernels: {', '.join(missing_batch)}"
         )
+    w4_names = [cfg[0] for cfg in U4_GEMM_CONFIGS] + [QUANTIZE_U4, QUANTIZE_GATHER_U4, REPACK_U4, DEQUANT_U4]
+    missing_w4 = [name for name in w4_names if name not in functions]
+    if missing_w4:
+        parser.error(f"rebuild {args.kernels} for W4A16: {', '.join(missing_w4)}")
     sms = driver.attribute(args.device, 16)
     max_shared = driver.attribute(args.device, 97)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    torch.backends.cuda.matmul.allow_tf32 = False
     check_p1_zero_spills(driver, functions)
+    check_m64_exact(driver, functions, sms, stream, args.device)
+    check_w4a16(driver, functions, sms, stream, args.device)
+    benchmark_w4a16(driver, functions, sms, stream, args.device, args.bench)
+    if args.w4a16_only:
+        return
     check_quantization(driver, functions, stream, args.device)
     check_preprocessing(driver, functions, sms, stream, args.device)
     check_dequant_bf16(driver, functions, sms, stream, args.device, args.bench)
