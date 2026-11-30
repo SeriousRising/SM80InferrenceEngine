@@ -33753,6 +33753,7 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
     exec.release(req0).unwrap();
     exec.release(req1).unwrap();
 }
+mod marlin_v4b;
 mod parallel_qsa;
 mod sampling;
 mod slots;

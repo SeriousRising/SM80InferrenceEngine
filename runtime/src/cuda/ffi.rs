@@ -2146,13 +2146,21 @@ pub(crate) mod mock {
                     {
                         (22, &[13, 14, 15, 16, 17, 19, 20, 21])
                     }
-                    value if value.starts_with("marlin_dense_u8_") => {
+                    value
+                        if value.starts_with("marlin_dense_u8_")
+                            || value.starts_with("marlin_dense_u4_g128_") =>
+                    {
                         (18, &[9, 10, 11, 12, 14, 15, 16, 17])
                     }
                     "marlin_dense_pack_u8" => (5, &[2, 3, 4]),
                     "marlin_dense_repack_u8" | "marlin_dense_permute_scales" => (4, &[2, 3]),
-                    "marlin_dense_quantize_bf16_rows" => (5, &[3, 4]),
-                    "marlin_dense_dequant_bf16_cuda" => (6, &[3, 4, 5]),
+                    "marlin_dense_quantize_bf16_rows"
+                    | "marlin_dense_quantize_pack_bf16_u4_g128" => (5, &[3, 4]),
+                    "marlin_dense_quantize_pack_gather_bf16_u4_g128" => (6, &[4, 5]),
+                    "marlin_dense_repack_u4" => (4, &[2, 3]),
+                    "marlin_dense_dequant_bf16_cuda" | "marlin_dense_dequant_u4_g128_bf16_cuda" => {
+                        (6, &[3, 4, 5])
+                    }
                     "marlin_repack_nvfp4" | "marlin_repack_nvfp4_interleaved" => (6, &[2, 3, 4, 5]),
                     "marlin_zero_i32" => (2, &[1]),
                     "marlin_nvfp4_scale_reduce" => (3, &[2]),

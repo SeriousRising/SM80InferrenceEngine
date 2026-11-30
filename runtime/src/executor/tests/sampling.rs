@@ -6225,7 +6225,7 @@ fn wave_p1_marlin_dense_dequant_cublas_and_batch_decode() {
     );
     mock::clear_launches();
     let handled = head_exec
-        .try_launch_int8_projection_on(
+        .try_launch_quantized_projection_on(
             &head_exec.stream,
             &head_exec.scratch.normed,
             0,
@@ -6250,6 +6250,73 @@ fn wave_p1_marlin_dense_dequant_cublas_and_batch_decode() {
             .any(|l| l.name.starts_with("marlin_dense_u8_") && l.arguments[10] == VOCAB_SIZE as u64),
         "lm_head must remain on Marlin dense GEMM"
     );
+
+    // The grouped head dequantizes successive N panels into the same 80 MiB.
+    let v4b = super::marlin_v4b::marlin_dense_kernels_v4b();
+    let w4 = load_with(
+        &ctx,
+        &head_pkg,
+        &directory,
+        &ExecutorOptions {
+            marlin_dense_kernels: Some(v4b.0.clone()),
+            int4_projections: vec![Int8ProjectionFamily::LmHead],
+            int4_projections_replace: true,
+            int8_projections: Vec::new(),
+            int8_projections_replace: false,
+            ..head_opts
+        },
+    )
+    .unwrap();
+    let output = ctx.allocate::<u16>(512 * VOCAB_SIZE).unwrap();
+    use crate::cuda::cublaslt::mock::{self as blas_mock, Call};
+    blas_mock::clear_calls();
+    mock::clear_launches();
+    assert!(
+        w4.try_launch_quantized_projection_on(
+            &w4.stream,
+            &w4.scratch.normed,
+            0,
+            "lm_head.weight",
+            &output,
+            512,
+            VOCAB_SIZE as u32,
+            HIDDEN_SIZE as u32
+        )
+        .unwrap()
+    );
+    let panels: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == marlin_dense::DEQUANT_U4)
+        .collect();
+    assert_eq!(panels.len(), VOCAB_SIZE.div_ceil(16_384));
+    let calls = blas_mock::calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| matches!(c, Call::Matmul { .. }))
+            .count(),
+        panels.len()
+    );
+    for width in [16_384, VOCAB_SIZE % 16_384] {
+        assert!(calls.iter().any(
+            |c| matches!(c, Call::LayoutCreate { rows, cols: 512, ld, .. }
+            if *rows == width as u64 && *ld == VOCAB_SIZE as i64)
+        ));
+    }
+    for (index, panel) in panels.iter().enumerate() {
+        let first = (index * 16_384) as u64;
+        assert_eq!(
+            &panel.arguments[3..6],
+            &[
+                (VOCAB_SIZE as u64 - first).min(16_384),
+                HIDDEN_SIZE as u64,
+                VOCAB_SIZE as u64
+            ]
+        );
+        assert_eq!(panel.arguments[0] - panels[0].arguments[0], first * 8);
+        assert_eq!(panel.arguments[1] - panels[0].arguments[1], first * 2);
+        assert_eq!(panel.arguments[2], panels[0].arguments[2]);
+    }
 }
 
 fn topk_cuda_kernels_v8() -> Directory {

@@ -41,6 +41,23 @@ static constexpr int repack_threads = 256;
 static constexpr int tile_k_size = tile_size;
 static constexpr int tile_n_size = tile_k_size * 4;
 
+// L2-coherent partials shared by the two U8 split-K warp layouts.
+__device__ inline int4 ld_global_cg_i4(const int4* ptr) {
+  int4 v;
+  asm volatile("ld.global.cg.v4.s32 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr)
+               : "memory");
+  return v;
+}
+
+__device__ inline void st_global_cg_i4(int4* ptr, const int4& v) {
+  asm volatile("st.global.cg.v4.s32 [%0], {%1, %2, %3, %4};\n"
+               :
+               : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
 // Helpers
 template <typename T, int n>
 struct Vec {

@@ -14,6 +14,7 @@ pub mod inkling2;
 mod manifest;
 mod marlin;
 mod marlin_dense;
+use marlin_dense::DenseFormat;
 mod marlin_fast;
 pub use marlin_dense::{
     MarlinDenseTiles, validate_decode_config as validate_marlin_dense_decode_config,
@@ -742,6 +743,7 @@ pub enum DraftHead {
     #[default]
     Bf16,
     W8a16,
+    W4a16,
 }
 
 impl DraftHead {
@@ -749,6 +751,17 @@ impl DraftHead {
         match self {
             Self::Bf16 => "bf16",
             Self::W8a16 => "w8a16",
+            Self::W4a16 => "w4a16",
+        }
+    }
+
+    pub(crate) fn device_bytes(self, vocab: Option<&DraftVocab>) -> usize {
+        let rows = vocab.map_or(VOCAB_SIZE, DraftVocab::len);
+        let map = vocab.map_or(0, |_| rows * size_of::<i32>());
+        match self {
+            Self::Bf16 => 0,
+            Self::W8a16 => rows * (HIDDEN_SIZE + size_of::<f32>()) + map,
+            Self::W4a16 => DenseFormat::W4a16.resident_bytes(rows, HIDDEN_SIZE) + map,
         }
     }
 }
@@ -994,6 +1007,26 @@ impl Int8ProjectionFamily {
         }
     }
 
+    pub fn parse_int4_list(text: &str) -> Result<Vec<Self>, String> {
+        let mut result = Vec::new();
+        for name in text.split(',') {
+            let family = match name.trim() {
+                "gdn_out" => Self::GdnOut,
+                "qsa" => Self::Qsa,
+                "lm_head" => Self::LmHead,
+                other => {
+                    return Err(format!(
+                        "unknown INT4 projection {other:?} (use gdn_out,qsa,lm_head)"
+                    ));
+                }
+            };
+            if !result.contains(&family) {
+                result.push(family);
+            }
+        }
+        Ok(result)
+    }
+
     pub fn parse_list(text: &str) -> Result<Vec<Self>, String> {
         let mut families: Vec<Self> = Vec::new();
         for name in text.split(',') {
@@ -1116,6 +1149,53 @@ fn int8_projection_plan(
         .collect()
 }
 
+struct PackedProjection {
+    weight: String,
+    n: usize,
+    k: usize,
+    format: DenseFormat,
+    replace: bool,
+}
+
+impl PackedProjection {
+    fn names(&self) -> (String, String) {
+        if self.format == DenseFormat::W8a16 {
+            return w8a16_copy_names(&self.weight);
+        }
+        let stem = self.weight.strip_suffix(".weight").unwrap_or(&self.weight);
+        (
+            format!("{stem}.sm80_w4a16_q"),
+            format!("{stem}.sm80_w4a16_scale"),
+        )
+    }
+}
+
+/// Process weights in load order. The source survives through both GPU kernels.
+fn projection_memory(plan: &[PackedProjection], defer_head: bool) -> (usize, usize, usize) {
+    let (mut peak, mut added, mut dropped, mut max_temporary) = (0usize, 0usize, 0usize, 0usize);
+    for p in plan {
+        added += p.format.resident_bytes(p.n, p.k);
+        let mut temporary = p.format.packed_bytes(p.n, p.k);
+        if p.format == DenseFormat::W8a16 {
+            temporary += p.n * (p.k + size_of::<f32>());
+        }
+        max_temporary = max_temporary.max(temporary);
+        peak = peak.max((added + temporary).saturating_sub(dropped));
+        if p.replace && !(defer_head && p.weight == "lm_head.weight") {
+            dropped += p.n * p.k * 2;
+        }
+    }
+    // Existing additive W8 plans reserve the largest conversion workspace
+    // alongside every packed copy. Keep that admission contract for old callers.
+    if plan
+        .iter()
+        .all(|p| p.format == DenseFormat::W8a16 && !p.replace)
+    {
+        peak = added + max_temporary;
+    }
+    (peak, added, dropped)
+}
+
 fn int8_projection_resident_bytes(plan: &[(String, usize, usize)]) -> usize {
     plan.iter()
         .map(|(_, n, k)| marlin_dense::repacked_bytes(*n, *k))
@@ -1124,13 +1204,6 @@ fn int8_projection_resident_bytes(plan: &[(String, usize, usize)]) -> usize {
 
 fn int8_projection_replaced_bf16_bytes(plan: &[(String, usize, usize)]) -> usize {
     plan.iter().map(|(_, n, k)| n * k * 2).sum()
-}
-
-fn int8_projection_transient_bytes(plan: &[(String, usize, usize)]) -> usize {
-    plan.iter()
-        .map(|(_, n, k)| n * k + n * 4 + marlin_dense::padded_n(*n) * k)
-        .max()
-        .unwrap_or(0)
 }
 
 fn int8_projection_replace_peak_overhead(
@@ -1302,10 +1375,8 @@ pub struct ExecutorOptions {
     /// `Split-K=4` 3-stage SM80 `m8` decode tile (`(N / 64) * 4 = 160` CTAs for `N=2560`;
     /// bit-exact fixed reduction order; default off; 0 B extra VRAM).
     pub marlin_dense_sk4_decode: bool,
-    /// Wave P1a (`--marlin-dense-dequant-cublas`): opt-in prefill (`M >= 512`) lossless
-    /// `.marlin` -> BF16 dequantization (`marlin_dense_dequant_bf16_cuda`) + `cuBLASLt`
-    /// Tensor-Core BF16 GEMM using one reusable scratch buffer capped at `16384 * 2560 * 2 B`
-    /// (`80 MiB`/GPU when on, `0 B` when off; never dequants `lm_head` / `draft_head`; default off).
+    /// Dequantize packed weights to BF16 for cuBLASLt prefill at M >= 512.
+    /// Up to 80 MiB per GPU serves both full projections and panels of a replaced W4A16 head.
     pub marlin_dense_dequant_cublas: bool,
     /// Wave P1b (`--marlin-dense-batch-decode`): opt-in multi-CTA occupancy + coalesced
     /// `Split-K=4` 3-stage SM80 batch-decode dispatch for `9 <= M <= 64` with exact per-kernel
@@ -1385,14 +1456,10 @@ pub struct ExecutorOptions {
     /// (package layer [`MTP_LAYER`], docs/mtp.md). Mutually exclusive with
     /// `final_head` and `pipeline_payload`.
     pub mtp_head: bool,
-    /// Weight format for the MTP draft head only. The target verify head always stays BF16.
+    /// Weight format for the MTP proposal head. Target projections have separate options.
     pub draft_head: DraftHead,
-    /// Pruned draft vocabulary for the MTP W8A16 draft head (Unit XX):
-    /// the drafter builds its int8 head from only these lm_head rows and
-    /// maps argmax rows back to full ids on device. None keeps the full
-    /// vocabulary. Only an `mtp_head` executor with
-    /// `draft_head == W8a16` consumes it; other ranks ignore it like
-    /// `draft_head` itself.
+    /// Selected full-vocabulary token IDs for a quantized proposal head. The
+    /// drafter gathers these rows at load and maps its winning row back on device.
     pub draft_vocab: Option<Arc<DraftVocab>>,
     /// Also download the head's per-token pre-mixer multi-stream rows
     /// (`multi_hidden`, docs/mtp.md) and every token's argmax in generation
@@ -1635,6 +1702,9 @@ pub struct ExecutorOptions {
     /// Wave Q3b / Q6a (`--int8-projections-replace`): route ALL `M` (decode + prefill via wide Marlin
     /// tiles) through the repacked W8A16 copies and drop the BF16 originals to free ~2+ GiB VRAM.
     pub int8_projections_replace: bool,
+    /// Lossy target projections stored in group-128 symmetric Marlin INT4.
+    pub int4_projections: Vec<Int8ProjectionFamily>,
+    pub int4_projections_replace: bool,
     /// Wave Q6a: when `int8_projections_replace` covers `Int8ProjectionFamily::LmHead`, keep
     /// `lm_head.weight` BF16 resident until the caller invokes
     /// [`Layer0Executor::drop_replaced_bf16_lm_head`] (used by `sm80-serve` so the MTP drafter
@@ -1823,6 +1893,8 @@ impl Default for ExecutorOptions {
             small_gemm_cuda_kernels: None,
             int8_projections: Vec::new(),
             int8_projections_replace: false,
+            int4_projections: Vec::new(),
+            int4_projections_replace: false,
             defer_replaced_lm_head_drop: false,
             pp_peer_double_buffer: false,
             pp_prefill_async_dma: false,
@@ -1840,6 +1912,48 @@ impl Default for ExecutorOptions {
 }
 
 impl ExecutorOptions {
+    pub fn validate_int4_projections(&self) -> Result<(), String> {
+        if !self.int4_projections.is_empty() && self.w8a16_backend != W8a16Backend::Marlin {
+            return Err("--int4-projections requires --w8a16-backend marlin".into());
+        }
+        if self.int4_projections_replace && self.int4_projections.is_empty() {
+            return Err("--int4-projections-replace requires --int4-projections".into());
+        }
+        if self.int4_projections_replace && self.marlin_dense_tiles != MarlinDenseTiles::Wide {
+            return Err("--int4-projections-replace requires --marlin-dense-tiles wide".into());
+        }
+        for &family in &self.int4_projections {
+            if !matches!(
+                family,
+                Int8ProjectionFamily::GdnOut
+                    | Int8ProjectionFamily::Qsa
+                    | Int8ProjectionFamily::LmHead
+            ) {
+                return Err(format!("unsupported INT4 projection {}", family.as_str()));
+            }
+            if self.int8_projections.contains(&family)
+                || self.gemm_triton_families.contains(&family.gemm_family())
+            {
+                return Err(format!(
+                    "--int4-projections {} conflicts with another backend for the same projection",
+                    family.as_str()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replaces_target_head(&self) -> bool {
+        (self.int8_projections_replace
+            && self
+                .int8_projections
+                .contains(&Int8ProjectionFamily::LmHead))
+            || (self.int4_projections_replace
+                && self
+                    .int4_projections
+                    .contains(&Int8ProjectionFamily::LmHead))
+    }
+
     /// Effective decode/MTP token capacity per request (`5..=8`), defaulting to [`MAX_TOKENS`] = 5.
     pub fn effective_max_decode_tokens(&self) -> Result<usize, ExecutorError> {
         let limit = self.max_decode_tokens.unwrap_or(MAX_TOKENS);
@@ -4199,8 +4313,7 @@ pub struct Layer0Executor<'ctx> {
     w8a16_tuning: Option<W8a16Tuning>,
     moe_tuning: Option<MoeTuning>,
     shared_int8: bool,
-    int8_projections: Vec<Int8ProjectionFamily>,
-    int8_projections_replace: bool,
+    projections: HashMap<String, PackedProjection>,
     deferred_replaced_lm_head_bytes: Option<usize>,
     skinny_gemm: Option<skinny_gemm::SkinnyGemmBackend<'ctx>>,
     small_gemm_cuda: Option<small_gemm_cuda::SmallGemmCudaBackend<'ctx>>,
@@ -5070,6 +5183,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
         }
+        options
+            .validate_int4_projections()
+            .map_err(ExecutorError::Manifest)?;
         if !options.int8_projections.is_empty() {
             if !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
                 return Err(ExecutorError::Manifest(
@@ -5183,9 +5299,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "--mtp-single-graph requires --fast-draft-sampling".to_owned(),
                 ));
             }
-            if options.draft_head != DraftHead::W8a16 || options.draft_vocab.is_none() {
+            if options.draft_head == DraftHead::Bf16 || options.draft_vocab.is_none() {
                 return Err(ExecutorError::Manifest(
-                    "--mtp-single-graph requires --draft-head w8a16 and --draft-vocab".to_owned(),
+                    "--mtp-single-graph requires --draft-head w8a16 or w4a16 and --draft-vocab"
+                        .to_owned(),
                 ));
             }
             if options.host_tensors.is_none() {
@@ -5208,12 +5325,36 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             Vec::new()
         };
-        let int8_plan = int8_projection_plan(&layers, head, &options.int8_projections, |name| {
-            !(options.mtp_head && name == "lm_head.weight")
-                && package
-                    .tensor_metadata_with_host(name, options.host_tensors.as_deref())
-                    .is_some()
-        });
+        let mut projection_plan = Vec::new();
+        for (format, families, replace) in [
+            (
+                DenseFormat::W8a16,
+                &options.int8_projections,
+                options.int8_projections_replace,
+            ),
+            (
+                DenseFormat::W4a16,
+                &options.int4_projections,
+                options.int4_projections_replace,
+            ),
+        ] {
+            if options.mtp_head && format == DenseFormat::W4a16 {
+                continue;
+            }
+            let weights = int8_projection_plan(&layers, head, families, |name| {
+                !(options.mtp_head && name == "lm_head.weight")
+                    && package
+                        .tensor_metadata_with_host(name, options.host_tensors.as_deref())
+                        .is_some()
+            });
+            projection_plan.extend(weights.into_iter().map(|(weight, n, k)| PackedProjection {
+                weight,
+                n,
+                k,
+                format,
+                replace,
+            }));
+        }
         let hc_w8a16_plan = if options.qwen_hc_cuda.uses_w8a16() {
             int8_projection_plan(&layers, head, &[Int8ProjectionFamily::Hc], |name| {
                 package
@@ -5229,24 +5370,23 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             0
         };
-        let defer_lm_head = options.int8_projections_replace
-            && options.defer_replaced_lm_head_drop
-            && int8_plan
+        let defer_lm_head = options.defer_replaced_lm_head_drop
+            && projection_plan
                 .iter()
-                .any(|(name, _, _)| name == "lm_head.weight");
+                .any(|p| p.replace && p.weight == "lm_head.weight");
         let deferred_replaced_lm_head_bytes = defer_lm_head.then_some(VOCAB_SIZE * HIDDEN_SIZE * 2);
-        let int8_needs_pad = int8_plan
+        let int8_padded_rows = projection_plan
             .iter()
-            .any(|(_, n, _)| marlin_dense::padded_n(*n) != *n);
-        let int8_padded_rows = if int8_needs_pad {
-            if options.int8_projections_replace {
-                flat
-            } else {
-                flat.min(marlin_dense::MAX_M as usize)
-            }
-        } else {
-            0
-        };
+            .filter(|p| marlin_dense::padded_n(p.n) != p.n)
+            .map(|p| {
+                if p.replace {
+                    flat
+                } else {
+                    flat.min(marlin_dense::MAX_M as usize)
+                }
+            })
+            .max()
+            .unwrap_or(0);
         let marlin_dir = options.marlin_kernels.clone().unwrap_or_else(|| {
             kernels_dir
                 .parent()
@@ -5282,12 +5422,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Dense Marlin keeps a repacked copy of every GDN layer's qkvz
         // weight (and of the W8A16 draft head when its rows need no
         // padding) next to the Triton-layout originals.
-        let marlin_dense_sms = if matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+        let w4_draft = options.mtp_head && options.draft_head == DraftHead::W4a16;
+        let marlin_w8 = options.w8a16_backend == W8a16Backend::Marlin;
+        let marlin_dense_sms = if marlin_w8 || w4_draft {
             Some(ctx.multi_processor_count()?)
         } else {
             None
         };
-        let marlin_dense_repack = if marlin_dense_sms.is_some() {
+        let marlin_dense_repack = if marlin_w8 {
             let gdn_layers = layers.iter().filter(|&&layer| !is_qsa(layer)).count();
             let mut bytes = gdn_layers * marlin_dense::repacked_bytes(QKVZ_WIDTH, HIDDEN_SIZE);
             if options.mtp_head && options.draft_head == DraftHead::W8a16 {
@@ -5303,21 +5445,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             0
         };
-        let int8_projections_repack = if int8_plan.is_empty() {
-            0
-        } else if options.int8_projections_replace {
-            // Peak during load occurs while all BF16 originals are uploaded and the largest
-            // single tensor is quantized + repacked before its BF16 original is removed.
-            int8_projection_replace_peak_overhead(&int8_plan, defer_lm_head)
-        } else {
-            int8_projection_resident_bytes(&int8_plan) + int8_projection_transient_bytes(&int8_plan)
-        };
-        let int8_replaced_bf16_immediate = if options.int8_projections_replace {
-            int8_projection_replaced_bf16_bytes(&int8_plan)
-                .saturating_sub(deferred_replaced_lm_head_bytes.unwrap_or(0))
-        } else {
-            0
-        };
+        let (projection_peak, projection_added, projection_dropped) =
+            projection_memory(&projection_plan, defer_lm_head);
         let marlin_dense_dequant_elems =
             if options.marlin_dense_dequant_cublas && marlin_dense_sms.is_some() {
                 let mut max_elems = 0usize;
@@ -5328,8 +5457,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                         max_elems = max_elems.max(elems);
                     }
                 }
-                for (_, n, k) in &int8_plan {
-                    let elems = marlin_dense::padded_n(*n).saturating_mul(*k);
+                for p in &projection_plan {
+                    let mut elems = marlin_dense::padded_n(p.n) * p.k;
+                    if p.format == DenseFormat::W4a16 {
+                        if !p.replace || flat < marlin_dense::DEQUANT_CUBLAS_MIN_M as usize {
+                            continue;
+                        }
+                        elems = elems.min(marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS);
+                    }
                     if elems <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS {
                         max_elems = max_elems.max(elems);
                     }
@@ -5422,7 +5557,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 elems
             };
         let head_vocab_rows = if options.mtp_head
-            && options.draft_head == DraftHead::W8a16
+            && options.draft_head != DraftHead::Bf16
             && let Some(vocab) = &options.draft_vocab
         {
             vocab.len()
@@ -5493,6 +5628,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     tree_enabled,
                 )
         };
+        let draft_head_bytes = if options.mtp_head {
+            options
+                .draft_head
+                .device_bytes(options.draft_vocab.as_deref())
+        } else {
+            0
+        };
         let raw_weights_bytes = package
             .manifest()
             .tensors
@@ -5534,14 +5676,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 0
             }
-            + if options.mtp_head && options.draft_head == DraftHead::W8a16 {
-                match &options.draft_vocab {
-                    Some(vocab) => vocab.device_bytes(),
-                    None => W8A16_LM_HEAD_BYTES,
-                }
-            } else {
-                0
-            }
+            + draft_head_bytes
             + if mtp_single_graph_enabled {
                 MtpSingleGraphState::device_bytes(
                     options
@@ -5570,15 +5705,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let mtp_fc_resident = int8_projection_resident_bytes(&mtp_fc_plan);
         let mtp_fc_replaced_bf16 = int8_projection_replaced_bf16_bytes(&mtp_fc_plan);
-        let peak_weights_bytes =
-            raw_weights_bytes + int8_projections_repack + hc_up_repack_transient + mtp_fc_repack;
-        let resident_weights_bytes = if options.int8_projections_replace {
-            (raw_weights_bytes + int8_projection_resident_bytes(&int8_plan) + mtp_fc_resident)
-                .saturating_sub(int8_replaced_bf16_immediate + mtp_fc_replaced_bf16)
+        let resident_weights_bytes = (raw_weights_bytes + projection_added + mtp_fc_resident)
+            .saturating_sub(projection_dropped + mtp_fc_replaced_bf16);
+        let draft_staging = if w4_draft {
+            DenseFormat::W4a16.packed_bytes(head_vocab_rows, HIDDEN_SIZE)
         } else {
-            (raw_weights_bytes + int8_projection_resident_bytes(&int8_plan) + mtp_fc_resident)
-                .saturating_sub(mtp_fc_replaced_bf16)
+            0
         };
+        // The grouped head is installed after the executor has finished repacking its layers.
+        let before_draft = raw_weights_bytes - if w4_draft { draft_head_bytes } else { 0 };
+        let peak_weights_bytes =
+            (before_draft + projection_peak + hc_up_repack_transient + mtp_fc_repack)
+                .max(resident_weights_bytes + draft_staging);
         if options.qsa_cuda_select_split && !options.qsa_cuda_select {
             return Err(ExecutorError::Manifest(
                 "--qsa-cuda-select-split requires --qsa-cuda-select".to_owned(),
@@ -6527,7 +6665,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
-        let marlin_dense = if matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+        let marlin_dense = if marlin_dense_sms.is_some() {
             let directory = options.marlin_dense_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
                     .parent()
@@ -6548,9 +6686,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.marlin_dense_dequant_cublas,
                 marlin_dense_dequant_elems,
                 shared_marlin_dequant.map(|shared| shared.buffer),
+                w4_draft
+                    || projection_plan
+                        .iter()
+                        .any(|p| p.format == DenseFormat::W4a16),
             )?;
             for &layer in &layers {
-                if is_qsa(layer) {
+                if !marlin_w8 || is_qsa(layer) {
                     continue;
                 }
                 let weight_name = format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_q");
@@ -6569,9 +6711,19 @@ impl<'ctx> Layer0Executor<'ctx> {
             // Wave Q3b: quantize and repack selected BF16 dense projections onto Marlin W8A16.
             // Uses GPU quantizer (<3 ms, zero host round-trip) when the 20-entry marlin_dense
             // pack is loaded, falling back to CPU quantize_w8a16_rows on legacy 19-entry packs.
-            for (name, n, k) in &int8_plan {
-                let (q_name, scale_name) = w8a16_copy_names(name);
-                if backend.has_quantize_bf16_rows() {
+            for projection in &projection_plan {
+                let PackedProjection {
+                    weight: name, n, k, ..
+                } = projection;
+                let (q_name, scale_name) = projection.names();
+                if projection.format == DenseFormat::W4a16 {
+                    let Some(TensorBuffer::Bf16(weight)) = tensors.get(name) else {
+                        return Err(ExecutorError::MissingTensor(name.clone()));
+                    };
+                    let (q, s) = backend.quantize_u4(&stream, weight, None, *n, *k)?;
+                    tensors.insert(format!("{q_name}.marlin"), TensorBuffer::U8(q));
+                    tensors.insert(format!("{scale_name}.marlin"), TensorBuffer::Bf16(s));
+                } else if backend.has_quantize_bf16_rows() {
                     let weight_buf = match tensors.get(name) {
                         Some(TensorBuffer::Bf16(buf)) => buf.share(),
                         _ => return Err(ExecutorError::MissingTensor(name.clone())),
@@ -6600,8 +6752,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     tensors.remove(&q_name);
                     tensors.remove(&scale_name);
                 }
-                if options.int8_projections_replace && !(defer_lm_head && name == "lm_head.weight")
-                {
+                if projection.replace && !(defer_lm_head && name == "lm_head.weight") {
                     tensors.remove(name);
                 }
             }
@@ -7253,11 +7404,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     && !options
                         .gemm_triton_families
                         .contains(&GemmFamily::FinalHead)
-                    && !(options.int8_projections_replace
-                        && options
-                            .int8_projections
-                            .contains(&Int8ProjectionFamily::LmHead)
-                        && options.draft_head != DraftHead::Bf16)
+                    && !(options.replaces_target_head() && options.draft_head != DraftHead::Bf16)
                     && let Some(TensorBuffer::Bf16(lm_head_weight)) = tensors.get("lm_head.weight")
                     && lm_head_weight.len() >= VOCAB_SIZE * HIDDEN_SIZE
                 {
@@ -7483,8 +7630,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 w8a16_tuning,
                 moe_tuning,
                 shared_int8: options.shared_int8,
-                int8_projections: options.int8_projections.clone(),
-                int8_projections_replace: options.int8_projections_replace,
+                projections: projection_plan
+                    .into_iter()
+                    .map(|p| (p.weight.clone(), p))
+                    .collect(),
                 deferred_replaced_lm_head_bytes,
                 skinny_gemm,
                 small_gemm_cuda,
@@ -7714,11 +7863,10 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// [`ExecutorOptions::defer_replaced_lm_head_drop`] so an MTP drafter could
     /// share or quantize from it during startup. Returns `true` if dropped.
     pub fn drop_replaced_bf16_lm_head(&mut self) -> bool {
-        if !self.int8_projections_replace
-            || !self
-                .int8_projections
-                .contains(&Int8ProjectionFamily::LmHead)
-            || !self.tensors.contains_key("lm_head.sm80_w8a16_q.marlin")
+        if !self
+            .projections
+            .get("lm_head.weight")
+            .is_some_and(|p| p.replace)
         {
             return false;
         }
@@ -7775,11 +7923,11 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     /// Logit rows this executor's head produces: the pruned row
-    /// count for a pruned W8A16 drafter, else the full vocabulary. The
+    /// count for a pruned quantized drafter, else the full vocabulary. The
     /// verify head (`final_head`) always takes the full width.
     fn head_vocab_rows(&self) -> usize {
         if self.mtp_head
-            && self.draft_head == DraftHead::W8a16
+            && self.draft_head != DraftHead::Bf16
             && let Some(vocab) = &self.draft_vocab
         {
             return vocab.len();
@@ -7821,6 +7969,51 @@ impl<'ctx> Layer0Executor<'ctx> {
             "lm_head.weight".to_owned(),
             TensorBuffer::Bf16(shared.buffer),
         );
+        Ok(())
+    }
+
+    pub fn install_w4_lm_head(&mut self, source: SharedLmHead<'ctx>) -> Result<(), ExecutorError> {
+        let rows = self.head_vocab_rows();
+        if !self.mtp_head
+            || self.draft_head != DraftHead::W4a16
+            || self.tensors.contains_key("lm_head.sm80_w4a16_q.marlin")
+            || source.buffer.len() != VOCAB_SIZE * HIDDEN_SIZE
+        {
+            return Err(ExecutorError::InvalidPackage(
+                "W4A16 draft head needs the full BF16 donor and an empty W4A16 drafter".into(),
+            ));
+        }
+        let ids = if let Some(vocab) = &self.draft_vocab {
+            let map = self.context.allocate::<i32>(rows)?;
+            let mut pinned = self.stream.allocate_pinned::<i32>(rows)?;
+            pinned.as_mut_slice()?.copy_from_slice(vocab.ids());
+            self.stream.copy_from_host_async(&pinned, &map)?;
+            self.stream.synchronize()?;
+            Some(map)
+        } else {
+            None
+        };
+        let dense = self
+            .marlin_dense
+            .as_ref()
+            .expect("W4A16 drafter loads dense Marlin");
+        let (q, s) = dense.quantize_u4(
+            &self.stream,
+            &source.buffer,
+            ids.as_ref(),
+            rows,
+            HIDDEN_SIZE,
+        )?;
+        self.tensors
+            .insert("lm_head.sm80_w4a16_q.marlin".into(), TensorBuffer::U8(q));
+        self.tensors.insert(
+            "lm_head.sm80_w4a16_scale.marlin".into(),
+            TensorBuffer::Bf16(s),
+        );
+        if let Some(map) = ids {
+            self.tensors
+                .insert("lm_head.sm80_w8a16_id_map".into(), TensorBuffer::I32(map));
+        }
         Ok(())
     }
 
@@ -8760,7 +8953,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let vocab = self
             .draft_vocab
             .as_ref()
-            .filter(|_| self.draft_head == DraftHead::W8a16);
+            .filter(|_| self.draft_head != DraftHead::Bf16);
         let ids = rows
             .iter()
             .map(|row| vocab.map_or(*row, |vocab| vocab.ids()[*row as usize]))
@@ -14771,7 +14964,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn launch_lm_head(&self, tokens: u32) -> Result<(), ExecutorError> {
         let skip_lm_head = self.skip_prefill_lm_head.replace(false);
         // Logit row width of this head: full vocabulary, or the
-        // pruned rows for a pruned W8A16 drafter (Unit XX). Pruned
+        // pruned rows for a pruned quantized drafter (Unit XX). Pruned
         // drafter logits scratch is sized to `head_rows` per row.
         let head_rows = self.head_vocab_rows();
         // Wave Q1b / Q11 (`--qwen-prefill-last-logits`): during generation prefill (both
@@ -14819,7 +15012,27 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.head_logits.len()
             )));
         }
-        if self.mtp_head
+        if self.mtp_head && self.draft_head == DraftHead::W4a16 {
+            let dense = self
+                .marlin_dense
+                .as_ref()
+                .expect("W4A16 drafter loads dense Marlin");
+            self.launch_marlin_dense_gemm_on_offset_workspace(
+                &self.stream,
+                None,
+                dense,
+                &self.scratch.head_sample,
+                input_offset,
+                self.tensor("lm_head.sm80_w4a16_q.marlin")?,
+                self.tensor("lm_head.sm80_w4a16_scale.marlin")?,
+                &self.scratch.head_logits,
+                tokens,
+                head_rows as u32,
+                HIDDEN_SIZE as u32,
+                false,
+                DenseFormat::W4a16,
+            )?;
+        } else if self.mtp_head
             && self.draft_head == DraftHead::W8a16
             && self.w8a16_backend.use_marlin_for(tokens)
             && self.tensors.contains_key("lm_head.sm80_w8a16_q.marlin")
@@ -14905,7 +15118,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // full ids. Unmapped heads pass the argmax buffer itself as a
         // never-loaded dummy map.
         let pruned =
-            self.mtp_head && self.draft_head == DraftHead::W8a16 && self.draft_vocab.is_some();
+            self.mtp_head && self.draft_head != DraftHead::Bf16 && self.draft_vocab.is_some();
         let (id_map, mapped) = if pruned {
             (self.tensor("lm_head.sm80_w8a16_id_map")?.as_arg(), 1_i32)
         } else {
@@ -18569,6 +18782,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             prob_n,
             prob_k,
             false,
+            DenseFormat::W8a16,
         )
     }
 
@@ -18587,54 +18801,86 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_n: u32,
         prob_k: u32,
         use_aux_workspace: bool,
+        format: DenseFormat,
     ) -> Result<(), ExecutorError> {
         // Wave P1a (`--marlin-dense-dequant-cublas`): on eager prefill (`M >= 512`)
-        // when the projection fits the reusable BF16 scratch (`<= 80 MiB`, excluding
-        // `lm_head` / `draft_head`) and cuBLASLt is available, dequantize `.marlin`
+        // dequantize projections that fit the reusable BF16 scratch (<= 80 MiB),
+        // or successive N panels of larger W4A16 target heads. Expand packed
         // weights to BF16 (`0 ULP` exact) and run cuBLASLt BF16 Tensor-Core GEMM.
         // Never runs on concurrent `use_aux_workspace` (`--mtp-fc-overlap`) or inside
         // CUDA graphs (decode/verify max flat rows <= 128 < 512).
         if !use_aux_workspace
             && prob_m >= marlin_dense::DEQUANT_CUBLAS_MIN_M
             && let Some(dequant_buf) = dense.dequant_bf16_buffer()
-            && (prob_n as usize)
-                .checked_mul(prob_k as usize)
-                .is_some_and(|elems| elems <= dequant_buf.len())
+            && (prob_n as usize * prob_k as usize <= dequant_buf.len()
+                || format == DenseFormat::W4a16)
             && let Some((blas, default_workspace)) = self.blas.as_ref()
         {
             let workspace = blas_workspace.unwrap_or(default_workspace);
-            self.timed_on(
-                stream,
-                || "marlin_dense_dequant_bf16_cuda".to_owned(),
-                || {
-                    dense.launch_dequant_bf16(
-                        stream,
-                        weight,
-                        scales,
-                        dequant_buf,
-                        prob_n,
-                        prob_k,
-                        marlin_dense::padded_n(prob_n as usize) as u32,
-                    )
-                },
-            )?;
-            return self.timed_on(
-                stream,
-                || "cublas_bf16_gemm".to_owned(),
-                || {
-                    Ok(blas.gemm_bf16_with_offsets(
-                        stream,
-                        workspace,
-                        input,
-                        dequant_buf,
-                        output,
-                        [input_offset, 0],
-                        prob_m,
-                        prob_n,
-                        prob_k,
-                    )?)
-                },
-            );
+            // Large replaced heads share the same bounded BF16 scratch. Each N panel
+            // writes its columns directly into the full-stride logits matrix.
+            let cols =
+                ((dequant_buf.len() / prob_k as usize) / 64 * 64).min(prob_n as usize) as u32;
+            if cols == 0 {
+                return Err(ExecutorError::Manifest(
+                    "Marlin dequant scratch cannot hold one N tile".into(),
+                ));
+            }
+            for first in (0..prob_n).step_by(cols as usize) {
+                let count = cols.min(prob_n - first);
+                self.timed_on(
+                    stream,
+                    || format.dequant_kernel().to_owned(),
+                    || {
+                        dense.launch_dequant_bf16(
+                            stream,
+                            weight,
+                            scales,
+                            dequant_buf,
+                            count,
+                            prob_k,
+                            marlin_dense::padded_n(prob_n as usize) as u32,
+                            format,
+                            first,
+                        )
+                    },
+                )?;
+                self.timed_on(
+                    stream,
+                    || "cublas_bf16_gemm".to_owned(),
+                    || {
+                        if count == prob_n {
+                            blas.gemm_bf16_with_offsets(
+                                stream,
+                                workspace,
+                                input,
+                                dequant_buf,
+                                output,
+                                [input_offset, 0],
+                                prob_m,
+                                prob_n,
+                                prob_k,
+                            )?;
+                        } else {
+                            blas.gemm_bf16_output_panel(
+                                stream,
+                                workspace,
+                                input,
+                                dequant_buf,
+                                output,
+                                input_offset,
+                                first,
+                                prob_m,
+                                count,
+                                prob_k,
+                                prob_n,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            return Ok(());
         }
         // One call per split block (marlin_dense::split_m: <=16 rows
         // narrow, upstream marlin_mm's 64-row slots wide); at
@@ -18646,9 +18892,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         // `use_aux_workspace` is true (`--mtp-fc-overlap` on `aux.stream`),
         // dedicated `aux_c_tmp`/`aux_locks` prevent any race with `self.stream`.
         let (c_tmp_buf, locks_buf) = dense.workspace_buffers(use_aux_workspace)?;
-        for (row_offset, rows) in dense.split(prob_m, prob_n) {
+        let blocks = match format {
+            DenseFormat::W8a16 => dense.split(prob_m, prob_n),
+            DenseFormat::W4a16 => dense.split_u4(prob_m, prob_n),
+        };
+        for (row_offset, rows) in blocks {
             let row_offset = row_offset as usize;
-            let selected = dense.select_for_workspace(rows, prob_n, prob_k, use_aux_workspace)?;
+            let selected = match format {
+                DenseFormat::W8a16 => {
+                    dense.select_for_workspace(rows, prob_n, prob_k, use_aux_workspace)?
+                }
+                DenseFormat::W4a16 => dense.select_u4(rows, prob_n, prob_k)?,
+            };
             // No bias, activation scales, global scale or zero-points: the
             // unused pointers repeat live buffers and are never loaded
             // (has_bias = 0, BF16 activations, uint8b128 weights).
@@ -18688,7 +18943,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_launch_int8_projection_on(
+    fn try_launch_quantized_projection_on(
         &self,
         stream: &Stream<'ctx>,
         input: &DeviceBuffer<'ctx, u16>,
@@ -18699,7 +18954,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<bool, ExecutorError> {
-        self.try_launch_int8_projection_on_workspace(
+        self.try_launch_quantized_projection_on_workspace(
             stream,
             self.blas.as_ref().map(|(_, workspace)| workspace),
             input,
@@ -18714,7 +18969,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_launch_int8_projection_on_workspace(
+    fn try_launch_quantized_projection_on_workspace(
         &self,
         stream: &Stream<'ctx>,
         blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
@@ -18756,19 +19011,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                     n,
                     k,
                     use_aux_workspace,
+                    DenseFormat::W8a16,
                 )?;
                 return Ok(true);
             }
         }
         // Wave Q3b / Q6a (`--int8-projections`): selected BF16 families run on dense Marlin
         // at M <= 16, or at all M when `--int8-projections-replace` is enabled (with wide tiles).
-        if (self.int8_projections_replace || m <= marlin_dense::MAX_M)
-            && !self.int8_projections.is_empty()
-            && let Some((family, shape_n, shape_k)) = int8_projection_shape(weight)
-            && self.int8_projections.contains(&family)
-            && (n, k) == (shape_n as u32, shape_k as u32)
+        if let Some(p) = self.projections.get(weight)
+            && (p.replace || m <= marlin_dense::MAX_M)
+            && (n, k) == (p.n as u32, p.k as u32)
         {
-            let (q_name, scale_name) = w8a16_copy_names(weight);
+            let (q_name, scale_name) = p.names();
             let repacked_q = format!("{q_name}{}", marlin_dense::REPACKED_SUFFIX);
             if self.tensors.contains_key(&repacked_q) {
                 let dense = self
@@ -18790,7 +19044,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         m,
                         n,
                         k,
-                        false,
+                        use_aux_workspace,
+                        p.format,
                     )?;
                     return Ok(true);
                 }
@@ -18811,7 +19066,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     m,
                     padded as u32,
                     k,
-                    false,
+                    use_aux_workspace,
+                    p.format,
                 )?;
                 stream.copy_device_strided(
                     padded_buf, 0, padded, output, 0, n as usize, n as usize, m as usize,
@@ -18854,7 +19110,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        if self.try_launch_int8_projection_on(
+        if self.try_launch_quantized_projection_on(
             &self.stream,
             input,
             input_offset,
@@ -18970,7 +19226,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         k: u32,
         use_marlin_aux: bool,
     ) -> Result<(), ExecutorError> {
-        if self.try_launch_int8_projection_on_workspace(
+        if self.try_launch_quantized_projection_on_workspace(
             stream,
             blas_workspace,
             input,

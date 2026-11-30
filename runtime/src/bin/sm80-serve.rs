@@ -961,6 +961,52 @@ mod tests {
     }
 
     #[test]
+    fn v4b_cli_draft_head_and_lossy_target_families_are_independent() {
+        let default = parse(&["--mock-engine"]).unwrap().unwrap().engine.options;
+        assert_eq!(default.draft_head.as_str(), "bf16");
+        assert!(default.int4_projections.is_empty() && !default.int4_projections_replace);
+        let cfg = parse(&[
+            "--mock-engine",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "mtp.qep",
+            "--draft-head",
+            "w4a16",
+            "--draft-vocab",
+            "ids.json",
+        ])
+        .unwrap()
+        .unwrap()
+        .engine;
+        assert_eq!(cfg.options.draft_head.as_str(), "w4a16");
+        assert!(cfg.options.int4_projections.is_empty());
+        let flags = [
+            "--mock-engine",
+            "--w8a16-backend",
+            "marlin",
+            "--marlin-dense-tiles",
+            "wide",
+        ];
+        let with = |extra: &[&str]| parse(&[flags.as_slice(), extra].concat());
+        let target = with(&[
+            "--int4-projections",
+            "gdn_out,qsa,lm_head",
+            "--int4-projections-replace",
+        ])
+        .unwrap()
+        .unwrap()
+        .engine
+        .options;
+        assert!(target.int4_projections_replace);
+        assert_eq!(target.int4_projections.len(), 3);
+        assert_eq!(target.draft_head.as_str(), "bf16");
+        assert!(with(&["--int4-projections", "hc"]).is_err());
+        assert!(with(&["--int4-projections-replace"]).is_err());
+        assert!(with(&["--int4-projections", "qsa", "--int8-projections", "qsa"]).is_err());
+    }
+
+    #[test]
     fn loop_cd_cli_defaults_and_rejects_invalid_combinations() {
         let parse = |inkling, flags: &[&str]| {
             let mut args = Vec::from(["--kernels", "kernels"]);

@@ -75,3 +75,15 @@
         has_bias != 0, use_atomic_add != 0, use_fp32_reduce != 0,              \
         max_shared_mem);                                                       \
   }
+
+// Symmetric INT4 weights, one BF16 scale per 128 K elements.
+#define MARLIN_DENSE_U4_G128_ENTRY(symbol, threads, mb, nb, kb, m8, stages, ctas) \
+  extern "C" __global__ __launch_bounds__(threads, ctas) void                  \
+      symbol(MARLIN_DENSE_KERNEL_PARAMS) {                                     \
+    marlin::MarlinDevice<vllm::kBFloat16.id(), vllm::kU4B8.id(),               \
+                         vllm::kBFloat16.id(), vllm::kBFloat16.id(), threads,  \
+                         mb, nb, kb, m8, stages, 8, false, true>(              \
+        A, B, C, C_tmp, b_bias_ptr, a_scales_ptr, scales_ptr,                  \
+        global_scale_ptr, zp_ptr, prob_m, prob_n, prob_k, lda, locks,          \
+        has_bias != 0, false, true, max_shared_mem);                                                       \
+  }

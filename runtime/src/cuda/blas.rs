@@ -541,6 +541,7 @@ impl<'ctx> Blas<'ctx> {
                 m,
                 n,
                 k,
+                output_ld: n,
                 batch_count,
                 stride_w,
                 stride_x,
@@ -580,10 +581,56 @@ impl<'ctx> Blas<'ctx> {
                 m,
                 n,
                 k,
+                output_ld: n,
                 batch_count,
                 stride_w,
                 stride_x,
                 stride_y,
+            },
+            false,
+        )
+    }
+
+    /// Compute a contiguous weight panel into columns of a larger row-major output.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_bf16_output_panel(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        x_offset: usize,
+        first_col: u32,
+        m: u32,
+        panel_n: u32,
+        k: u32,
+        output_n: u32,
+    ) -> Result<()> {
+        if first_col
+            .checked_add(panel_n)
+            .is_none_or(|end| end > output_n)
+        {
+            return Err(CudaError::InvalidLaunch(
+                "GEMM panel exceeds output row width",
+            ));
+        }
+        self.gemm_strided_batched(
+            stream,
+            workspace,
+            x,
+            w,
+            y,
+            [x_offset, 0, first_col as usize],
+            BatchedShape {
+                m,
+                n: panel_n,
+                k,
+                output_ld: output_n,
+                batch_count: 1,
+                stride_w: 0,
+                stride_x: 0,
+                stride_y: 0,
             },
             false,
         )
@@ -607,6 +654,7 @@ impl<'ctx> Blas<'ctx> {
                 m,
                 n,
                 k,
+                output_ld: n,
                 batch_count,
                 stride_w,
                 stride_x,
@@ -646,6 +694,7 @@ impl<'ctx> Blas<'ctx> {
                 m,
                 n,
                 k,
+                output_ld: n,
                 batch_count,
                 stride_w,
                 stride_x,
@@ -716,38 +765,40 @@ impl<'ctx> Blas<'ctx> {
     ) -> Result<()> {
         self.context.make_current()?;
         let count = shape.validate(size_of::<Y>())? as usize;
-        let strided_bytes = |what, len, base: u64, offset, stride, rows, cols, elem_bytes| {
-            let matrix_elems = (rows as usize)
-                .checked_mul(cols as usize)
-                .ok_or(CudaError::SizeOverflow(what))?;
-            let stride = if count == 1 {
-                0
-            } else {
-                usize::try_from(stride).map_err(|_| CudaError::SizeOverflow(what))?
+        let strided_bytes =
+            |what, len, base: u64, offset, stride, rows: u32, cols, row_stride, elem_bytes| {
+                let matrix_elems = ((rows - 1) as usize)
+                    .checked_mul(row_stride as usize)
+                    .and_then(|tail| tail.checked_add(cols as usize))
+                    .ok_or(CudaError::SizeOverflow(what))?;
+                let stride = if count == 1 {
+                    0
+                } else {
+                    usize::try_from(stride).map_err(|_| CudaError::SizeOverflow(what))?
+                };
+                let needed = (count - 1)
+                    .checked_mul(stride)
+                    .and_then(|tail| tail.checked_add(offset))
+                    .and_then(|start| start.checked_add(matrix_elems))
+                    .ok_or(CudaError::SizeOverflow(what))?;
+                if needed > len {
+                    return Err(CudaError::InvalidLength {
+                        what,
+                        expected: needed,
+                        actual: len,
+                    });
+                }
+                needed
+                    .checked_mul(elem_bytes)
+                    .and_then(|bytes| base.checked_add(bytes as u64))
+                    .ok_or(CudaError::SizeOverflow(what))?;
+                Ok(StridedBytes {
+                    base: base + (offset * elem_bytes) as u64,
+                    stride: (stride * elem_bytes) as u64,
+                    len: (matrix_elems * elem_bytes) as u64,
+                    count: count as u64,
+                })
             };
-            let needed = (count - 1)
-                .checked_mul(stride)
-                .and_then(|tail| tail.checked_add(offset))
-                .and_then(|start| start.checked_add(matrix_elems))
-                .ok_or(CudaError::SizeOverflow(what))?;
-            if needed > len {
-                return Err(CudaError::InvalidLength {
-                    what,
-                    expected: needed,
-                    actual: len,
-                });
-            }
-            needed
-                .checked_mul(elem_bytes)
-                .and_then(|bytes| base.checked_add(bytes as u64))
-                .ok_or(CudaError::SizeOverflow(what))?;
-            Ok(StridedBytes {
-                base: base + (offset * elem_bytes) as u64,
-                stride: (stride * elem_bytes) as u64,
-                len: (matrix_elems * elem_bytes) as u64,
-                count: count as u64,
-            })
-        };
         let x_bytes = strided_bytes(
             "batched GEMM input",
             x.len(),
@@ -755,6 +806,7 @@ impl<'ctx> Blas<'ctx> {
             x_offset,
             shape.stride_x,
             shape.m,
+            shape.k,
             shape.k,
             size_of::<u16>(),
         )?;
@@ -766,6 +818,7 @@ impl<'ctx> Blas<'ctx> {
             shape.stride_w,
             shape.n,
             shape.k,
+            shape.k,
             size_of::<u16>(),
         )?;
         let y_bytes = strided_bytes(
@@ -776,6 +829,7 @@ impl<'ctx> Blas<'ctx> {
             shape.stride_y,
             shape.m,
             shape.n,
+            shape.output_ld,
             size_of::<Y>(),
         )?;
         if strided_intervals_overlap(y_bytes, x_bytes)

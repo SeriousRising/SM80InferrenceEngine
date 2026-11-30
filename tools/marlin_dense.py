@@ -1,4 +1,4 @@
-"""Build the raw-CUDA SM80 dense Marlin W8A16 kernels without a GPU."""
+"""Build the raw-CUDA SM80 dense Marlin W8A16 and grouped W4A16 kernels without a GPU."""
 
 from __future__ import annotations
 
@@ -36,18 +36,17 @@ GEMM_ARGUMENTS = [
 
 STAGES = 4
 FAST_DECODE_STAGES = 3
-PACK_FACTOR = 4  # 32 / 8 bits
 
 
 def kernel_cache_size(
-    thread_k: int, thread_n: int, m_blocks: int = 1, stages: int = STAGES
+    thread_k: int, thread_n: int, m_blocks: int = 1, stages: int = STAGES, *, bits: int = 8
 ) -> int:
-    """Upstream `get_kernel_cache_size` for BF16 acts, 8-bit weights,
-    group_size -1 (one scale group), no zero-points, `m_blocks` 16-row
+    """Marlin shared storage with one BF16 scale row per pipeline stage,
+    packed 4- or 8-bit weights, no zero points, `m_blocks` 16-row
     M tiles (the m8 variant counts as one), and `stages` pipeline stages."""
     tb_m = 16 * m_blocks
     sh_a = stages * tb_m * thread_k * 2
-    sh_b = stages * (thread_k * thread_n // PACK_FACTOR) * 4
+    sh_b = stages * thread_k * thread_n * bits // 8
     sh_red = tb_m * (thread_n + 8) * 2
     sh_bias = thread_n * 2
     tmp = max(sh_b, sh_red, min(sh_b, sh_red) + sh_bias)
@@ -115,8 +114,23 @@ BATCH_DECODE_GEMM_CONFIGS = [
     ("marlin_dense_u8_m16_k128_n64_t128_s3_sk4", 128, 64, 128, False, 1, FAST_DECODE_STAGES),
     ("marlin_dense_u8_m32_k128_n64_t128_s3_sk4", 128, 64, 128, False, 2, FAST_DECODE_STAGES),
     ("marlin_dense_u8_m48_k128_n64_t128_s3_sk4", 128, 64, 128, False, 3, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m64_k64_n128_t128_s3", 64, 128, 128, False, 4, FAST_DECODE_STAGES),
+    ("marlin_dense_u8_m64_k128_n64_t128_s3_sk4", 128, 64, 128, False, 4, FAST_DECODE_STAGES),
 ]
 
+U4_GEMM_CONFIGS = [
+    ("marlin_dense_u4_g128_m8_k64_n128_t128_s3", 64, 128, 128, True, 1, 3),
+    ("marlin_dense_u4_g128_m8_k128_n64_t128_s3", 128, 64, 128, True, 1, 3),
+    ("marlin_dense_u4_g128_m8_k128_n128_t256", 128, 128, 256, True, 1, 4),
+    ("marlin_dense_u4_g128_m16_k64_n128_t128_s3", 64, 128, 128, False, 1, 3),
+    ("marlin_dense_u4_g128_m32_k64_n128_t128_s3", 64, 128, 128, False, 2, 3),
+    ("marlin_dense_u4_g128_m64_k64_n256_t256", 64, 256, 256, False, 4, 4),
+]
+
+QUANTIZE_U4 = "marlin_dense_quantize_pack_bf16_u4_g128"
+QUANTIZE_GATHER_U4 = "marlin_dense_quantize_pack_gather_bf16_u4_g128"
+REPACK_U4 = "marlin_dense_repack_u4"
+DEQUANT_U4 = "marlin_dense_dequant_u4_g128_bf16_cuda"
 QUANTIZE_BF16_ROWS = "marlin_dense_quantize_bf16_rows"
 DEQUANT_BF16 = "marlin_dense_dequant_bf16_cuda"
 PREPROCESS_CONFIGS = [
@@ -144,6 +158,18 @@ PREPROCESS_CONFIGS = [
         0,
         "(1, 1, 1)",
     ),
+    (QUANTIZE_U4,
+     [("x", "*bf16"), ("q_packed", "*u32"), ("scales_bf16", "*bf16"),
+      ("rows", "i32"), ("cols", "i32")], 4, 0, "(1, 1, 1)"),
+    (QUANTIZE_GATHER_U4,
+     [("x", "*bf16"), ("q_packed", "*u32"), ("scales_bf16", "*bf16"),
+      ("ids", "*i32"), ("rows", "i32"), ("cols", "i32")], 4, 0, "(1, 1, 1)"),
+    (REPACK_U4,
+     [("input", "*u32"), ("output", "*u32"), ("size_k", "i32"),
+      ("size_n", "i32")], 8, 4096, "(1, 1, 1)"),
+    (DEQUANT_U4,
+     [("b_q_weight", "*u8"), ("scales", "*bf16"), ("output", "*bf16"),
+      ("size_n", "i32"), ("size_k", "i32"), ("size_n_padded", "i32")], 4, 0, "(1, 1, 1)"),
     ("marlin_zero_i32", [("values", "*i32"), ("count", "i32")], 4, 0, "(1, 1, 1)"),
     (
         QUANTIZE_BF16_ROWS,
@@ -194,7 +220,7 @@ def kernel_entry(
     }
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
+def compile_cubin(nvcc: str, source: Path, output: Path, *flags: str) -> None:
     subprocess.run(
         [
             nvcc,
@@ -202,7 +228,7 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
             "-O3",
             "-arch=sm_80",
             "-cubin",
-            f"-I{SOURCE_DIR}",
+            f"-I{SOURCE_DIR}", *flags,
             "-o",
             str(output),
             str(source),
@@ -220,10 +246,15 @@ def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         )
     out.mkdir(parents=True, exist_ok=True)
     digests = {}
-    for stem in ("marlin_dense", "repack"):
+    for stem, source, flags in (
+        ("marlin_dense", "marlin_dense", ()), ("repack", "repack", ()),
+        ("marlin_dense_m64", "marlin_dense", ("-DMARLIN_BUILD_M64",)),
+        ("marlin_dense_w4", "marlin_dense", ("-DMARLIN_BUILD_W4",)),
+        ("repack_w4", "repack", ("-DMARLIN_BUILD_W4",)),
+    ):
         cubin = out / f"{stem}.cubin"
-        compile_cubin(nvcc, SOURCE_DIR / f"{stem}.cu", cubin)
-        digests[f"{stem}.cubin"] = hashlib.sha256(cubin.read_bytes()).hexdigest()
+        compile_cubin(nvcc, SOURCE_DIR / f"{source}.cu", cubin, *flags)
+        digests[cubin.name] = hashlib.sha256(cubin.read_bytes()).hexdigest()
 
     kernels = []
     all_gemm_configs = (
@@ -235,14 +266,21 @@ def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         + list(N32_DECODE_GEMM_CONFIGS)
         + list(SK4_DECODE_GEMM_CONFIGS)
         + list(BATCH_DECODE_GEMM_CONFIGS)
+        + U4_GEMM_CONFIGS
     )
     for name, thread_k, thread_n, threads, m8, m_blocks, stages in all_gemm_configs:
+        grouped = name.startswith("marlin_dense_u4_g128_")
+        cubin = "marlin_dense.cubin"
+        if grouped:
+            cubin = "marlin_dense_w4.cubin"
+        elif stages == 3 and m_blocks == 4:
+            cubin = "marlin_dense_m64.cubin"
         entry = kernel_entry(
             name,
-            "marlin_dense.cubin",
+            cubin,
             GEMM_ARGUMENTS,
             threads // 32,
-            kernel_cache_size(thread_k, thread_n, m_blocks, stages),
+            kernel_cache_size(thread_k, thread_n, m_blocks, stages, bits=4 if grouped else 8),
             {
                 "M_BLOCK_8": 1 if m8 else 0,
                 "M_BLOCKS": m_blocks,
@@ -252,15 +290,17 @@ def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
                 "STAGES": stages,
                 # group_blocks is -1 upstream; manifest constexprs are
                 # unsigned, so per-channel scales are a boolean flag.
-                "PER_CHANNEL": 1,
+                "PER_CHANNEL": int(not grouped),
+                **({"GROUP_BLOCKS": 8} if grouped else {}),
             },
             num_stages=stages,
         )
-        entry["sha256"] = digests["marlin_dense.cubin"]
+        entry["sha256"] = digests[cubin]
         kernels.append(entry)
     for name, args, warps, shared, grid in PREPROCESS_CONFIGS:
-        entry = kernel_entry(name, "repack.cubin", args, warps, shared, grid=grid)
-        entry["sha256"] = digests["repack.cubin"]
+        cubin = "repack_w4.cubin" if name in (QUANTIZE_U4, QUANTIZE_GATHER_U4, REPACK_U4, DEQUANT_U4) else "repack.cubin"
+        entry = kernel_entry(name, cubin, args, warps, shared, grid=grid)
+        entry["sha256"] = digests[cubin]
         kernels.append(entry)
 
     manifest = {

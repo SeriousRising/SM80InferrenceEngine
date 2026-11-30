@@ -80,6 +80,7 @@ __device__ __forceinline__ void dequant_u8b128_word_bf16x2(
 
 }  // namespace
 
+#ifndef MARLIN_BUILD_W4
 extern "C" __global__ __launch_bounds__(128) void marlin_dense_quantize_bf16_rows(
     const uint16_t* __restrict__ input, int8_t* __restrict__ output_q,
     float* __restrict__ output_scales, int size_n, int size_k) {
@@ -186,6 +187,8 @@ extern "C" __global__ void marlin_zero_i32(int32_t* values, int count) {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index < count) values[index] = 0;
 }
+
+#endif
 
 namespace marlin {
 
@@ -382,6 +385,7 @@ __device__ inline void gptq_marlin_repack_kernel(
 }
 }  // namespace marlin
 
+#ifndef MARLIN_BUILD_W4
 // Upstream launches this with one block per SM and repack_threads
 // threads; the executor mirrors that. size_n is the padded N.
 extern "C" __global__ void marlin_dense_repack_u8(
@@ -511,3 +515,98 @@ extern "C" __global__ __launch_bounds__(128, 4) void marlin_dense_dequant_bf16_c
     }
   }
 }
+
+#else
+namespace {
+__device__ __forceinline__ int grouped_scale_col(int n) {
+  return (n & ~63) + (n % 64) / 8 + 8 * (n % 8);
+}
+
+// One warp owns a row/group and each adjacent pair of lanes packs one word.
+template <bool gather>
+__device__ __forceinline__ void quantize_pack_u4_g128(
+    const uint16_t* x, uint32_t* q_packed, uint16_t* scales_bf16,
+    const int32_t* ids, int rows, int cols) {
+  const int n = blockIdx.x * 4 + threadIdx.x / 32;
+  const int group = blockIdx.y;
+  const int padded = ((rows + 127) / 128) * 128;
+  if (n >= padded || group >= cols / 128) return;
+  const int lane = threadIdx.x % 32;
+  uint2 bits = make_uint2(0, 0);
+  if (n < rows) {
+    const int src = gather ? ids[n] : n;
+    bits = reinterpret_cast<const uint2*>(x + size_t(src) * cols + group * 128)[lane];
+  }
+  float maximum = fmaxf(bf16_pair_max(bits.x), bf16_pair_max(bits.y));
+#pragma unroll
+  for (int offset = 16; offset; offset /= 2)
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
+  const nv_bfloat16 scale = __float2bfloat16_rn(__fdiv_rn(fmaxf(maximum, 1e-8f), 7.f));
+  if (lane == 0)
+    scales_bf16[size_t(group) * padded + grouped_scale_col(n)] =
+        n < rows ? __bfloat16_as_ushort(scale) : 0;
+  uint32_t half_word = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t pair = i < 2 ? bits.x : bits.y;
+    const float value = __uint_as_float(i % 2 ? pair & 0xffff0000u : pair << 16);
+    const float q = rintf(__fdiv_rn(value, __bfloat162float(scale)));
+    const int nibble = 8 + (isnan(q) ? 0 : int(fminf(7.f, fmaxf(-7.f, q))));
+    half_word |= uint32_t(nibble) << (4 * i);
+  }
+  const uint32_t hi = __shfl_xor_sync(0xffffffff, half_word, 1);
+  if (lane % 2 == 0)
+    q_packed[size_t(group * 16 + lane / 2) * padded + n] = half_word | (hi << 16);
+}
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(128) void marlin_dense_quantize_pack_bf16_u4_g128(
+    const uint16_t* x, uint32_t* q_packed, uint16_t* scales_bf16, int rows, int cols) {
+  quantize_pack_u4_g128<false>(x, q_packed, scales_bf16, nullptr, rows, cols);
+}
+
+// Pruning reads just the selected BF16 rows, without an intermediate gathered head.
+extern "C" __global__ __launch_bounds__(128) void marlin_dense_quantize_pack_gather_bf16_u4_g128(
+    const uint16_t* x, uint32_t* q_packed, uint16_t* scales_bf16,
+    const int32_t* ids, int rows, int cols) {
+  quantize_pack_u4_g128<true>(x, q_packed, scales_bf16, ids, rows, cols);
+}
+
+extern "C" __global__ void marlin_dense_repack_u4(
+    const uint32_t* input, uint32_t* output, int size_k, int size_n) {
+  marlin::gptq_marlin_repack_kernel<marlin::repack_threads, 4, false>(
+      input, output, size_k, size_n);
+}
+
+// In each 16x64 tile a word holds K offsets {0,8,1,9} for two N columns.
+// Scatter paired BF16 values into contiguous K positions in the destination.
+extern "C" __global__ __launch_bounds__(128) void marlin_dense_dequant_u4_g128_bf16_cuda(
+    const uint32_t* b_q_weight, const uint16_t* scales, uint16_t* output,
+    int size_n, int size_k, int size_n_padded) {
+  if (size_n <= 0 || size_k <= 0 || size_k % 128 || size_n_padded < size_n ||
+      size_n_padded % 64 || blockIdx.x * 64 >= size_n || blockIdx.y * 64 >= size_k) return;
+  const int tid = threadIdx.x;
+  const int n0 = blockIdx.x * 64 + (tid % 4) * 16 + tid / 16;
+  const int k0 = blockIdx.y * 64 + ((tid / 4) % 4) * 2;
+#pragma unroll
+  for (int col = 0; col < 2; ++col) {
+    const int n = n0 + 8 * col;
+    if (n >= size_n) continue;
+    const float scale = __uint_as_float(uint32_t(scales[size_t(k0 / 128) * size_n_padded +
+                                                        grouped_scale_col(n)]) << 16);
+#pragma unroll
+    for (int tile = 0; tile < 4; ++tile) {
+      const int k = k0 + tile * 16;
+      uint32_t q = b_q_weight[(size_t(k / 16) * (size_n_padded / 64) + blockIdx.x) * 128 + tid];
+      q >>= col * 8;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const float lo = int((q >> (4 * half)) & 15) - 8;
+        const float hi = int((q >> (16 + 4 * half)) & 15) - 8;
+        *reinterpret_cast<nv_bfloat162*>(output + size_t(n) * size_k + k + half * 8) =
+            __floats2bfloat162_rn(lo * scale, hi * scale);
+      }
+    }
+  }
+}
+#endif

@@ -12,9 +12,10 @@ from tools.marlin_dense import (
     N32_DECODE_GEMM_CONFIGS,
     PREPROCESS_CONFIGS,
     SK4_DECODE_GEMM_CONFIGS,
+    U4_GEMM_CONFIGS,
     kernel_cache_size,
 )
-from tools.test_marlin_dense import check_quantize_manifest
+from tools.test_marlin_dense import check_quantize_manifest, reference_u4
 
 
 class MarlinDenseManifestTests(unittest.TestCase):
@@ -24,8 +25,8 @@ class MarlinDenseManifestTests(unittest.TestCase):
         self.assertEqual(len(FAST_DECODE_GEMM_CONFIGS), 4)
         self.assertEqual(len(N32_DECODE_GEMM_CONFIGS), 3)
         self.assertEqual(len(SK4_DECODE_GEMM_CONFIGS), 1)
-        self.assertEqual(len(BATCH_DECODE_GEMM_CONFIGS), 6)
-        self.assertEqual(len(PREPROCESS_CONFIGS), 6)
+        self.assertEqual(len(BATCH_DECODE_GEMM_CONFIGS), 8)
+        self.assertEqual(len(PREPROCESS_CONFIGS), 10)
         self.assertIn(DEQUANT_BF16, [cfg[0] for cfg in PREPROCESS_CONFIGS])
 
     def test_n32_shared_memory_fits_without_optin(self):
@@ -62,6 +63,8 @@ class MarlinDenseManifestTests(unittest.TestCase):
             "marlin_dense_u8_m16_k128_n64_t128_s3_sk4": 37_248,
             "marlin_dense_u8_m32_k128_n64_t128_s3_sk4": 49_536,
             "marlin_dense_u8_m48_k128_n64_t128_s3_sk4": 61_824,
+            "marlin_dense_u8_m64_k64_n128_t128_s3": 49_920,
+            "marlin_dense_u8_m64_k128_n64_t128_s3_sk4": 74_112,
         }
         wide_c_tmp_floats = 74 * 64 * 256  # 1,212,416 floats (~4.625 MiB) on 74-SM CMP 170HX
         for name, thread_k, thread_n, threads, m8, m_blocks, stages in BATCH_DECODE_GEMM_CONFIGS:
@@ -70,7 +73,7 @@ class MarlinDenseManifestTests(unittest.TestCase):
             self.assertEqual(stages, 3, name)
             smem = kernel_cache_size(thread_k, thread_n, m_blocks, stages)
             self.assertEqual(smem, expected_smem[name], name)
-            self.assertLessEqual(smem, 62 * 1024, name)
+            self.assertLessEqual(smem, 74_112, name)
             # Every Wave P1b kernel fits >= 2 CTAs/SM on SM80 (166,912 B max shared).
             granule = ((smem + 1023) // 1024) * 1024
             self.assertGreaterEqual(166_912 // granule, 2, name)
@@ -78,6 +81,35 @@ class MarlinDenseManifestTests(unittest.TestCase):
                 # N=2560 (40 tiles) * split_k=4 * (16*m_blocks) * 64 fits existing Wide c_tmp (0 B extra VRAM).
                 sk4_floats = 40 * 4 * (16 * m_blocks) * 64
                 self.assertLessEqual(sk4_floats, wide_c_tmp_floats, name)
+                if m_blocks == 4:
+                    self.assertEqual(sk4_floats, 655_360)
+
+    def test_grouped_tile_resources(self):
+        sizes = [kernel_cache_size(k, n, mb, stages, bits=4)
+                 for _, k, n, _, _, mb, stages in U4_GEMM_CONFIGS]
+        self.assertEqual(sizes, [19_200, 24_960, 50_176, 19_200, 25_344, 68_608])
+
+    def test_grouped_numpy_reference_ties_layout_padding(self):
+        import numpy as np
+
+        values = np.zeros((65, 256), dtype=np.float32)
+        values[0, :8] = [7, -7, 0.5, 1.5, -2.5, -1.5, -0.5, 2.5]
+        values[0, 128:136] = values[0, :8] * 4
+        values[1, 8] = -7
+        values[8, 8] = 14
+        packed, tiled, scales, dequant = reference_u4((values.view(np.uint32) >> 16).astype(np.uint16))
+        self.assertEqual(packed.shape, (32, 128))
+        self.assertEqual(int(packed[0, 0]), 0xa866a81f)
+        self.assertEqual(int(packed[16, 0]), int(packed[0, 0]))
+        self.assertTrue((packed[:, 65:] == 0x88888888).all())
+        self.assertEqual(tiled.shape, (16, 2, 128))
+        self.assertEqual(int(tiled[0, 0, 0]), 0x8881f88f)
+        self.assertEqual(int(scales[0, 8]), 0x3f80)  # row 1 stores at column 8
+        self.assertEqual(int(scales[0, 1]), 0x4000)  # row 8 stores at column 1
+        self.assertNotEqual(int(scales[0, 2]), 0)  # logical zero groups use the epsilon floor
+        self.assertEqual(int(scales[0, 127]), 0)   # padded groups have zero scales
+        np.testing.assert_array_equal(dequant[0, :8], [7, -7, 0, 2, -2, -2, 0, 2])
+        np.testing.assert_array_equal(dequant[0, 128:136], dequant[0, :8] * 4)
 
 
 if __name__ == "__main__":

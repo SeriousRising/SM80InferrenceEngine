@@ -2,8 +2,8 @@
 // Wave D8 (Q48) + Wave P1b: Coalesced N=64 parallel self-cleaning Split-K=4
 // 3-stage SM80 BF16/U8B128 dense Marlin decode kernel (`thread_n = 64`,
 // `thread_k = 128`, `threads = 128`, `stages = 3`, `SPLIT_K = 4`), supporting
-// `m8` (`thread_m_blocks = 1, m_block_size_8 = true`) and `m16`/`m32`/`m48`
-// (`thread_m_blocks = 1..3, m_block_size_8 = false`).
+// `m8` (`thread_m_blocks = 1, m_block_size_8 = true`) and `m16`/`m32`/`m48`/`m64`
+// (`thread_m_blocks = 1..4, m_block_size_8 = false`).
 //
 // Reads the existing 16x64 Marlin-repacked weights (`repack.cu`) with 100%
 // coalesced 16-byte accesses (zero stride-2 over-fetch) and 32-column permuted
@@ -28,24 +28,8 @@
 
 namespace MARLIN_NAMESPACE_NAME {
 
-__device__ inline int4 ld_global_cg_i4(const int4* ptr) {
-  int4 v;
-  asm volatile("ld.global.cg.v4.s32 {%0, %1, %2, %3}, [%4];\n"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(ptr)
-               : "memory");
-  return v;
-}
-
-__device__ inline void st_global_cg_i4(int4* ptr, const int4& v) {
-  asm volatile("st.global.cg.v4.s32 [%0], {%1, %2, %3, %4};\n"
-               :
-               : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
-               : "memory");
-}
-
 template <const int threads,          // 128 (4 warps splitting K=128)
-          const int thread_m_blocks,  // 1 (m8/m16), 2 (m32), or 3 (m48)
+          const int thread_m_blocks,  // 1 (m8/m16), 2 (m32), 3 (m48), or 4 (m64)
           const bool m_block_size_8,  // true (M <= 8) or false (M <= 16*thread_m_blocks)
           const int stages,           // 3 pipeline stages
           const int split_k           // 4 parallel K splits per N=64 tile
@@ -73,8 +57,8 @@ __device__ inline void MarlinDeviceU8N64SplitK(
                 "MarlinDeviceU8N64SplitK requires 128 threads (4 warps)");
   static_assert((m_block_size_8 && thread_m_blocks == 1) ||
                     (!m_block_size_8 && thread_m_blocks >= 1 &&
-                     thread_m_blocks <= 3),
-                "MarlinDeviceU8N64SplitK supports m8 (m_blocks=1) and m16/m32/m48 (m_blocks=1..3)");
+                     thread_m_blocks <= 4),
+                "MarlinDeviceU8N64SplitK supports m8 (m_blocks=1) and m16/m32/m48/m64 (m_blocks=1..4)");
   static_assert(stages == 3,
                 "MarlinDeviceU8N64SplitK requires 3 pipeline stages");
   static_assert(split_k == 4,
@@ -83,6 +67,11 @@ __device__ inline void MarlinDeviceU8N64SplitK(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   return;
 #else
+  if constexpr (thread_m_blocks == 4) {
+    MarlinDeviceU8M64<true>(A0, B, C0, C_tmp, b_bias_ptr, scales_ptr,
+                            prob_m, prob_n, prob_k, lda, locks, has_bias);
+    return;
+  }
   constexpr int m_block_size = m_block_size_8 ? 8 : (16 * thread_m_blocks);
   if (prob_m <= 0 || prob_m > m_block_size || prob_n <= 0 || prob_k <= 0 ||
       (prob_n % 64) != 0 || (prob_k % 128) != 0) {

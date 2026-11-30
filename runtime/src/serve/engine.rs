@@ -37,9 +37,9 @@ use crate::executor::{
     GdnKernels, GemmBackend, GemmFamily, HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, HIDDEN_SIZE,
     HcKernels, Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_DRAFTS, MAX_LARGE_STEP_TOKENS,
     MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits,
-    QwenHcCudaMode, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm, VOCAB_SIZE,
-    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached,
-    open_host_tensors_from_manifest_cached, pp_layer_ranges, validate_marlin_dense_decode_config,
+    QwenHcCudaMode, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm, VOCAB_SIZE, W8a16Backend,
+    open_host_tensors_cached, open_host_tensors_from_manifest_cached, pp_layer_ranges,
+    validate_marlin_dense_decode_config,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -432,7 +432,7 @@ pub const ENGINE_USAGE: &str = "\
  --fast-batch-topk            Wave P4b opt-in multi-slot M=17..64 Split-V CUDA lm_argmax and lm_topk20_penalized_batch_split_cuda (requires --fast-draft-sampling and topk_cuda_v8; <0.5 MiB GPU 1 when sampled, 0 B when off; default off)\n\
  --mtp-fc-w8a16               quantize MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drop BF16 copies (-13 MiB VRAM; requires --mtp and --w8a16-backend marlin; default off)\n\
  --mtp-fc-overlap             Wave D8 opt-in concurrent Layer 48 mtp.fc_embedding/fc_hidden overlap on moe_aux stream with dedicated secondary Marlin locks/c_tmp (~385 KiB on drafter; requires --mtp, --mtp-fc-w8a16, --moe-zero-copy-overlap; default off)\n\
- --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
+ --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16 or w4a16, --draft-vocab; default off)\n\
  --mtp-batch-fast             Wave P4a opt-in multi-request (batch 2..8) MTP fast path: batch last-row absorb gather, uneven absorb graphs up to batch 8, and graphed multi-request MTP chains (requires --mtp-single-graph and topk_cuda_v8; ~33 KiB GPU 1 when on; default off)\n\
  --mtp-batch-drafts N         Wave P4a opt-in draft horizon N (1..=--mtp) for batches with >=4 requests, leaving c1 and batch 2..3 untouched (default unset)\n\
  --mtp-reuse-qsa-selection    Wave D3 opt-in Layer 48 QSA selection reuse across chained M=1 draft steps when visible_blocks > 512 (requires --mtp-single-graph; 100% target-lossless, 0 B extra VRAM; default off)\n\
@@ -440,7 +440,7 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
  --marlin-dense-n32-decode    Wave D5 opt-in zero-lock 3-stage SM80 N=32 narrow-N dense Marlin decode/absorb tiles for M<=32 (requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-sk4-decode    Wave D8 opt-in coalesced N=64 parallel self-cleaning Split-K=4 3-stage SM80 m8 decode tile (160 CTAs for N=2560; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
- --marlin-dense-dequant-cublas  Wave P1a opt-in prefill (M>=512) lossless .marlin->BF16 dequant + cuBLASLt Tensor-Core GEMM (+80 MiB/GPU reusable scratch; never dequants lm_head/draft_head; requires --w8a16-backend marlin --gemm cublas; default off)\n\
+ --marlin-dense-dequant-cublas  Wave P1a opt-in prefill (M>=512) lossless .marlin->BF16 dequant + cuBLASLt Tensor-Core GEMM (+80 MiB/GPU reusable scratch; large replaced W4A16 target heads use N panels; requires --w8a16-backend marlin --gemm cublas; default off)\n\
  --marlin-dense-batch-decode  Wave P1b opt-in M=9..64 multi-CTA occupancy + coalesced Split-K=4 3-stage SM80 batch-decode tiles with exact shared memory (leaves M<=8 and M>64 untouched; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
@@ -452,8 +452,8 @@ pub const ENGINE_USAGE: &str = "\
  --adaptive-mtp-threshold P   cumulative draft confidence threshold in (0, 1) (default 0.35; requires --adaptive-mtp)\n\
  --adaptive-mtp-min-drafts K  minimum draft tokens before adaptive early-exit (1..=--mtp, default 1; requires --adaptive-mtp)\n\
  --adaptive-mtp-min-batch N   minimum batch size to activate --adaptive-mtp (1..=16, default 1; requires --adaptive-mtp)\n\
- --draft-head bf16|w8a16       draft lm_head format (default bf16; verify always BF16)\n\
- --draft-vocab FILE.json      pruned draft vocabulary: JSON list of token ids, most frequent first (requires --draft-head w8a16; verify stays full BF16)\n\
+ --draft-head bf16|w8a16|w4a16  MTP proposal head format (default bf16). W4A16 uses grouped Marlin INT4 on the drafter only.\n\
+ --draft-vocab FILE.json      pruned draft vocabulary: JSON list of token ids, most frequent first (requires --draft-head w8a16 or w4a16; verification uses the full target vocabulary)\n\
  --draft-vocab-size N         keep only the first N ids of --draft-vocab (default: the whole file)\n\
  --kernel-timing              per-kernel GPU times (eager only; refuses --cuda-graph)\n\
  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
@@ -527,6 +527,8 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-skinny-bf16-kernels DIR  inkling_ops_cuda directory containing bf16_gemm_skinny/tc_reg cubins\n\
  --qwen-fused-mlp-tc          Wave D7 (Q47) opt-in zero-global-split-K SM80 Tensor-Core BF16 GEMM for fused_mlp ([1800, 2560] at M=1..8; requires --small-gemm fused and --gemm cublas; 0 B extra VRAM; default off)\n\
  --small-gemm-cuda-kernels DIR  build_kernels.py --set small_gemm_cuda output (defaults to sibling small_gemm_cuda)\n\
+ --int4-projections LIST      lossy target W4A16 quantization for gdn_out,qsa,lm_head (default empty; requires --w8a16-backend marlin)\n\
+ --int4-projections-replace   drop the selected BF16 weights and use W4A16 at all M (requires --int4-projections and --marlin-dense-tiles wide; default off)\n\
  --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,ple,lm_head,all; requires --w8a16-backend marlin)\n\
  --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)\n\
  --mtp-tree                   opt-in 100% lossless M<=8 MTP tree speculation for solo c1 decode (requires --mtp, --gdn-decode-fast, --qsa-cuda-select, and --max-batch >= 2; default off)\n\
@@ -657,6 +659,7 @@ impl EngineConfig {
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
             "--qwen-skip-prefill-final-hc" => self.options.qwen_skip_prefill_final_hc = true,
             "--qwen-slim-scratch" => self.options.qwen_slim_scratch = true,
+            "--int4-projections-replace" => self.options.int4_projections_replace = true,
             "--int8-projections-replace" => self.options.int8_projections_replace = true,
             "--adaptive-mtp" => self.adaptive_mtp = true,
             "--mtp-c1-adaptive-ema" => self.mtp_c1_adaptive_ema = true,
@@ -822,6 +825,7 @@ impl EngineConfig {
             | "--qwen-skinny-bf16"
             | "--qwen-skinny-bf16-kernels"
             | "--small-gemm-cuda-kernels"
+            | "--int4-projections"
             | "--int8-projections"
             | "--checkpoint-dir"
             | "--ple-dir"
@@ -1000,7 +1004,8 @@ impl EngineConfig {
                 self.options.draft_head = match value.as_str() {
                     "bf16" => DraftHead::Bf16,
                     "w8a16" => DraftHead::W8a16,
-                    _ => return Err("--draft-head must be bf16 or w8a16".to_owned()),
+                    "w4a16" => DraftHead::W4a16,
+                    _ => return Err("--draft-head must be bf16, w8a16 or w4a16".to_owned()),
                 }
             }
             "--draft-vocab" => self.draft_vocab_file = Some(PathBuf::from(value)),
@@ -1122,6 +1127,9 @@ impl EngineConfig {
             "--small-gemm-cuda-kernels" => {
                 self.options.small_gemm_cuda_kernels = Some(PathBuf::from(value))
             }
+            "--int4-projections" => {
+                self.options.int4_projections = Int8ProjectionFamily::parse_int4_list(&value)?
+            }
             "--int8-projections" => {
                 self.options.int8_projections = Int8ProjectionFamily::parse_list(&value)?
             }
@@ -1161,6 +1169,13 @@ impl EngineConfig {
     /// Cross-flag checks both binaries share; resolves `--gemm`.
     pub fn finish(&mut self) -> Result<(), String> {
         let inkling2 = self.is_inkling2();
+        self.options.validate_int4_projections()?;
+        if inkling2
+            && (!self.options.int4_projections.is_empty()
+                || self.options.draft_head == DraftHead::W4a16)
+        {
+            return Err("W4A16 dense projections and draft heads require the Qwen executor".into());
+        }
         let prefill_limit = if inkling2 {
             MAX_INKLING2_STEP_TOKENS
         } else {
@@ -2181,18 +2196,19 @@ impl EngineConfig {
             return Err("--moe-align warp requires a Marlin MoE backend".to_owned());
         }
         if !inkling2 && self.mtp == 0 && self.options.draft_head != DraftHead::Bf16 {
-            return Err("--draft-head w8a16 requires --mtp".to_owned());
+            return Err(format!(
+                "--draft-head {} requires --mtp",
+                self.options.draft_head.as_str()
+            ));
         }
         if self.draft_vocab_size.is_some() && self.draft_vocab_file.is_none() {
             return Err("--draft-vocab-size requires --draft-vocab".to_owned());
         }
         if !inkling2
             && self.draft_vocab_file.is_some()
-            && self.options.draft_head != DraftHead::W8a16
+            && self.options.draft_head == DraftHead::Bf16
         {
-            return Err(
-                "--draft-vocab requires --draft-head w8a16 (the pruned head is int8)".to_owned(),
-            );
+            return Err("--draft-vocab requires --draft-head w8a16 or w4a16".to_owned());
         }
         if inkling2 && self.draft_vocab_file.is_some() && drafts == 0 {
             return Err("--draft-vocab requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
@@ -2273,9 +2289,10 @@ impl EngineConfig {
             if !self.options.fast_draft_sampling {
                 return Err("--mtp-single-graph requires --fast-draft-sampling".to_owned());
             }
-            if self.options.draft_head != DraftHead::W8a16 || self.draft_vocab_file.is_none() {
+            if self.options.draft_head == DraftHead::Bf16 || self.draft_vocab_file.is_none() {
                 return Err(
-                    "--mtp-single-graph requires --draft-head w8a16 and --draft-vocab".to_owned(),
+                    "--mtp-single-graph requires --draft-head w8a16 or w4a16 and --draft-vocab"
+                        .to_owned(),
                 );
             }
         }
@@ -2934,6 +2951,8 @@ fn mtp_drafter_options(
     ExecutorOptions {
         mtp_head: true,
         external_lm_head: true,
+        int4_projections: Vec::new(),
+        int4_projections_replace: false,
         draft_vocab,
         max_step_tokens,
         marlin_dense_tiles,
@@ -2993,17 +3012,10 @@ fn draft_head_additional_device_bytes(
     if config.mtp == 0 {
         return 0;
     }
-    let bf16_lm_head_replaced = config.options.int8_projections_replace
-        && config
-            .options
-            .int8_projections
-            .contains(&Int8ProjectionFamily::LmHead);
-    match (draft_vocab, config.options.draft_head) {
-        (_, DraftHead::Bf16) if bf16_lm_head_replaced => VOCAB_SIZE * HIDDEN_SIZE * 2,
-        (_, DraftHead::Bf16) => 0,
-        (Some(vocab), DraftHead::W8a16) => vocab.device_bytes(),
-        (None, DraftHead::W8a16) => W8A16_LM_HEAD_BYTES,
+    if config.options.draft_head == DraftHead::Bf16 && config.options.replaces_target_head() {
+        return VOCAB_SIZE * HIDDEN_SIZE * 2;
     }
+    config.options.draft_head.device_bytes(draft_vocab)
 }
 
 /// Loads both ranks, the drafter and the PP payload path for non-batched
@@ -3044,7 +3056,7 @@ fn load_engine_with(
                 path.display(),
                 vocab.len() - vocab.file_len(),
                 vocab.len(),
-                vocab.device_bytes()
+                config.options.draft_head.device_bytes(Some(&vocab))
             );
             Some(Arc::new(vocab))
         }
@@ -3110,12 +3122,7 @@ fn load_engine_with(
                 .filter(|table| !table.entries.is_empty());
             let context1: &'static Context = Box::leak(Box::new(Context::new(config.device1)?));
             require_sm80(context1)?;
-            let defer_lm_head_drop = config.mtp > 0
-                && config.options.int8_projections_replace
-                && config
-                    .options
-                    .int8_projections
-                    .contains(&Int8ProjectionFamily::LmHead);
+            let defer_lm_head_drop = config.mtp > 0 && config.options.replaces_target_head();
             let options1 = ExecutorOptions {
                 final_head: true,
                 head_multi: config.mtp > 0,
@@ -3167,7 +3174,8 @@ fn load_engine_with(
                     .get_or_insert_with(CublasLtTuning::default)
                     .merge(table);
             }
-            let shared_lm_head = if config.mtp > 0 && config.options.draft_head == DraftHead::Bf16 {
+            let shared_lm_head = if config.mtp > 0 && config.options.draft_head != DraftHead::W8a16
+            {
                 Some(
                     rank1
                         .shared_lm_head()
@@ -3189,7 +3197,7 @@ fn load_engine_with(
                 } else {
                     None
                 };
-            if defer_lm_head_drop {
+            if defer_lm_head_drop && config.options.draft_head != DraftHead::W4a16 {
                 rank1.drop_replaced_bf16_lm_head();
             }
             let drafter = match prevalidator.take_mtp()? {
@@ -3246,6 +3254,14 @@ fn load_engine_with(
                             shared_lm_head
                                 .ok_or("rank 1 has no lm_head to share with the drafter")?,
                         )?,
+                        DraftHead::W4a16 => {
+                            executor.install_w4_lm_head(
+                                shared_lm_head.ok_or("missing BF16 draft donor")?,
+                            )?;
+                            if defer_lm_head_drop {
+                                rank1.drop_replaced_bf16_lm_head();
+                            }
+                        }
                         DraftHead::W8a16 => {
                             let head = match pre_quantized_lm_head {
                                 Some(head) => head,
@@ -12231,7 +12247,7 @@ mod tests {
         cfg.options.draft_head = DraftHead::W8a16;
         assert_eq!(
             draft_head_additional_device_bytes(&cfg, None),
-            W8A16_LM_HEAD_BYTES
+            crate::executor::W8A16_LM_HEAD_BYTES
         );
         let vocab = DraftVocab::new((0..200).collect()).unwrap();
         assert_eq!(
