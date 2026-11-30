@@ -240,16 +240,9 @@ fn dflash2_host_snapshots_keep_the_flat_token_and_layer_order_across_equal_group
     target.enable_dflash2_taps().unwrap();
     let slots: Vec<_> = (0..4).map(|_| target.admit().unwrap()).collect();
     for slot in &slots {
-        mock::clear_launches();
         target.prefill_chunk(*slot, &[1, 2]).unwrap();
     }
     let layer_ids = [5, 15, 25, 35, 45];
-    let outputs: Vec<_> = mock::launches()
-        .into_iter()
-        .filter(|k| k.name == "dflash2_hc_mean")
-        .map(|k| k.arguments[1])
-        .collect();
-    assert_eq!(outputs.len(), layer_ids.len());
     let order = [2, 0, 1, 3];
     let verify: Vec<_> = order
         .iter()
@@ -260,10 +253,15 @@ fn dflash2_host_snapshots_keep_the_flat_token_and_layer_order_across_equal_group
             // Mock kernels do not calculate HC means. Give each live physical row a
             // sentinel from the rank's actual latest-step metadata, independent of
             // which group the pipeline claims it is capturing.
-            for (&layer, &address) in layer_ids.iter().zip(&outputs) {
-                if !rank.layers().contains(&layer) {
-                    continue;
-                }
+            mock::clear_device_copies();
+            let _saved = rank.snapshot_dflash2_taps(rows)?;
+            let copies = mock::device_copies();
+            let local_layers: Vec<_> = layer_ids
+                .into_iter()
+                .filter(|id| rank.layers().contains(id))
+                .collect();
+            assert_eq!(copies.len(), local_layers.len());
+            for (layer, copy) in local_layers.into_iter().zip(copies) {
                 let mut values = vec![0u16; rows * HIDDEN_SIZE];
                 for (i, &live) in rank.scratch.latest_step.iter().enumerate() {
                     if !live {
@@ -276,7 +274,7 @@ fn dflash2_host_snapshots_keep_the_flat_token_and_layer_order_across_equal_group
                     }
                 }
                 mock::queue_download_contents(
-                    address,
+                    copy.source,
                     values.into_iter().flat_map(u16::to_le_bytes).collect(),
                 );
             }

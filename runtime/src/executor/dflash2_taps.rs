@@ -173,12 +173,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Cached graphs from before opt-in lack the two capture nodes per tap.
         self.graphs.clear();
         self.graph_nodes.clear();
-        self.dflash2_taps = Some(Taps {
+        self.dflash2_taps = Some(Box::new(Taps {
             outputs,
             mean,
             ready: Vec::new(),
             saved: Vec::new(),
-        });
+        }));
         Ok(())
     }
 
@@ -290,8 +290,15 @@ mod tests {
         use crate::dflash2::Dflash2;
         use crate::executor::generate::BatchedRequest;
         use std::process::Command;
-        let dir = std::env::temp_dir().join(format!("sm80-dflash2-legacy-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sm80-dflash2-legacy-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
         assert!(
             Command::new("cc")
                 .args([

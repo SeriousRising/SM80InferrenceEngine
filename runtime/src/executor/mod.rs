@@ -4151,7 +4151,7 @@ pub struct Layer0Executor<'ctx> {
     /// Declared right after `graphs` (before all device buffers) so execs destroy before buffers free.
     mtp_chain_graphs: HashMap<MtpChainGraphKey, GraphExec<'ctx>>,
     mtp_chain_eager_only: HashSet<MtpChainGraphKey>,
-    dflash2_taps: Option<dflash2_taps::Taps<'ctx>>,
+    dflash2_taps: Option<Box<dflash2_taps::Taps<'ctx>>>,
     graph_steps: BTreeMap<u32, GraphStepCounts>,
     cuda_graph: bool,
     hc_kernels: HcKernels,

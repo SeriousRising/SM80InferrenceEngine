@@ -5304,11 +5304,10 @@ impl BatchedMtpBackend {
 
     /// Stops each sampled linear draft chain independently and preserves its
     /// full window across group changes, including a pipeline fill or drain.
-    pub fn with_mtp_lane_threshold(mut self, threshold: Option<f32>) -> Result<Self, String> {
+    pub fn set_mtp_lane_threshold(&mut self, threshold: Option<f32>) -> Result<(), String> {
         self.drafter
             .set_lane_threshold(threshold)
-            .map_err(|error| error.to_string())?;
-        Ok(self)
+            .map_err(|error| error.to_string())
     }
 
     fn normalize_verify_batch<'a>(
@@ -8788,7 +8787,7 @@ pub fn native_batched_engine(
             let overlap_mixed =
                 config.overlap_mixed_turns && config.pp_overlap_prefill && config.mtp > 0;
             let rebalance_groups = config.rebalance_groups && pipeline_mtp;
-            let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?
+            let mut backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?
                 .with_c1_draft_count(config.mtp_c1_drafts)?
                 .with_c1_adaptive_ema(config.mtp_c1_adaptive_ema)?
                 .with_c1_deep_drafts(
@@ -8798,10 +8797,10 @@ pub fn native_batched_engine(
                 .with_batch_draft_count(config.mtp_batch_drafts)?
                 .with_pipeline_mtp(pipeline_mtp)
                 .with_draft_sampling(config.draft_sampling)
-                .with_mtp_lane_threshold(config.mtp_lane_threshold)?
                 .with_overlap_mixed_turns(overlap_mixed)
                 .with_rebalance_groups(rebalance_groups)
                 .with_mtp_tree(config.options.mtp_tree);
+            backend.set_mtp_lane_threshold(config.mtp_lane_threshold)?;
             Ok(Box::new(
                 BatchedScheduler::new(
                     backend,

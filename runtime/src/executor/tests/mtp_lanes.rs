@@ -122,9 +122,8 @@ fn run_mtp_lane_verify(lanes: &[usize], peer: bool, pipeline: bool) -> Vec<LaneO
     });
     let mut backend = BatchedMtpBackend::new(target, batched_test_drafter(ctx1), 4)
         .unwrap()
-        .with_pipeline_mtp(pipeline)
-        .with_mtp_lane_threshold(Some(0.4))
-        .unwrap();
+        .with_pipeline_mtp(pipeline);
+    backend.set_mtp_lane_threshold(Some(0.4)).unwrap();
     let widths = [1, 4, 2, 3, 4, 2, 1, 3];
     let mut inputs = Vec::new();
     let mut forced = Vec::new();
@@ -315,12 +314,11 @@ fn mtp_lane_sampled_cancel_preserves_staged_survivors_proposals_and_eos() {
     let ctx0 = Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
     let ctx1 = Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
     let target = batched_test_generator_opts(ctx0, ctx1, true, false, true);
-    let backend = BatchedMtpBackend::new(target, batched_test_drafter(ctx1), 4)
+    let mut backend = BatchedMtpBackend::new(target, batched_test_drafter(ctx1), 4)
         .unwrap()
         .with_pipeline_mtp(true)
-        .with_draft_sampling(true)
-        .with_mtp_lane_threshold(Some(0.4))
-        .unwrap();
+        .with_draft_sampling(true);
+    backend.set_mtp_lane_threshold(Some(0.4)).unwrap();
     let mut engine =
         BatchedScheduler::new(backend, 3, 16, 4096, vec![7]).with_batched_prefill(true);
     // Identical p and q must accept both drafts. Choose a seed where dropping
