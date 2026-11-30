@@ -1277,6 +1277,7 @@ impl<'ctx> MtpDrafter<'ctx> {
             round_phases: DraftPhaseTiming::default(),
             proposals: std::array::from_fn(|_| Vec::new()),
             adaptive: self.adaptive,
+            lane_threshold: None,
         })
     }
 }
@@ -1348,6 +1349,7 @@ pub struct BatchedMtpDrafter<'ctx> {
     proposals: [Vec<Proposal>; MAX_REQUESTS],
     /// `--adaptive-mtp` (Unit P13): uniform-batch confidence early-exit.
     adaptive: Option<AdaptiveMtpConfig>,
+    lane_threshold: Option<f32>,
 }
 
 impl<'ctx> BatchedMtpDrafter<'ctx> {
@@ -1367,6 +1369,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
             round_phases: DraftPhaseTiming::default(),
             proposals: std::array::from_fn(|_| Vec::new()),
             adaptive: None,
+            lane_threshold: None,
         })
     }
 
@@ -1376,6 +1379,11 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         &mut self,
         config: Option<AdaptiveMtpConfig>,
     ) -> Result<(), ExecutorError> {
+        if config.is_some() && self.lane_threshold.is_some() {
+            return Err(ExecutorError::InvalidBatch(
+                "cannot combine uniform and per-request MTP stopping rules".into(),
+            ));
+        }
         self.executor.set_draft_confidence(config.is_some())?;
         self.adaptive = config;
         Ok(())
@@ -1383,6 +1391,27 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
 
     pub fn adaptive_mtp(&self) -> Option<AdaptiveMtpConfig> {
         self.adaptive
+    }
+
+    pub fn set_lane_threshold(&mut self, threshold: Option<f32>) -> Result<(), ExecutorError> {
+        if let Some(p) = threshold {
+            if !p.is_finite() || p <= 0.0 || p >= 1.0 {
+                return Err(ExecutorError::InvalidBatch(
+                    "MTP lane threshold must be strictly between 0 and 1".into(),
+                ));
+            }
+            if self.adaptive.is_some() {
+                return Err(ExecutorError::InvalidBatch(
+                    "cannot combine uniform and per-request MTP stopping rules".into(),
+                ));
+            }
+        }
+        self.lane_threshold = threshold;
+        Ok(())
+    }
+
+    pub fn lane_threshold(&self) -> Option<f32> {
+        self.lane_threshold
     }
 
     /// True when `--mtp-single-graph` is enabled on the underlying drafter executor.
@@ -2300,6 +2329,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         on_draft: &mut dyn FnMut(Request, &[i32]),
         on_post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
     ) -> Result<Option<(Vec<i32>, DraftPhaseTiming)>, ExecutorError> {
+        // The complete-chain graph has no host decision between draft tokens.
+        if self.lane_threshold.is_some() && self.executor.slot_sampling(input.request).is_some() {
+            return Ok(None);
+        }
         let slot_index = input.request.slot_index();
         let base = self.base_positions[slot_index];
         self.executor.rewind(input.request, base)?;
@@ -2363,6 +2396,13 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         on_draft: &mut dyn FnMut(Request, &[i32]),
         on_post_launch: &mut dyn FnMut() -> Result<(), ExecutorError>,
     ) -> Result<Option<(Vec<Vec<i32>>, DraftPhaseTiming)>, ExecutorError> {
+        if self.lane_threshold.is_some()
+            && inputs
+                .iter()
+                .any(|input| self.executor.slot_sampling(input.request).is_some())
+        {
+            return Ok(None);
+        }
         let batch_len = inputs.len();
         for input in inputs {
             let slot_index = input.request.slot_index();
@@ -2473,65 +2513,95 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 "draft count must be in 1..={max_drafts}"
             )));
         }
-        let mut drafts: Vec<Vec<i32>> = absorbed
+        let (requests, mut steps): (Vec<_>, Vec<_>) = absorbed.into_iter().unzip();
+        let mut drafts: Vec<Vec<i32>> = requests
             .iter()
-            .map(|(_, step)| vec![*step.argmax.last().expect("checked rows")])
+            .map(|_| Vec::with_capacity(draft_count))
             .collect();
-        for ((request, step), tokens) in absorbed.iter().zip(&drafts) {
-            self.proposals[request.slot_index()].extend(step.proposal.clone());
-            on_draft(*request, tokens);
-        }
+        let mut active: Vec<usize> = (0..requests.len()).collect();
         let mut phases = DraftPhaseTiming::default();
-        let active_adaptive = self.adaptive.filter(|a| a.applies_to_batch(absorbed.len()));
-        let mut cum_conf = vec![1.0_f32; absorbed.len()];
-        if let Some(adaptive) = active_adaptive {
-            let step_probs: Vec<f32> = absorbed
-                .iter()
-                .map(|(_, step)| step.draft_confidence.unwrap_or(1.0))
-                .collect();
-            if should_stop_adaptive(adaptive, 1, draft_count, &mut cum_conf, &step_probs) {
-                return Ok((drafts, phases));
+        let uniform_stop = self.adaptive.filter(|a| a.applies_to_batch(requests.len()));
+        let mut cum_conf = [1.0_f32; MAX_REQUESTS];
+        for drafted in 1..=draft_count {
+            let mut step_probs = [1.0_f32; MAX_REQUESTS];
+            for (&lane, step) in active.iter().zip(steps) {
+                let request = requests[lane];
+                let token = *step.argmax.last().expect("checked rows");
+                drafts[lane].push(token);
+                let mut proposal = step.proposal;
+                if self.lane_threshold.is_some() && self.executor.slot_sampling(request).is_some() {
+                    // A non-finite sampling row returns its argmax. Store its point mass so
+                    // the verifier still has the proposal law for every retained position.
+                    let proposal = proposal.get_or_insert_with(|| Proposal {
+                        position: (self.base_positions[request.slot_index()] + drafted as i64 + 1)
+                            as u64,
+                        token,
+                        q: vec![(token, 1.0)],
+                    });
+                    cum_conf[lane] *= proposal.drawn_prob();
+                }
+                self.proposals[request.slot_index()].extend(proposal);
+                step_probs[lane] = step.draft_confidence.unwrap_or(1.0);
+                on_draft(request, &drafts[lane]);
             }
-        }
-        for step_index in 1..draft_count {
-            let tokens: Vec<[i64; 1]> = drafts
-                .iter()
-                .map(|tokens| [i64::from(*tokens.last().expect("drafts"))])
-                .collect();
-            let mut prev_rows = Vec::with_capacity(absorbed.len());
-            for (request, _) in &absorbed {
-                prev_rows.push(self.executor.device_multi_rows(*request)?.last());
+            if drafted == draft_count {
+                break;
             }
-            // `mtp_hidden_norm` encodes each request's first source row in one byte
-            // (`<= 255`). After a >256-row final prefill absorb, fall back to a
-            // single-row host copy (20 KiB per request, once per prompt) for draft 2;
-            // subsequent draft steps have `first_row < MAX_REQUESTS` and return to device.
+            if let Some(adaptive) = uniform_stop
+                && should_stop_adaptive(
+                    adaptive,
+                    drafted,
+                    draft_count,
+                    &mut cum_conf[..requests.len()],
+                    &step_probs[..requests.len()],
+                )
+            {
+                break;
+            }
+            if let Some(threshold) = self.lane_threshold {
+                // A sample that took its prefix below threshold is already retained.
+                // Consulting its probability before retaining it would condition q.
+                active.retain(|&lane| cum_conf[lane] >= threshold);
+                if active.is_empty() {
+                    break;
+                }
+            }
+            let mut tokens = Vec::with_capacity(active.len());
+            let mut prev_rows = Vec::with_capacity(active.len());
+            for &lane in &active {
+                tokens.push([i64::from(*drafts[lane].last().expect("drafted token"))]);
+                prev_rows.push(self.executor.device_multi_rows(requests[lane])?.last());
+            }
+            // mtp_hidden_norm encodes source row offsets in one byte. The first
+            // chained step after a large prefill can exceed that limit.
             let any_row_overflow = prev_rows
                 .iter()
-                .any(|previous| previous.first_row() > u8::MAX as usize);
+                .any(|row| row.first_row() > u8::MAX as usize);
             let host_rows: Vec<Vec<u16>> = if any_row_overflow {
                 prev_rows
                     .iter()
-                    .map(|previous| self.executor.read_device_multi_row(*previous))
+                    .map(|row| self.executor.read_device_multi_row(*row))
                     .collect::<Result<_, _>>()?
             } else {
                 Vec::new()
             };
-            let mut rows = Vec::with_capacity(absorbed.len());
-            for (index, ((request, _), token)) in absorbed.iter().zip(&tokens).enumerate() {
-                let target = if any_row_overflow {
-                    TargetMulti::Host(host_rows[index].as_slice())
-                } else {
-                    TargetMulti::Device(prev_rows[index])
-                };
-                rows.push((*request, token.as_slice(), target));
-            }
-            // On the 7th draft (step_index == 6), writing position `base + 6` to the
-            // 8-entry QSA ring would alias committed open-group row `base - 2` when
-            // `base % 4 == 2`. No subsequent step reads this row before `rewind(base)`.
-            let skip_qsa_ring_write = step_index >= 6;
-            let need_confidence = active_adaptive.is_some() && step_index + 1 < draft_count;
-            let steps = if self.adaptive.is_some() && !need_confidence {
+            let rows: Vec<_> = active
+                .iter()
+                .enumerate()
+                .map(|(i, &lane)| {
+                    let hidden = if any_row_overflow {
+                        TargetMulti::Host(&host_rows[i])
+                    } else {
+                        TargetMulti::Device(prev_rows[i])
+                    };
+                    (requests[lane], tokens[i].as_slice(), hidden)
+                })
+                .collect();
+            // The seventh draft's QSA ring write can alias a committed open-group
+            // row. No further step needs it before the next absorb rewinds to base.
+            let skip_qsa_ring_write = drafted >= 6;
+            let need_confidence = uniform_stop.is_some() && drafted + 1 < draft_count;
+            steps = if self.adaptive.is_some() && !need_confidence {
                 self.executor.set_draft_confidence(false)?;
                 let res =
                     self.step_rows_batched(&rows, StepKind::GenerationDecode, skip_qsa_ring_write);
@@ -2543,26 +2613,6 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 self.step_rows_batched(&rows, StepKind::GenerationDecode, skip_qsa_ring_write)?
             };
             phases.add_step(&steps[0]);
-            let mut step_probs = Vec::with_capacity(steps.len());
-            for (((request, _), tokens), step) in absorbed.iter().zip(&mut drafts).zip(steps) {
-                tokens.push(step.argmax[0]);
-                self.proposals[request.slot_index()].extend(step.proposal);
-                step_probs.push(step.draft_confidence.unwrap_or(1.0));
-            }
-            for ((request, _), tokens) in absorbed.iter().zip(&drafts) {
-                on_draft(*request, tokens);
-            }
-            if let Some(adaptive) = active_adaptive
-                && should_stop_adaptive(
-                    adaptive,
-                    step_index + 1,
-                    draft_count,
-                    &mut cum_conf,
-                    &step_probs,
-                )
-            {
-                break;
-            }
         }
         Ok((drafts, phases))
     }

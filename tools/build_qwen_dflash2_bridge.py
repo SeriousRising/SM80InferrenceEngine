@@ -18,6 +18,10 @@ def main():
         help="Register the two-tap operator (includes the SM80 kernel with CUDA libtorch).",
     )
     parser.add_argument(
+        "--device-taps", action="store_true",
+        help="Build the optional ABI for cross-context CUDA target feature copies.",
+    )
+    parser.add_argument(
         "--draft-graphs", action="store_true",
         help="Build CUDA graph support for the pinned 2.13 serving runtime. "
              "Set SM80_DFLASH2_CUDA_GRAPHS=padded to allow bucket padding, which can change draft IDs.",
@@ -45,6 +49,10 @@ def main():
     ]
     cuda = (root / "lib/libtorch_cuda.so").exists()
     cuda_home = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda"))
+    if args.device_taps:
+        if not cuda:
+            parser.error("--device-taps requires CUDA libtorch")
+        command.append("-DSM80_DFLASH2_DEVICE_TAPS")
     if args.draft_graphs:
         # Recovery after an invalidated capture uses this libtorch allocator's
         # begin/end/release contract. Other builds can still use the eager bridge.
@@ -67,7 +75,7 @@ def main():
                     'static constexpr char gconv2_ptx[] = R"ptx(' + ptx + ')ptx";\n'
                 )
                 command.extend(["-DSM80_GCONV_CUDA", f"-I{build}"])
-        if cuda and (args.fused_gconv or args.draft_graphs):
+        if cuda and (args.fused_gconv or args.draft_graphs or args.device_taps):
             # On the serving image the runtime and compiler headers are split
             # across the NVIDIA and Triton wheels.
             includes = [cuda_home / "include", root.parent / "nvidia/cu13/include",

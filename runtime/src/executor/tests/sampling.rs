@@ -6939,3 +6939,6 @@ fn wave_p4a_mtp_batch_fast_gather_last_rows_uneven_graphs_and_batch_chain() {
         drafter.release(s).unwrap();
     }
 }
+
+#[path = "mtp_lanes.rs"]
+mod mtp_lanes;

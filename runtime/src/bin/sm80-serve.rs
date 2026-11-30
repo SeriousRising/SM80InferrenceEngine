@@ -74,8 +74,11 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --dp N                       data-parallel independent replicas (1 or 2, default 1; --dp 2 runs zero-PCIe multi-GPU replicas for single-GPU Inkling-2 packages or --mock-engine)\n\
                      --default-max-tokens N       completion cap when the request sets none (default 256); a request's max_tokens above the room its prompt leaves in --max-context is lowered to that room\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
-                     --dflash2 FILE               native scripted Qwen DFlash2 with synchronous target verification\n\
+                     --dflash2 FILE               native scripted Qwen DFlash2\n\
                      --dflash2-verify-tokens N    verify the first N proposals of each seven-token block (1..=7, default 7)\n\
+                     --pp-pipeline-dflash2        overlap target verification of two disjoint DFlash2 groups across the GPUs\n\
+                     --dflash2-device-taps        transfer target features on device using a compatible DFlash2 bridge\n\
+                     --mtp-lane-threshold P       stop individual sampled MTP chains below cumulative confidence P (0 < P < 1; requires --pp-pipeline-mtp)\n\
                      --max-batch N                concurrent greedy requests decoded together, 1..=--slots (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
                      --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1 and no --mtp; default off)\n\
                      --pp-pipeline-mtp            pipeline two batched-MTP request groups across the devices (only with --max-batch > 1 and --mtp K; default off)\n\
@@ -114,6 +117,8 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--mock-engine" => mock_engine = true,
             "--pp-pipeline-decode" => pipeline_decode = true,
             "--pp-pipeline-mtp" => pipeline_mtp = true,
+            "--pp-pipeline-dflash2" => engine.pp_pipeline_dflash2 = true,
+            "--dflash2-device-taps" => engine.dflash2_device_taps = true,
             "--overlap-mixed-turns" => engine.overlap_mixed_turns = true,
             "--rebalance-groups" => engine.rebalance_groups = true,
             "--batched-prefill" => batched_prefill = true,
@@ -128,6 +133,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--listen"
             | "--model"
             | "--dflash2-verify-tokens"
+            | "--mtp-lane-threshold"
             | "--dp"
             | "--default-max-tokens"
             | "--max-queued"
@@ -148,6 +154,11 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                             .map_err(|_| "--listen must be an IP:port address".to_owned())?
                     }
                     "--model" => serve.model = value,
+                    "--mtp-lane-threshold" => {
+                        engine.mtp_lane_threshold = Some(value.parse().map_err(|_| {
+                            "--mtp-lane-threshold must be a number between 0 and 1".to_owned()
+                        })?);
+                    }
                     "--dflash2-verify-tokens" => {
                         engine.dflash2_verify_tokens = Some(value.parse().map_err(|_| {
                             "--dflash2-verify-tokens must be an integer in 1..=7".to_owned()
@@ -243,6 +254,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     engine.finish()?;
     if engine.dflash2.is_some() && mock_engine {
         return Err("--dflash2 requires the native target".into());
+    }
+    if engine.mtp_lane_threshold.is_some() && (mock_engine || !pipeline_mtp || max_batch < 2) {
+        return Err("--mtp-lane-threshold requires native batched --pp-pipeline-mtp".into());
+    }
+    if engine.pp_pipeline_dflash2 && max_batch < 2 {
+        return Err("--pp-pipeline-dflash2 requires --max-batch 2 or more".into());
     }
     let inkling2 = engine.is_inkling2();
     if !inkling2 && max_batch > sm80_runtime::executor::MAX_REQUESTS {
@@ -976,6 +993,63 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<super::Arguments>, String> {
         arguments_from(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn speculative_schedule_flags_require_their_native_backend() {
+        let native = [
+            "--rank0-package",
+            "a",
+            "--rank1-package",
+            "b",
+            "--kernels",
+            "kernels",
+            "--slots",
+            "8",
+            "--max-batch",
+            "8",
+        ];
+        for flags in [
+            vec!["--dflash2", "draft.pt", "--pp-pipeline-dflash2"],
+            vec!["--dflash2", "draft.pt", "--dflash2-device-taps"],
+            vec![
+                "--dflash2",
+                "draft.pt",
+                "--pp-pipeline-dflash2",
+                "--dflash2-device-taps",
+            ],
+        ] {
+            assert!(
+                parse(&[native.as_slice(), &flags].concat()).is_ok(),
+                "{flags:?}"
+            );
+        }
+        for flag in ["--pp-pipeline-dflash2", "--dflash2-device-taps"] {
+            assert!(parse(&[native.as_slice(), &[flag]].concat()).is_err());
+        }
+        let mtp = [
+            "--mtp",
+            "3",
+            "--mtp-package",
+            "m",
+            "--draft-sampling",
+            "--pp-pipeline-mtp",
+        ];
+        let mut common = [native.as_slice(), mtp.as_slice()].concat();
+        common.extend(["--mtp-lane-threshold", "0.4"]);
+        assert!(parse(&common).is_ok());
+        for bad in ["0", "1", "NaN", "inf", "-0.2"] {
+            *common.last_mut().unwrap() = bad;
+            assert!(parse(&common).is_err(), "{bad}");
+        }
+        *common.last_mut().unwrap() = "0.4";
+        for remove in ["--draft-sampling", "--pp-pipeline-mtp"] {
+            let missing: Vec<_> = common.iter().copied().filter(|v| *v != remove).collect();
+            assert!(parse(&missing).is_err(), "{remove}");
+        }
+        assert!(parse(&[common.as_slice(), &["--adaptive-mtp"]].concat()).is_err());
+        assert!(parse(&[common.as_slice(), &["--mock-engine"]].concat()).is_err());
+        assert!(parse(&[native.as_slice(), &["--mtp-lane-threshold", "0.4"]].concat()).is_err());
     }
 
     #[test]

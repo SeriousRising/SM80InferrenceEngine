@@ -68,6 +68,9 @@ pub struct EngineConfig {
     pub rank1_package: Option<PathBuf>,
     pub dflash2: Option<PathBuf>,
     pub dflash2_verify_tokens: Option<usize>,
+    pub pp_pipeline_dflash2: bool,
+    pub dflash2_device_taps: bool,
+    pub mtp_lane_threshold: Option<f32>,
     pub mtp_package: Option<PathBuf>,
     pub mtp: usize,
     /// Optional single-request (`c1`) Qwen 3.8 MTP draft width (`--mtp-c1-drafts N`, `1..=7`,
@@ -251,6 +254,9 @@ impl Default for EngineConfig {
             rank1_package: None,
             dflash2: None,
             dflash2_verify_tokens: None,
+            pp_pipeline_dflash2: false,
+            dflash2_device_taps: false,
+            mtp_lane_threshold: None,
             mtp_package: None,
             mtp: 0,
             mtp_c1_drafts: None,
@@ -1165,6 +1171,22 @@ impl EngineConfig {
     /// Cross-flag checks both binaries share; resolves `--gemm`.
     pub fn finish(&mut self) -> Result<(), String> {
         let inkling2 = self.is_inkling2();
+        if (self.pp_pipeline_dflash2 || self.dflash2_device_taps) && self.dflash2.is_none() {
+            return Err("--pp-pipeline-dflash2 and --dflash2-device-taps require --dflash2".into());
+        }
+        if let Some(p) = self.mtp_lane_threshold {
+            if !(p > 0.0 && p < 1.0) {
+                return Err("--mtp-lane-threshold must be strictly between 0 and 1".into());
+            }
+            if self.mtp < 2
+                || !self.draft_sampling
+                || self.adaptive_mtp
+                || inkling2
+                || self.dflash2.is_some()
+            {
+                return Err("--mtp-lane-threshold needs Qwen --mtp 2 or more and --draft-sampling, and selects its own stopping rule in place of --adaptive-mtp".into());
+            }
+        }
         if let Some(n) = self.dflash2_verify_tokens {
             if self.dflash2.is_none() || !(1..=super::dflash2_engine::K).contains(&n) {
                 return Err(
@@ -4394,6 +4416,29 @@ impl MtpAcceptanceStats {
     }
 }
 
+/// Successful target verify calls under per-request MTP drafting. Rows include
+/// one current token per request. A mixed call verified unequal windows in a
+/// single flattened target step on each rank.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MtpLaneVerifyStats {
+    pub calls: u64,
+    pub mixed_calls: u64,
+    pub rows: u64,
+    pub mixed_rows: u64,
+}
+
+impl MtpLaneVerifyStats {
+    fn record(&mut self, rounds: &[(usize, usize, usize)]) {
+        let rows: u64 = rounds.iter().map(|&(drafts, _, _)| drafts as u64 + 1).sum();
+        self.calls += 1;
+        self.rows += rows;
+        if rounds.windows(2).any(|pair| pair[0].0 != pair[1].0) {
+            self.mixed_calls += 1;
+            self.mixed_rows += rows;
+        }
+    }
+}
+
 /// Acceptance stats are logged this often (per-request rounds); serve
 /// exits by signal, so a shutdown-only log would never appear.
 const MTP_STATS_LOG_INTERVAL: u64 = 256;
@@ -4904,6 +4949,7 @@ pub struct BatchedMtpBackend {
     /// Per-slot EMA state, indexed by target rank-0 slot index, reset on admit/release.
     c1_ema: [Option<C1AdaptiveEma>; MAX_REQUESTS],
     stats: MtpAcceptanceStats,
+    lane_verify_stats: MtpLaneVerifyStats,
     /// `stats` as of the last log line; the line prints the delta.
     logged_stats: MtpAcceptanceStats,
     /// Per-interval verify/draft/gap wall times (logged with the
@@ -4944,34 +4990,29 @@ pub struct BatchedMtpBackend {
     tree_interval_branch_hits: u64,
 }
 
-/// Trims a verify batch's drafts and forced rows to a uniform draft count
-/// `k = min_i drafts_i.len()` when `--adaptive-mtp` is active and a boundary
-/// transition (new prefill join, group rebalance, or mixed-turn merge) mixes
-/// requests with different draft lengths. Always filters every request's forced
-/// rows against its resulting draft length `drafts_i.len()` so a collapsed
-/// branching tree (e.g. `Fork5` `4 -> 3` on solo `len == 1` or equal-length
-/// peers) never passes an out-of-bounds forced row to `verify_step`.
+/// Bound every window to its available rollback rows. Legacy group policies
+/// additionally require a common width when requests with different histories
+/// meet. Forced rows follow the final window of their own request.
 fn normalize_drafts_and_forced<'a, S: Copy>(
     inputs: &'a [(S, i64, Vec<i32>)],
-    forced: &'a [ForcedRows],
-    adaptive: bool,
+    forced: &[ForcedRows],
+    trim_to_shortest: bool,
+    draft_limit: usize,
 ) -> (Vec<(S, i64, &'a [i32])>, Vec<ForcedRows>) {
-    let uniform_k = if adaptive && !inputs.is_empty() {
-        let min_len = inputs.iter().map(|(_, _, d)| d.len()).min().unwrap_or(0);
-        let max_len = inputs.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0);
-        (min_len > 0 && min_len < max_len).then_some(min_len)
+    let limit = if trim_to_shortest {
+        inputs
+            .iter()
+            .map(|(_, _, d)| d.len())
+            .min()
+            .filter(|&shortest| shortest > 0)
+            .unwrap_or(draft_limit)
+            .min(draft_limit)
     } else {
-        None
+        draft_limit
     };
     let verify_inputs: Vec<_> = inputs
         .iter()
-        .map(|(slot, current, drafts)| {
-            let slice = match uniform_k {
-                Some(k) => &drafts[..k],
-                None => drafts.as_slice(),
-            };
-            (*slot, *current, slice)
-        })
+        .map(|(slot, current, drafts)| (*slot, *current, &drafts[..drafts.len().min(limit)]))
         .collect();
     let verify_forced = if forced.is_empty() {
         Vec::new()
@@ -4990,19 +5031,6 @@ fn normalize_drafts_and_forced<'a, S: Copy>(
             })
             .collect()
     };
-    (verify_inputs, verify_forced)
-}
-
-fn normalize_verify_batch<'a>(
-    inputs: &'a [(BatchedMtpSlot, i64, Vec<i32>)],
-    forced: &'a [ForcedRows],
-    adaptive: bool,
-) -> (Vec<(BatchedRequest, i64, &'a [i32])>, Vec<ForcedRows>) {
-    let (norm_inputs, verify_forced) = normalize_drafts_and_forced(inputs, forced, adaptive);
-    let verify_inputs = norm_inputs
-        .into_iter()
-        .map(|(slot, current, slice)| (slot.target, current, slice))
-        .collect();
     (verify_inputs, verify_forced)
 }
 
@@ -5044,6 +5072,7 @@ impl BatchedMtpBackend {
             batch_draft_count: None,
             c1_ema: [None; MAX_REQUESTS],
             stats: MtpAcceptanceStats::default(),
+            lane_verify_stats: MtpLaneVerifyStats::default(),
             logged_stats: MtpAcceptanceStats::default(),
             timing: MtpRoundTiming::default(),
             live_slots: 0,
@@ -5273,6 +5302,43 @@ impl BatchedMtpBackend {
         Ok(self)
     }
 
+    /// Stops each sampled linear draft chain independently and preserves its
+    /// full window across group changes, including a pipeline fill or drain.
+    pub fn with_mtp_lane_threshold(mut self, threshold: Option<f32>) -> Result<Self, String> {
+        self.drafter
+            .set_lane_threshold(threshold)
+            .map_err(|error| error.to_string())?;
+        Ok(self)
+    }
+
+    fn normalize_verify_batch<'a>(
+        &self,
+        inputs: &'a [(BatchedMtpSlot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+    ) -> (Vec<(BatchedRequest, i64, &'a [i32])>, Vec<ForcedRows>) {
+        let trim_to_shortest =
+            self.drafter.lane_threshold().is_none() && self.variable_draft_lengths();
+        let draft_limit = if self.drafter.lane_threshold().is_some()
+            && (self.live_slots > 1 || inputs.len() > 1)
+        {
+            // A c1 chain can outlive its solo turn. --mtp bounds every multi-
+            // request window, including an absorb on the drafter (whose shared
+            // k8 recurrent layout can differ from the target ranks).
+            self.draft_count
+        } else {
+            usize::MAX
+        };
+        let (lanes, forced) =
+            normalize_drafts_and_forced(inputs, forced, trim_to_shortest, draft_limit);
+        (
+            lanes
+                .into_iter()
+                .map(|(slot, current, drafts)| (slot.target, current, drafts))
+                .collect(),
+            forced,
+        )
+    }
+
     /// Enables sampled drafts (`--draft-sampling`). Default off keeps
     /// argmax drafts and the sample-then-compare verify.
     pub fn with_draft_sampling(mut self, enabled: bool) -> Self {
@@ -5493,7 +5559,7 @@ impl BatchedMtpBackend {
             .iter()
             .map(|outcome| {
                 (
-                    finish.verified_drafts,
+                    outcome.multi.rows() - 1,
                     outcome.accepted.count,
                     outcome.accepted.emitted.len(),
                 )
@@ -5530,6 +5596,20 @@ impl BatchedMtpBackend {
             requests.extend(pending.slots.iter().map(|slot| slot.target));
         }
         self.generator.resolve_pending_requests(&requests);
+    }
+
+    pub fn lane_verify_stats(&self) -> MtpLaneVerifyStats {
+        self.lane_verify_stats
+    }
+
+    fn log_lane_verify_stats(&self) {
+        if let Some(threshold) = self.drafter.lane_threshold() {
+            let stats = self.lane_verify_stats;
+            eprintln!(
+                "MTP lane verify: threshold={threshold} calls={} mixed_calls={} rows={} mixed_rows={}",
+                stats.calls, stats.mixed_calls, stats.rows, stats.mixed_rows
+            );
+        }
     }
 
     pub fn stats(&self) -> MtpAcceptanceStats {
@@ -5657,6 +5737,7 @@ impl BatchBackend for BatchedMtpBackend {
             self.live_slots = self.live_slots.saturating_sub(1);
             if self.live_slots == 0 {
                 self.timing.batch_drained();
+                self.log_lane_verify_stats();
             }
         }
         target
@@ -5683,7 +5764,8 @@ impl BatchBackend for BatchedMtpBackend {
     }
 
     fn variable_draft_lengths(&self) -> bool {
-        self.adaptive_mtp_enabled()
+        self.drafter.lane_threshold().is_some()
+            || self.adaptive_mtp_enabled()
             || self.c1_draft_count.is_some_and(|c1| c1 != self.draft_count)
             || self.c1_adaptive_ema
             || self.c1_deep_drafts.is_some()
@@ -5924,8 +6006,7 @@ impl BatchBackend for BatchedMtpBackend {
         } else {
             inputs
         };
-        let (verify_inputs, verify_forced) =
-            normalize_verify_batch(effective_inputs, forced, self.variable_draft_lengths());
+        let (verify_inputs, verify_forced) = self.normalize_verify_batch(effective_inputs, forced);
         let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
         let started = std::time::Instant::now();
         self.timing.round_started(started);
@@ -6157,15 +6238,13 @@ impl BatchBackend for BatchedMtpBackend {
             inputs
         };
         let variable = self.variable_draft_lengths();
-        let (verify_inputs, verify_forced) =
-            normalize_verify_batch(effective_inputs, forced, variable);
-        let verified_drafts = verify_inputs.first().map_or(0, |(_, _, d)| d.len());
+        let (verify_inputs, verify_forced) = self.normalize_verify_batch(effective_inputs, forced);
         // The proposals behind each request's drafts go to its verify rows
         // (empty unless `--draft-sampling` drew them).
-        for (slot, _, _) in effective_inputs {
+        for ((slot, _, _), (_, _, drafts)) in effective_inputs.iter().zip(&verify_inputs) {
             let mut proposals = self.drafter.take_proposals(slot.drafter);
             if variable {
-                proposals.truncate(verified_drafts);
+                proposals.truncate(drafts.len());
             }
             self.generator
                 .set_draft_proposals(slot.target, proposals)
@@ -6528,11 +6607,8 @@ impl BatchBackend for BatchedMtpBackend {
             } else {
                 start.as_slice()
             };
-            let (verify_inputs, verify_forced) = normalize_verify_batch(
-                effective_start,
-                &start_forced,
-                self.variable_draft_lengths(),
-            );
+            let (verify_inputs, verify_forced) =
+                self.normalize_verify_batch(effective_start, &start_forced);
             return match self
                 .generator
                 .verify_rank0_stage(&verify_inputs, &verify_forced)
@@ -6664,11 +6740,8 @@ impl BatchBackend for BatchedMtpBackend {
         } else {
             start.as_slice()
         };
-        let (start_inputs, start_verify_forced) = normalize_verify_batch(
-            effective_start,
-            &start_forced,
-            self.variable_draft_lengths(),
-        );
+        let (start_inputs, start_verify_forced) =
+            self.normalize_verify_batch(effective_start, &start_forced);
         let start_slots: Vec<_> = start.iter().map(|(slot, _, _)| *slot).collect();
         let draft_count = self.active_draft_count_for_slots(&finish_slots);
         match self.generator.verify_pipeline_step_with_stop(
@@ -6824,6 +6897,9 @@ impl BatchedMtpBackend {
     /// `gap to next`.
     fn note_acceptance(&mut self, rounds: &[(usize, usize, usize)]) {
         let logged_intervals = self.stats.rounds / MTP_STATS_LOG_INTERVAL;
+        if self.drafter.lane_threshold().is_some() {
+            self.lane_verify_stats.record(rounds);
+        }
         for &(drafted, accepted, emitted) in rounds {
             self.stats.rounds += 1;
             self.stats.drafted_tokens += drafted as u64;
@@ -6831,6 +6907,7 @@ impl BatchedMtpBackend {
             self.stats.emitted_tokens += emitted as u64;
         }
         if self.stats.rounds / MTP_STATS_LOG_INTERVAL > logged_intervals {
+            self.log_lane_verify_stats();
             let interval = self.timing.take_interval();
             let rounds = self.stats.rounds - self.logged_stats.rounds;
             let drafted = self.stats.drafted_tokens - self.logged_stats.drafted_tokens;
@@ -8679,8 +8756,13 @@ pub fn native_batched_engine(
         .map_err(|error| error.to_string())?;
     if let Some(path) = &config.dflash2 {
         let width = config.effective_drafts();
-        let backend = super::dflash2_engine::Backend::new(generator, path, config.device1, width)?;
-        eprintln!("DFlash2 k={width}, synchronous target verification and prefill");
+        let backend = super::dflash2_engine::Backend::new(generator, path, config.device1, width)?
+            .with_target_pipeline(config.pp_pipeline_dflash2)
+            .with_device_taps(config.dflash2_device_taps)?;
+        eprintln!(
+            "DFlash2 k={width}, target pipeline={}, device taps={}",
+            config.pp_pipeline_dflash2, config.dflash2_device_taps
+        );
         return Ok(Box::new(
             BatchedScheduler::new(
                 backend,
@@ -8716,6 +8798,7 @@ pub fn native_batched_engine(
                 .with_batch_draft_count(config.mtp_batch_drafts)?
                 .with_pipeline_mtp(pipeline_mtp)
                 .with_draft_sampling(config.draft_sampling)
+                .with_mtp_lane_threshold(config.mtp_lane_threshold)?
                 .with_overlap_mixed_turns(overlap_mixed)
                 .with_rebalance_groups(rebalance_groups)
                 .with_mtp_tree(config.options.mtp_tree);
@@ -20308,37 +20391,52 @@ mod tests {
 
     #[test]
     fn normalize_drafts_and_forced_filters_oob_forced_rows_without_uniform_k() {
-        // Solo `len == 1` collapsed tree (`Fork5`: 4 -> 3 primary drafts): `uniform_k` is `None`,
-        // yet row 4 from `forced_rows` computed on the pre-collapse drafts MUST be filtered out.
+        // Collapsing a solo Fork5 leaves three primary drafts. Its forced fourth row is gone.
         let solo = vec![(0usize, 10i64, vec![11i32, 12, 13])];
         let solo_forced = vec![vec![(0usize, 90i32), (3, 91), (4, 92)]];
         for adaptive in [false, true] {
             let (norm_inputs, norm_forced) =
-                normalize_drafts_and_forced(&solo, &solo_forced, adaptive);
+                normalize_drafts_and_forced(&solo, &solo_forced, adaptive, usize::MAX);
             assert_eq!(norm_inputs[0].2, &[11, 12, 13]);
             assert_eq!(norm_forced, vec![vec![(0, 90), (3, 91)]]);
         }
 
-        // Equal-length `len == 2` collapsed batch (`uniform_k == None`): still filters per-slot OOB.
+        // Equal-length collapsed windows still filter each request’s forced rows.
         let pair_eq = vec![
             (0usize, 10i64, vec![11i32, 12, 13]),
             (1usize, 20i64, vec![21i32, 22, 23]),
         ];
         let pair_forced = vec![vec![(4usize, 92i32)], vec![(2, 93), (5, 94)]];
-        let (_, norm_eq) = normalize_drafts_and_forced(&pair_eq, &pair_forced, true);
+        let (_, norm_eq) = normalize_drafts_and_forced(&pair_eq, &pair_forced, true, usize::MAX);
         assert_eq!(norm_eq, vec![vec![], vec![(2, 93)]]);
 
-        // Mismatched-length `adaptive = true` (`uniform_k == Some(2)`): trims drafts and forced rows.
+        // The legacy policy trims both windows to the shortest one.
         let pair_var = vec![
             (0usize, 10i64, vec![11i32, 12, 13, 14]),
             (1usize, 20i64, vec![21i32, 22]),
         ];
         let pair_var_forced = vec![vec![(1usize, 80i32), (3, 81)], vec![(2, 82), (3, 83)]];
         let (norm_var_inputs, norm_var_forced) =
-            normalize_drafts_and_forced(&pair_var, &pair_var_forced, true);
+            normalize_drafts_and_forced(&pair_var, &pair_var_forced, true, usize::MAX);
         assert_eq!(norm_var_inputs[0].2, &[11, 12]);
         assert_eq!(norm_var_inputs[1].2, &[21, 22]);
         assert_eq!(norm_var_forced, vec![vec![(1, 80)], vec![(2, 82)]]);
+
+        // After a solo-to-batch transition the per-lane policy caps the former
+        // solo chain to the configured batch depth, retaining its longer prefix.
+        let (spans, forced) = normalize_drafts_and_forced(&pair_var, &pair_var_forced, false, 3);
+        assert_eq!(spans[0].2, &[11, 12, 13]);
+        assert_eq!(spans[1].2, &[21, 22]);
+        assert_eq!(forced, vec![vec![(1, 80), (3, 81)], vec![(2, 82)]]);
+
+        // The verifier diagnoses an empty draft chain. Legacy normalization
+        // must leave valid neighbors intact on that error path.
+        let invalid = [(0, 10, vec![]), (1, 20, vec![21, 22])];
+        let (spans, forced) =
+            normalize_drafts_and_forced(&invalid, &pair_var_forced, true, usize::MAX);
+        assert!(spans[0].2.is_empty());
+        assert_eq!(spans[1].2, &[21, 22]);
+        assert_eq!(forced, vec![vec![], vec![(2, 82)]]);
     }
 
     #[test]

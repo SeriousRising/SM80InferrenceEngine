@@ -1,10 +1,15 @@
-//! Synchronous target verification for the released seven-token DFlash2 block.
+//! Target verification and feature ownership for the released seven-token DFlash2 block.
 use super::engine::{BatchBackend, BatchPrefillInput, BatchPrefillOutcome, MtpRoundOutcome};
 use super::openai::ApiError;
 use crate::dflash2::Dflash2;
-use crate::executor::generate::{BatchedGenerator, BatchedRequest, MtpDraftStop};
+use crate::executor::generate::dflash2_pipeline::{VerifiedGroup, VerifiedLane};
+use crate::executor::generate::{
+    BatchedGenerator, BatchedRequest, MtpDraftStop, interleave_dflash2_taps,
+};
 use crate::executor::mtp::ForcedRows;
 use crate::executor::sample::Sampling;
+use crate::executor::{Dflash2TapSnapshot, ExecutorError, Layer0Executor};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -19,6 +24,42 @@ pub(super) struct Backend {
     target: Box<BatchedGenerator<'static, 'static>>,
     model: Dflash2,
     verify_tokens: usize,
+    target_pipeline: bool,
+    device_taps: bool,
+    serial_groups: bool,
+    audit: bool,
+}
+
+enum RankTaps {
+    Host(Vec<(usize, Vec<u16>)>),
+    Device(Dflash2TapSnapshot),
+}
+
+impl RankTaps {
+    fn capture(
+        device: bool,
+        rank: &mut Layer0Executor<'_>,
+        rows: usize,
+    ) -> Result<Self, ExecutorError> {
+        if device {
+            rank.snapshot_dflash2_taps(rows).map(Self::Device)
+        } else {
+            rank.read_dflash2_taps(rows).map(Self::Host)
+        }
+    }
+}
+
+#[derive(Default)]
+struct VerifyTiming {
+    target: Duration,
+    snapshots: Duration,
+    append: Duration,
+    rank0_gpu: Duration,
+    rank1_gpu: Duration,
+    pipeline_pairs: usize,
+    confirmed_pairs: usize,
+    sync_groups: usize,
+    cuda_overlap_lower_bound: Duration,
 }
 
 impl Backend {
@@ -34,22 +75,199 @@ impl Backend {
             target: Box::new(target),
             model,
             verify_tokens,
+            target_pipeline: false,
+            device_taps: false,
+            serial_groups: std::env::var("SM80_DFLASH2_SERIAL_GROUPS").as_deref() == Ok("1"),
+            audit: std::env::var("SM80_DFLASH2_AUDIT").as_deref() == Ok("1"),
         })
     }
 
-    // The committed position comes from the target. Rejected rows still occupy their
-    // physical offsets in the flattened tap buffer until the next target step.
+    pub(super) fn with_target_pipeline(mut self, enabled: bool) -> Self {
+        self.target_pipeline = enabled;
+        self
+    }
+
+    pub(super) fn with_device_taps(mut self, enabled: bool) -> Result<Self, String> {
+        if enabled {
+            self.model.require_device_handoff()?;
+        }
+        self.device_taps = enabled;
+        Ok(self)
+    }
+
+    fn capture(&mut self, rows: usize) -> Result<(RankTaps, RankTaps), ApiError> {
+        let device = self.device_taps;
+        self.target
+            .dflash2_tap_pair(rows, |rank, rows| RankTaps::capture(device, rank, rows))
+            .map_err(internal)
+    }
+
     fn absorb(&mut self, layout: &[(BatchedRequest, usize, usize)]) -> Result<(), ApiError> {
-        let total = layout.iter().map(|(_, rows, _)| rows).sum();
-        let features = self.target.dflash2_features(total).map_err(internal)?;
+        let taps = self.capture(layout.iter().map(|(_, rows, _)| rows).sum())?;
+        self.append(taps, layout)
+    }
+
+    fn append(
+        &mut self,
+        taps: (RankTaps, RankTaps),
+        layout: &[(BatchedRequest, usize, usize)],
+    ) -> Result<(), ApiError> {
         let mut entries = Vec::with_capacity(layout.len());
         for &(request, rows, committed) in layout {
-            let (last_position, _) = self.target.committed_positions(request).map_err(internal)?;
-            entries.push((request.rank0.slot_index(), last_position, rows, committed));
+            let (pos0, pos1) = self.target.committed_positions(request).map_err(internal)?;
+            if pos0 != pos1 || committed == 0 || committed > rows {
+                return Err(internal("inconsistent DFlash2 committed target prefix"));
+            }
+            entries.push((request, pos0 + 1 - committed as i64, rows, committed));
         }
-        self.model
-            .append(&committed_slices(&features, &entries))
-            .map_err(internal)
+        match taps {
+            (RankTaps::Device(rank0), RankTaps::Device(rank1)) => self
+                .model
+                .append_device(rank0, rank1, &entries)
+                .map_err(internal),
+            (RankTaps::Host(mut rank0), RankTaps::Host(rank1)) => {
+                rank0.extend(rank1);
+                let total = layout.iter().map(|e| e.1).sum();
+                let features = interleave_dflash2_taps(rank0, total).map_err(internal)?;
+                if self.audit {
+                    let mut offset = 0;
+                    for &(request, first, physical, committed) in &entries {
+                        let end = offset + physical * WIDTH;
+                        let bytes: Vec<u8> = features[offset..end]
+                            .iter()
+                            .flat_map(|x| x.to_le_bytes())
+                            .collect();
+                        eprintln!(
+                            "DFlash2 tap audit: slot={} first={} physical={} committed={} sha256={}",
+                            request.rank0.slot_index(),
+                            first,
+                            physical,
+                            committed,
+                            Sha256::digest(bytes)
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>()
+                        );
+                        offset = end;
+                    }
+                }
+                let spans = committed_slices(
+                    &features,
+                    entries
+                        .into_iter()
+                        .map(|(request, first, rows, committed)| {
+                            (request.rank0.slot_index(), first, rows, committed)
+                        }),
+                );
+                self.model.append(&spans).map_err(internal)
+            }
+            _ => Err(internal("mixed DFlash2 tap storage in one target group")),
+        }
+    }
+
+    fn verify_serial(
+        &mut self,
+        verify: &[(BatchedRequest, i64, &[i32])],
+        forced: &[ForcedRows],
+        timing: &mut VerifyTiming,
+    ) -> Result<VerifiedGroup<RankTaps>, ApiError> {
+        let start = Instant::now();
+        let (outcomes, steps) = self
+            .target
+            .verify_step_timed(verify, forced)
+            .map_err(internal)?;
+        timing.target += start.elapsed();
+        timing.rank0_gpu += Duration::from_secs_f64(steps.rank0.gpu_seconds);
+        timing.rank1_gpu += Duration::from_secs_f64(steps.rank1.gpu_seconds);
+        timing.sync_groups += 1;
+        let start = Instant::now();
+        let rows_per_lane = verify[0].2.len() + 1;
+        let (rank0, rank1) = self.capture(verify.len() * rows_per_lane)?;
+        timing.snapshots += start.elapsed();
+        let lanes = verify
+            .iter()
+            .zip(outcomes)
+            .map(|(input, out)| VerifiedLane {
+                request: input.0,
+                accepted: out.accepted,
+                replaced: out.replaced,
+            })
+            .collect();
+        Ok(VerifiedGroup {
+            lanes,
+            rows_per_lane,
+            rank0,
+            rank1,
+        })
+    }
+
+    fn verify_wave(
+        &mut self,
+        inputs: &[(BatchedRequest, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        timing: &mut VerifyTiming,
+        lanes: &mut Vec<VerifiedLane>,
+    ) -> Result<(), ApiError> {
+        let verify: Vec<_> = inputs
+            .iter()
+            .map(|(slot, t, d)| (*slot, *t, d.as_slice()))
+            .collect();
+        let devices = self.target.dflash2_devices();
+        if self.target_pipeline && devices.0 != devices.1 && inputs.len() >= 2 {
+            let start = Instant::now();
+            let device = self.device_taps;
+            let (groups, pair) = self
+                .target
+                .verify_dflash2_pair(&verify, forced, |rank, rows| {
+                    RankTaps::capture(device, rank, rows)
+                })
+                .map_err(internal)?;
+            timing.target += start.elapsed().saturating_sub(pair.snapshots);
+            timing.snapshots += pair.snapshots;
+            timing.rank0_gpu += pair.rank0_gpu;
+            timing.rank1_gpu += pair.rank1_gpu;
+            timing.pipeline_pairs += 1;
+            timing.cuda_overlap_lower_bound += pair.cuda_overlap_lower_bound;
+            timing.confirmed_pairs += usize::from(pair.cuda_overlap_lower_bound.as_micros() > 0);
+            for group in groups {
+                self.append_verified(group, timing, lanes)?;
+            }
+        } else {
+            // The diagnostic uses the incumbent verifier at identical group shapes.
+            let width = if self.serial_groups || self.target_pipeline {
+                inputs.len().div_ceil(2)
+            } else {
+                inputs.len()
+            };
+            for (i, group) in verify.chunks(width).enumerate() {
+                let subset = if forced.is_empty() {
+                    forced
+                } else {
+                    &forced[i * width..i * width + group.len()]
+                };
+                let group = self.verify_serial(group, subset, timing)?;
+                self.append_verified(group, timing, lanes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_verified(
+        &mut self,
+        group: VerifiedGroup<RankTaps>,
+        timing: &mut VerifyTiming,
+        lanes: &mut Vec<VerifiedLane>,
+    ) -> Result<(), ApiError> {
+        let start = Instant::now();
+        let layout: Vec<_> = group
+            .lanes
+            .iter()
+            .map(|lane| (lane.request, group.rows_per_lane, 1 + lane.accepted.count))
+            .collect();
+        self.append((group.rank0, group.rank1), &layout)?;
+        timing.append += start.elapsed();
+        lanes.extend(group.lanes);
+        Ok(())
     }
 
     fn drafts(&mut self, anchors: &[(BatchedRequest, i32)]) -> Result<Vec<Vec<i32>>, ApiError> {
@@ -81,19 +299,18 @@ impl Backend {
     }
 }
 
-// Each entry holds the bridge slot, last committed token position, physical
-// target row count and committed prefix length (anchor included).
-fn committed_slices<'a>(
-    features: &'a [u16],
-    entries: &[(usize, i64, usize, usize)],
-) -> Vec<(usize, i64, &'a [u16])> {
+// Rejected rows still occupy their original offsets in the target snapshot.
+fn committed_slices(
+    features: &[u16],
+    entries: impl IntoIterator<Item = (usize, i64, usize, usize)>,
+) -> Vec<(usize, i64, &[u16])> {
     let mut offset = 0;
     entries
-        .iter()
-        .map(|&(slot, last, rows, committed)| {
+        .into_iter()
+        .map(|(slot, first, rows, committed)| {
             let prefix = &features[offset..offset + committed * WIDTH];
             offset += rows * WIDTH;
-            (slot, last + 1 - committed as i64, prefix)
+            (slot, first, prefix)
         })
         .collect()
 }
@@ -108,7 +325,7 @@ impl BatchBackend for Backend {
     }
     fn admit(&mut self) -> Result<Self::Slot, ApiError> {
         let slot = self.target.admit().map_err(internal)?;
-        if let Err(e) = self.model.reset(slot.rank0.slot_index()) {
+        if let Err(e) = self.model.reset_request(slot) {
             self.target.release(slot).map_err(internal)?;
             return Err(internal(e));
         }
@@ -116,10 +333,7 @@ impl BatchBackend for Backend {
     }
     fn fork(&mut self, src: Self::Slot) -> Result<Self::Slot, ApiError> {
         let dst = self.target.fork(src).map_err(internal)?;
-        if let Err(e) = self
-            .model
-            .fork(src.rank0.slot_index(), dst.rank0.slot_index())
-        {
+        if let Err(e) = self.model.fork_request(src, dst) {
             self.target.release(dst).map_err(internal)?;
             return Err(internal(e));
         }
@@ -215,66 +429,78 @@ impl BatchBackend for Backend {
         {
             return Err(internal("invalid DFlash2 verification batch"));
         }
-        let mut results = Vec::new();
-        let mut anchors = Vec::new();
-        let mut indices = Vec::new();
-        let mut target_time = Duration::ZERO;
-        let mut absorb_time = Duration::ZERO;
-        // Sampled target top-k supports up to 64 flattened rows.
         let page = self.target.max_step_tokens().min(64) / (self.verify_tokens + 1);
-        for batch in inputs.chunks(page) {
-            let start = results.len();
-            let verify: Vec<_> = batch
-                .iter()
-                .map(|(s, t, d)| (*s, *t, d.as_slice()))
-                .collect();
+        if page == 0 {
+            return Err(internal("DFlash2 verify block exceeds target row capacity"));
+        }
+        let wave = if self.target_pipeline || self.serial_groups {
+            page * 2
+        } else {
+            page
+        };
+        let mut lanes = Vec::with_capacity(inputs.len());
+        let mut timing = VerifyTiming::default();
+        for (i, batch) in inputs.chunks(wave).enumerate() {
             let forced = if forced.is_empty() {
                 forced
             } else {
-                &forced[start..start + batch.len()]
+                &forced[i * wave..i * wave + batch.len()]
             };
-            let started = Instant::now();
-            let (outcomes, _) = self
-                .target
-                .verify_step_timed(&verify, forced)
-                .map_err(internal)?;
-            target_time += started.elapsed();
-            let layout: Vec<_> = batch
-                .iter()
-                .zip(&outcomes)
-                .map(|(i, o)| (i.0, i.2.len() + 1, 1 + o.accepted.count))
-                .collect();
-            let started = Instant::now();
-            self.absorb(&layout)?;
-            absorb_time += started.elapsed();
-            for (input, outcome) in batch.iter().zip(outcomes) {
-                let a = outcome.accepted;
-                if !stop.finishes(results.len(), &a.emitted) {
-                    indices.push(results.len());
-                    anchors.push((input.0, a.bonus));
-                }
-                results.push(MtpRoundOutcome {
-                    emitted: a.emitted,
-                    accepted: a.count,
-                    next_drafts: vec![],
-                    replaced: outcome.replaced,
-                });
+            self.verify_wave(batch, forced, &mut timing, &mut lanes)?;
+        }
+        let mut results = Vec::with_capacity(lanes.len());
+        let mut anchors = Vec::new();
+        let mut indices = Vec::new();
+        for (i, lane) in lanes.into_iter().enumerate() {
+            let accepted = lane.accepted;
+            if !stop.finishes(i, &accepted.emitted) {
+                anchors.push((lane.request, accepted.bonus));
+                indices.push(i);
             }
+            results.push(MtpRoundOutcome {
+                emitted: accepted.emitted,
+                accepted: accepted.count,
+                replaced: lane.replaced,
+                next_drafts: Vec::new(),
+            });
         }
         let started = Instant::now();
         for (i, drafts) in indices.into_iter().zip(self.drafts(&anchors)?) {
             results[i].next_drafts = drafts;
         }
+        let draft_time = started.elapsed();
+        if self.audit {
+            for (input, result) in inputs.iter().zip(&results) {
+                let (last, _) = self.target.committed_positions(input.0).map_err(internal)?;
+                eprintln!(
+                    "DFlash2 lane audit: slot={} last={} accepted={} emitted={:?} replaced={:?} next={:?}",
+                    input.0.rank0.slot_index(),
+                    last,
+                    result.accepted,
+                    result.emitted,
+                    result.replaced,
+                    result.next_drafts
+                );
+            }
+        }
         eprintln!(
-            "DFlash2 verify: requests={} drafted={} accepted={} target_us={} absorb_us={} draft_us={} next_draft_requests={} next_draft_tokens={}",
+            "DFlash2 verify: requests={} drafted={} accepted={} target_us={} absorb_us={} draft_us={} next_draft_requests={} next_draft_tokens={} pipeline_pairs={} confirmed_pairs={} sync_groups={} cuda_overlap_lb_us={} rank0_gpu_us={} rank1_gpu_us={} snapshot_us={} append_us={}",
             inputs.len(),
             inputs.len() * self.verify_tokens,
             results.iter().map(|r| r.accepted).sum::<usize>(),
-            target_time.as_micros(),
-            absorb_time.as_micros(),
-            started.elapsed().as_micros(),
+            timing.target.as_micros(),
+            (timing.snapshots + timing.append).as_micros(),
+            draft_time.as_micros(),
             anchors.len(),
-            anchors.len() * K
+            anchors.len() * K,
+            timing.pipeline_pairs,
+            timing.confirmed_pairs,
+            timing.sync_groups,
+            timing.cuda_overlap_lower_bound.as_micros(),
+            timing.rank0_gpu.as_micros(),
+            timing.rank1_gpu.as_micros(),
+            timing.snapshots.as_micros(),
+            timing.append.as_micros(),
         );
         Ok(results)
     }
@@ -292,12 +518,12 @@ mod tests {
         // Slot 4 accepts zero drafts after a six-token prefix. Slot 2 accepts
         // two after a thirteen-token prefix. Its rows start after the full
         // eight-row page of slot 4, including the rejected suffix.
-        let slices = committed_slices(&features, &[(4, 6, 8, 1), (2, 15, 8, 3)]);
+        let slices = committed_slices(&features, [(4, 6, 8, 1), (2, 13, 8, 3)]);
         assert_eq!(slices[0], (4, 6, &features[..WIDTH]));
         assert_eq!(slices[1], (2, 13, &features[8 * WIDTH..11 * WIDTH]));
         // The same slot number after release and a fresh two-row prefill.
         assert_eq!(
-            committed_slices(&features[..2 * WIDTH], &[(4, 1, 2, 2)]),
+            committed_slices(&features[..2 * WIDTH], [(4, 0, 2, 2)]),
             [(4, 0, &features[..2 * WIDTH])]
         );
     }

@@ -2,6 +2,7 @@ mod abi;
 pub mod capture;
 pub mod compare;
 mod dflash2_taps;
+pub(crate) use dflash2_taps::{Dflash2TapMatrix, Dflash2TapSnapshot};
 pub mod dspark;
 pub mod dump;
 pub mod e1;
@@ -9281,20 +9282,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             embed_bf16,
             ple_bf16,
         }))
-    }
-
-    pub(crate) fn step_generation_prepared_keep_payload(
-        &mut self,
-        batch: &[DecodeRequest],
-        prepared: PreparedHostStaging,
-    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner_with(
-            batch,
-            false,
-            true,
-            StepKind::GenerationDecode,
-            Some(prepared),
-        )
     }
 
     pub(crate) fn step_generation_prefill_prepared(

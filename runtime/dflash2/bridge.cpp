@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 #include "draft_forward.h"
+#include "device_taps.h"
 
 namespace {
 using at::Tensor;
@@ -84,28 +85,29 @@ struct Model {
         if (first < length) copy(0, first, length - first);
     }
 
-    void append(const Span *spans, int64_t n, const uint16_t *rows, int64_t total) {
+    template<class Gather>
+    void append(const Span *spans, int64_t n, const int64_t *physical, int64_t total, Gather &&gather) {
         validate(spans, n);
         TORCH_CHECK(total > 0 && total <= std::numeric_limits<int64_t>::max() / feature_width,
                     "invalid DFlash2 feature count");
         int64_t offset = 0;
-        auto host = at::from_blob(const_cast<uint16_t *>(rows), {total, feature_width}, at::kBFloat16);
-        std::vector<Tensor> inputs;
+        std::vector<dflash2::TapRange> ranges;
         std::vector<int64_t> positions;
         for (int64_t i = 0; i < n; ++i) {
             const auto &s = spans[i];
-            TORCH_CHECK(s.value > 0 && s.value <= total - offset &&
+            auto target_rows = physical ? physical[i] : s.value;
+            TORCH_CHECK(s.position >= 0 && s.value > 0 && s.value <= target_rows && target_rows <= total - offset &&
                         s.position <= std::numeric_limits<int64_t>::max() - s.value,
                         "invalid DFlash2 append span");
             auto take = std::min(window, s.value);
             auto end = s.position + s.value;
+            ranges.push_back({offset + s.value - take, int64_t(positions.size()), take});
             for (int64_t j = end - take; j < end; ++j) positions.push_back(j);
-            inputs.push_back(host.narrow(0, offset + s.value - take, take));
-            offset += s.value;
+            offset += target_rows;
         }
         TORCH_CHECK(offset == total, "DFlash2 span sizes do not match features");
         auto projected = retry_after_graph_oom("project", [&] {
-            auto features = (n == 1 ? inputs.front() : at::cat(inputs)).to(device);
+            auto features = gather(ranges, int64_t(positions.size()));
             return module.get_method("project")({features, at::tensor(positions, at::kLong).to(device)}).toTuple();
         });
         const auto &kv = projected->elements();
@@ -243,8 +245,49 @@ const char *sm80_dflash2_open(const char *path, int device, int64_t slots, void 
     });
 }
 const char *sm80_dflash2_append(Model *m, const Span *s, int64_t n, const uint16_t *features, int64_t rows) {
-    return checked([&] { m->append(s, n, features, rows); });
+    return checked([&] {
+        m->append(s, n, nullptr, rows, [&](const auto &ranges, int64_t) {
+            auto host = at::from_blob(const_cast<uint16_t *>(features), {rows, feature_width}, at::kBFloat16);
+            std::vector<Tensor> inputs;
+            for (const auto &r : ranges) inputs.push_back(host.narrow(0, r.source, r.count));
+            return (n == 1 ? inputs.front() : at::cat(inputs)).to(m->device);
+        });
+    });
 }
+#ifdef SM80_DFLASH2_DEVICE_TAPS
+// Source contexts, events and allocations are borrowed through return. The
+// destination is the model's primary context and its current PyTorch stream.
+const char *sm80_dflash2_append_device_v1(Model *m, const Span *s, int64_t n, const int64_t *physical,
+                                          const dflash2::TapMatrix *matrices, int64_t ranks) {
+    return checked([&] {
+        TORCH_CHECK(m && m->device.is_cuda() && s && physical && matrices && ranks >= 1 && ranks <= 2,
+                    "invalid DFlash2 device tap arguments");
+        auto rows = matrices[0].rows;
+        bool rings_written = false;
+        try {
+            dflash2::with_primary(m->device.index(), [&](auto &cuda, CUdevice device, CUcontext primary) {
+                auto stream = static_cast<CUstream>(at::accelerator::getCurrentStream(m->device.index()).native_handle());
+                dflash2::with_cleanup([&] {
+                    m->append(s, n, physical, rows, [&](const auto &ranges, int64_t kept) {
+                        static_assert(feature_width == dflash2::tap_width * layers);
+                        auto result = at::empty({kept, feature_width},
+                                                at::TensorOptions().device(m->device).dtype(at::kBFloat16));
+                        cuda.copy(matrices, ranks, ranges, rows, kept, device, primary, stream,
+                                  reinterpret_cast<CUdeviceptr>(result.data_ptr()));
+                        return result;
+                    });
+                    rings_written = true;
+                }, [&] { cuda.check(cuda.sync(stream), "cuStreamSynchronize"); });
+            });
+        } catch (...) {
+            // An asynchronous error discovered at the fence may have left
+            // only some device ring writes visible. Require reset to reuse.
+            if (rings_written) for (int64_t i = 0; i < n; ++i) m->slot(s[i].slot).position = -1;
+            throw;
+        }
+    });
+}
+#endif
 const char *sm80_dflash2_draft(Model *m, const Span *s, int64_t n, int32_t *out) {
     return checked([&] { m->draft(s, n, out); });
 }

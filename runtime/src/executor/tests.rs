@@ -9163,40 +9163,40 @@ fn batched_test_generator_sized<'ctx>(
     slots: Option<usize>,
     max_context: Option<usize>,
 ) -> generate::BatchedGenerator<'ctx, 'ctx> {
+    batched_test_generator_with(ctx0, ctx1, peer, head_multi, |options| {
+        options.cuda_graph = cuda_graph;
+        options.slots = slots;
+        options.max_context = max_context;
+    })
+}
+
+fn batched_test_generator_with<'ctx>(
+    ctx0: &'ctx Context,
+    ctx1: &'ctx Context,
+    peer: bool,
+    head_multi: bool,
+    configure: impl Fn(&mut ExecutorOptions),
+) -> generate::BatchedGenerator<'ctx, 'ctx> {
     let package0 = hybrid_package_through(23, true);
     let package1 = rank1_package();
     let directory = kernels();
     let qsa = qsa_kernels();
     let ple_dir = embedding_directory();
-    let executor0 = load_range(
-        ctx0,
-        &package0,
-        &directory,
-        &ExecutorOptions {
-            pipeline_payload: true,
-            qsa_kernels: Some(qsa.0.clone()),
-            cuda_graph,
-            slots,
-            max_context,
-            ..ple_options(&package0, &ple_dir)
-        },
-    )
-    .unwrap();
-    let executor1 = load_range(
-        ctx1,
-        &package1,
-        &directory,
-        &ExecutorOptions {
-            qsa_kernels: Some(qsa.0.clone()),
-            final_head: true,
-            head_multi,
-            cuda_graph,
-            slots,
-            max_context,
-            ..ExecutorOptions::default()
-        },
-    )
-    .unwrap();
+    let mut opts0 = ExecutorOptions {
+        pipeline_payload: true,
+        qsa_kernels: Some(qsa.0.clone()),
+        ..ple_options(&package0, &ple_dir)
+    };
+    let mut opts1 = ExecutorOptions {
+        qsa_kernels: Some(qsa.0.clone()),
+        final_head: true,
+        head_multi,
+        ..ExecutorOptions::default()
+    };
+    configure(&mut opts0);
+    configure(&mut opts1);
+    let executor0 = load_range(ctx0, &package0, &directory, &opts0).unwrap();
+    let executor1 = load_range(ctx1, &package1, &directory, &opts1).unwrap();
     let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
     let request = if peer {
         generate::PpPeerRequest::On
@@ -33768,6 +33768,7 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
     exec.release(req0).unwrap();
     exec.release(req1).unwrap();
 }
+mod dflash2_pipeline;
 mod parallel_qsa;
 mod sampling;
 mod slots;
