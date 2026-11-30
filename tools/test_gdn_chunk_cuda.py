@@ -1214,7 +1214,7 @@ def check_conv_prepare_parity(
                 )
         # Finite gate overflow edge case (A_log=88, x_gate=20 -> raw g=-Inf):
         # direct-log v5 must floor at logf(1e-38f) and produce finite outputs (zero NaNs).
-        ov = make_conv_prepare_prefill_case([64], has_initial_state=False, include_null=False, seed=9901, device=device)
+        ov = _make_conv_prepare_inputs([64], has_initial_state=False, include_null=False, seed=9901, device=device)
         ov["A_log"][0] = 88.0
         ov["dt_bias"][0] = torch.tensor(0.0, dtype=torch.bfloat16, device=device)
         ov["ba"][:, GDN_HV + 0] = torch.tensor(20.0, dtype=torch.bfloat16, device=device)

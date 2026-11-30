@@ -34628,7 +34628,43 @@ fn wave_v2a_gdn_linear_conv_window_commit_lifecycle() {
         exec.fork(req_abort).is_err(),
         "forking invalidated slot must be rejected"
     );
+
+    // 4c. Batch `[healthy, invalidated]` rejected before mutating healthy slot state (including step()).
+    let req_healthy = exec.acquire().unwrap();
+    exec.initialize_fresh(req_healthy).unwrap();
+    assert!(
+        exec.step(&[decode(req_healthy, 1), decode(req_abort, 1)])
+            .is_err(),
+        "step() with an invalidated slot must fail"
+    );
+    assert!(
+        !exec.slots[req_healthy.slot_index()].is_pending(),
+        "healthy slot must not be stranded as StepPending after invalidated batch rejection"
+    );
+    exec.release(req_healthy).unwrap();
     exec.release(req_abort).unwrap();
+
+    // 4d. Failed 7-token fallback at non-zero conv_offset (3) also overwrites conv[2..6],
+    //     so post-launch failure must invalidate the slot even though snapshot_ptr was non-null.
+    let req_k7_abort = exec.fork(req0).unwrap();
+    assert_eq!(exec.slots[req_k7_abort.slot_index()].conv_offset, 3);
+    exec.step_kind.set(StepKind::GenerationDecode);
+    let k7_abort_err =
+        exec.run_timed_with_post_launch(&[decode(req_k7_abort, 7)], None, None, false, |_| {
+            Err(ExecutorError::InvalidBatch(
+                "synthetic k7 fallback post-launch failure".to_owned(),
+            ))
+        });
+    assert!(k7_abort_err.is_err());
+    assert!(
+        exec.slots[req_k7_abort.slot_index()].conv_invalidated,
+        "failed 7-token fallback at conv_offset=3 must invalidate slot"
+    );
+    assert!(
+        exec.fork(req_k7_abort).is_err(),
+        "forking slot after failed 7-token fallback must be rejected"
+    );
+    exec.release(req_k7_abort).unwrap();
 
     // 5. k > 4 (token_count = 7 > 5) fallback: passes non-null snapshot_ptr, runs restore on commit,
     //    and resets conv_offset = 0.

@@ -9670,9 +9670,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.validate_batch(batch)?;
         self.materialize_other_c1_shared_recurrent_owners(batch)?;
         let has_c1_shared = self.c1_shared_recurrent_base.is_some();
-        for decode in batch {
+        for (begun, decode) in batch.iter().enumerate() {
             let index = decode.request.slot_index();
-            self.slots[index].begin_step(StepKind::Reference)?;
+            if let Err(error) = self.slots[index].begin_step(StepKind::Reference) {
+                for prev in &batch[..begun] {
+                    let _ = self.slots[prev.request.slot_index()].abort_step();
+                }
+                return Err(error);
+            }
             self.slots[index].uses_c1_shared_recurrent =
                 has_c1_shared && decode.token_count() > MAX_TOKENS;
         }
@@ -9682,7 +9687,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }) {
             for decode in batch {
                 let slot = &mut self.slots[decode.request.slot_index()];
-                if slot.used_conv_window_commit {
+                if slot.used_conv_window_commit || slot.conv_offset > 0 {
                     slot.conv_invalidated = true;
                 }
                 let _ = slot.abort_step();
@@ -12215,11 +12220,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.timed_kernels.borrow_mut().clear();
             for decode in batch {
                 // Keep the original error; every batch slot was begun, so this cannot fail.
-                // If a window-commit step had already launched kernels, its in-place writes
+                // If a step with window-commit enabled or a non-zero committed `conv_offset`
+                // had already launched kernels (including a >5-token fallback), in-place writes
                 // into `pool.conv` may have overwritten committed history; invalidate the slot
                 // so retries or forks cannot observe rejected tokens.
                 let slot = &mut self.slots[decode.request.slot_index()];
-                if step_launched && slot.used_conv_window_commit {
+                if step_launched && (slot.used_conv_window_commit || slot.conv_offset > 0) {
                     slot.conv_invalidated = true;
                 }
                 let _ = slot.abort_step();
@@ -12263,6 +12269,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             let index = self.validate_request(decode.request)?;
             if self.slots[index].is_pending() {
                 return Err(ExecutorError::StepPending);
+            }
+            if self.slots[index].conv_invalidated {
+                return Err(ExecutorError::InvalidBatch(
+                    "GDN conv state was overwritten by an aborted window-commit step; \
+                     reinitialize or release the slot"
+                        .to_owned(),
+                ));
             }
             if !requests.insert(index) {
                 return Err(ExecutorError::InvalidBatch(
