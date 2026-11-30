@@ -1,0 +1,38 @@
+// Each CTA averages 256 hidden columns from one [4,2560] BF16 row.
+.version 7.1
+.target sm_80
+.address_size 64
+
+.visible .entry dflash2_hc_mean(.param .u64 src, .param .u64 dst) {
+    .reg .u32 row, col, tile, index;
+    .reg .u64 in, out, offset;
+    .reg .b16 h0, h1, h2, h3;
+    .reg .f32 a, b, c, d;
+    ld.param.u64 in, [src];
+    ld.param.u64 out, [dst];
+    mov.u32 row, %ctaid.y;
+    mov.u32 tile, %ctaid.x;
+    mov.u32 col, %tid.x;
+    mad.lo.u32 col, tile, 256, col;
+    mad.lo.u32 index, row, 10240, col;
+    mul.wide.u32 offset, index, 2;
+    add.u64 in, in, offset;
+    mad.lo.u32 index, row, 2560, col;
+    mul.wide.u32 offset, index, 2;
+    add.u64 out, out, offset;
+    ld.global.b16 h0, [in];
+    ld.global.b16 h1, [in+5120];
+    ld.global.b16 h2, [in+10240];
+    ld.global.b16 h3, [in+15360];
+    cvt.f32.bf16 a, h0;
+    cvt.f32.bf16 b, h1;
+    cvt.f32.bf16 c, h2;
+    cvt.f32.bf16 d, h3;
+    add.rn.f32 a, a, b;
+    add.rn.f32 a, a, c;
+    add.rn.f32 a, a, d;
+    mul.rn.f32 a, a, 0.25;
+    cvt.rn.bf16.f32 h0, a;
+    st.global.b16 [out], h0;
+    ret;
+}

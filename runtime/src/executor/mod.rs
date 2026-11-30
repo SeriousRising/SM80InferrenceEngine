@@ -1,6 +1,7 @@
 mod abi;
 pub mod capture;
 pub mod compare;
+mod dflash2_taps;
 pub mod dspark;
 pub mod dump;
 pub mod e1;
@@ -4149,6 +4150,7 @@ pub struct Layer0Executor<'ctx> {
     /// Declared right after `graphs` (before all device buffers) so execs destroy before buffers free.
     mtp_chain_graphs: HashMap<MtpChainGraphKey, GraphExec<'ctx>>,
     mtp_chain_eager_only: HashSet<MtpChainGraphKey>,
+    dflash2_taps: Option<dflash2_taps::Taps<'ctx>>,
     graph_steps: BTreeMap<u32, GraphStepCounts>,
     cuda_graph: bool,
     hc_kernels: HcKernels,
@@ -7428,6 +7430,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 eager_only: HashSet::new(),
                 mtp_chain_graphs: HashMap::new(),
                 mtp_chain_eager_only: HashSet::new(),
+                dflash2_taps: None,
                 graph_steps: BTreeMap::new(),
                 cuda_graph: options.cuda_graph,
                 hc_kernels: options.hc_kernels,
@@ -8843,6 +8846,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     pub fn step(&mut self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
+        self.invalidate_dflash2_taps();
         self.context.make_current()?;
         self.validate_batch(batch)?;
         self.materialize_other_c1_shared_recurrent_owners(batch)?;
@@ -8863,7 +8867,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             return Err(error);
         }
-        self.collect_outputs(batch)
+        let output = self.collect_outputs(batch)?;
+        self.finish_dflash2_taps(batch);
+        Ok(output)
     }
 
     pub fn step_timed(
@@ -10926,6 +10932,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     where
         F: FnMut(&Self) -> Result<(), ExecutorError>,
     {
+        self.invalidate_dflash2_taps();
         if self.qwen_slim_scratch && (!self.step_kind.get().is_generation() || injections.is_some())
         {
             self.skip_prefill_lm_head.set(false);
@@ -11127,6 +11134,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             return Err(error);
         }
+        self.finish_dflash2_taps(batch);
         result
     }
 
@@ -14337,6 +14345,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
             }
             self.launch_moe(position, layer, tokens, &self.scratch.mlp_input)?;
+            if let Some(taps) = &self.dflash2_taps {
+                self.capture_dflash2_layer(taps, layer, tokens, batch)?;
+            }
             // Generation steps never read the per-layer step outputs
             // (payload/head come straight from scratch), so the five
             // snapshot copies per layer are pure overhead there. Full
