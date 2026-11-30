@@ -54,12 +54,12 @@ struct VerifyTiming {
     target: Duration,
     snapshots: Duration,
     append: Duration,
-    rank0_gpu: Duration,
-    rank1_gpu: Duration,
+    rank0_event: Duration,
+    rank1_event: Duration,
     pipeline_pairs: usize,
-    confirmed_pairs: usize,
+    overlapping_event_pairs: usize,
     sync_groups: usize,
-    cuda_overlap_lower_bound: Duration,
+    event_overlap_lower_bound: Duration,
 }
 
 impl Backend {
@@ -177,8 +177,8 @@ impl Backend {
             .verify_step_timed(verify, forced)
             .map_err(internal)?;
         timing.target += start.elapsed();
-        timing.rank0_gpu += Duration::from_secs_f64(steps.rank0.gpu_seconds);
-        timing.rank1_gpu += Duration::from_secs_f64(steps.rank1.gpu_seconds);
+        timing.rank0_event += Duration::from_secs_f64(steps.rank0.gpu_seconds);
+        timing.rank1_event += Duration::from_secs_f64(steps.rank1.gpu_seconds);
         timing.sync_groups += 1;
         let start = Instant::now();
         let rows_per_lane = verify[0].2.len() + 1;
@@ -224,11 +224,11 @@ impl Backend {
                 .map_err(internal)?;
             timing.target += start.elapsed().saturating_sub(pair.snapshots);
             timing.snapshots += pair.snapshots;
-            timing.rank0_gpu += pair.rank0_gpu;
-            timing.rank1_gpu += pair.rank1_gpu;
+            timing.rank0_event += pair.rank0_event;
+            timing.rank1_event += pair.rank1_event;
             timing.pipeline_pairs += 1;
-            timing.cuda_overlap_lower_bound += pair.cuda_overlap_lower_bound;
-            timing.confirmed_pairs += usize::from(pair.cuda_overlap_lower_bound.as_micros() > 0);
+            timing.event_overlap_lower_bound += pair.event_overlap_lower_bound;
+            timing.overlapping_event_pairs += usize::from(pair.event_overlap_lower_bound.as_micros() > 0);
             for group in groups {
                 self.append_verified(group, timing, lanes)?;
             }
@@ -484,7 +484,7 @@ impl BatchBackend for Backend {
             }
         }
         eprintln!(
-            "DFlash2 verify: requests={} drafted={} accepted={} target_us={} absorb_us={} draft_us={} next_draft_requests={} next_draft_tokens={} pipeline_pairs={} confirmed_pairs={} sync_groups={} cuda_overlap_lb_us={} rank0_gpu_us={} rank1_gpu_us={} snapshot_us={} append_us={}",
+            "DFlash2 verify: requests={} drafted={} accepted={} target_us={} absorb_us={} draft_us={} next_draft_requests={} next_draft_tokens={} pipeline_pairs={} overlapping_event_pairs={} sync_groups={} event_overlap_lb_us={} rank0_event_us={} rank1_event_us={} snapshot_us={} append_us={}",
             inputs.len(),
             inputs.len() * self.verify_tokens,
             results.iter().map(|r| r.accepted).sum::<usize>(),
@@ -494,11 +494,11 @@ impl BatchBackend for Backend {
             anchors.len(),
             anchors.len() * K,
             timing.pipeline_pairs,
-            timing.confirmed_pairs,
+            timing.overlapping_event_pairs,
             timing.sync_groups,
-            timing.cuda_overlap_lower_bound.as_micros(),
-            timing.rank0_gpu.as_micros(),
-            timing.rank1_gpu.as_micros(),
+            timing.event_overlap_lower_bound.as_micros(),
+            timing.rank0_event.as_micros(),
+            timing.rank1_event.as_micros(),
             timing.snapshots.as_micros(),
             timing.append.as_micros(),
         );

@@ -41,16 +41,16 @@ impl StageSpan {
 
 pub(crate) struct PairTiming {
     pub snapshots: Duration,
-    pub rank0_gpu: Duration,
-    pub rank1_gpu: Duration,
-    pub cuda_overlap_lower_bound: Duration,
+    pub rank0_event: Duration,
+    pub rank1_event: Duration,
+    pub event_overlap_lower_bound: Duration,
 }
 
 impl PairTiming {
     fn overlap(a: StageSpan, b: StageSpan) -> Duration {
-        // Each card's CUDA events are inside its own CPU call. Their durations
-        // in excess of the enclosing wall interval must have run concurrently.
-        // Bound the result by the intersecting calls, even with a faulty clock.
+        // Both CUDA event intervals lie inside their respective CPU calls. The
+        // excess over their enclosing wall interval bounds their overlap.
+        // These intervals include device idle time between kernel launches.
         let host_overlap = a
             .end
             .min(b.end)
@@ -176,7 +176,7 @@ impl BatchedGenerator<'_, '_> {
             let (b, b0_span) = staged?;
             let b0 = snapshot(&mut self.rank0, &b)?;
             let a1 = snapshot(&mut self.rank1, &a)?;
-            let rank0_gpu = Duration::from_secs_f64(a.timing0.gpu_seconds) + b0_span.gpu;
+            let rank0_event = Duration::from_secs_f64(a.timing0.gpu_seconds) + b0_span.gpu;
             let first_group = self.finish_dflash2_group(a, a_output, a0, a1)?;
 
             self.dflash2_send_payload(&b, false)?;
@@ -190,7 +190,7 @@ impl BatchedGenerator<'_, '_> {
             let lower_bound = PairTiming::overlap(b0_span, a1_span);
             let origin = b0_span.start.min(a1_span.start);
             eprintln!(
-                "DFlash2 target pair: a={} b={} device0={} device1={} b0_start_us={} b0_end_us={} a1_start_us={} a1_end_us={} b0_gpu_us={} a1_gpu_us={} b0_replay={} a1_replay={} cuda_overlap_lb_us={}",
+                "DFlash2 target pair: a={} b={} device0={} device1={} b0_start_us={} b0_end_us={} a1_start_us={} a1_end_us={} b0_event_us={} a1_event_us={} b0_replay={} a1_replay={} event_overlap_lb_us={}",
                 first.len(),
                 second.len(),
                 devices.0,
@@ -209,9 +209,9 @@ impl BatchedGenerator<'_, '_> {
                 [first_group, second_group],
                 PairTiming {
                     snapshots: capture_time,
-                    rank0_gpu,
-                    rank1_gpu: a1_span.gpu + b1_span.gpu,
-                    cuda_overlap_lower_bound: lower_bound,
+                    rank0_event,
+                    rank1_event: a1_span.gpu + b1_span.gpu,
+                    event_overlap_lower_bound: lower_bound,
                 },
             ))
         })();
@@ -298,7 +298,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cuda_overlap_requires_event_work_in_excess_of_joint_wall_time() {
+    fn event_overlap_requires_intervals_in_excess_of_joint_wall_time() {
         let now = Instant::now();
         let ms = Duration::from_millis;
         let span = |start, end, gpu| StageSpan {
