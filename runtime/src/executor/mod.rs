@@ -16621,7 +16621,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if let Some(hc) = &self.hc_cuda {
             let norm_arg = self.tensor(norm_weight)?.as_arg();
             if self.qwen_hc_cuda_v5
-                && !self.qwen_hc_down_n24_sk5
+                && (!self.qwen_hc_down_n24_sk5 || tokens <= hc_cuda::HC_V5_STREAM_FUSED_MAX_M)
                 && tokens as usize <= self.qwen_hc_cuda_max_m
                 && tokens <= hc_cuda::HC_V5_STREAM_FUSED_MAX_M
             {

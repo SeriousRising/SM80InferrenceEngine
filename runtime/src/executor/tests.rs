@@ -34262,10 +34262,26 @@ fn wave_v2a_hc_down_n24_sk5_and_combine_160_dispatch_and_zero_vram() {
     let req = sk5_exec.acquire().unwrap();
     sk5_exec.initialize_fresh(req).unwrap();
 
-    // M = 1, 5, 7, 8: dispatches hc_combine_norm_160_cuda (Block=160) +
+    // M = 1, 5 (<= HC_V5_STREAM_FUSED_MAX_M): stays on stream-fused v5 (beats split combine_160 + sk5 on CMP 170HX).
+    for m in [1usize, 5] {
+        mock::clear_launches();
+        let _ = sk5_exec.bench_step_generation(&[decode(req, m)]).unwrap();
+        let launches_m = mock::launches();
+        assert_eq!(
+            launches_m
+                .iter()
+                .filter(|l| l.name == hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL)
+                .count(),
+            2,
+            "M={m}: --qwen-hc-down-n24-sk5 keeps faster stream-fused v5 for M<=5"
+        );
+        sk5_exec.commit(req, m - 1).unwrap();
+    }
+
+    // M = 7, 8 (6..=8): dispatches hc_combine_norm_160_cuda (Block=160) +
     // hc_down_w8a16_repacked_n24_sk5_cuda (Grid=(14, 5, 1), Block=256) +
     // hc_up_gated_mix_w8a16_repacked_m8_cuda (injection_out = None).
-    for m in [1usize, 5, 7, 8] {
+    for m in [7usize, 8] {
         mock::clear_launches();
         let _ = if m <= MAX_TOKENS {
             sk5_exec.bench_step_generation(&[decode(req, m)]).unwrap()

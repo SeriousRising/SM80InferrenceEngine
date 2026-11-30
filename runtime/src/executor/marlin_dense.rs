@@ -2252,7 +2252,9 @@ fn select_batch_decode<'a, 'ctx>(
     let m_blocks = prob_m.div_ceil(16);
     // 1. Narrow-N (gdn_out/qsa_out/mtp.fc: N=2560 -> 40 tiles < 74 SMs):
     //    coalesced Split-K=4 3-stage m16/m32/m48 tiles (160 CTAs, <= 62 KiB smem, 0 B extra VRAM).
-    if (1..=4).contains(&m_blocks)
+    //    Empirical CMP 170HX prune (2026-11-30): m64_s3_sk4 regressed 1.667x at M=64
+    //    (59.7 us vs 35.8 us legacy m64_k128_n64_t128), so keep SK4 strictly for m16..=m48.
+    if (1..=3).contains(&m_blocks)
         && prob_n >= 1024
         && prob_n / 64 < sms as u32
         && prob_n.is_multiple_of(64)

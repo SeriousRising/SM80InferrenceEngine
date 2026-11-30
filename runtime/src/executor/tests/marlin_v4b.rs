@@ -177,30 +177,19 @@ fn v4b_m64_batch_dispatch_uses_existing_workspace_and_old_pack_falls_back() {
         )
         .unwrap()
     };
-    let old = load(&legacy, true);
+    let _old = load(&legacy, true);
     let off = load(&current, false);
     let on = load(&current, true);
     assert_eq!(off.c_tmp_buffer().len(), on.c_tmp_buffer().len());
     assert_eq!(on.c_tmp_buffer().len(), 1_212_416);
+    // Empirical CMP 170HX prune: both m64_s3 (1.92x-2.16x slower) and m64_sk4 (1.67x slower)
+    // regress at M=49..=64 vs legacy m64 tiles; verify M=49..=64 selects fast legacy m64 while
+    // M=9..=48 still selects s3/sk4.
     for m in [49, 63, 64] {
-        let selected = on.select(m, 2_560, 6_144).unwrap();
         assert_eq!(
-            (
-                selected.spec.name.as_str(),
-                selected.shared_memory,
-                selected.grid
-            ),
-            ("marlin_dense_u8_m64_k128_n64_t128_s3_sk4", 74_112, 160)
+            on.select(m, 2_560, 6_144).unwrap().spec.name,
+            "marlin_dense_u8_m64_k128_n64_t128"
         );
-        assert_ne!(
-            old.select(m, 2_560, 6_144).unwrap().spec.name,
-            "marlin_dense_u8_m64_k128_n64_t128_s3_sk4"
-        );
-        assert_ne!(
-            off.select(m, 2_560, 6_144).unwrap().spec.name,
-            "marlin_dense_u8_m64_k128_n64_t128_s3_sk4"
-        );
-        // Wide M=49..64 keeps legacy m64_k64_n128_t128 ahead of pruned m64_s3 (2.48x-2.73x slower on A100).
         for (n, k) in [(16_384, 2_560), (13_952, 2_560)] {
             assert_eq!(
                 on.select(m, n, k).unwrap().spec.name,
@@ -208,6 +197,10 @@ fn v4b_m64_batch_dispatch_uses_existing_workspace_and_old_pack_falls_back() {
             );
         }
     }
+    assert_eq!(
+        on.select(40, 2_560, 6_144).unwrap().spec.name,
+        "marlin_dense_u8_m48_k128_n64_t128_s3_sk4"
+    );
     // An OFF load must succeed without even opening the new CUDA images.
     for module in [
         "marlin_dense_m64.cubin",

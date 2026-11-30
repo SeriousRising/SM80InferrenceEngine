@@ -3084,6 +3084,8 @@ fn mtp_drafter_options(
         pp_peer_double_buffer: false,
         pp_prefill_async_dma: config.pp_prefill_async_dma || config.options.pp_prefill_async_dma,
         pp_prefill_lossless_pack: false,
+        prefill_dequant_cache_mib: 0,
+        prefill_w8a8_int8_tc: false,
         qwen_hc_cuda: config.options.qwen_hc_cuda,
         qwen_hc_cuda_kernels: config.options.qwen_hc_cuda_kernels.clone(),
         qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
