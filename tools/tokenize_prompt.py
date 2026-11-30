@@ -8,6 +8,7 @@ import math
 import os
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 # Unicode noncharacter: never in real text. A marker in a request string becomes SENT plus one
 # private-use code, so the rendered prompt holds a real marker only where the template wrote it.
@@ -308,6 +309,14 @@ def ascii_letter(char):
     return "A" <= char <= "Z" or "a" <= char <= "z"
 
 
+class _PrefixEntry(NamedTuple):
+    plain: bool
+    prefix: str
+    ids: array
+    leaf_end: int
+    learned: bool
+
+
 class PromptEncodingCache:
     """Bounded exact + advancing-prefix cache, local to one helper and one tokenizer."""
 
@@ -353,13 +362,13 @@ class PromptEncodingCache:
             self.exact.insert(0, (plain, text, array("I", ids)))
             del self.exact[self.exact_entries:]
 
-    def _remember_prefix(self, plain, prefix, ids):
+    def _remember_prefix(self, plain, prefix, ids, leaf_end, learned=False):
         if len(ids) <= self.MAX_CACHED_IDS:
-            for j, (ekind, eprefix, _) in enumerate(self.entries):
-                if ekind == plain and eprefix == prefix:
+            for j, entry in enumerate(self.entries):
+                if entry.plain == plain and entry.prefix == prefix:
                     self.entries.pop(j)
                     break
-            self.entries.insert(0, (plain, prefix, array("I", ids)))
+            self.entries.insert(0, _PrefixEntry(plain, prefix, array("I", ids), leaf_end, learned))
             del self.entries[self.max_entries:]
 
     @staticmethod
@@ -386,25 +395,26 @@ class PromptEncodingCache:
         # win over older shorter cuts kept for sibling group members.
         best_idx = -1
         best_end = -1
-        for i, (kind, prefix, _) in enumerate(self.entries):
-            end = len(prefix)
+        for i, entry in enumerate(self.entries):
+            end = len(entry.prefix)
             if (
-                kind == plain
+                entry.plain == plain
                 and end > best_end
                 and end < len(text)
                 and ascii_letter(text[end])
-                and text.startswith(prefix)
+                and text.startswith(entry.prefix)
             ):
                 best_idx = i
                 best_end = end
 
         if best_idx >= 0:
-            _, _, ids = self.entries[best_idx]
-            self.entries.insert(0, self.entries.pop(best_idx))
-            prefix_ids = ids.tolist()
+            hit = self.entries.pop(best_idx)
+            self.entries.insert(0, hit)
+            prefix_ids = hit.ids.tolist()
             # Advance the prefix cut on multi-turn growth (>4 KiB past the hit)
             # without discarding the older cut (kept in the 8-entry LRU).
-            if self.advance_on_hit and len(text) - best_end > 4096:
+            if (self.advance_on_hit and len(text) - best_end > 4096
+                    and (not hit.learned or len(text) > hit.leaf_end)):
                 cut_end = len(text) - 2048
                 cut_min = max(best_end, cut_end - 16_384)
                 pos = self._find_cut(text, cut_min, cut_end)
@@ -412,7 +422,7 @@ class PromptEncodingCache:
                     mid = self._ids(text[best_end:pos + 1], plain)
                     tail = self._ids(text[pos + 1:], plain)
                     new_prefix_ids = prefix_ids + mid
-                    self._remember_prefix(plain, text[:pos + 1], new_prefix_ids)
+                    self._remember_prefix(plain, text[:pos + 1], new_prefix_ids, len(text))
                     full = new_prefix_ids + tail
                     self._remember_exact(plain, text, full)
                     return full
@@ -427,11 +437,37 @@ class PromptEncodingCache:
         end = len(text) - 2048
         minimum = max(8191, end - 16_384)
         pos = self._find_cut(text, minimum, end)
+        leaf_end = len(text)
+        learned_cut = False
+        if self.advance_on_hit:
+            # Learn only LF/letter boundaries the tokenizer already accepts. Search in
+            # blocks so finding the first divergent character stays cheap on long hits.
+            learned = -1
+            for entry in self.entries:
+                prefix = entry.prefix
+                if entry.plain != plain or entry.learned or prefix[:8192] != text[:8192]:
+                    continue
+                stop = min(len(prefix), len(text), end)
+                common = 8192
+                while common + 4096 <= stop and text.startswith(prefix[common:common + 4096], common):
+                    common += 4096
+                while common < stop and text[common] == prefix[common]:
+                    common += 1
+                candidate = self._find_cut(text, max(8191, learned), common)
+                if candidate > learned:
+                    learned = candidate
+                    leaf_end = max(len(text), entry.leaf_end)
+                elif candidate >= 0 and candidate == learned:
+                    leaf_end = max(leaf_end, entry.leaf_end)
+            if learned >= 0 and (pos < 0 or learned < pos
+                                 or (learned == pos and leaf_end > len(text))):
+                pos = learned
+                learned_cut = True
         if pos >= 0:
             prefix = text[:pos + 1]
             ids = self._ids(prefix, plain)
             suffix = self._ids(text[pos + 1:], plain)
-            self._remember_prefix(plain, prefix, ids)
+            self._remember_prefix(plain, prefix, ids, leaf_end if learned_cut else len(text), learned_cut)
             full = ids + suffix
             self._remember_exact(plain, text, full)
             return full
@@ -679,6 +715,19 @@ def serve_one(tokenizer, line, prefix_cache=None):
         if op == "decode_marked":
             ids = valid_ids(request.get("ids"), allow_empty=True)
             return {"text": decode(tokenizer, ids)}
+        if op == "decode_marked_batch":
+            rows = request.get("rows")
+            if not isinstance(rows, list) or not 1 <= len(rows) <= 16:
+                raise ValueError("decode_marked_batch needs 1 to 16 rows")
+            if sum(len(row) for row in rows if isinstance(row, list)) > 4096:
+                raise ValueError("decode_marked_batch exceeds 4096 token IDs")
+            results = []
+            for row in rows:
+                try:
+                    results.append({"text": decode(tokenizer, valid_ids(row, allow_empty=True))})
+                except Exception as error:
+                    results.append({"error": str(error)})
+            return {"rows": results}
         if op == "special_token_ids":
             ids = {int(i) for i in tokenizer.all_special_ids}
             ids.update(int(i) for i, token in tokenizer.added_tokens_decoder.items() if token.special)

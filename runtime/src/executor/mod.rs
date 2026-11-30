@@ -12,6 +12,7 @@ pub(crate) mod hc_cuda;
 pub use hc_cuda::{HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, QwenHcCudaMode};
 pub mod inkling2;
 mod manifest;
+pub(crate) use manifest::StartupCubins;
 mod marlin;
 mod marlin_dense;
 mod marlin_fast;
@@ -53,7 +54,7 @@ use crate::cuda::{
 };
 use crate::execution_package::{
     DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, Manifest,
-    PackageError, Sha256, StateBuffer, Tolerance, ValidatedPackage, sha256,
+    PackageError, Sha256, StateBuffer, Tolerance, ValidatedPackage,
 };
 use crate::host_tensors::{
     DeviceRangeSource, HostTensorRef, HostTensors, VerifiedHostCache, drop_device_range_page_cache,
@@ -1307,6 +1308,8 @@ pub struct ExecutorOptions {
     /// Tensor-Core BF16 GEMM using one reusable scratch buffer capped at `16384 * 2560 * 2 B`
     /// (`80 MiB`/GPU when on, `0 B` when off; never dequants `lm_head` / `draft_head`; default off).
     pub marlin_dense_dequant_cublas: bool,
+    /// Per-device allowance for immutable P1a BF16 projections. Zero uses scratch only.
+    pub prefill_dequant_cache_mib: usize,
     /// Wave P1b (`--marlin-dense-batch-decode`): opt-in multi-CTA occupancy + coalesced
     /// `Split-K=4` 3-stage SM80 batch-decode dispatch for `9 <= M <= 64` with exact per-kernel
     /// shared memory (leaves `M <= 8` and `M > 64` untouched; `0 B` extra VRAM; default off).
@@ -1738,6 +1741,7 @@ impl Default for ExecutorOptions {
             marlin_dense_n32_decode: false,
             marlin_dense_sk4_decode: false,
             marlin_dense_dequant_cublas: false,
+            prefill_dequant_cache_mib: 0,
             marlin_dense_batch_decode: false,
             marlin_dense_decode_config: None,
             w8a16_tuning: None,
@@ -3228,6 +3232,7 @@ struct GraphKey {
     /// chained MTP draft step so `base + 6` never clobbers committed `base - 2` in the
     /// 8-entry ring before `rewind(slot, base)`).
     qsa_skip_ring_write: bool,
+    qsa_reuse_selection: bool,
     /// Wave Q18 (`--marlin-dense-fast-decode`): multi-CTA high-occupancy m8 decode mode.
     marlin_dense_fast_decode: bool,
     /// Wave D5 (`--marlin-dense-n32-decode`): zero-lock N=32 narrow-N decode/absorb mode.
@@ -4236,6 +4241,8 @@ pub struct Layer0Executor<'ctx> {
     marlin_fast: Option<marlin_fast::MarlinFastBackend<'ctx>>,
     w8a16_backend: W8a16Backend,
     marlin_dense: Option<marlin_dense::MarlinDenseBackend<'ctx>>,
+    /// Keyed by the resident, immutable Marlin weight's device address.
+    prefill_dequant_cache: HashMap<u64, DeviceBuffer<'ctx, u16>>,
     fast_draft_sampling: bool,
     fast_argmax_cuda: bool,
     fast_presence_topk20: bool,
@@ -4350,6 +4357,8 @@ pub struct Layer0Executor<'ctx> {
     /// When true for a non-prefill step, `qsa_index_prep` dispatches its `WRITE_RING = False`
     /// variant without `qsa_ring_snapshot_k8` or `qsa_index_ring_write` (Wave Q27 B1).
     qsa_skip_ring_write: Cell<bool>,
+    /// Only set during one chained draft launch, after its batch selection rows are ready.
+    reuse_batch_draft_selection: bool,
     /// Last compact row index of each request during `GenerationPrefill` (`--qwen-prefill-last-logits`).
     prefill_last_rows: RefCell<PrefillLastRows>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
@@ -4407,6 +4416,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             options,
             shared_qsa_step,
             None,
+            0,
         )
     }
 
@@ -4417,6 +4427,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         options: &ExecutorOptions,
         shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
         shared_marlin_dequant: Option<SharedMarlinDequantScratch<'ctx>>,
+        already_cached_bytes: usize,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         Self::load_validated_impl(
             ctx,
@@ -4427,6 +4438,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             0.0,
             shared_qsa_step,
             shared_marlin_dequant,
+            already_cached_bytes,
         )
     }
 
@@ -4467,6 +4479,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             package_validation_seconds,
             None,
             None,
+            0,
         )
     }
 
@@ -4480,6 +4493,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         package_validation_seconds: f64,
         shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
         shared_marlin_dequant: Option<SharedMarlinDequantScratch<'ctx>>,
+        already_cached_bytes: usize,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
         if let Some(shared) = shared_marlin_dequant.as_ref()
@@ -5318,6 +5332,59 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             0
         };
+        let qkvz_bf16 = options
+            .qkvz_bf16
+            .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some());
+        let mut cache_plan = Vec::new();
+        let budget = options
+            .prefill_dequant_cache_mib
+            .saturating_mul(1 << 20)
+            .saturating_sub(already_cached_bytes);
+        let mut cache_bytes = 0;
+        if options.prefill_dequant_cache_mib > 0 && !options.marlin_dense_dequant_cublas {
+            return Err(ExecutorError::Manifest(
+                "--prefill-dequant-cache-mib requires --marlin-dense-dequant-cublas".into(),
+            ));
+        }
+        if budget > 0 && flat >= marlin_dense::DEQUANT_CUBLAS_MIN_M as usize {
+            let mut consider = |weight: &str, n: usize, k: usize| {
+                let n = marlin_dense::padded_n(n);
+                let bytes = n * k * 2;
+                if n * k <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS && bytes <= budget - cache_bytes
+                {
+                    cache_plan.push((w8a16_copy_names(weight), n, k));
+                    cache_bytes += bytes;
+                }
+            };
+            for &layer in &layers {
+                if !is_qsa(layer) && !qkvz_bf16 {
+                    let stem = format!("layers.{layer}.linear_attn.in_proj_qkvz");
+                    if package
+                        .tensor_metadata_with_host(
+                            &format!("{stem}.sm80_w8a16_q"),
+                            options.host_tensors.as_deref(),
+                        )
+                        .is_some()
+                    {
+                        consider(&stem, QKVZ_WIDTH, HIDDEN_SIZE);
+                    }
+                }
+            }
+            if options.int8_projections_replace {
+                for (weight, n, k) in &int8_plan {
+                    if matches!(
+                        int8_projection_shape(weight),
+                        Some((
+                            Int8ProjectionFamily::GdnOut | Int8ProjectionFamily::Qsa,
+                            _,
+                            _
+                        ))
+                    ) {
+                        consider(weight, *n, *k);
+                    }
+                }
+            }
+        }
         let marlin_dense_dequant_elems =
             if options.marlin_dense_dequant_cublas && marlin_dense_sms.is_some() {
                 let mut max_elems = 0usize;
@@ -5605,7 +5672,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ));
         }
         let footprint = DeviceFootprint {
-            weights: resident_weights_bytes,
+            weights: resident_weights_bytes + cache_bytes,
             gdn_state: (layers.len() - qsa_count)
                 * StatePools::device_bytes(
                     slots,
@@ -5680,7 +5747,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         );
         let (free, total) = ctx.memory_info()?;
         let mut peak_footprint = footprint.clone();
-        peak_footprint.weights = peak_weights_bytes;
+        peak_footprint.weights = peak_weights_bytes + cache_bytes;
         if peak_footprint.total() > free {
             return Err(ExecutorError::DeviceMemory {
                 footprint: peak_footprint,
@@ -5932,11 +5999,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             for (label, build) in builds {
                 check_constexprs(build)?;
                 let path = kernels_dir.join(&build.cubin);
-                let image = std::fs::read(&path).map_err(|source| ExecutorError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-                if sha256(&image).as_bytes() != &build.sha256 {
+                let (image, digest) = manifest::cubin_image(&path)?;
+                if digest != build.sha256 {
                     return Err(ExecutorError::KernelHashMismatch(label));
                 }
                 if !functions.contains_key(&build.cubin) {
@@ -6527,6 +6591,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        let mut prefill_dequant_cache = HashMap::new();
         let marlin_dense = if matches!(options.w8a16_backend, W8a16Backend::Marlin) {
             let directory = options.marlin_dense_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
@@ -6639,6 +6704,32 @@ impl<'ctx> Layer0Executor<'ctx> {
                     tensors.remove(&scale_name);
                 }
                 tensors.remove(name);
+            }
+            for ((q, scales), n, k) in cache_plan {
+                let repacked = |name: String| {
+                    let name = name + marlin_dense::REPACKED_SUFFIX;
+                    tensors.get(&name).ok_or(ExecutorError::MissingTensor(name))
+                };
+                let weight = repacked(q)?;
+                let TensorBuffer::U8(quantized) = weight else {
+                    return Err(ExecutorError::InvalidPackage(
+                        "expected U8 Marlin weight".into(),
+                    ));
+                };
+                let expanded = ctx.allocate(n * k)?;
+                backend.launch_dequant_bf16(
+                    &stream,
+                    weight,
+                    repacked(scales)?,
+                    &expanded,
+                    n as u32,
+                    k as u32,
+                    n as u32,
+                )?;
+                prefill_dequant_cache.insert(quantized.raw_address(), expanded);
+            }
+            if !prefill_dequant_cache.is_empty() {
+                stream.synchronize()?;
             }
             Some(backend)
         } else {
@@ -7137,9 +7228,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             stream.synchronize()?;
             scratch.device_has_pending = DeviceHasPending::AllZero;
         }
-        let qkvz_bf16 = options
-            .qkvz_bf16
-            .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some());
         if let Some((blas_handle, blas_workspace)) = blas.as_mut() {
             if let Some(path) = options.cublaslt_tuning.as_deref() {
                 let text = std::fs::read_to_string(path).map_err(|source| ExecutorError::Io {
@@ -7520,6 +7608,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 marlin_fast,
                 w8a16_backend: options.w8a16_backend,
                 marlin_dense,
+                prefill_dequant_cache,
                 fast_draft_sampling: options.fast_draft_sampling,
                 fast_argmax_cuda: options.fast_argmax_cuda,
                 fast_presence_topk20: options.fast_presence_topk20,
@@ -7617,6 +7706,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 step_kind: Cell::new(StepKind::Reference),
                 skip_prefill_lm_head: Cell::new(false),
                 qsa_skip_ring_write: Cell::new(false),
+                reuse_batch_draft_selection: false,
                 prefill_last_rows: RefCell::new(PrefillLastRows::default()),
                 timed_kernels: RefCell::new(Vec::new()),
                 timing_stamp: Cell::new(TimingStamp::default()),
@@ -7634,6 +7724,35 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// Per executed layer, in range order: whether it is a QSA layer.
     pub fn layer_kinds(&self) -> impl Iterator<Item = bool> + '_ {
         self.states.iter().map(|pool| pool.qsa().is_some())
+    }
+
+    /// Drain every stream before the freshly built rank leaves its loading thread.
+    pub(crate) fn drain_for_startup_transfer(&self) -> Result<(), ExecutorError> {
+        assert!(!self.context.is_capturing());
+        assert!(self.slots.iter().all(|slot| !slot.is_pending()));
+        assert!(
+            self.ple_pool
+                .as_ref()
+                .is_none_or(|pool| pool.idle_at_startup())
+        );
+        self.stream.synchronize()?;
+        if let Some(aux) = &self.moe_aux {
+            aux.stream.synchronize()?;
+        }
+        if let Some(dma) = &self.peer_dma {
+            dma.stream.synchronize()?;
+        }
+        if let Some(dma) = &self.mtp_embed_dma {
+            dma.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prefill_dequant_cache_bytes(&self) -> usize {
+        self.prefill_dequant_cache
+            .values()
+            .map(DeviceBuffer::byte_len)
+            .sum()
     }
 
     /// Device bytes by component, as checked against free memory at load.
@@ -11470,6 +11589,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_uniform_five: self.qsa_decode_fast && staged.qsa_uniform_five,
             qsa_extended_ring: staged.qsa_extended_ring,
             qsa_skip_ring_write: staged.qsa_skip_ring_write,
+            qsa_reuse_selection: staged.qsa_reuse_selection,
             marlin_dense_fast_decode: self
                 .marlin_dense
                 .as_ref()
@@ -12498,6 +12618,75 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
     }
 
+    /// The absorb wrote selection by flattened input row, even when its head
+    /// compacted the output logits. Move only the last selection for each request.
+    fn copy_batch_draft_selections(&self, last_rows: &[usize]) -> Result<(), ExecutorError> {
+        self.context.make_current()?;
+        let batch = last_rows.len();
+        for caches in self.states.iter().filter_map(LayerPools::qsa) {
+            let copy_row = |src: usize, dst: usize| {
+                self.stream.copy_device_range(
+                    &caches.selection,
+                    src * SELECTION_STRIDE,
+                    &caches.selection,
+                    dst * SELECTION_STRIDE,
+                    SELECTION_STRIDE,
+                )
+            };
+            let mut saved = [0; MAX_REQUESTS];
+            let sources = if last_rows.iter().enumerate().any(|(dst, &src)| src < dst) {
+                // A reordered subset can overwrite unread rows. The existing selection
+                // buffer has at least 80 rows for at most 16 sources and 16 destinations.
+                let mut spare = (batch..caches.selection.len() / SELECTION_STRIDE)
+                    .filter(|row| !last_rows.contains(row));
+                for (dst, &src) in last_rows.iter().enumerate() {
+                    saved[dst] = spare
+                        .next()
+                        .expect("step scratch has room for batch selection rows");
+                    copy_row(src, saved[dst])?;
+                }
+                &saved[..batch]
+            } else {
+                last_rows
+            };
+            for (dst, &src) in sources.iter().enumerate() {
+                if src != dst {
+                    copy_row(src, dst)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepare the same selection for a chain that will run one draft step at a
+    /// time. All source rows must belong to the immediately preceding absorb.
+    fn prepare_batch_draft_selections(
+        &self,
+        requests: impl ExactSizeIterator<Item = Request>,
+    ) -> Result<bool, ExecutorError> {
+        let batch = requests.len();
+        if !self.mtp_reuse_qsa_selection || self.qsa.is_none() || batch < 2 {
+            return Ok(false);
+        }
+        let mut rows = [0; MAX_REQUESTS];
+        for (dst, request) in requests.enumerate() {
+            let slot = self.validate_request(request)?;
+            let pos = self.slots[slot].position;
+            let count = self.scratch.output_tokens[slot];
+            if pos < 0
+                || qsa::visible_blocks(pos as u32) as usize <= BLOCK_TOPK
+                || !self.scratch.latest_step[slot]
+                || count == 0
+                || self.scratch.output_generation[slot] != request.generation
+            {
+                return Ok(false);
+            }
+            rows[dst] = self.scratch.output_compact[slot][count - 1];
+        }
+        self.copy_batch_draft_selections(&rows[..batch])?;
+        Ok(true)
+    }
+
     /// Wave P4a (`--mtp-batch-fast` + `--mtp-single-graph`): executes a multi-request
     /// (`batch = 2..=8`) MTP absorb (with batch `head_last_row_only` gather + uneven graph
     /// capture) plus the full `draft_count`-step uniform chain in one GPU chain graph and
@@ -12749,25 +12938,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
             if reuse_qsa_selection && total_absorb_rows > batch_len {
-                // Wave v16: extend `--mtp-reuse-qsa-selection` to batched MTP chains.
-                // Each request `b`'s last absorb row `src_row >= b`, so ascending copies
-                // `src_row -> b` are strictly non-overlapping and preserve causality.
-                for caches in self.states.iter().filter_map(LayerPools::qsa) {
-                    for b in 0..batch_len {
-                        let src_row =
-                            self.scratch.output_compact[slot_indices[b]][absorb_counts[b] - 1];
-                        debug_assert!(src_row >= b);
-                        if src_row != b {
-                            self.stream.copy_device_range(
-                                &caches.selection,
-                                src_row * SELECTION_STRIDE,
-                                &caches.selection,
-                                b * SELECTION_STRIDE,
-                                SELECTION_STRIDE,
-                            )?;
-                        }
-                    }
+                let mut last_rows = [0; MAX_MTP_BATCH_CHAIN];
+                for (b, &slot) in slot_indices.iter().enumerate() {
+                    last_rows[b] = self.scratch.output_compact[slot][absorb_counts[b] - 1];
                 }
+                self.copy_batch_draft_selections(&last_rows[..batch_len])?;
             }
             if let Some(qsa) = &mut self.qsa {
                 qsa.max_position = last_chain_max_pos;
@@ -14064,7 +14239,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_uniform_five,
             qsa_extended_ring,
             qsa_skip_ring_write,
-            qsa_reuse_selection: false,
+            qsa_reuse_selection: self.reuse_batch_draft_selection,
             tree_mode: active_tree.is_some(),
         })
     }
@@ -18603,21 +18778,28 @@ impl<'ctx> Layer0Executor<'ctx> {
             && let Some((blas, default_workspace)) = self.blas.as_ref()
         {
             let workspace = blas_workspace.unwrap_or(default_workspace);
-            self.timed_on(
-                stream,
-                || "marlin_dense_dequant_bf16_cuda".to_owned(),
-                || {
-                    dense.launch_dequant_bf16(
-                        stream,
-                        weight,
-                        scales,
-                        dequant_buf,
-                        prob_n,
-                        prob_k,
-                        marlin_dense::padded_n(prob_n as usize) as u32,
-                    )
-                },
-            )?;
+            let dequant_buf = if let TensorBuffer::U8(packed) = weight
+                && let Some(expanded) = self.prefill_dequant_cache.get(&packed.raw_address())
+            {
+                expanded
+            } else {
+                self.timed_on(
+                    stream,
+                    || "marlin_dense_dequant_bf16_cuda".to_owned(),
+                    || {
+                        dense.launch_dequant_bf16(
+                            stream,
+                            weight,
+                            scales,
+                            dequant_buf,
+                            prob_n,
+                            prob_k,
+                            marlin_dense::padded_n(prob_n as usize) as u32,
+                        )
+                    },
+                )?;
+                dequant_buf
+            };
             return self.timed_on(
                 stream,
                 || "cublas_bf16_gemm".to_owned(),
@@ -20356,6 +20538,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             .copied()
     }
 
+    pub(crate) fn slot_sampler(&self, request: Request) -> Option<&sample::SlotSampler> {
+        self.samplers.get(request.slot_index())?.as_ref()
+    }
+
     pub(crate) fn draft_confidence_enabled(&self) -> bool {
         self.draft_confidence
     }
@@ -21187,10 +21373,7 @@ fn load_qsa_kernels<'ctx>(
         let name = spec.name.as_str();
         for build in std::iter::once(&spec).chain(&spec.variants) {
             let cubin = directory.join(&build.cubin);
-            let image = std::fs::read(&cubin).map_err(|source| ExecutorError::Io {
-                path: cubin.clone(),
-                source,
-            })?;
+            let (image, digest) = manifest::cubin_image(&cubin)?;
             if image.is_empty()
                 && (qsa::PARALLEL_KERNEL_NAMES.contains(&name)
                     || matches!(name, qsa::FULL80_SCORES | qsa::FULL80_ATTENTION)
@@ -21198,7 +21381,7 @@ fn load_qsa_kernels<'ctx>(
             {
                 return Err(ExecutorError::Manifest(format!("empty cubin for {name}")));
             }
-            if sha256(&image).as_bytes() != &build.sha256 {
+            if digest != build.sha256 {
                 let identity = if std::ptr::eq(build, &spec) {
                     name.to_owned()
                 } else {
@@ -23766,5 +23949,7 @@ const STATE_SPECS: &[StateSpec] = &[
     },
 ];
 
+#[cfg(test)]
+pub(crate) use tests::mock_startup_rank;
 #[cfg(test)]
 mod tests;

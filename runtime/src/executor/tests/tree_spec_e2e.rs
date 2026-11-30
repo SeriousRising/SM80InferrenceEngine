@@ -511,11 +511,19 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
         .collect();
     let mut flushed_in_hook = false;
     let (next_drafts, _next_tree, _next_props) = drafter
-        .draft_tree_round_with_hooks(d_req, &emitted_i64, multi, 7, &mut |_, _| {}, &mut || {
-            generator.flush_deferred_rank0_commit()?;
-            flushed_in_hook = true;
-            Ok(())
-        })
+        .draft_tree_round_with_hooks(
+            d_req,
+            &emitted_i64,
+            None,
+            multi,
+            7,
+            &mut |_, _| {},
+            &mut || {
+                generator.flush_deferred_rank0_commit()?;
+                flushed_in_hook = true;
+                Ok(())
+            },
+        )
         .unwrap();
     assert!(flushed_in_hook);
     assert!(!generator.has_deferred_rank0_commit());
@@ -548,7 +556,15 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
         .prefix(3)
         .unwrap();
     let (drafts3, _, _) = drafter
-        .draft_tree_round_with_hooks(d_req, &[0, 1, 2], multi3, 7, &mut |_, _| {}, &mut || Ok(()))
+        .draft_tree_round_with_hooks(
+            d_req,
+            &[0, 1, 2],
+            None,
+            multi3,
+            7,
+            &mut |_, _| {},
+            &mut || Ok(()),
+        )
         .unwrap();
     assert!(!drafts3.is_empty());
 
@@ -679,6 +695,7 @@ fn commit_tree_records_sync_event_for_streams_compaction() {
             branch_threshold: 0.80,
             single_graph: true,
             deep_sampled: true,
+            ..MtpTreeConfig::default()
         },
         ..ExecutorOptions::default()
     };

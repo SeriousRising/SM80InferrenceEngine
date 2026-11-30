@@ -1,5 +1,11 @@
 # Next steps
 
+## November 30 Wave V1A startup and serving
+
+| Unit | Scope and verified evidence | State | Implementation model, effort and review rounds |
+|---|---|---|---|
+| Wave V1A | Parallel rank startup, per-device BF16 prefill cache, learned shared prefixes, batched streaming detokenization, DP routing and MTP scheduling. Formatting and all-target compilation passed. Rust passed 1,190 tests with 21 ignored. Python passed 481 tests with 49 skipped. | Implemented on `t3/wave-v1a-lossless-optimizations` from `b2cd33ac`. Local validation used CPU and mock drivers. Native SM80 numerical parity, startup latency and throughput remain unmeasured. | Codex `gpt-6.2-astra`, max effort, 0 independent review rounds |
+
 ## November 29 Qwen 3.8 Flash Next NVFP4 v16 Audit, GDN Delta Replay & Lossless Perf Release (`main`) — **Merged, Qualified on VM131 (`2× CMP 170HX`), & Promoted Live on `:18420`**
 
 Receipts: `.local/sm80-audit-20261129/{astra-findings.md,neon-findings.md,triage-plan.md,colab-gpu-receipts.json}`, `.local/hillclimb-qwen38/{screen_v16_r1.json,qual_v16_final.json,qualify_v16_final.py,ledger.jsonl,vm131-rollback.md}`. Delivered validated codebase audit fixes + 8 surviving opt-in **100% lossless** SM80 performance flags across 7 versioned SM80 kernel packs (`gdn_cuda_v16`, `router_cuda_v16`, `qsa_cuda_v16`, `qsa_prefill_cuda_v16`, `gdn_chunk_cuda_v16`, `hc_cuda_v16`, `marlin_moe_fast_v16`; `95` kernels, `0 B` stack / `0 B` local spills, `0 ULP` live GPU parity), independently reviewed (`claude-fable-5-2 high`, Round-2 `APPROVED` `0/0`), merged onto local `main`, and promoted live on VM131 `:18420` (`sm80-serve-qwen38-v16`, `pid 444600`, `health 200` in `133 s`, **`60,642 / 60,522 MiB` idle = `-2.21 GiB` VRAM saved vs `v15`**, rollback preserved to `serve-18420.sh.bak-v15-20261129` + `v14`–`All-21`).

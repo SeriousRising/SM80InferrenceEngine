@@ -35,7 +35,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::dp::{DpRouter, RouterState};
-use super::engine::{BatchEvent, BatchedEngine, Engine, GenerateOutcome, GroupMember};
+use super::engine::{
+    BatchEvent, BatchedEngine, Engine, EngineContexts, GenerateOutcome, GroupMember,
+};
 use super::inkling2;
 use super::openai::{
     ApiError, ChatRequest, SamplingPolicy, Usage, chunk_json, completion_json, models_json,
@@ -43,7 +45,7 @@ use super::openai::{
     usage_chunk_json, with_reasoning,
 };
 use super::thinking::{self, Part, ReplyFormat, ReplyStream};
-use super::tokenizer::{Tokenizer, TokenizerError, unmark};
+use super::tokenizer::{MAX_BATCH_IDS, MAX_DECODE_ROWS, Tokenizer, TokenizerError, unmark};
 use super::tool_calls::ToolCall;
 use crate::executor::DEFAULT_MAX_CONTEXT;
 use crate::executor::sample::Sampling;
@@ -327,6 +329,23 @@ where
         > + Send
         + 'static,
 {
+    spawn_worker_with_contexts(eos_ids, move |_| factory())
+}
+
+pub fn spawn_worker_with_contexts<F>(eos_ids: Vec<i64>, factory: F) -> Result<WorkerHandle, String>
+where
+    F: for<'ctx> FnOnce(
+            &'ctx mut EngineContexts,
+        ) -> Result<
+            (
+                Box<dyn Engine + 'ctx>,
+                Box<dyn Tokenizer>,
+                Box<dyn Tokenizer + Send>,
+            ),
+            String,
+        > + Send
+        + 'static,
+{
     let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
     let inflight = Arc::new(AtomicUsize::new(0));
@@ -334,7 +353,8 @@ where
     let thread = {
         let dead = Arc::clone(&dead);
         std::thread::spawn(move || {
-            let (mut engine, mut tokenizer, detok_tokenizer) = match factory() {
+            let mut contexts = EngineContexts::default();
+            let (mut engine, mut tokenizer, detok_tokenizer) = match factory(&mut contexts) {
                 Ok(triple) => {
                     let _ = ready_tx.send(Ok(()));
                     triple
@@ -462,8 +482,17 @@ impl WindowDetokenizer {
         tokenizer: &mut dyn Tokenizer,
         ids: &[i32],
     ) -> Result<String, TokenizerError> {
-        let offset = self.head_bytes;
         let window = self.decode_timed(tokenizer, &ids[self.start..])?;
+        self.push_decoded(tokenizer, ids, &window)
+    }
+
+    fn push_decoded(
+        &mut self,
+        tokenizer: &mut dyn Tokenizer,
+        ids: &[i32],
+        window: &str,
+    ) -> Result<String, TokenizerError> {
+        let offset = self.head_bytes;
         if ids.len() - self.start > DETOK_WINDOW_MAX {
             let mut commit = ids.len() - self.start - DETOK_WINDOW_KEEP;
             // A split multi-byte character at the commit point makes the
@@ -836,6 +865,13 @@ struct DetokState {
 }
 
 impl DetokState {
+    fn append_tokens(&mut self, tokens: &[i32]) -> usize {
+        let from = self.ids.len();
+        self.ids.extend_from_slice(tokens);
+        self.completion_tokens += tokens.len();
+        from
+    }
+
     /// Sends newly decoded text to the client; false when it is gone.
     /// Without thinking or tools the text is the delta, exactly as
     /// before either existed; otherwise it goes through the parser.
@@ -1067,13 +1103,9 @@ impl DetokState {
 /// The detokenization thread, shared by the serial worker (Unit QQQ)
 /// and the batched worker (Unit MMM): sole owner of its tokenizer
 /// instance (a second helper process; admission encoding keeps its
-/// own on the engine thread). Applies one
-/// `WindowDetokenizer::push_batch` per `Tokens` message — one engine
-/// batch in the serial worker, one scheduler step's tokens for the
-/// request in the batched worker — plus one final `finish`. Under
-/// batched MTP a step batch can hold several tokens, so SSE deltas
-/// are coarser than the old per-token synchronous loop's; the
-/// concatenated text is unchanged.
+/// own on the engine thread). With fast IPC, coalesces already queued updates
+/// from distinct streaming slots into one marked-window decode. Each slot still
+/// receives the same token deltas in order, followed by its final flush.
 /// Exits when every `DetokMsg` sender drops, after draining queued
 /// messages. Each queued message can cost one decode, bounded by the
 /// tokenizer helper's read timeout, so a helper that keeps wedging
@@ -1088,7 +1120,8 @@ fn run_detok_loop(
     let mut states: HashMap<u64, DetokState> = HashMap::new();
     let mut inkling2_ids: Option<Option<inkling2::Inkling2TokenIds>> = None;
     let mut qwen_think_close_id: Option<Option<i32>> = None;
-    for message in rx {
+    let mut pending = None;
+    while let Some(message) = pending.take().or_else(|| rx.recv().ok()) {
         match message {
             DetokMsg::Register {
                 id,
@@ -1136,56 +1169,99 @@ fn run_detok_loop(
                 );
             }
             DetokMsg::Tokens { id, tokens } => {
-                // Unknown ids already reached a terminal state here
-                // (failed or disconnected); never resurrect them.
-                let Some(state) = states.get_mut(&id) else {
+                let Some(first) = states.get_mut(&id) else {
                     continue;
                 };
-                let (window, from) = (state.detokenizer.start, state.ids.len());
-                state.ids.extend_from_slice(&tokens);
-                state.completion_tokens += tokens.len();
-                // With fast detok, non-streaming replies do not emit per-step SSE
-                // deltas; buffer generated token IDs and decode/parse once at Finish
-                // instead of invoking tokenizer IPC on every step.
-                if fast_detok && !state.stream {
-                    if state.events.is_closed() {
-                        let state = states.remove(&id).expect("state just used");
-                        state.log("aborted");
+                let mut updates = [(0, 0); MAX_DECODE_ROWS];
+                updates[0] = (id, first.append_tokens(&tokens));
+                if fast_detok && !first.stream {
+                    if first.events.is_closed() {
+                        states.remove(&id).expect("registered slot").log("aborted");
                         let _ = notices.send(DetokNotice { id });
                     }
                     continue;
                 }
-                match state.detokenizer.push_batch(tokenizer, &state.ids) {
-                    Ok(delta) => {
-                        let i2_ids = inkling2_ids.as_ref().and_then(Option::as_ref);
-                        let qwen_close = qwen_think_close_id.flatten();
-                        match state.deliver_step(tokenizer, i2_ids, qwen_close, delta, window, from)
-                        {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                let state = states.remove(&id).expect("state just used");
-                                state.log("aborted");
-                                let _ = notices.send(DetokNotice { id });
-                            }
-                            Err(error) => {
-                                let state = states.remove(&id).expect("state just used");
-                                state.log("detokenize_failed");
-                                let _ = state.events.send(Event::Failed(tokenizer_api_error(
-                                    "detokenization",
-                                    error,
-                                )));
-                                let _ = notices.send(DetokNotice { id });
-                            }
+
+                // The first message has already arrived. Only take other ready streaming
+                // windows, stopping before every control message or repeated slot.
+                let mut count = 1;
+                let mut size = first.ids.len() - first.detokenizer.start;
+                while fast_detok && count < MAX_DECODE_ROWS && size < MAX_BATCH_IDS {
+                    let Ok(next) = rx.try_recv() else { break };
+                    if let DetokMsg::Tokens { id, ref tokens } = next
+                        && !updates[..count].iter().any(|&(seen, _)| seen == id)
+                        && let Some(state) = states.get_mut(&id)
+                        && state.stream
+                    {
+                        let extra = state.ids.len() - state.detokenizer.start + tokens.len();
+                        if extra <= MAX_BATCH_IDS - size {
+                            updates[count] = (id, state.append_tokens(tokens));
+                            count += 1;
+                            size += extra;
+                            continue;
                         }
                     }
-                    Err(error) => {
-                        let state = states.remove(&id).expect("state just used");
+                    pending = Some(next);
+                    break;
+                }
+                let updates = &updates[..count];
+                let decoded = if updates.len() > 1 {
+                    let windows: Vec<_> = updates
+                        .iter()
+                        .map(|(id, _)| {
+                            let state = &states[id];
+                            &state.ids[state.detokenizer.start..]
+                        })
+                        .collect();
+                    let start = Instant::now();
+                    let decoded = tokenizer.decode_marked_batch(&windows);
+                    Some((decoded, start.elapsed()))
+                } else {
+                    None
+                };
+                let mut results = decoded.map(|(rows, elapsed)| (rows.into_iter(), elapsed));
+                for &(id, from) in updates {
+                    let state = states.get_mut(&id).expect("active decode slot");
+                    let window = state.detokenizer.start;
+                    let delta = match &mut results {
+                        Some((rows, elapsed)) => {
+                            state.detokenizer.decode_time += *elapsed;
+                            state.detokenizer.decode_calls += 1;
+                            rows.next()
+                                .unwrap_or_else(|| {
+                                    Err(TokenizerError::Unavailable(
+                                        "missing batch decode row".into(),
+                                    ))
+                                })
+                                .and_then(|text| {
+                                    state.detokenizer.push_decoded(tokenizer, &state.ids, &text)
+                                })
+                        }
+                        None => state.detokenizer.push_batch(tokenizer, &state.ids),
+                    };
+                    let delivered = delta.and_then(|delta| {
+                        state.deliver_step(
+                            tokenizer,
+                            inkling2_ids.as_ref().and_then(Option::as_ref),
+                            qwen_think_close_id.flatten(),
+                            delta,
+                            window,
+                            from,
+                        )
+                    });
+                    if matches!(delivered, Ok(true)) {
+                        continue;
+                    }
+                    let state = states.remove(&id).expect("active decode slot");
+                    if let Err(error) = delivered {
                         state.log("detokenize_failed");
                         let _ = state
                             .events
                             .send(Event::Failed(tokenizer_api_error("detokenization", error)));
-                        let _ = notices.send(DetokNotice { id });
+                    } else {
+                        state.log("aborted");
                     }
+                    let _ = notices.send(DetokNotice { id });
                 }
             }
             DetokMsg::Finish { id, stop } => {
@@ -2141,6 +2217,26 @@ where
         > + Send
         + 'static,
 {
+    spawn_worker_batched_with_contexts(fast_tokenizer_ipc, move |_| factory())
+}
+
+pub fn spawn_worker_batched_with_contexts<F>(
+    fast_tokenizer_ipc: bool,
+    factory: F,
+) -> Result<WorkerHandle, String>
+where
+    F: for<'ctx> FnOnce(
+            &'ctx mut EngineContexts,
+        ) -> Result<
+            (
+                Box<dyn BatchedEngine + 'ctx>,
+                Box<dyn Tokenizer + Send>,
+                Box<dyn Tokenizer + Send>,
+            ),
+            String,
+        > + Send
+        + 'static,
+{
     let (tx, rx) = mpsc::unbounded_channel::<Job>();
     let (wake, wakes) = std_mpsc::sync_channel(1);
     let wake = WakeOnDrop(wake);
@@ -2151,7 +2247,8 @@ where
         let dead = Arc::clone(&dead);
         let wake = wake.clone();
         std::thread::spawn(move || {
-            let (mut engine, tokenizer, detok_tokenizer) = match factory() {
+            let mut contexts = EngineContexts::default();
+            let (mut engine, tokenizer, detok_tokenizer) = match factory(&mut contexts) {
                 Ok(triple) => triple,
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));
@@ -4326,6 +4423,115 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn detok_batch_drains_only_distinct_ready_streams_before_fifo_barriers() {
+        #[derive(Default)]
+        struct Recording {
+            inner: MockTokenizer,
+            batches: Vec<Vec<Vec<i32>>>,
+        }
+        impl Tokenizer for Recording {
+            fn encode_chat(
+                &mut self,
+                _: &[super::super::openai::Message],
+                _: &[Value],
+                _: Option<&Value>,
+            ) -> Result<Vec<i64>, TokenizerError> {
+                unreachable!()
+            }
+            fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
+                self.inner.decode(ids)
+            }
+            fn decode_marked_batch(
+                &mut self,
+                rows: &[&[i32]],
+            ) -> Vec<super::super::tokenizer::DecodedRow> {
+                self.batches.push(rows.iter().map(|r| r.to_vec()).collect());
+                rows.iter()
+                    .map(|r| {
+                        if r.contains(&33) {
+                            Err(TokenizerError::helper("bad row"))
+                        } else {
+                            self.decode(r)
+                        }
+                    })
+                    .collect()
+            }
+        }
+        let (tx, rx) = std_mpsc::channel();
+        let (notices, mut notice_rx) = mpsc::unbounded_channel();
+        let register = |id| {
+            let (events, rx) = mpsc::unbounded_channel();
+            tx.send(DetokMsg::Register {
+                id,
+                events,
+                stream: true,
+                thinking: false,
+                reply_format: ReplyFormat::Qwen,
+                tools: Vec::new(),
+                prompt_tokens: 3,
+                cached_tokens: 0,
+                started: Instant::now(),
+                inflight: InFlight::single(Arc::new(AtomicUsize::new(1))),
+            })
+            .unwrap();
+            rx
+        };
+        let (mut a, mut b, mut c) = (register(1), register(2), register(3));
+        let push = |id, byte: u8| {
+            tx.send(DetokMsg::Tokens {
+                id,
+                tokens: vec![i32::from(byte)],
+            })
+            .unwrap()
+        };
+        push(1, b'a');
+        push(2, b'!');
+        tx.send(DetokMsg::Finish { id: 1, stop: true }).unwrap();
+        push(3, b'b');
+        let mut d = register(4);
+        push(4, b'c');
+        push(3, b'd');
+        push(3, b'e');
+        tx.send(DetokMsg::Abort { id: 4 }).unwrap();
+        tx.send(DetokMsg::FailAll {
+            ids: vec![3],
+            error: ApiError::internal("test failure"),
+        })
+        .unwrap();
+        drop(tx);
+        let mut tokenizer = Recording::default();
+        run_detok_loop(
+            rx,
+            &mut tokenizer,
+            WakingSender {
+                tx: notices,
+                wake: None,
+            },
+            true,
+        );
+        assert_eq!(
+            tokenizer.batches,
+            [vec![vec![97], vec![33]], vec![vec![99], vec![98, 100]]]
+        );
+        assert!(matches!(a.try_recv(), Ok(Event::Delta(v)) if v == "a"));
+        assert!(matches!(
+            a.try_recv(),
+            Ok(Event::Finished {
+                completion_tokens: 1,
+                ..
+            })
+        ));
+        assert!(matches!(b.try_recv(), Ok(Event::Failed(_))));
+        assert_eq!(notice_rx.try_recv().unwrap().id, 2);
+        for text in ["b", "d", "e"] {
+            assert!(matches!(c.try_recv(), Ok(Event::Delta(v)) if v == text));
+        }
+        assert!(matches!(c.try_recv(), Ok(Event::Failed(_))));
+        assert!(matches!(d.try_recv(), Ok(Event::Delta(v)) if v == "c"));
+        assert!(matches!(d.try_recv(), Ok(Event::Aborted)));
     }
 
     /// Direct detok-thread test: interleaved batches for two requests

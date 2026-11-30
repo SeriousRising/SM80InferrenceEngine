@@ -1,8 +1,6 @@
 //! Shared native-engine setup and the generation loop used by
 //! `sm80-generate` (setup only; it keeps its reporting loop) and
-//! `sm80-serve` (setup + [`NativeEngine`]). Contexts are leaked to
-//! `'static`: both binaries load the engine once for the process
-//! lifetime, and the executors borrow their CUDA contexts.
+//! `sm80-serve` (setup + [`NativeEngine`]). Executors borrow their worker's CUDA contexts.
 
 use std::error::Error;
 use std::io::Write;
@@ -38,8 +36,8 @@ use crate::executor::{
     HcKernels, Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_DRAFTS, MAX_LARGE_STEP_TOKENS,
     MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits,
     QwenHcCudaMode, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm, VOCAB_SIZE,
-    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_cached,
-    open_host_tensors_from_manifest_cached, pp_layer_ranges, validate_marlin_dense_decode_config,
+    W8A16_LM_HEAD_BYTES, W8a16Backend, open_host_tensors_from_manifest_cached, pp_layer_ranges,
+    validate_marlin_dense_decode_config,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -112,6 +110,7 @@ pub struct EngineConfig {
     pub pp_peer_double_buffer: bool,
     pub pp_prefill_async_dma: bool,
     pub kernels: Option<PathBuf>,
+    pub parallel_rank_load: bool,
     pub device0: i32,
     pub device1: i32,
     pub eos_id: Option<i64>,
@@ -168,6 +167,7 @@ pub struct EngineConfig {
     /// `--mtp-tree-deep-sampled` (Wave v16): allow adaptive `Fork5` tree drafting on sampled
     /// solo requests at deep context (`>= 32k`, requires `--mtp-tree`; default off).
     pub mtp_tree_deep_sampled: bool,
+    pub mtp_tree_proposal_presence: bool,
     /// `--fast-ple-stage` (Unit P26v2): opt-in parallel PLE+embedding staging pool
     /// with 2-thread async speculative prefetching and parallel prefill `madvise`
     /// on rank 0 (default off).
@@ -270,6 +270,7 @@ impl Default for EngineConfig {
             pp_peer_double_buffer: false,
             pp_prefill_async_dma: false,
             kernels: None,
+            parallel_rank_load: false,
             device0: 0,
             device1: 1,
             eos_id: None,
@@ -296,6 +297,7 @@ impl Default for EngineConfig {
             mtp_tree_branch_threshold: None,
             mtp_tree_single_graph: false,
             mtp_tree_deep_sampled: false,
+            mtp_tree_proposal_presence: false,
             fast_ple_stage: false,
             inkling_full_graphs: false,
             inkling_serve_graphs: false,
@@ -435,11 +437,12 @@ pub const ENGINE_USAGE: &str = "\
  --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16, --draft-vocab; default off)\n\
  --mtp-batch-fast             Wave P4a opt-in multi-request (batch 2..8) MTP fast path: batch last-row absorb gather, uneven absorb graphs up to batch 8, and graphed multi-request MTP chains (requires --mtp-single-graph and topk_cuda_v8; ~33 KiB GPU 1 when on; default off)\n\
  --mtp-batch-drafts N         Wave P4a opt-in draft horizon N (1..=--mtp) for batches with >=4 requests, leaving c1 and batch 2..3 untouched (default unset)\n\
- --mtp-reuse-qsa-selection    Wave D3 opt-in Layer 48 QSA selection reuse across chained M=1 draft steps when visible_blocks > 512 (requires --mtp-single-graph; 100% target-lossless, 0 B extra VRAM; default off)\n\
+ --mtp-reuse-qsa-selection    Wave D3 opt-in Layer 48 QSA selection reuse across chained draft steps when every active slot has >512 visible blocks (requires --mtp-single-graph; 100% target-lossless, 0 B extra VRAM; default off)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
  --marlin-dense-n32-decode    Wave D5 opt-in zero-lock 3-stage SM80 N=32 narrow-N dense Marlin decode/absorb tiles for M<=32 (requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-sk4-decode    Wave D8 opt-in coalesced N=64 parallel self-cleaning Split-K=4 3-stage SM80 m8 decode tile (160 CTAs for N=2560; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
+ --prefill-dequant-cache-mib N  retain up to N MiB of pre-expanded P1a projections per device (default 0)\n\
  --marlin-dense-dequant-cublas  Wave P1a opt-in prefill (M>=512) lossless .marlin->BF16 dequant + cuBLASLt Tensor-Core GEMM (+80 MiB/GPU reusable scratch; never dequants lm_head/draft_head; requires --w8a16-backend marlin --gemm cublas; default off)\n\
  --marlin-dense-batch-decode  Wave P1b opt-in M=9..64 multi-CTA occupancy + coalesced Split-K=4 3-stage SM80 batch-decode tiles with exact shared memory (leaves M<=8 and M>64 untouched; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
@@ -531,6 +534,7 @@ pub const ENGINE_USAGE: &str = "\
  --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)\n\
  --mtp-tree                   opt-in 100% lossless M<=8 MTP tree speculation for solo c1 decode (requires --mtp, --gdn-decode-fast, --qsa-cuda-select, and --max-batch >= 2; default off)\n\
  --mtp-tree-topology MODE     tree preset for --mtp-tree: adaptive (default), deep-asym, fork2, bal2, wide3, bush, fork5, chain\n\
+ --mtp-tree-proposal-presence  apply committed reply presence penalties to Fork5 root proposals (default off)\n\
  --mtp-tree-branch-threshold F  adaptive EMA sensitivity scalar in (0, 1] controlling entry into Fork5 tree mode (default 0.80 -> enter EMA 2.00; requires --mtp-tree)";
 
 #[derive(Clone, Debug, Default)]
@@ -662,6 +666,7 @@ impl EngineConfig {
             "--mtp-c1-adaptive-ema" => self.mtp_c1_adaptive_ema = true,
             "--mtp-tree" => self.mtp_tree = true,
             "--mtp-tree-single-graph" => self.mtp_tree_single_graph = true,
+            "--mtp-tree-proposal-presence" => self.mtp_tree_proposal_presence = true,
             "--mtp-tree-deep-sampled" => self.mtp_tree_deep_sampled = true,
             "--inkling-full-graphs" => self.inkling_full_graphs = true,
             "--inkling-serve-graphs" => self.inkling_serve_graphs = true,
@@ -769,6 +774,7 @@ impl EngineConfig {
             | "--inkling-ops-kernels"
             | "--pp-peer"
             | "--pp-split"
+            | "--prefill-dequant-cache-mib"
             | "--prefill-chunk"
             | "--mtp"
             | "--mtp-c1-drafts"
@@ -878,6 +884,11 @@ impl EngineConfig {
                     .map_err(|_| "--pp-split must be an integer".to_owned())?;
                 pp_layer_ranges(split).map_err(|error| error.to_string())?;
                 self.pp_split = split;
+            }
+            "--prefill-dequant-cache-mib" => {
+                self.options.prefill_dequant_cache_mib = value
+                    .parse()
+                    .map_err(|_| "--prefill-dequant-cache-mib requires a nonnegative integer")?
             }
             "--prefill-chunk" => {
                 let max_prefill = MAX_LARGE_STEP_TOKENS.max(MAX_INKLING2_STEP_TOKENS);
@@ -1927,6 +1938,11 @@ impl EngineConfig {
         {
             return Err("--marlin-dense-batch-decode requires --w8a16-backend marlin".to_owned());
         }
+        if self.options.prefill_dequant_cache_mib > 0 && !self.options.marlin_dense_dequant_cublas {
+            return Err(
+                "--prefill-dequant-cache-mib requires --marlin-dense-dequant-cublas".into(),
+            );
+        }
         if self.options.marlin_dense_dequant_cublas {
             if !matches!(self.options.w8a16_backend, W8a16Backend::Marlin) {
                 return Err(
@@ -2100,6 +2116,9 @@ impl EngineConfig {
         if !self.mtp_tree && self.mtp_tree_single_graph {
             return Err("--mtp-tree-single-graph requires --mtp-tree".to_owned());
         }
+        if !self.mtp_tree && self.mtp_tree_proposal_presence {
+            return Err("--mtp-tree-proposal-presence requires --mtp-tree".into());
+        }
         if !self.mtp_tree && self.mtp_tree_deep_sampled {
             return Err("--mtp-tree-deep-sampled requires --mtp-tree".to_owned());
         }
@@ -2124,6 +2143,7 @@ impl EngineConfig {
                     .unwrap_or(DEFAULT_TREE_BRANCH_THRESHOLD),
                 single_graph: self.mtp_tree_single_graph,
                 deep_sampled: self.mtp_tree_deep_sampled,
+                proposal_presence: self.mtp_tree_proposal_presence,
             };
             tree_cfg.validate().map_err(|e| e.to_string())?;
             self.options.mtp_tree = tree_cfg;
@@ -2708,10 +2728,10 @@ pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
     Ok(ids)
 }
 
-fn require_sm80(context: &Context) -> Result<(), Box<dyn Error>> {
+fn require_sm80(context: &Context) -> Result<(), String> {
     let info = context.device_info();
     if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
-        return Err(format!("device {} is not SM80", info.ordinal).into());
+        return Err(format!("device {} is not SM80", info.ordinal));
     }
     Ok(())
 }
@@ -2874,37 +2894,6 @@ where
     })
 }
 
-fn load_mapped_rank<'ctx>(
-    context: &'ctx Context,
-    mapped_bytes: &[u8],
-    kernels: &Path,
-    options: &ExecutorOptions,
-    host_cache: &mut VerifiedHostCache,
-) -> Result<Layer0Executor<'ctx>, Box<dyn Error>> {
-    let (options, _) = open_host_tensors_cached(mapped_bytes, options, host_cache)?;
-    let (executor, _) = Layer0Executor::load_with_options(
-        context,
-        ExecutionPackage::parse(mapped_bytes)?,
-        kernels,
-        &options,
-    )?;
-    Ok(executor)
-}
-
-fn load_prevalidated_rank<'ctx>(
-    context: &'ctx Context,
-    package: ValidatedPackage<'_>,
-    kernels: &Path,
-    options: &ExecutorOptions,
-    host_cache: &mut VerifiedHostCache,
-) -> Result<Layer0Executor<'ctx>, Box<dyn Error>> {
-    let (options, _) =
-        open_host_tensors_from_manifest_cached(package.manifest(), options, host_cache)?;
-    let (executor, _) =
-        Layer0Executor::load_validated_with_options(context, package, kernels, &options)?;
-    Ok(executor)
-}
-
 /// Builds the MTP drafter's [`ExecutorOptions`] from [`EngineConfig`], propagating
 /// `qwen_hc_cuda*`, `max_step_tokens` (sized to `config.prefill_chunk` up to 4096 for
 /// Wave Q9 device-side prefill absorb), and the shared cuBLASLt seed table.
@@ -2977,9 +2966,9 @@ fn mtp_drafter_options(
 }
 
 /// A fully loaded two-rank engine plus its optional MTP drafter.
-pub struct LoadedEngine {
-    pub generator: TwoRankGenerator<'static, 'static>,
-    pub drafter: Option<MtpDrafter<'static>>,
+pub struct LoadedEngine<'ctx> {
+    pub generator: TwoRankGenerator<'ctx, 'ctx>,
+    pub drafter: Option<MtpDrafter<'ctx>>,
     pub draft_vocab: Option<Arc<DraftVocab>>,
     pub draft_head_additional_device_bytes: usize,
     pub payload_mode: PpPayloadMode,
@@ -3006,33 +2995,131 @@ fn draft_head_additional_device_bytes(
     }
 }
 
+/// The worker drops the borrowed engine before destroying these contexts, including on unwind.
+#[derive(Default)]
+pub struct EngineContexts {
+    rank0: Option<Context>,
+    rank1: Option<Context>,
+}
+
+struct EmptyRank0<'ctx>(&'ctx mut Option<Context>);
+
+// SAFETY: constructed only for an empty, exclusively borrowed slot. Its newly created context
+// is inaccessible to the owner until the scoped loader joins.
+unsafe impl Send for EmptyRank0<'_> {}
+
+impl<'ctx> EmptyRank0<'ctx> {
+    fn new(slot: &'ctx mut Option<Context>) -> Self {
+        assert!(slot.is_none());
+        Self(slot)
+    }
+
+    fn init(self, context: Context) -> &'ctx Context {
+        self.0.insert(context)
+    }
+}
+
+struct StartupRank0<'ctx> {
+    context: &'ctx Context,
+    rank: Layer0Executor<'ctx>,
+}
+
+// SAFETY: only the private startup loader constructs this aggregate, from a fresh, unaliased
+// context and its first executor. No CUDA resource escapes that loader, and all its streams
+// and host work are drained before it returns. The scope joins before the caller can use the
+// context slot. Layer0Executor::drop also binds the context on error and unwind.
+unsafe impl Send for StartupRank0<'_> {}
+
+fn load_rank_pair<'ctx, T>(
+    contexts: &'ctx mut EngineContexts,
+    config: &EngineConfig,
+    create_context: fn(i32) -> crate::cuda::Result<Context>,
+    load0: impl FnOnce(&'ctx Context) -> Result<Layer0Executor<'ctx>, Box<dyn Error + Send + Sync>>
+    + Send,
+    load1: impl FnOnce(&'ctx Context, Option<CublasLtTuning>, usize) -> Result<T, Box<dyn Error>>,
+) -> Result<(Layer0Executor<'ctx>, T), Box<dyn Error>> {
+    *contexts = EngineContexts::default();
+    let load_device1 = |seed, used| {
+        let ctx = contexts.rank1.insert(create_context(config.device1)?);
+        require_sm80(ctx)?;
+        load1(ctx, seed, used)
+    };
+    let cubins = crate::executor::StartupCubins::default();
+    cubins.during(|| {
+        if !config.parallel_rank_load
+            || config.device0 == config.device1
+            || config.options.cublaslt_autotune_startup
+        {
+            let ctx = contexts.rank0.insert(create_context(config.device0)?);
+            require_sm80(ctx)?;
+            let rank = load0(ctx).map_err(|error| -> Box<dyn Error> { error })?;
+            let seed = rank
+                .export_cublaslt_tuning()
+                .filter(|table| !table.entries.is_empty());
+            let used = if config.device0 == config.device1 {
+                rank.prefill_dequant_cache_bytes()
+            } else {
+                0
+            };
+            return Ok((rank, load_device1(seed, used)?));
+        }
+        let slot = EmptyRank0::new(&mut contexts.rank0);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                cubins.during(
+                    || -> Result<StartupRank0<'ctx>, Box<dyn Error + Send + Sync>> {
+                        let ctx = slot.init(create_context(config.device0)?);
+                        require_sm80(ctx)?;
+                        assert!(ctx.exclusively_owned());
+                        let rank = load0(ctx)?;
+                        rank.drain_for_startup_transfer()?;
+                        Ok(StartupRank0 { context: ctx, rank })
+                    },
+                )
+            });
+            // Always receive the rank and bind its context before propagating a peer failure.
+            let other =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_device1(None, 0)));
+            let ready = worker
+                .join()
+                .map_err(|_| "rank-0 startup worker panicked")?
+                .map_err(|error| -> Box<dyn Error> { error })?;
+            ready.context.make_current()?;
+            let other = other.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            Ok((ready.rank, other))
+        })
+    })
+}
+
 /// Loads both ranks, the drafter and the PP payload path for non-batched
 /// callers (`sm80-generate`, `sm80-serve --max-batch 1`). Never enables
 /// `mtp_single_graph` (which only `BatchedMtpDrafter` uses), avoiding ~321 MiB
-/// of unused `MtpSingleGraphState` allocation. The two contexts are leaked;
-/// the engine lives for the process lifetime.
-pub fn load_engine(
+/// of unused `MtpSingleGraphState` allocation.
+pub fn load_engine<'ctx>(
+    contexts: &'ctx mut EngineContexts,
     config: &EngineConfig,
     record_margins: bool,
-) -> Result<LoadedEngine, Box<dyn Error>> {
-    load_engine_with(config, record_margins, false)
+) -> Result<LoadedEngine<'ctx>, Box<dyn Error>> {
+    load_engine_with(contexts, config, record_margins, false)
 }
 
 /// Loads both ranks, the drafter and the PP payload path for batched serving
 /// (`sm80-serve --max-batch >= 2` -> `native_batched_engine` / `BatchedMtpDrafter`),
 /// allowing `--mtp-single-graph` when requested in `config`.
-pub fn load_engine_batched(
+pub fn load_engine_batched<'ctx>(
+    contexts: &'ctx mut EngineContexts,
     config: &EngineConfig,
     record_margins: bool,
-) -> Result<LoadedEngine, Box<dyn Error>> {
-    load_engine_with(config, record_margins, true)
+) -> Result<LoadedEngine<'ctx>, Box<dyn Error>> {
+    load_engine_with(contexts, config, record_margins, true)
 }
 
-fn load_engine_with(
+fn load_engine_with<'ctx>(
+    contexts: &'ctx mut EngineContexts,
     config: &EngineConfig,
     record_margins: bool,
     batched_drafter: bool,
-) -> Result<LoadedEngine, Box<dyn Error>> {
+) -> Result<LoadedEngine<'ctx>, Box<dyn Error>> {
     let (rank0_package, rank1_package, kernels) =
         config.require_packages().map_err(Box::<dyn Error>::from)?;
     let draft_vocab = match &config.draft_vocab_file {
@@ -3055,8 +3142,6 @@ fn load_engine_with(
 
     let mut host_cache = VerifiedHostCache::new();
     let (rank0_layers, rank1_layers) = pp_layer_ranges(config.pp_split)?;
-    let context0: &'static Context = Box::leak(Box::new(Context::new(config.device0)?));
-    require_sm80(context0)?;
     let options0 = ExecutorOptions {
         pipeline_payload: true,
         layers: Some(rank0_layers),
@@ -3080,218 +3165,241 @@ fn load_engine_with(
             && config.options.mtp_tree_implicit_short_selection,
         ..config.options.clone()
     };
-    let (rank0, rank1, drafter, shared_cublaslt_tuning) = run_with_prevalidated_packages(
+    let (rank0, (rank1, drafter, shared_cublaslt_tuning)) = run_with_prevalidated_packages(
         rank1_package,
         config.mtp_package.as_deref(),
         PREVALIDATE_MAX_WORKERS,
         |prevalidator| {
             let mapped0 = MappedFile::open(rank0_package)?;
-            let rank0 = load_mapped_rank(
-                context0,
+            // Keep the mapping with its uploader, so its file-backed pages can be
+            // reclaimed as soon as rank 0 finishes (also on the serial path).
+            let (options0, _) = crate::executor::open_host_tensors_cached(
                 mapped0.bytes(),
-                kernels,
                 &options0,
                 &mut host_cache,
             )?;
-            drop(mapped0);
-            if !rank0.has_embedding() {
-                return Err("rank-0 package has no embed_tokens.weight".into());
-            }
-            eprintln!(
-                "loaded rank 0 (layers {}-{}) on device {}",
-                rank0_layers.0, rank0_layers.1, config.device0
-            );
-            // Propagate rank 0's loaded/tuned cuBLASLt plans in-memory to rank 1 (and then the
-            // merged table, including rank 1's `lm_head` plans, to the MTP drafter) so shared
-            // shapes are tuned at most once across all three executors and `--draft-head bf16`
-            // inherits `lm_head` plans.
-            let mut shared_cublaslt_tuning = rank0
-                .export_cublaslt_tuning()
-                .filter(|table| !table.entries.is_empty());
-            let context1: &'static Context = Box::leak(Box::new(Context::new(config.device1)?));
-            require_sm80(context1)?;
-            let defer_lm_head_drop = config.mtp > 0
-                && config.options.int8_projections_replace
-                && config
-                    .options
-                    .int8_projections
-                    .contains(&Int8ProjectionFamily::LmHead);
-            let options1 = ExecutorOptions {
-                final_head: true,
-                head_multi: config.mtp > 0,
-                head_margins: record_margins,
-                head_topk_check: config.check_topk,
-                layers: Some(rank1_layers),
-                cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
-                    None
-                } else {
-                    config.options.cublaslt_tuning.clone()
-                },
-                cublaslt_seed_tuning: shared_cublaslt_tuning.clone(),
-                save_cublaslt_tuning: None,
-                fast_ple_stage: false,
-                fast_gpu_embed_ple_upload: false,
-                pp_peer_double_buffer: false,
-                pp_prefill_async_dma: config.pp_prefill_async_dma
-                    || config.options.pp_prefill_async_dma,
-                mtp_fc_w8a16: false,
-                mtp_fc_overlap: false,
-                mtp_single_graph: false,
-                mtp_batch_fast: false,
-                mtp_reuse_qsa_selection: false,
-                mtp_prefill_cache_only: false,
-                mtp_tree: if batched_drafter {
-                    config.options.mtp_tree
-                } else {
-                    MtpTreeConfig::default()
-                },
-                defer_replaced_lm_head_drop: defer_lm_head_drop,
-                ..config.options.clone()
-            };
-            let validated_rank1 = prevalidator.take_rank1()?;
-            let mut rank1 = load_prevalidated_rank(
-                context1,
-                validated_rank1,
-                kernels,
-                &options1,
-                &mut host_cache,
-            )?;
-            eprintln!(
-                "loaded rank 1 (layers {}-{}) on device {}",
-                rank1_layers.0, rank1_layers.1, config.device1
-            );
-            if let Some(table) = rank1.export_cublaslt_tuning()
-                && !table.entries.is_empty()
-            {
-                shared_cublaslt_tuning
-                    .get_or_insert_with(CublasLtTuning::default)
-                    .merge(table);
-            }
-            let shared_lm_head = if config.mtp > 0 && config.options.draft_head == DraftHead::Bf16 {
-                Some(
-                    rank1
-                        .shared_lm_head()
-                        .ok_or("rank 1 has no lm_head to share with the drafter")?,
-                )
-            } else {
-                None
-            };
-            // When `--int8-projections ...,lm_head --int8-projections-replace` is active with
-            // MTP, extract the drafter's head while rank 1's BF16 `lm_head.weight` is still
-            // resident, then drop rank 1's BF16 copy before the drafter allocates.
-            let pre_quantized_lm_head =
-                if defer_lm_head_drop && config.options.draft_head == DraftHead::W8a16 {
-                    let head = match &draft_vocab {
-                        Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
-                        None => rank1.quantized_lm_head()?,
-                    };
-                    Some(head)
-                } else {
-                    None
-                };
-            if defer_lm_head_drop {
-                rank1.drop_replaced_bf16_lm_head();
-            }
-            let drafter = match prevalidator.take_mtp()? {
-                Some(validated_mtp) => {
-                    let options = mtp_drafter_options(
-                        config,
-                        draft_vocab.clone(),
-                        shared_cublaslt_tuning.clone(),
-                        batched_drafter,
+            load_rank_pair(
+                contexts,
+                config,
+                Context::new,
+                move |context0| {
+                    let (rank0, _) = Layer0Executor::load_with_options(
+                        context0,
+                        ExecutionPackage::parse(mapped0.bytes())?,
+                        kernels,
+                        &options0,
+                    )?;
+                    if !rank0.has_embedding() {
+                        return Err("rank-0 package has no embed_tokens.weight".into());
+                    }
+                    eprintln!(
+                        "loaded rank 0 (layers {}-{}) on device {}",
+                        rank0_layers.0, rank0_layers.1, config.device0
                     );
-                    let (options, _) = open_host_tensors_from_manifest_cached(
-                        validated_mtp.manifest(),
-                        &options,
+                    Ok(rank0)
+                },
+                |context1, mut shared_cublaslt_tuning, cache_used| {
+                    let defer_lm_head_drop = config.mtp > 0
+                        && config.options.int8_projections_replace
+                        && config
+                            .options
+                            .int8_projections
+                            .contains(&Int8ProjectionFamily::LmHead);
+                    let options1 = ExecutorOptions {
+                        final_head: true,
+                        head_multi: config.mtp > 0,
+                        head_margins: record_margins,
+                        head_topk_check: config.check_topk,
+                        layers: Some(rank1_layers),
+                        cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
+                            None
+                        } else {
+                            config.options.cublaslt_tuning.clone()
+                        },
+                        cublaslt_seed_tuning: shared_cublaslt_tuning
+                            .clone()
+                            .or_else(|| config.options.cublaslt_seed_tuning.clone()),
+                        save_cublaslt_tuning: None,
+                        fast_ple_stage: false,
+                        fast_gpu_embed_ple_upload: false,
+                        pp_peer_double_buffer: false,
+                        pp_prefill_async_dma: config.pp_prefill_async_dma
+                            || config.options.pp_prefill_async_dma,
+                        mtp_fc_w8a16: false,
+                        mtp_fc_overlap: false,
+                        mtp_single_graph: false,
+                        mtp_batch_fast: false,
+                        mtp_reuse_qsa_selection: false,
+                        mtp_prefill_cache_only: false,
+                        mtp_tree: if batched_drafter {
+                            config.options.mtp_tree
+                        } else {
+                            MtpTreeConfig::default()
+                        },
+                        defer_replaced_lm_head_drop: defer_lm_head_drop,
+                        ..config.options.clone()
+                    };
+                    let validated_rank1 = prevalidator.take_rank1()?;
+                    let (options1, _) = open_host_tensors_from_manifest_cached(
+                        validated_rank1.manifest(),
+                        &options1,
                         &mut host_cache,
                     )?;
-                    let host = options
-                        .host_tensors
-                        .clone()
-                        .ok_or("the MTP package needs its host tensors (--checkpoint-dir)")?;
-                    let shared_qsa_step = if options.qwen_slim_scratch {
-                        rank1.shared_qsa_step_scratch().filter(|shared| {
-                            options
-                                .effective_max_step_tokens()
-                                .is_ok_and(|flat| shared.max_flat_rows() == flat)
-                                && shared.max_context()
-                                    == options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT)
-                        })
-                    } else {
-                        None
-                    };
-                    let shared_qsa_bytes = shared_qsa_step.as_ref().map(|s| s.byte_len());
-                    let shared_marlin_dequant = if options.marlin_dense_dequant_cublas {
-                        rank1.shared_marlin_dense_dequant_scratch()
-                    } else {
-                        None
-                    };
-                    let (mut executor, _) = Layer0Executor::load_validated_with_shared_scratch(
+                    let (mut rank1, _) = Layer0Executor::load_validated_with_shared_scratch(
                         context1,
-                        validated_mtp,
+                        validated_rank1,
                         kernels,
-                        &options,
-                        shared_qsa_step,
-                        shared_marlin_dequant,
+                        &options1,
+                        None,
+                        None,
+                        cache_used,
                     )?;
-                    if let Some(table) = executor.export_cublaslt_tuning()
+                    eprintln!(
+                        "loaded rank 1 (layers {}-{}) on device {}",
+                        rank1_layers.0, rank1_layers.1, config.device1
+                    );
+                    if let Some(table) = rank1.export_cublaslt_tuning()
                         && !table.entries.is_empty()
                     {
                         shared_cublaslt_tuning
                             .get_or_insert_with(CublasLtTuning::default)
                             .merge(table);
                     }
-                    match config.options.draft_head {
-                        DraftHead::Bf16 => executor.install_shared_lm_head(
-                            shared_lm_head
-                                .ok_or("rank 1 has no lm_head to share with the drafter")?,
-                        )?,
-                        DraftHead::W8a16 => {
-                            let head = match pre_quantized_lm_head {
-                                Some(head) => head,
-                                None => match &draft_vocab {
-                                    Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
-                                    None => rank1.quantized_lm_head()?,
-                                },
-                            };
-                            executor.install_quantized_lm_head(head)?;
-                        }
-                    }
-                    eprintln!(
-                        "loaded MTP drafter on device {} with {} lm_head{}{}",
-                        config.device1,
-                        config.options.draft_head.as_str(),
-                        draft_vocab.as_ref().map_or_else(String::new, |vocab| {
-                            format!(" pruned to {} ids ({} rows)", vocab.file_len(), vocab.len())
-                        }),
-                        shared_qsa_bytes.map_or_else(String::new, |bytes| {
-                            format!(
-                                " (shared rank-1 QSA step scratch: {:.3} GiB saved)",
-                                bytes as f64 / (1u64 << 30) as f64
+                    let shared_lm_head =
+                        if config.mtp > 0 && config.options.draft_head == DraftHead::Bf16 {
+                            Some(
+                                rank1
+                                    .shared_lm_head()
+                                    .ok_or("rank 1 has no lm_head to share with the drafter")?,
                             )
-                        })
-                    );
-                    let mut drafter = MtpDrafter::new(executor, host)?;
-                    if let Some(adaptive) = config.adaptive_mtp_config() {
-                        drafter.set_adaptive_mtp(Some(adaptive))?;
-                        eprintln!(
-                            "adaptive MTP: on (threshold {:.3}, min drafts {}, min batch {}, max drafts {})",
-                            adaptive.threshold,
-                            adaptive.min_drafts,
-                            adaptive.min_batch,
-                            config.max_mtp_drafts()
-                        );
+                        } else {
+                            None
+                        };
+                    // When `--int8-projections ...,lm_head --int8-projections-replace` is active with
+                    // MTP, extract the drafter's head while rank 1's BF16 `lm_head.weight` is still
+                    // resident, then drop rank 1's BF16 copy before the drafter allocates.
+                    let pre_quantized_lm_head =
+                        if defer_lm_head_drop && config.options.draft_head == DraftHead::W8a16 {
+                            let head = match &draft_vocab {
+                                Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
+                                None => rank1.quantized_lm_head()?,
+                            };
+                            Some(head)
+                        } else {
+                            None
+                        };
+                    if defer_lm_head_drop {
+                        rank1.drop_replaced_bf16_lm_head();
                     }
-                    Some(drafter)
-                }
-                None => None,
-            };
-            Ok((rank0, rank1, drafter, shared_cublaslt_tuning))
+                    let drafter = match prevalidator.take_mtp()? {
+                        Some(validated_mtp) => {
+                            let options = mtp_drafter_options(
+                                config,
+                                draft_vocab.clone(),
+                                shared_cublaslt_tuning.clone(),
+                                batched_drafter,
+                            );
+                            let (options, _) = open_host_tensors_from_manifest_cached(
+                                validated_mtp.manifest(),
+                                &options,
+                                &mut host_cache,
+                            )?;
+                            let host = options.host_tensors.clone().ok_or(
+                                "the MTP package needs its host tensors (--checkpoint-dir)",
+                            )?;
+                            let shared_qsa_step = if options.qwen_slim_scratch {
+                                rank1.shared_qsa_step_scratch().filter(|shared| {
+                                    options
+                                        .effective_max_step_tokens()
+                                        .is_ok_and(|flat| shared.max_flat_rows() == flat)
+                                        && shared.max_context()
+                                            == options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT)
+                                })
+                            } else {
+                                None
+                            };
+                            let shared_qsa_bytes = shared_qsa_step.as_ref().map(|s| s.byte_len());
+                            let shared_marlin_dequant = if options.marlin_dense_dequant_cublas {
+                                rank1.shared_marlin_dense_dequant_scratch()
+                            } else {
+                                None
+                            };
+                            let (mut executor, _) =
+                                Layer0Executor::load_validated_with_shared_scratch(
+                                    context1,
+                                    validated_mtp,
+                                    kernels,
+                                    &options,
+                                    shared_qsa_step,
+                                    shared_marlin_dequant,
+                                    cache_used + rank1.prefill_dequant_cache_bytes(),
+                                )?;
+                            if let Some(table) = executor.export_cublaslt_tuning()
+                                && !table.entries.is_empty()
+                            {
+                                shared_cublaslt_tuning
+                                    .get_or_insert_with(CublasLtTuning::default)
+                                    .merge(table);
+                            }
+                            match config.options.draft_head {
+                                DraftHead::Bf16 => executor
+                                    .install_shared_lm_head(shared_lm_head.ok_or(
+                                        "rank 1 has no lm_head to share with the drafter",
+                                    )?)?,
+                                DraftHead::W8a16 => {
+                                    let head = match pre_quantized_lm_head {
+                                        Some(head) => head,
+                                        None => match &draft_vocab {
+                                            Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
+                                            None => rank1.quantized_lm_head()?,
+                                        },
+                                    };
+                                    executor.install_quantized_lm_head(head)?;
+                                }
+                            }
+                            eprintln!(
+                                "loaded MTP drafter on device {} with {} lm_head{}{}",
+                                config.device1,
+                                config.options.draft_head.as_str(),
+                                draft_vocab.as_ref().map_or_else(String::new, |vocab| {
+                                    format!(
+                                        " pruned to {} ids ({} rows)",
+                                        vocab.file_len(),
+                                        vocab.len()
+                                    )
+                                }),
+                                shared_qsa_bytes.map_or_else(String::new, |bytes| {
+                                    format!(
+                                        " (shared rank-1 QSA step scratch: {:.3} GiB saved)",
+                                        bytes as f64 / (1u64 << 30) as f64
+                                    )
+                                })
+                            );
+                            let mut drafter = MtpDrafter::new(executor, host)?;
+                            if let Some(adaptive) = config.adaptive_mtp_config() {
+                                drafter.set_adaptive_mtp(Some(adaptive))?;
+                                eprintln!(
+                                    "adaptive MTP: on (threshold {:.3}, min drafts {}, min batch {}, max drafts {})",
+                                    adaptive.threshold,
+                                    adaptive.min_drafts,
+                                    adaptive.min_batch,
+                                    config.max_mtp_drafts()
+                                );
+                            }
+                            Some(drafter)
+                        }
+                        None => None,
+                    };
+                    Ok((rank1, drafter, shared_cublaslt_tuning))
+                },
+            )
         },
     )?;
     if let Some(save_path) = config.options.save_cublaslt_tuning.as_deref() {
-        let empty = CublasLtTuning::default();
-        let merged = shared_cublaslt_tuning.as_ref().unwrap_or(&empty);
+        let mut merged = rank0.export_cublaslt_tuning().unwrap_or_default();
+        if let Some(peers) = shared_cublaslt_tuning {
+            merged.merge(peers);
+        }
         merged.write_atomic(save_path)?;
         eprintln!(
             "cublaslt tuning saved to {} ({} entries)",
@@ -3396,9 +3504,9 @@ pub trait Engine {
 /// The native two-rank engine behind [`Engine`]: the `sm80-generate`
 /// prefill/decode/MTP loop without its report bookkeeping, reset before
 /// every request after the first.
-pub struct NativeEngine {
-    generator: TwoRankGenerator<'static, 'static>,
-    drafter: Option<MtpDrafter<'static>>,
+pub struct NativeEngine<'ctx> {
+    generator: TwoRankGenerator<'ctx, 'ctx>,
+    drafter: Option<MtpDrafter<'ctx>>,
     mtp: usize,
     prefill_chunk: usize,
     pp_overlap_prefill: bool,
@@ -3439,8 +3547,8 @@ where
     Ok(last_step)
 }
 
-impl NativeEngine {
-    pub fn new(loaded: LoadedEngine, config: &EngineConfig) -> Self {
+impl<'ctx> NativeEngine<'ctx> {
+    pub fn new(loaded: LoadedEngine<'ctx>, config: &EngineConfig) -> Self {
         Self {
             generator: loaded.generator,
             drafter: loaded.drafter,
@@ -3654,7 +3762,7 @@ fn check_context(
     Ok(())
 }
 
-impl Engine for NativeEngine {
+impl Engine for NativeEngine<'_> {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
         let reserve = mtp_context_reserve(max_tokens, self.mtp);
         check_context(prompt_tokens, max_tokens, reserve, self.max_context)
@@ -4204,7 +4312,7 @@ pub trait BatchBackend {
     }
 }
 
-impl BatchBackend for BatchedGenerator<'static, 'static> {
+impl BatchBackend for BatchedGenerator<'_, '_> {
     type Slot = BatchedRequest;
 
     fn slots(&self) -> usize {
@@ -4843,7 +4951,12 @@ impl TreeAdaptiveEma {
             Some(max_d) if accepted >= max_d => Self::CENSORED_CEILING_CREDIT,
             _ => accepted as f64,
         };
-        self.ema = (1.0 - Self::ALPHA) * self.ema + Self::ALPHA * sample;
+        let alpha = if self.rounds <= Self::MIN_ROUNDS {
+            0.35
+        } else {
+            Self::ALPHA
+        };
+        self.ema = (1.0 - alpha) * self.ema + alpha * sample;
         if self.use_tree {
             if self.ema > self.exit_tree {
                 self.use_tree = false;
@@ -4863,9 +4976,9 @@ impl TreeAdaptiveEma {
 /// untouched.
 pub const MTP_BATCH_DRAFTS_MIN_BATCH: usize = 4;
 
-pub struct BatchedMtpBackend {
-    generator: BatchedGenerator<'static, 'static>,
-    drafter: BatchedMtpDrafter<'static>,
+pub struct BatchedMtpBackend<'ctx> {
+    generator: BatchedGenerator<'ctx, 'ctx>,
+    drafter: BatchedMtpDrafter<'ctx>,
     draft_count: usize,
     /// Optional single-request (`c1`) draft width (`--mtp-c1-drafts`, Wave Q27).
     /// When set, solo requests (`live_slots <= 1 && batch_len <= 1`) draft `c1`
@@ -4987,21 +5100,20 @@ fn normalize_verify_batch<'a>(
 }
 
 /// Pure gating helper for routing solo `c1` rounds directly to `mtp_round_with_stop`
-/// when `--pp-pipeline-mtp` + `--mtp-tree` are active and there is no second group or
+/// when `--pp-pipeline-mtp` is active and there is no second group or
 /// pending staged group.
-fn should_bypass_pipeline_for_solo_tree(
-    mtp_tree_enabled: bool,
+fn should_bypass_pipeline_for_solo(
     has_pending: bool,
     inputs_len: usize,
     live_slots: usize,
 ) -> bool {
-    mtp_tree_enabled && !has_pending && inputs_len == 1 && live_slots <= 1
+    !has_pending && inputs_len == 1 && live_slots <= 1
 }
 
-impl BatchedMtpBackend {
+impl<'ctx> BatchedMtpBackend<'ctx> {
     pub fn new(
-        generator: BatchedGenerator<'static, 'static>,
-        drafter: BatchedMtpDrafter<'static>,
+        generator: BatchedGenerator<'ctx, 'ctx>,
+        drafter: BatchedMtpDrafter<'ctx>,
         draft_count: usize,
     ) -> Result<Self, String> {
         let max_supported = generator
@@ -5517,12 +5629,12 @@ impl BatchedMtpBackend {
     }
 
     #[cfg(test)]
-    pub(crate) fn generator(&self) -> &BatchedGenerator<'static, 'static> {
+    pub(crate) fn generator(&self) -> &BatchedGenerator<'ctx, 'ctx> {
         &self.generator
     }
 
     #[cfg(test)]
-    pub(crate) fn drafter(&self) -> &BatchedMtpDrafter<'static> {
+    pub(crate) fn drafter(&self) -> &BatchedMtpDrafter<'ctx> {
         &self.drafter
     }
 }
@@ -5538,7 +5650,7 @@ fn mtp_absorb<'a>(input: &BatchPrefillInput<'a, BatchedMtpSlot>) -> (PrefillAbso
     )
 }
 
-impl BatchBackend for BatchedMtpBackend {
+impl BatchBackend for BatchedMtpBackend<'_> {
     type Slot = BatchedMtpSlot;
 
     fn slots(&self) -> usize {
@@ -6035,9 +6147,9 @@ impl BatchBackend for BatchedMtpBackend {
                     let draft_as_tree = self.live_slots <= 1
                         && !draft_stop.forbid_tree_verify
                         && self.should_draft_tree(*slot);
+                    let (rank1, mut commit) = self.generator.draft_ranks();
                     let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
-                        deferred_commit_r0_seconds +=
-                            self.generator.flush_deferred_rank0_commit()?;
+                        deferred_commit_r0_seconds += commit()?;
                         Ok(())
                     };
                     if draft_as_tree {
@@ -6049,12 +6161,13 @@ impl BatchBackend for BatchedMtpBackend {
                         let draft_res = self.drafter.draft_tree_round_with_hooks(
                             slot.drafter,
                             &emitted_i64,
+                            rank1.slot_sampler(slot.target.rank1),
                             multi,
                             draft_count,
                             &mut on_tree_draft,
                             &mut flush_r0,
                         );
-                        let tail_flush = self.generator.flush_deferred_rank0_commit();
+                        let tail_flush = commit();
                         verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
                         if let Ok(extra) = tail_flush {
                             verify_timing.commit_rank0_seconds += extra;
@@ -6086,7 +6199,7 @@ impl BatchBackend for BatchedMtpBackend {
                             &mut on_tree_draft,
                             &mut flush_r0,
                         );
-                        let tail_flush = self.generator.flush_deferred_rank0_commit();
+                        let tail_flush = commit();
                         verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
                         if let Ok(extra) = tail_flush {
                             verify_timing.commit_rank0_seconds += extra;
@@ -6250,8 +6363,9 @@ impl BatchBackend for BatchedMtpBackend {
                     .iter()
                     .map(|&id| i64::from(id))
                     .collect();
+                let (rank1, mut commit) = self.generator.draft_ranks();
                 let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
-                    deferred_commit_r0_seconds += self.generator.flush_deferred_rank0_commit()?;
+                    deferred_commit_r0_seconds += commit()?;
                     Ok(())
                 };
                 let multi_prefix = outcome.multi.prefix(emitted_i64.len()).ok_or_else(|| {
@@ -6260,12 +6374,13 @@ impl BatchBackend for BatchedMtpBackend {
                 let draft_res = self.drafter.draft_tree_round_with_hooks(
                     slot.drafter,
                     &emitted_i64,
+                    rank1.slot_sampler(slot.target.rank1),
                     multi_prefix,
                     draft_count,
                     &mut on_tree_draft,
                     &mut flush_r0,
                 );
-                let tail_flush = self.generator.flush_deferred_rank0_commit();
+                let tail_flush = commit();
                 verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
                 if let Ok(extra) = tail_flush {
                     verify_timing.commit_rank0_seconds += extra;
@@ -6420,13 +6535,9 @@ impl BatchBackend for BatchedMtpBackend {
                 "pipelined MTP round needs forced rows for every input or for none",
             ));
         }
-        // Solo `c1` fast-path for `--mtp-tree`: when only one request is live and nothing is
-        // staged in the 2-group pipeline, there is no second group to overlap with. Routing
-        // directly to `mtp_round_with_stop` activates lossless M<=8 tree speculation under
-        // `--pp-pipeline-mtp` while preserving instantaneous pipelined `c2+` transitions
-        // whenever a second request joins.
-        if should_bypass_pipeline_for_solo_tree(
-            self.mtp_tree.enabled,
+        // With one live request there is no second PP group to overlap. Finish
+        // immediately, preserving ordinary pipeline staging as soon as a peer joins.
+        if should_bypass_pipeline_for_solo(
             self.pipeline.pending().is_some(),
             inputs.len(),
             self.live_slots,
@@ -6435,7 +6546,7 @@ impl BatchBackend for BatchedMtpBackend {
             let mut outcomes = self.mtp_round_with_stop(inputs, forced, draft_stop)?;
             let outcome = outcomes
                 .pop()
-                .ok_or_else(|| ApiError::internal("solo tree MTP round returned no outcome"))?;
+                .ok_or_else(|| ApiError::internal("solo MTP round returned no outcome"))?;
             return Ok(vec![(slot, outcome)]);
         }
         // Partition by stable group, preserving scheduler order
@@ -6794,7 +6905,7 @@ fn format_mtp_acceptance_log(
     )
 }
 
-impl BatchedMtpBackend {
+impl<'ctx> BatchedMtpBackend<'ctx> {
     /// Acceptance accounting and the periodic log line, shared by the
     /// serial and pipelined round paths. `rounds` grows by the batch
     /// (or group) size per call, so log on crossing an interval.
@@ -7152,7 +7263,14 @@ struct StartGroup {
 struct RetainedPrefix<S> {
     tokens: Vec<i64>,
     slot: S,
-    shared: bool,
+    kind: RetainedKind,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RetainedKind {
+    Leaf,
+    Learned { leaf_end: usize },
+    Group,
 }
 
 /// Hit, miss and eviction counts of the prefix cache since startup.
@@ -7184,20 +7302,22 @@ impl<S> PrefixCache<S> {
             .map(|(index, _)| index)
     }
 
-    /// On a miss, check the preceding chunk of ordinary entries at the
-    /// same depth. Include its lookahead token, just like a usable key.
+    /// The key includes the lookahead token absorbed into the drafter's state.
     fn miss_cut(&self, prompt: &[i64], end_cut: usize, chunk: usize) -> usize {
-        let Some(earlier) = end_cut.checked_sub(chunk).filter(|&cut| cut > 0) else {
-            return end_cut;
-        };
-        let key = &prompt[..=earlier];
-        if self.entries.iter().any(|entry| {
-            !entry.shared && entry.tokens.len() == end_cut + 1 && entry.tokens.starts_with(key)
-        }) {
-            earlier
-        } else {
-            end_cut
-        }
+        self.entries
+            .iter()
+            .filter(|entry| entry.kind == RetainedKind::Leaf)
+            .map(|entry| {
+                let common = prompt
+                    .iter()
+                    .zip(&entry.tokens)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                end_cut.min(common.saturating_sub(1) / chunk * chunk)
+            })
+            .filter(|&cut| cut > 0)
+            .max()
+            .unwrap_or(end_cut)
     }
 
     /// Whether an entry already holds exactly `tokens`. A deeper entry
@@ -7616,17 +7736,20 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         self.requests.len() + unforked
     }
 
-    fn fork_cached(&mut self, index: usize) -> Result<Option<(B::Slot, usize, bool)>, ApiError> {
+    fn fork_cached(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<(B::Slot, usize, RetainedKind)>, ApiError> {
         // A fork cannot run behind a staged prefill step. The staged
         // chunks are mid-prompt, so the drain emits nothing.
         self.backend.prefill_drain()?;
         let entry = self.prefix_cache.entries.remove(index);
         let forked = self.backend.fork(entry.slot);
         let position = entry.tokens.len() - 1;
-        let shared = entry.shared;
+        let kind = entry.kind;
         self.prefix_cache.entries.push(entry);
         match forked {
-            Ok(slot) => Ok(Some((slot, position, shared))),
+            Ok(slot) => Ok(Some((slot, position, kind))),
             Err(error) => {
                 eprintln!("sm80-serve: prefix cache fork failed: {error}");
                 Ok(None)
@@ -7644,9 +7767,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         }
         let at = prefix_cut(&[prompt], &[prompt.len()], self.prefill_chunk);
         let cut = if let Some(index) = self.prefix_cache.deepest(prompt) {
-            if let Some((slot, position, shared)) = self.fork_cached(index)? {
-                // Preserve the shared cut for siblings one chunk farther on.
-                let keep_shared = shared && position + self.prefill_chunk == at;
+            if let Some((slot, position, kind)) = self.fork_cached(index)? {
+                let keep_shared = match kind {
+                    RetainedKind::Leaf => false,
+                    RetainedKind::Learned { leaf_end } => at <= leaf_end,
+                    RetainedKind::Group => at == position + self.prefill_chunk,
+                };
                 self.prefix_cache.count_lookup(true);
                 return Ok((
                     slot,
@@ -7681,12 +7807,33 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     prefilled,
                     retain_at: None,
                 };
-                // The ordinary cut always leaves at most one chunk.
-                let longer_tail = request.prompt.len() - at > self.prefill_chunk;
+                let leaf_end = (request.prompt.len() - 1) / self.prefill_chunk * self.prefill_chunk;
                 let (id, source, tokens) =
                     (request.id, request.slot, request.prompt[..=at].to_vec());
-                let shared = longer_tail || self.in_group(id);
-                self.retain(source, tokens, shared)?;
+                let kind = if self.in_group(id) {
+                    RetainedKind::Group
+                } else {
+                    // A shared cut can also be the shorter sibling's natural end.
+                    // Remember both leaf depths in that case to prevent alternating
+                    // short/long prompts from displacing each other in a one-slot cache.
+                    let deepest_leaf = self
+                        .prefix_cache
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.kind == RetainedKind::Leaf && entry.tokens.starts_with(&tokens)
+                        })
+                        .map(|entry| entry.tokens.len() - 1)
+                        .fold(leaf_end, usize::max);
+                    if at < deepest_leaf {
+                        RetainedKind::Learned {
+                            leaf_end: deepest_leaf,
+                        }
+                    } else {
+                        RetainedKind::Leaf
+                    }
+                };
+                self.retain(source, tokens, kind)?;
             }
         }
         Ok(())
@@ -7696,7 +7843,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// one entry at the limit. Skipped when an entry already covers
     /// `tokens` or no executor slot can be spared. A failed copy is
     /// skipped too: the request it came from is unharmed.
-    fn retain(&mut self, source: B::Slot, tokens: Vec<i64>, shared: bool) -> Result<(), ApiError> {
+    fn retain(
+        &mut self,
+        source: B::Slot,
+        tokens: Vec<i64>,
+        kind: RetainedKind,
+    ) -> Result<(), ApiError> {
         let cache = &self.prefix_cache;
         let evict = cache.entries.len() >= cache.limit;
         let kept = cache.entries.len() - usize::from(evict);
@@ -7716,8 +7868,14 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 // shared prefix / LRU.
                 entries
                     .iter()
-                    .position(|entry| !entry.shared && tokens.starts_with(&entry.tokens))
-                    .or_else(|| entries.iter().position(|entry| !entry.shared))
+                    .position(|entry| {
+                        entry.kind == RetainedKind::Leaf && tokens.starts_with(&entry.tokens)
+                    })
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .position(|entry| entry.kind == RetainedKind::Leaf)
+                    })
                     .or_else(|| {
                         entries
                             .iter()
@@ -7735,11 +7893,10 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             self.backend.release(evicted.slot)?;
         }
         match self.backend.retain(source) {
-            Ok(slot) => self.prefix_cache.entries.push(RetainedPrefix {
-                tokens,
-                slot,
-                shared,
-            }),
+            Ok(slot) => self
+                .prefix_cache
+                .entries
+                .push(RetainedPrefix { tokens, slot, kind }),
             Err(error) => eprintln!("sm80-serve: prefix cache copy failed: {error}"),
         }
         Ok(())
@@ -8623,11 +8780,11 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
 
 /// The native batched engine without MTP: the scheduler over the
 /// two-rank batched generator.
-pub type NativeBatchedEngine = BatchedScheduler<BatchedGenerator<'static, 'static>>;
+pub type NativeBatchedEngine<'ctx> = BatchedScheduler<BatchedGenerator<'ctx, 'ctx>>;
 
 /// The native batched engine with MTP (Unit III): the scheduler over
 /// the generator + batched drafter backend.
-pub type NativeBatchedMtpEngine = BatchedScheduler<BatchedMtpBackend>;
+pub type NativeBatchedMtpEngine<'ctx> = BatchedScheduler<BatchedMtpBackend<'ctx>>;
 
 /// Builds the batched engine for `sm80-serve --max-batch > 1` from a
 /// normally loaded engine: with a drafter loaded (`--mtp K`) it runs
@@ -8639,8 +8796,8 @@ pub type NativeBatchedMtpEngine = BatchedScheduler<BatchedMtpBackend>;
 /// `--slots`. `header` turns `--tool-call-header-newline` on. The caller
 /// logs ignored combinations.
 #[allow(clippy::too_many_arguments)]
-pub fn native_batched_engine(
-    loaded: LoadedEngine,
+pub fn native_batched_engine<'ctx>(
+    loaded: LoadedEngine<'ctx>,
     config: &EngineConfig,
     max_batch: usize,
     pipeline_decode: bool,
@@ -8650,7 +8807,7 @@ pub fn native_batched_engine(
     eos_ids: Vec<i64>,
     header: Option<HeaderIds>,
     budget: Option<ThinkingBudget>,
-) -> Result<Box<dyn BatchedEngine>, String> {
+) -> Result<Box<dyn BatchedEngine + 'ctx>, String> {
     let LoadedEngine {
         generator, drafter, ..
     } = loaded;
@@ -10175,6 +10332,120 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn parallel_rank_load_joins_rebinds_and_drops_both_contexts() {
+        use crate::cuda::ffi::mock::{self, Operation};
+        use std::thread;
+        mock::reset();
+        let driver = |ordinal| Context::with_driver(mock::driver(), ordinal);
+        let caller = thread::current().id();
+        for (device1, autotune, parallel) in [(1, false, true), (0, false, false), (1, true, false)]
+        {
+            let mut config = EngineConfig::default();
+            config.parallel_rank_load = true;
+            config.device1 = device1;
+            config.options.cublaslt_autotune_startup = autotune;
+            let (tx, rx) = mpsc::channel();
+            let mut contexts = EngineContexts::default();
+            let (rank0, rank1) = load_rank_pair(
+                &mut contexts,
+                &config,
+                driver,
+                move |ctx| {
+                    assert_eq!(thread::current().id() != caller, parallel);
+                    if parallel {
+                        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    }
+                    Ok(crate::executor::mock_startup_rank(ctx))
+                },
+                |ctx, _, _| {
+                    assert_eq!(thread::current().id(), caller);
+                    if parallel {
+                        tx.send(()).unwrap();
+                    }
+                    Ok(crate::executor::mock_startup_rank(ctx))
+                },
+            )
+            .unwrap();
+            if parallel {
+                assert_eq!(mock::current_context(), rank0.context_raw_handle());
+            }
+            drop((rank0, rank1));
+            drop(contexts);
+        }
+        assert_eq!(
+            mock::calls()
+                .iter()
+                .filter(|op| **op == Operation::ContextDestroy)
+                .count(),
+            6
+        );
+    }
+
+    #[test]
+    fn parallel_rank_load_preserves_error_precedence_and_joins_on_panic() {
+        use crate::cuda::ffi::mock;
+        mock::reset();
+        let mut config = EngineConfig::default();
+        config.parallel_rank_load = true;
+        let driver = |ordinal| Context::with_driver(mock::driver(), ordinal);
+        for rank0_fails in [false, true] {
+            let mut contexts = EngineContexts::default();
+            let result = load_rank_pair(
+                &mut contexts,
+                &config,
+                driver,
+                |ctx| {
+                    if rank0_fails {
+                        Err("rank 0 test error".into())
+                    } else {
+                        Ok(crate::executor::mock_startup_rank(ctx))
+                    }
+                },
+                |_, _, _| Err::<(), _>("rank 1 test error".into()),
+            );
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                if rank0_fails {
+                    "rank 0 test error"
+                } else {
+                    "rank 1 test error"
+                }
+            );
+        }
+        let mut contexts = EngineContexts::default();
+        let result = load_rank_pair(
+            &mut contexts,
+            &config,
+            driver,
+            |_| Err(std::io::Error::other("rank 0 upload").into()),
+            |_, _, _| Ok(()),
+        );
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .is_some()
+        );
+        let done = AtomicBool::new(false);
+        let panic = std::panic::catch_unwind(|| {
+            let mut contexts = EngineContexts::default();
+            let _ = load_rank_pair(
+                &mut contexts,
+                &config,
+                driver,
+                |ctx| {
+                    let rank = crate::executor::mock_startup_rank(ctx);
+                    done.store(true, Ordering::Release);
+                    Ok(rank)
+                },
+                |_, _, _| -> Result<(), _> { panic!("rank 1 test panic") },
+            );
+        });
+        assert!(panic.is_err() && done.load(Ordering::Acquire));
+    }
 
     #[test]
     fn engine_accepts_bm80_with_or_without_explicit_bm20() {
@@ -15159,13 +15430,13 @@ mod tests {
     }
 
     #[test]
-    fn prefix_cache_sibling_cut_requires_the_same_depth_and_a_shared_lookahead() {
+    fn prefix_cache_sibling_cut_uses_the_lcp_and_requires_a_shared_lookahead() {
         let base = &branch_prompts(20, 1)[0];
         let mut no_lookahead = base[..16].to_vec();
         no_lookahead.extend(900..906);
         let mut deeper = base[..20].to_vec();
         deeper.extend(900..910);
-        for (prompt, expected) in [(long_prompt(8, 22), 20), (no_lookahead, 20), (deeper, 28)] {
+        for (prompt, expected) in [(long_prompt(8, 22), 20), (no_lookahead, 12), (deeper, 16)] {
             let mut engine = slot_scheduler(5, 3, MTP, true, 2);
             assert_eq!(cached_turn(&mut engine, 1, base, 64).0, 0);
             let (cached, output, _) = cached_turn(&mut engine, 2, &prompt, 64);
@@ -15175,6 +15446,38 @@ mod tests {
             assert_eq!(engine.backend().live_slots(), 2);
             assert_eq!(engine.capacity(), 3);
         }
+    }
+
+    #[test]
+    fn learned_multichunk_prefix_survives_siblings_until_a_conversation_advances() {
+        let mut engine = cache_scheduler(1, MTP, false, 1);
+        let leaf = long_prompt(7, 57);
+        let mut sibling = leaf[..19].to_vec();
+        sibling.extend(900..925);
+        assert_eq!(cached_turn(&mut engine, 1, &leaf, 64).0, 0);
+        assert_eq!(cached_turn(&mut engine, 2, &sibling, 64).0, 0);
+        for (id, prompt) in [(3, &leaf), (4, &sibling)] {
+            let (cached, output, _) = cached_turn(&mut engine, id, prompt, 64);
+            assert_eq!(cached, 16);
+            assert_eq!(output, mode_solo(prompt, 64, MTP).0);
+        }
+        assert_eq!(engine.prefix_cache_stats().evictions, 1);
+        sibling.extend(925..945);
+        assert_eq!(cached_turn(&mut engine, 5, &sibling, 64).0, 16);
+        assert_eq!(cached_turn(&mut engine, 6, &sibling, 64).0, 60);
+    }
+
+    #[test]
+    fn shorter_siblings_natural_end_can_be_the_learned_branch() {
+        let mut engine = cache_scheduler(1, MTP, false, 1);
+        let leaf = long_prompt(7, 57);
+        let mut short = leaf[..21].to_vec();
+        short.extend([900, 901]);
+        assert_eq!(cached_turn(&mut engine, 1, &leaf, 64).0, 0);
+        assert_eq!(cached_turn(&mut engine, 2, &short, 64).0, 0);
+        assert_eq!(cached_turn(&mut engine, 3, &leaf, 64).0, 20);
+        assert_eq!(cached_turn(&mut engine, 4, &short, 64).0, 20);
+        assert_eq!(engine.prefix_cache_stats().evictions, 1);
     }
 
     #[test]
@@ -19862,6 +20165,7 @@ mod tests {
             "--mtp-package",
             "mtp.qep",
             "--mtp-tree",
+            "--mtp-tree-proposal-presence",
             "--mtp-tree-topology",
             "deep-asym",
             "--mtp-tree-branch-threshold",
@@ -19874,6 +20178,9 @@ mod tests {
         .unwrap();
         assert!(cfg.mtp_tree);
         assert!(cfg.options.mtp_tree.enabled);
+        assert!(cfg.options.mtp_tree.proposal_presence);
+        assert!(!EngineConfig::default().options.mtp_tree.proposal_presence);
+        assert!(parse_cfg(&["--mtp-tree-proposal-presence"]).is_err());
         assert_eq!(cfg.options.mtp_tree.topology, MtpTreeTopology::DeepAsym);
         assert!((cfg.options.mtp_tree.branch_threshold - 0.72).abs() < 1e-6);
         assert_eq!(cfg.options.max_decode_tokens, Some(MAX_TREE_NODES));
@@ -19884,6 +20191,15 @@ mod tests {
         assert!(batched_opts.mtp_tree.enabled);
         let non_batched_opts = mtp_drafter_options(&cfg, None, None, false);
         assert!(!non_batched_opts.mtp_tree.enabled);
+
+        let mut cold = TreeAdaptiveEma::new(0.80);
+        let mut expected = TreeAdaptiveEma::INITIAL_EMA;
+        for round in 1..=5 {
+            cold.observe(0, None);
+            expected *= if round <= 4 { 0.65 } else { 0.85 };
+            assert!((cold.ema - expected).abs() < 1e-12);
+            assert_eq!(cold.use_tree(), round >= 4);
+        }
 
         // Right-censored EMA hysteresis stays linear on high acceptance, switches to Fork5 on
         // sustained low acceptance, and exits promptly back to linear on ceiling hits.
@@ -20382,18 +20698,12 @@ mod tests {
     }
 
     #[test]
-    fn solo_tree_pipeline_bypass_transitions_cleanly() {
-        // Solo `c1` with `--mtp-tree` and empty pipeline bypasses 2-group staging.
-        assert!(should_bypass_pipeline_for_solo_tree(true, false, 1, 1));
-        // Without `--mtp-tree`, existing 2-group pipeline staging semantics stay unchanged.
-        assert!(!should_bypass_pipeline_for_solo_tree(false, false, 1, 1));
-        // Pending staged pipeline group (e.g. `c2 -> c1` drain) must finish before bypassing.
-        assert!(!should_bypass_pipeline_for_solo_tree(true, true, 1, 1));
-        assert!(!should_bypass_pipeline_for_solo_tree(false, true, 1, 1));
-        // Second live slot (`c1 -> c2` join, even while only 1 slot is decoding and peer prefills)
-        // disables solo bypass so the pipeline handles the batch cleanly.
-        assert!(!should_bypass_pipeline_for_solo_tree(true, false, 1, 2));
-        assert!(!should_bypass_pipeline_for_solo_tree(true, false, 2, 2));
+    fn solo_pipeline_bypass_transitions_cleanly() {
+        // An empty pipeline can bypass staging for either linear or tree drafting.
+        assert!(should_bypass_pipeline_for_solo(false, 1, 1));
+        assert!(!should_bypass_pipeline_for_solo(true, 1, 1));
+        assert!(!should_bypass_pipeline_for_solo(false, 1, 2));
+        assert!(!should_bypass_pipeline_for_solo(false, 2, 2));
     }
 
     #[test]

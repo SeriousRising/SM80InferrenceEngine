@@ -49,6 +49,11 @@ impl std::fmt::Display for TokenizerError {
 }
 impl std::error::Error for TokenizerError {}
 
+pub(super) const MAX_DECODE_ROWS: usize = 16;
+// 16 KiB of token IDs, also bounding the worst-case decimal JSON payload.
+pub(super) const MAX_BATCH_IDS: usize = 4096;
+pub type DecodedRow = Result<String, TokenizerError>;
+
 pub trait Tokenizer {
     /// Applies the checkpoint chat template. `chat_template_kwargs` is the
     /// request's object with `enable_thinking` as the server decided it
@@ -67,6 +72,11 @@ pub trait Tokenizer {
     /// can tell the token from the same string written as plain text;
     /// [`unmark`] gives the text itself.
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError>;
+    /// Returns one independent marked decode result per input window, in order.
+    fn decode_marked_batch(&mut self, rows: &[&[i32]]) -> Vec<DecodedRow> {
+        rows.iter().map(|ids| self.decode(ids)).collect()
+    }
+
     /// The id of `added` when it is one of the vocabulary's added tokens,
     /// and for each of `plain` the ids its text encodes to with no added
     /// token matched. Asked at start by `--tool-call-header-newline`
@@ -239,6 +249,7 @@ impl TokenizerCommand {
 /// the helper is killed and respawned so the next request starts clean,
 /// and this call fails with [`TokenizerError::Timeout`].
 pub struct PersistentTokenizer {
+    scalar_decode_only: bool,
     spec: TokenizerCommand,
     child: Option<Child>,
     writer: Option<Writer>,
@@ -249,6 +260,7 @@ pub struct PersistentTokenizer {
 impl PersistentTokenizer {
     pub fn new(spec: TokenizerCommand) -> Result<Self, String> {
         let mut tokenizer = Self {
+            scalar_decode_only: false,
             spec,
             child: None,
             writer: None,
@@ -493,6 +505,52 @@ impl Tokenizer for PersistentTokenizer {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| TokenizerError::unavailable("tokenizer helper returned no text"))
+    }
+
+    fn decode_marked_batch(&mut self, rows: &[&[i32]]) -> Vec<DecodedRow> {
+        if self.scalar_decode_only
+            || rows.len() < 2
+            || rows.len() > MAX_DECODE_ROWS
+            || rows.iter().map(|row| row.len()).sum::<usize>() > MAX_BATCH_IDS
+        {
+            return rows.iter().map(|ids| self.decode(ids)).collect();
+        }
+        let response = match self.call(
+            &json!({"op": "decode_marked_batch", "rows": rows}),
+            parse_response,
+        ) {
+            Ok(value) if value.get("rows").is_some() => value,
+            // Legacy helpers either reject the operation or return their scalar response.
+            Err(TokenizerError::Helper(_)) | Ok(_) => {
+                self.scalar_decode_only = true;
+                return rows.iter().map(|ids| self.decode(ids)).collect();
+            }
+            Err(error) => return vec![Err(error); rows.len()],
+        };
+        let Some(results) = response["rows"]
+            .as_array()
+            .filter(|r| r.len() == rows.len())
+        else {
+            return vec![
+                Err(TokenizerError::unavailable(
+                    "wrong batch decode response shape"
+                ));
+                rows.len()
+            ];
+        };
+        results
+            .iter()
+            .map(|row| {
+                if let Some(error) = row["error"].as_str() {
+                    Err(TokenizerError::helper(format!("tokenizer helper: {error}")))
+                } else {
+                    row["text"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| TokenizerError::unavailable("invalid batch decode row"))
+                }
+            })
+            .collect()
     }
 
     fn token_ids(
@@ -1039,6 +1097,7 @@ mod tests {
              \x20   if r.get('explode'): sys.exit(3)\n\
              \x20   op=r['op']\n\
              \x20   out={'prompt_ids':[4,5]} if op=='encode_chat' else {'text':'ok'}\n\
+             \x20   if op=='decode_marked_batch' and r['rows'][0]==[3]: out={'rows':[{'text':'batch row'}, {'error':'bad row'}]}\n\
              \x20   if op=='decode': out={'error':'this server must ask for decode_marked'}\n\
              \x20   if op=='token_ids': out={'added':7 if r['added']=='<tool_call>' else None,'plain':[[1],[2,3]]}\n\
              \x20   if op=='special_token_ids': out={'ids':[7,199998]}\n\
@@ -1091,6 +1150,22 @@ mod tests {
         let marked = tokenizer.decode(&[2]).unwrap();
         assert_eq!(marked, "a\u{fdd1}/think>\u{fdd2}1\u{fdd2}2");
         assert_eq!(unmark(marked), "a</think>\u{fdd1}\u{fdd2}");
+        assert_eq!(
+            tokenizer.decode_marked_batch(&[&[3], &[2]]),
+            [
+                Ok("batch row".into()),
+                Err(TokenizerError::helper("tokenizer helper: bad row"))
+            ]
+        );
+        assert!(!tokenizer.scalar_decode_only);
+        assert_eq!(
+            tokenizer.decode_marked_batch(&[&[1], &[2]]),
+            [
+                Ok("ok".into()),
+                Ok("a\u{fdd1}/think>\u{fdd2}1\u{fdd2}2".into())
+            ]
+        );
+        assert!(tokenizer.scalar_decode_only);
         // The header-token lookup: an added token's id or none, and one
         // id list per text; an answer of another shape is an error.
         assert_eq!(

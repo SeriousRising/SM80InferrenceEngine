@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::execution_package::sha256;
 
@@ -28,7 +30,63 @@ pub(crate) struct KernelSpec {
     pub constexprs: BTreeMap<String, u32>,
 }
 
-pub(super) type VerifiedCubins = HashMap<String, (Vec<u8>, [u8; 32])>;
+type CubinImage = (Arc<[u8]>, [u8; 32]);
+type CubinSlot = Arc<Mutex<Option<CubinImage>>>;
+pub(super) type VerifiedCubins = HashMap<String, CubinImage>;
+
+/// One engine startup takes one host snapshot of each cubin. Each pack still checks
+/// its own expected digest and loads a separate CUDA module in its own context.
+#[derive(Clone, Default)]
+pub(crate) struct StartupCubins(Arc<Mutex<HashMap<PathBuf, CubinSlot>>>);
+
+thread_local! {
+    static STARTUP_CUBINS: RefCell<Option<StartupCubins>> = const { RefCell::new(None) };
+}
+
+impl StartupCubins {
+    pub(crate) fn during<T>(&self, load: impl FnOnce() -> T) -> T {
+        struct Restore(Option<StartupCubins>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                STARTUP_CUBINS.replace(self.0.take());
+            }
+        }
+        let _restore = Restore(STARTUP_CUBINS.replace(Some(self.clone())));
+        load()
+    }
+}
+
+pub(super) fn cubin_image(path: &Path) -> Result<CubinImage, ExecutorError> {
+    let read = || {
+        let bytes = std::fs::read(path).map_err(|source| ExecutorError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        let digest = *sha256(&bytes).as_bytes();
+        Ok((Arc::from(bytes), digest))
+    };
+    STARTUP_CUBINS.with_borrow(|scope| {
+        let Some(cache) = scope else {
+            return read();
+        };
+        // Different paths can be read and hashed concurrently. A given path has
+        // one loading slot, shared by rank 0, rank 1 and the drafter.
+        let slot = cache
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(path.to_owned())
+            .or_default()
+            .clone();
+        let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(image) = cached.as_ref() {
+            return Ok(image.clone());
+        }
+        let image = read()?;
+        *cached = Some(image.clone());
+        Ok(image)
+    })
+}
 
 pub(super) fn verify_cubins<'a>(
     directory: &Path,
@@ -38,10 +96,7 @@ pub(super) fn verify_cubins<'a>(
     for spec in specs {
         if !images.contains_key(&spec.cubin) {
             let path = directory.join(&spec.cubin);
-            let image =
-                std::fs::read(&path).map_err(|source| ExecutorError::Io { path, source })?;
-            let digest = *sha256(&image).as_bytes();
-            images.insert(spec.cubin.clone(), (image, digest));
+            images.insert(spec.cubin.clone(), cubin_image(&path)?);
         }
         if images[&spec.cubin].1 != spec.sha256 {
             return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));

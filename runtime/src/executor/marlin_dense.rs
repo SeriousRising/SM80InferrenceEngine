@@ -25,10 +25,9 @@
 //! (thread_m_blocks 2..4) with upstream's large-batch thread configs.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
-use crate::execution_package::sha256;
 
 use super::grid::Grid;
 use super::manifest::{KernelManifest, KernelSpec};
@@ -588,23 +587,11 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             ));
         }
         let mut functions = HashMap::new();
-        let mut images = HashMap::new();
+        let images = super::manifest::verify_cubins(directory, specs.values())?;
         let mut modules = HashMap::new();
         for spec in specs.values() {
-            if !images.contains_key(&spec.cubin) {
-                let path: PathBuf = directory.join(&spec.cubin);
-                let image = std::fs::read(&path).map_err(|source| ExecutorError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-                images.insert(spec.cubin.clone(), image);
-            }
-            let image = &images[&spec.cubin];
-            if sha256(image).as_bytes() != &spec.sha256 {
-                return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
-            }
             if !modules.contains_key(&spec.cubin) {
-                modules.insert(spec.cubin.clone(), ctx.load_module(image)?);
+                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
             }
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
             if GEMM_NAMES.contains(&spec.name.as_str()) {
