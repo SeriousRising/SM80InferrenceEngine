@@ -1229,7 +1229,7 @@ def execute_device_checks(
         rt_seq, packed_seq, raw_seq = run_pp_roundtrip(all_65536)
         assert torch.equal(rt_seq, all_65536), "bf16_pp sequential 65536 pattern mismatch"
         perm = torch.randperm(65536, device=device, generator=gen)
-        shuffled_65536 = all_65536[perm].contiguous()
+        shuffled_65536 = all_65536.view(torch.int16)[perm].view(torch.uint16).contiguous()
         rt_shuf, packed_shuf, raw_shuf = run_pp_roundtrip(shuffled_65536)
         assert torch.equal(rt_shuf, shuffled_65536), "bf16_pp shuffled 65536 pattern mismatch"
 

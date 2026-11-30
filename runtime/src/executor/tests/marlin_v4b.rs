@@ -183,40 +183,29 @@ fn v4b_m64_batch_dispatch_uses_existing_workspace_and_old_pack_falls_back() {
     assert_eq!(off.c_tmp_buffer().len(), on.c_tmp_buffer().len());
     assert_eq!(on.c_tmp_buffer().len(), 1_212_416);
     for m in [49, 63, 64] {
-        for (n, k, expected, shared, grid) in [
+        let selected = on.select(m, 2_560, 6_144).unwrap();
+        assert_eq!(
             (
-                2_560,
-                6_144,
-                "marlin_dense_u8_m64_k128_n64_t128_s3_sk4",
-                74_112,
-                160,
+                selected.spec.name.as_str(),
+                selected.shared_memory,
+                selected.grid
             ),
-            (
-                16_384,
-                2_560,
-                "marlin_dense_u8_m64_k64_n128_t128_s3",
-                49_920,
-                128,
-            ),
-            (
-                13_952,
-                2_560,
-                "marlin_dense_u8_m64_k64_n128_t128_s3",
-                49_920,
-                109,
-            ),
-        ] {
-            let selected = on.select(m, n, k).unwrap();
+            ("marlin_dense_u8_m64_k128_n64_t128_s3_sk4", 74_112, 160)
+        );
+        assert_ne!(
+            old.select(m, 2_560, 6_144).unwrap().spec.name,
+            "marlin_dense_u8_m64_k128_n64_t128_s3_sk4"
+        );
+        assert_ne!(
+            off.select(m, 2_560, 6_144).unwrap().spec.name,
+            "marlin_dense_u8_m64_k128_n64_t128_s3_sk4"
+        );
+        // Wide M=49..64 keeps legacy m64_k64_n128_t128 ahead of pruned m64_s3 (2.48x-2.73x slower on A100).
+        for (n, k) in [(16_384, 2_560), (13_952, 2_560)] {
             assert_eq!(
-                (
-                    selected.spec.name.as_str(),
-                    selected.shared_memory,
-                    selected.grid
-                ),
-                (expected, shared, grid)
+                on.select(m, n, k).unwrap().spec.name,
+                "marlin_dense_u8_m64_k64_n128_t128"
             );
-            assert_ne!(old.select(m, n, k).unwrap().spec.name, expected);
-            assert_ne!(off.select(m, n, k).unwrap().spec.name, expected);
         }
     }
     // An OFF load must succeed without even opening the new CUDA images.

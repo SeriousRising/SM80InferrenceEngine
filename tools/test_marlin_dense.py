@@ -1162,7 +1162,7 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
                 f"(grid={sk4_grid}, smem={sk4_shared}): bit-exact repeat, locks=0",
                 flush=True,
             )
-            if bench and label == "gdn_out" and tokens in (15, 20, 40):
+            if bench and label == "gdn_out" and tokens in (15, 20, 40, 64):
                 def time_one(kname, kgrid, kshared, kout):
                     for _ in range(5):
                         run_gemm(kname, kgrid, kshared, x, marlin_weight, marlin_scales, kout, tokens, padded, size_k)

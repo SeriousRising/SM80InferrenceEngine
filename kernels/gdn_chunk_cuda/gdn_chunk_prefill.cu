@@ -817,7 +817,7 @@ void gdn_chunk64_wy_prep_v5_cuda(
             smem.g_cum[tid] = gc;
         }
         const float bet_val = smem.beta[tid];
-        smem.beta_exp_g[tid] = (tid < L) ? (bet_val * __expf(gc)) : 0.0f;
+        smem.beta_exp_g[tid] = (tid < L) ? (bet_val * expf(gc)) : 0.0f;
         if (tid < L) {
             g_cum_out[(t_start + tid) * GDN_HV + i_hv] = gc;
         }
@@ -914,16 +914,16 @@ void gdn_chunk64_wy_prep_v5_cuda(
                 const float g_c0 = smem.g_cum[c0];
                 const float g_c1 = smem.g_cum[c1];
                 if (r0 < L && r0 >= c0) {
-                    p00 = p_acc[nt][0] * __expf(g_r0 - g_c0);
+                    p00 = p_acc[nt][0] * expf(g_r0 - g_c0);
                 }
                 if (r0 < L && r0 >= c1) {
-                    p01 = p_acc[nt][1] * __expf(g_r0 - g_c1);
+                    p01 = p_acc[nt][1] * expf(g_r0 - g_c1);
                 }
                 if (r1 < L && r1 >= c0) {
-                    p10 = p_acc[nt][2] * __expf(g_r1 - g_c0);
+                    p10 = p_acc[nt][2] * expf(g_r1 - g_c0);
                 }
                 if (r1 < L && r1 >= c1) {
-                    p11 = p_acc[nt][3] * __expf(g_r1 - g_c1);
+                    p11 = p_acc[nt][3] * expf(g_r1 - g_c1);
                 }
             }
             const int sc0 = swz64_bf16_c8(r0, nt) * 8 + tid_in_g * 2;
@@ -1009,16 +1009,16 @@ void gdn_chunk64_wy_prep_v5_cuda(
                 const float g_c0 = smem.g_cum[c0];
                 const float g_c1 = smem.g_cum[c1];
                 if (r0 < L && r0 > c0) {
-                    a00 = b_r0 * __expf(g_r0 - g_c0) * kk_acc[nt][0];
+                    a00 = b_r0 * expf(g_r0 - g_c0) * kk_acc[nt][0];
                 }
                 if (r0 < L && r0 > c1) {
-                    a01 = b_r0 * __expf(g_r0 - g_c1) * kk_acc[nt][1];
+                    a01 = b_r0 * expf(g_r0 - g_c1) * kk_acc[nt][1];
                 }
                 if (r1 < L && r1 > c0) {
-                    a10 = b_r1 * __expf(g_r1 - g_c0) * kk_acc[nt][2];
+                    a10 = b_r1 * expf(g_r1 - g_c0) * kk_acc[nt][2];
                 }
                 if (r1 < L && r1 > c1) {
-                    a11 = b_r1 * __expf(g_r1 - g_c1) * kk_acc[nt][3];
+                    a11 = b_r1 * expf(g_r1 - g_c1) * kk_acc[nt][3];
                 }
             }
             *reinterpret_cast<float2*>(&smem.main.T[swz64_f32(r0, c0)]) = make_float2(a00, a01);
@@ -1974,7 +1974,7 @@ void gdn_chunk64_state_scan_v5_cuda(
     int64_t N,
     int64_t T
 ) {
-    gdn_chunk64_state_scan_impl<true, true, true, true>(
+    gdn_chunk64_state_scan_impl<true, true, true, false>(
         q, k, w, u, g_cum, p_in, o, h0, ht, cu_seqlens, ssm_state_indices, num_accepted_tokens, N, T
     );
 }
@@ -2382,7 +2382,7 @@ void gdn_conv_prepare_ba_prefill_v5_cuda(
     int64_t stride_x_token,
     int64_t stride_o_token
 ) {
-    gdn_conv_prepare_ba_prefill_impl<true, true, true>(
+    gdn_conv_prepare_ba_prefill_impl<true, true, false>(
         x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
         query_start_loc_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr, ba_ptr, dt_bias_ptr,
         decay_ptr, beta_ptr, scale, softplus_beta, softplus_threshold, batch, num_cache_lines,

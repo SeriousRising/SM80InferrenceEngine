@@ -2356,17 +2356,21 @@ fn select_batch_decode<'a, 'ctx>(
             "marlin_dense_u8_m48_k64_n128_t128",
             "marlin_dense_u8_m48_k64_n256_t256",
         ],
+        // Empirical A100 SM80 prune (2026-11-30): marlin_dense_u8_m64_k64_n128_t128_s3
+        // processes two sequential N64 panels over the full K loop (125.5 us vs 50.5 us
+        // legacy m64 on in_proj_qkvz, 125.2 us vs 45.8 us on qsa_qkv_idx; 2.48x-2.73x slower).
+        // Prefer the legacy m64 wide tiles first and keep m64_s3 only as last fallback.
         (_, false) => &[
-            "marlin_dense_u8_m64_k64_n128_t128_s3",
             "marlin_dense_u8_m64_k64_n128_t128",
             "marlin_dense_u8_m64_k64_n256_t256",
             "marlin_dense_u8_m64_k128_n64_t128",
+            "marlin_dense_u8_m64_k64_n128_t128_s3",
         ],
         (_, true) => &[
-            "marlin_dense_u8_m64_k64_n128_t128_s3",
             "marlin_dense_u8_m64_k128_n64_t128",
             "marlin_dense_u8_m64_k64_n128_t128",
             "marlin_dense_u8_m64_k64_n256_t256",
+            "marlin_dense_u8_m64_k64_n128_t128_s3",
         ],
     };
     for &name in order {

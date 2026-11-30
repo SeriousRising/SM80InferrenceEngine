@@ -1676,6 +1676,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
     if "hc_down_w8a16_repacked_n24_sk5_cuda" in functions:
         sk5_fn = functions["hc_down_w8a16_repacked_n24_sk5_cuda"]
+        _, w_q_rep_320, w_scales_320 = v5_w_down_map[320]
         for m in V5_PARITY_MS:
             x_t = torch.randn(
                 (m, HC_STREAMS * HC_H), dtype=torch.bfloat16, device=device, generator=gen
