@@ -34666,6 +34666,36 @@ fn wave_v2a_gdn_linear_conv_window_commit_lifecycle() {
     );
     exec.release(req_k7_abort).unwrap();
 
+    // 4e. Public step() pre-launch staging failure (CopyHostToDevice) at conv_offset=3 must
+    //     NOT invalidate intact history; post-launch output-download failure (CopyDeviceToHost)
+    //     MUST abort pending state, invalidate the slot, and leave it releasable.
+    let req_step_fail = exec.fork(req0).unwrap();
+    assert_eq!(exec.slots[req_step_fail.slot_index()].conv_offset, 3);
+    mock::clear_launches();
+    mock::fail_once_with(Operation::CopyHostToDevice, 999);
+    assert!(exec.step(&[decode(req_step_fail, 7)]).is_err());
+    assert!(
+        !exec.slots[req_step_fail.slot_index()].conv_invalidated,
+        "pre-launch H2D staging failure in step() must preserve intact conv history"
+    );
+    assert!(!exec.slots[req_step_fail.slot_index()].is_pending());
+    let req_fork_ok = exec.fork(req_step_fail).unwrap();
+    exec.release(req_fork_ok).unwrap();
+
+    mock::clear_launches();
+    mock::fail_once_with(Operation::CopyDeviceToHost, 999);
+    assert!(exec.step(&[decode(req_step_fail, 7)]).is_err());
+    assert!(
+        exec.slots[req_step_fail.slot_index()].conv_invalidated,
+        "post-launch D2H download failure in step() must invalidate overwritten conv history"
+    );
+    assert!(
+        !exec.slots[req_step_fail.slot_index()].is_pending(),
+        "post-launch D2H failure in step() must not strand slot as StepPending"
+    );
+    assert!(exec.fork(req_step_fail).is_err());
+    exec.release(req_step_fail).unwrap();
+
     // 5. k > 4 (token_count = 7 > 5) fallback: passes non-null snapshot_ptr, runs restore on commit,
     //    and resets conv_offset = 0.
     mock::clear_launches();

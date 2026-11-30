@@ -9681,20 +9681,24 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.slots[index].uses_c1_shared_recurrent =
                 has_c1_shared && decode.token_count() > MAX_TOKENS;
         }
-        if let Err(error) = self.step_inner(batch).and_then(|()| {
+        let mut step_launched = false;
+        let outcome = self.step_inner(batch, &mut step_launched).and_then(|()| {
             self.stream.synchronize()?;
-            Ok(())
-        }) {
+            self.collect_outputs(batch)
+        });
+        if let Err(error) = outcome {
+            let _ = self.context.make_current();
+            let _ = self.stream.synchronize();
             for decode in batch {
                 let slot = &mut self.slots[decode.request.slot_index()];
-                if slot.used_conv_window_commit || slot.conv_offset > 0 {
+                if step_launched && (slot.used_conv_window_commit || slot.conv_offset > 0) {
                     slot.conv_invalidated = true;
                 }
                 let _ = slot.abort_step();
             }
             return Err(error);
         }
-        self.collect_outputs(batch)
+        outcome
     }
 
     pub fn step_timed(
@@ -12426,7 +12430,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    fn step_inner(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
+    fn step_inner(
+        &mut self,
+        batch: &[DecodeRequest],
+        step_launched: &mut bool,
+    ) -> Result<(), ExecutorError> {
         let mtp_batch = batch.iter().any(|decode| decode.mtp_glue.is_some());
         self.mtp_step.set(mtp_batch);
         self.mtp_device_embed
@@ -12439,6 +12447,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.head_last_row_only.set(false);
         let result = (|| {
             let staged = self.stage_inputs(batch)?;
+            *step_launched = true;
             self.launch_step_graphed(batch, staged)?;
             self.record_qsa_ring_step_writes(batch, staged);
             Ok(())
