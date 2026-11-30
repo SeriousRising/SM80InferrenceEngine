@@ -272,12 +272,16 @@ const char *sm80_dflash2_append_device_v1(Model *m, const Span *s, int64_t n, co
                         static_assert(feature_width == dflash2::tap_width * layers);
                         auto result = at::empty({kept, feature_width},
                                                 at::TensorOptions().device(m->device).dtype(at::kBFloat16));
-                        cuda.copy(matrices, ranks, ranges, rows, kept, device, primary, stream,
-                                  reinterpret_cast<CUdeviceptr>(result.data_ptr()));
+                        cuda.on_stream(primary, device, stream, [&] {
+                            cuda.copy(matrices, ranks, ranges, rows, kept, device, primary, stream,
+                                      reinterpret_cast<CUdeviceptr>(result.data_ptr()));
+                        });
                         return result;
                     });
                     rings_written = true;
-                }, [&] { cuda.check(cuda.sync(stream), "cuStreamSynchronize"); });
+                }, [&] {
+                    cuda.on_stream(primary, device, stream, [&] { cuda.check(cuda.sync(stream), "cuStreamSynchronize"); });
+                });
             });
         } catch (...) {
             // An asynchronous error discovered at the fence may have left

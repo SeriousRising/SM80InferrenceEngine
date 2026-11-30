@@ -10,7 +10,11 @@ struct TapRange { int64_t source, destination, count; };
 #ifdef SM80_DFLASH2_DEVICE_TAPS
 #include <ATen/DeviceAccelerator.h>
 #include <ATen/DynamicLibrary.h>
+#include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAException.h>
 #include <cuda.h>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -46,6 +50,9 @@ struct TapDriver {
     decltype(&cuDevicePrimaryCtxRelease) release = symbol<decltype(release)>("cuDevicePrimaryCtxRelease_v2");
     decltype(&cuCtxPushCurrent) push = symbol<decltype(push)>("cuCtxPushCurrent_v2");
     decltype(&cuCtxPopCurrent) pop = symbol<decltype(pop)>("cuCtxPopCurrent_v2");
+    decltype(&cuCtxGetCurrent) get = symbol<decltype(get)>("cuCtxGetCurrent");
+    decltype(&cuCtxSetCurrent) set = symbol<decltype(set)>("cuCtxSetCurrent");
+    decltype(&cuStreamGetCtx) stream_context = symbol<decltype(stream_context)>("cuStreamGetCtx");
     decltype(&cuPointerGetAttributes) attributes = symbol<decltype(attributes)>("cuPointerGetAttributes");
     decltype(&cuDeviceCanAccessPeer) can_peer = symbol<decltype(can_peer)>("cuDeviceCanAccessPeer");
     decltype(&cuCtxEnablePeerAccess) enable_peer = symbol<decltype(enable_peer)>("cuCtxEnablePeerAccess");
@@ -60,6 +67,38 @@ struct TapDriver {
             throw std::runtime_error(std::string("DFlash2 device taps ") + operation + " failed (" +
                                      std::to_string(int(status)) + "): " + (description ? description : "unknown"));
         }
+    }
+
+    CUcontext current() const {
+        CUcontext context{};
+        check(get(&context), "cuCtxGetCurrent");
+        return context;
+    }
+
+    // CUDA runtime device guards can replace the top driver frame. Check
+    // what the caller actually gets back, including a null or private context.
+    void restore_frame(CUcontext caller, CUcontext expected_top, int ordinal) const {
+        CUcontext popped{};
+        auto status = pop(&popped);
+        auto restored = current();
+        if (restored != caller) check(set(caller), "cuCtxSetCurrent restoring caller");
+        TORCH_CHECK(status == CUDA_SUCCESS && restored == caller && (!expected_top || popped == expected_top),
+                    "DFlash2 context restore on device ", ordinal, " status=", int(status),
+                    " caller=", caller, " restored=", restored, " popped=", popped, " expected_top=", expected_top);
+    }
+
+    template<class Work>
+    void on_stream(CUcontext primary, CUdevice ordinal, CUstream stream, Work work) const {
+        auto caller = current();
+        check(push(primary), "cuCtxPushCurrent for transfer");
+        with_cleanup([&] {
+            if (stream) {
+                CUcontext owner{};
+                check(stream_context(stream, &owner), "cuStreamGetCtx");
+                TORCH_CHECK(owner == primary, "DFlash2 stream belongs to ", owner, " expected ", primary);
+            }
+            work();
+        }, [&] { restore_frame(caller, primary, ordinal); });
     }
 
     void validate_source(const TapMatrix &m, size_t bytes, CUdevice device) const {
@@ -91,6 +130,12 @@ struct TapDriver {
               CUstream stream, CUdeviceptr destination) const {
         int64_t next_tap = 0;
         constexpr size_t tap_bytes = tap_width * sizeof(uint16_t);
+        CUcontext destination_context{};
+        CUpointer_attribute attribute = CU_POINTER_ATTRIBUTE_CONTEXT;
+        void *output = &destination_context;
+        check(attributes(1, &attribute, &output, destination), "cuPointerGetAttributes for destination");
+        TORCH_CHECK(destination_context == primary, "DFlash2 bridge scratch belongs to ", destination_context,
+                    " expected ", primary, " on device ", device);
         for (int64_t i = 0; i < ranks; ++i) {
             const auto &m = matrices[i];
             TORCH_CHECK(m.rows == rows && m.first_tap == next_tap && m.tap_count > 0 &&
@@ -131,11 +176,31 @@ template<class Work> void with_primary(int ordinal, Work work) {
     cuda.check(cuda.device_get(&device, ordinal), "cuDeviceGet");
     cuda.check(cuda.retain(&primary, device), "cuDevicePrimaryCtxRetain");
     with_cleanup([&] {
+        auto caller = cuda.current();
+        c10::DeviceIndex previous = -1;
+        // GetDevice can initialize the runtime on a previously unbound thread.
+        with_cleanup([&] { C10_CUDA_CHECK(c10::cuda::GetDevice(&previous)); }, [&] {
+            if (cuda.current() != caller) cuda.check(cuda.set(caller), "cuCtxSetCurrent after GetDevice");
+        });
         cuda.check(cuda.push(primary), "cuCtxPushCurrent");
-        with_cleanup([&] { work(cuda, device, primary); }, [&] {
-            CUcontext popped;
-            cuda.check(cuda.pop(&popped), "cuCtxPopCurrent");
-            TORCH_CHECK(popped == primary, "DFlash2 append changed the active CUDA context");
+        with_cleanup([&] {
+            // A driver push does not clear libtorch's deferred CUDA device.
+            // Force its logical device before any tensor allocation or BLAS call.
+            C10_CUDA_CHECK(c10::cuda::SetDevice(c10::DeviceIndex(ordinal), /*force=*/true));
+            auto active = cuda.current();
+            TORCH_CHECK(active == primary, "DFlash2 set device ", ordinal, " selected ", active,
+                        " expected primary ", primary, " from caller ", caller, " device ", int(previous));
+            work(cuda, device, primary);
+        }, [&] {
+            // Restore libtorch's device inside our frame. That restore may
+            // itself replace the active primary. The frame below is the caller's.
+            with_cleanup([&] {
+                if (std::getenv("SM80_DFLASH2_CONTEXT_TRACE"))
+                    std::fprintf(stderr, "DFlash2 context: entry=%p previous_device=%d primary=%p model_device=%d after_project=%p\n",
+                                 static_cast<void *>(caller), int(previous), static_cast<void *>(primary), ordinal,
+                                 static_cast<void *>(cuda.current()));
+                C10_CUDA_CHECK(c10::cuda::MaybeSetDevice(previous));
+            }, [&] { cuda.restore_frame(caller, nullptr, ordinal); });
         });
     }, [&] { cuda.check(cuda.release(device), "cuDevicePrimaryCtxRelease"); });
 }

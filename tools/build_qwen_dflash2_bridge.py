@@ -52,7 +52,7 @@ def main():
     if args.device_taps:
         if not cuda:
             parser.error("--device-taps requires CUDA libtorch")
-        command.append("-DSM80_DFLASH2_DEVICE_TAPS")
+        command.extend(["-DSM80_DFLASH2_DEVICE_TAPS", "-lc10_cuda"])
     if args.draft_graphs:
         # Recovery after an invalidated capture uses this libtorch allocator's
         # begin/end/release contract. Other builds can still use the eager bridge.

@@ -2741,6 +2741,18 @@ pub struct BatchedPrefillChunk {
     pub multi_bf16: Vec<u16>,
 }
 
+#[derive(Clone, Copy)]
+enum PrefillMulti {
+    Optional { download: bool },
+    Required,
+}
+
+impl PrefillMulti {
+    fn download(self) -> bool {
+        !matches!(self, Self::Optional { download: false })
+    }
+}
+
 /// One request's outcome of a batched MTP verify step: its greedy
 /// acceptance against its own argmax rows, and its `(1 + K)` pre-mixer
 /// multi rows for the next drafter absorb. The rows stay on rank 1's
@@ -3217,8 +3229,18 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         request: BatchedRequest,
         token_ids: &[i64],
     ) -> Result<i32, ExecutorError> {
+        self.prefill_chunk_with_multi_readback(request, token_ids, true)
+    }
+
+    /// A device-tap consumer can leave the target's unused pre-mixer rows on rank 1.
+    pub(crate) fn prefill_chunk_with_multi_readback(
+        &mut self,
+        request: BatchedRequest,
+        token_ids: &[i64],
+        download: bool,
+    ) -> Result<i32, ExecutorError> {
         Ok(self
-            .prefill_chunk_checked(request, token_ids, false)?
+            .prefill_chunk_checked(request, token_ids, PrefillMulti::Optional { download })?
             .next_token)
     }
 
@@ -3233,14 +3255,14 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         request: BatchedRequest,
         token_ids: &[i64],
     ) -> Result<BatchedPrefillChunk, ExecutorError> {
-        self.prefill_chunk_checked(request, token_ids, true)
+        self.prefill_chunk_checked(request, token_ids, PrefillMulti::Required)
     }
 
     fn prefill_chunk_checked(
         &mut self,
         request: BatchedRequest,
         token_ids: &[i64],
-        require_multi: bool,
+        multi: PrefillMulti,
     ) -> Result<BatchedPrefillChunk, ExecutorError> {
         self.flush_deferred_rank0_commit()?;
         self.no_staged_prefill("a prefill chunk")?;
@@ -3254,14 +3276,16 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 "a prefill chunk needs 1..={limit} tokens"
             )));
         }
-        let chunk = match self.prefill_chunk_inner(request, token_ids) {
+        let chunk = match self.prefill_chunk_inner(request, token_ids, multi.download()) {
             Ok(chunk) => chunk,
             Err(error) => {
                 self.resolve_pending(&[request]);
                 return Err(error);
             }
         };
-        if require_multi && chunk.multi_bf16.len() != token_ids.len() * super::HC_WIDTH {
+        if matches!(multi, PrefillMulti::Required)
+            && chunk.multi_bf16.len() != token_ids.len() * super::HC_WIDTH
+        {
             return Err(ExecutorError::InvalidBatch(
                 "rank 1 returned no per-token multi rows for the drafter absorb \
                  (a head_multi rank 1 is required)"
@@ -3275,6 +3299,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         request: BatchedRequest,
         token_ids: &[i64],
+        download_multi: bool,
     ) -> Result<BatchedPrefillChunk, ExecutorError> {
         let peer = self.payload_mode == PpPayloadMode::Peer;
         let input0 = DecodeRequest {
@@ -3307,7 +3332,9 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             mtp_glue: None,
             device_inputs: peer,
         };
-        let (output1, _) = self.rank1.step_generation_prompt(&[input1], true, true)?;
+        let (output1, _) = self
+            .rank1
+            .step_generation_prompt(&[input1], true, download_multi)?;
         // Reading the copy's events after rank 1's synchronized step adds
         // no synchronization; it also surfaces a copy-side error here.
         let _ = peer_events.map(|events| events.gpu_seconds()).transpose()?;
@@ -3329,8 +3356,17 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         chunks: &[(BatchedRequest, &[i64])],
     ) -> Result<Vec<i32>, ExecutorError> {
+        self.prefill_chunks_with_multi_readback(chunks, true)
+    }
+
+    /// Flattened prefill with the same rank-1 readback choice as a single chunk.
+    pub(crate) fn prefill_chunks_with_multi_readback(
+        &mut self,
+        chunks: &[(BatchedRequest, &[i64])],
+        download: bool,
+    ) -> Result<Vec<i32>, ExecutorError> {
         Ok(self
-            .prefill_chunks_checked(chunks, false)?
+            .prefill_chunks_checked(chunks, PrefillMulti::Optional { download })?
             .into_iter()
             .map(|chunk| chunk.next_token)
             .collect())
@@ -3342,13 +3378,13 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &mut self,
         chunks: &[(BatchedRequest, &[i64])],
     ) -> Result<Vec<BatchedPrefillChunk>, ExecutorError> {
-        self.prefill_chunks_checked(chunks, true)
+        self.prefill_chunks_checked(chunks, PrefillMulti::Required)
     }
 
     fn prefill_chunks_checked(
         &mut self,
         chunks: &[(BatchedRequest, &[i64])],
-        require_multi: bool,
+        multi: PrefillMulti,
     ) -> Result<Vec<BatchedPrefillChunk>, ExecutorError> {
         self.flush_deferred_rank0_commit()?;
         self.no_staged_prefill("a prefill step")?;
@@ -3370,14 +3406,14 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             )));
         }
         let requests: Vec<_> = chunks.iter().map(|(request, _)| *request).collect();
-        let outputs = match self.prefill_chunks_inner(chunks) {
+        let outputs = match self.prefill_chunks_inner(chunks, multi.download()) {
             Ok(outputs) => outputs,
             Err(error) => {
                 self.resolve_pending(&requests);
                 return Err(error);
             }
         };
-        if require_multi
+        if matches!(multi, PrefillMulti::Required)
             && outputs
                 .iter()
                 .zip(chunks)
@@ -3395,6 +3431,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     fn prefill_chunks_inner(
         &mut self,
         chunks: &[(BatchedRequest, &[i64])],
+        download_multi: bool,
     ) -> Result<Vec<BatchedPrefillChunk>, ExecutorError> {
         let peer = self.payload_mode == PpPayloadMode::Peer;
         let batch0: Vec<DecodeRequest> = chunks
@@ -3459,7 +3496,12 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             }
             (batch, None)
         };
-        let (output1, _) = self.rank1.step_generation_prefill_timed(&batch1)?;
+        let (output1, _) = self.rank1.step_generation_inner(
+            &batch1,
+            true,
+            download_multi,
+            super::StepKind::GenerationPrefill,
+        )?;
         let _ = peer_events.map(|events| events.gpu_seconds()).transpose()?;
         let mut outputs = Vec::with_capacity(chunks.len());
         let mut commits0 = Vec::with_capacity(chunks.len());

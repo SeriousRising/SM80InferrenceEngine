@@ -1,10 +1,30 @@
 use super::*;
 
+#[path = "dflash2_prefill.rs"]
+mod prefill;
+
 fn target_k7<'a>(
     ctx0: &'a Context,
     ctx1: &'a Context,
     peer: bool,
 ) -> generate::BatchedGenerator<'a, 'a> {
+    let (r0, r1) = target_k7_ranks(ctx0, ctx1, ExecutorOptions::default());
+    let mut target = generate::BatchedGenerator::new(r0, r1).unwrap();
+    let mode = if peer {
+        generate::PpPeerRequest::On
+    } else {
+        generate::PpPeerRequest::Off
+    };
+    let access = target.peer_access().unwrap();
+    target.configure_payload(mode, Some(access)).unwrap();
+    target
+}
+
+fn target_k7_ranks<'a>(
+    ctx0: &'a Context,
+    ctx1: &'a Context,
+    rank1_options: ExecutorOptions,
+) -> (Layer0Executor<'a>, Layer0Executor<'a>) {
     let package0 = hybrid_package_through(23, true);
     let package1 = rank1_package();
     let kernels = kernels_with_k8();
@@ -41,19 +61,11 @@ fn target_k7<'a>(
         &options(ExecutorOptions {
             final_head: true,
             head_multi: true,
-            ..ExecutorOptions::default()
+            ..rank1_options
         }),
     )
     .unwrap();
-    let mut target = generate::BatchedGenerator::new(r0, r1).unwrap();
-    let mode = if peer {
-        generate::PpPeerRequest::On
-    } else {
-        generate::PpPeerRequest::Off
-    };
-    let access = target.peer_access().unwrap();
-    target.configure_payload(mode, Some(access)).unwrap();
-    target
+    (r0, r1)
 }
 
 #[test]

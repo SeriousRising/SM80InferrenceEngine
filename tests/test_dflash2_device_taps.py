@@ -2,6 +2,7 @@
 
 import ctypes as c
 from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import tempfile
@@ -17,6 +18,22 @@ class Matrix(c.Structure):
         ("data", c.c_uint64), ("context", c.c_void_p), ("event", c.c_void_p),
         ("rows", c.c_int64), ("first", c.c_int64), ("count", c.c_int64),
     ]
+
+
+def load_bridge():
+    lib = c.CDLL(os.environ["SM80_TEST_DFLASH2_DEVICE_BRIDGE"])
+    for name, types in {
+        "open": [c.c_char_p, c.c_int, c.c_int64, c.POINTER(c.c_void_p)],
+        "append": [c.c_void_p, c.POINTER(Span), c.c_int64, c.c_void_p, c.c_int64],
+        "append_device_v1": [c.c_void_p, c.POINTER(Span), c.c_int64, c.POINTER(c.c_int64),
+                             c.POINTER(Matrix), c.c_int64],
+        "draft": [c.c_void_p, c.POINTER(Span), c.c_int64, c.POINTER(c.c_int32)],
+        "reset": [c.c_void_p, c.c_int64],
+    }.items():
+        method = getattr(lib, "sm80_dflash2_" + name)
+        method.argtypes, method.restype = types, c.c_char_p
+    lib.sm80_dflash2_close.argtypes, lib.sm80_dflash2_close.restype = [c.c_void_p], None
+    return lib
 
 
 class Driver:
@@ -89,18 +106,7 @@ class DeviceTapTest(unittest.TestCase):
     def setUp(self):
         import torch
 
-        self.lib = c.CDLL(os.environ["SM80_TEST_DFLASH2_DEVICE_BRIDGE"])
-        for name, types in {
-            "open": [c.c_char_p, c.c_int, c.c_int64, c.POINTER(c.c_void_p)],
-            "append": [c.c_void_p, c.POINTER(Span), c.c_int64, c.c_void_p, c.c_int64],
-            "append_device_v1": [c.c_void_p, c.POINTER(Span), c.c_int64, c.POINTER(c.c_int64),
-                                 c.POINTER(Matrix), c.c_int64],
-            "draft": [c.c_void_p, c.POINTER(Span), c.c_int64, c.POINTER(c.c_int32)],
-            "reset": [c.c_void_p, c.c_int64],
-        }.items():
-            method = getattr(self.lib, "sm80_dflash2_" + name)
-            method.argtypes, method.restype = types, c.c_char_p
-        self.lib.sm80_dflash2_close.argtypes, self.lib.sm80_dflash2_close.restype = [c.c_void_p], None
+        self.lib = load_bridge()
         self.work = tempfile.TemporaryDirectory()
         self.addCleanup(self.work.cleanup)
         # Independent bytes for each checkpoint layer, hidden column, target row and slot.
@@ -189,6 +195,91 @@ class DeviceTapTest(unittest.TestCase):
                 self.assertIsNone(append([left, right]))
         # Producer allocations and events have been destroyed before draft reads the cache.
         self.assertEqual(self.draft(handle), reference)
+
+
+@unittest.skipUnless(os.environ.get("SM80_TEST_DFLASH2_REAL_MODEL") and os.environ.get("SM80_TEST_DFLASH2_TAP_GPUS"),
+                     "set the real model path and both reserved GPU ordinals")
+class RealArchiveDeviceTest(unittest.TestCase):
+    def test_first_projection_on_fresh_libtorch_threads(self):
+        import torch
+
+        rank0, rank1 = map(int, os.environ["SM80_TEST_DFLASH2_TAP_GPUS"].split(","))
+        self.assertNotEqual(rank0, rank1)
+        archive = os.fsencode(os.environ["SM80_TEST_DFLASH2_REAL_MODEL"])
+        lib = load_bridge()
+        driver = Driver()
+        cudart = c.CDLL("libcudart.so." + torch.version.cuda.split(".")[0])
+        # First HTTP prefill in the serving receipt contained 28 rows. Do not
+        # run a host projection before the device path initializes cuBLAS.
+        rows = 28
+        features = torch.randn((rows, 12800), generator=torch.Generator().manual_seed(719)).bfloat16()
+        spans = (Span * 1)(Span(0, 0, rows))
+        physical = (c.c_int64 * 1)(rows)
+        draft = (Span * 1)(Span(0, rows, 794))
+
+        def runtime_device():
+            device = c.c_int(-1)
+            self.assertEqual(cudart.cudaGetDevice(c.byref(device)), 0)
+            return device.value
+
+        with ExitStack() as allocations:
+            left = allocations.enter_context(driver.uploaded(features[:, :7680], rank0, 0, 3))
+            right = allocations.enter_context(driver.uploaded(features[:, 7680:], rank1, 3, 2))
+            matrices = (Matrix * 2)(left, right)
+
+            def run(mode):
+                handle = c.c_void_p()
+                self.assertIsNone(lib.sm80_dflash2_open(archive, rank1, 1, c.byref(handle)))
+                try:
+                    with ExitStack() as state:
+                        if mode in ("runtime0", "runtime1", "null"):
+                            device = rank1 if mode == "runtime1" else rank0
+                            torch.cuda.set_device(device)
+                            self.assertEqual(cudart.cudaSetDevice(device), 0)
+                        if mode == "null":
+                            driver.call("cuCtxSetCurrent", c.c_void_p())
+                            self.assertIsNone(driver.current())
+                        if mode in ("foreign0", "foreign1"):
+                            state.enter_context(driver.pushed(left.context if mode == "foreign0" else right.context))
+                        before = driver.current()
+                        # In cold/null mode even cudaGetDevice may initialize
+                        # the runtime. Observe the unmodified driver state first.
+                        ordinal = None if mode in ("cold", "null") else runtime_device()
+                        self.assertEqual(driver.current(), before)
+                        error = lib.sm80_dflash2_append_device_v1(handle, spans, 1, physical, matrices, 2)
+                        after = driver.current()
+                        self.assertIsNone(error, f"{mode} entry={before!r} exit={after!r}: {error!r}")
+                        self.assertEqual(after, before, mode)
+                        if ordinal is not None:
+                            self.assertEqual(runtime_device(), ordinal, mode)
+                        # Fail on a stale cache position and verify error cleanup as well.
+                        error = lib.sm80_dflash2_append_device_v1(handle, spans, 1, physical, matrices, 2)
+                        self.assertIn(b"expected 0", error)
+                        self.assertEqual(driver.current(), before, mode)
+                    result = (c.c_int32 * 7)()
+                    self.assertIsNone(lib.sm80_dflash2_draft(handle, draft, 1, result))
+                    device_ids = list(result)
+                    self.assertIsNone(lib.sm80_dflash2_reset(handle, 0))
+                    self.assertIsNone(lib.sm80_dflash2_append(handle, spans, 1, features.data_ptr(), rows))
+                    self.assertIsNone(lib.sm80_dflash2_draft(handle, draft, 1, result))
+                    self.assertEqual(device_ids, list(result), mode)
+                    print(f"real DFlash2 project {mode}: entry={before!r} exit={after!r} "
+                          f"runtime_device={ordinal!r} proposals={device_ids}", flush=True)
+                    return device_ids
+                finally:
+                    lib.sm80_dflash2_close(handle)
+
+            reference = None
+            modes = ("cold", "runtime0", "runtime1", "null", "foreign0", "foreign1")
+            selected = os.environ.get("SM80_TEST_DFLASH2_CONTEXT_MODE")
+            if selected:
+                self.assertIn(selected, modes)
+            for mode in ((selected,) if selected else modes):
+                with self.subTest(mode=mode), ThreadPoolExecutor(max_workers=1) as worker:
+                    proposals = worker.submit(run, mode).result()
+                    if reference is None:
+                        reference = proposals
+                    self.assertEqual(proposals, reference, mode)
 
 
 if __name__ == "__main__":

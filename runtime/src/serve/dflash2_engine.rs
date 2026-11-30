@@ -228,7 +228,8 @@ impl Backend {
             timing.rank1_event += pair.rank1_event;
             timing.pipeline_pairs += 1;
             timing.event_overlap_lower_bound += pair.event_overlap_lower_bound;
-            timing.overlapping_event_pairs += usize::from(pair.event_overlap_lower_bound.as_micros() > 0);
+            timing.overlapping_event_pairs +=
+                usize::from(pair.event_overlap_lower_bound.as_micros() > 0);
             for group in groups {
                 self.append_verified(group, timing, lanes)?;
             }
@@ -352,7 +353,10 @@ impl BatchBackend for Backend {
         self.target.set_sampling(s, opts, start).map_err(internal)
     }
     fn prefill_chunk(&mut self, s: Self::Slot, ids: &[i64]) -> Result<i32, ApiError> {
-        let token = self.target.prefill_chunk(s, ids).map_err(internal)?;
+        let token = self
+            .target
+            .prefill_chunk_with_multi_readback(s, ids, !self.device_taps)
+            .map_err(internal)?;
         self.absorb(&[(s, ids.len(), ids.len())])?;
         Ok(token)
     }
@@ -376,7 +380,10 @@ impl BatchBackend for Backend {
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
     ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
         let chunks: Vec<_> = inputs.iter().map(|i| (i.slot, i.token_ids)).collect();
-        let next = self.target.prefill_chunks(&chunks).map_err(internal)?;
+        let next = self
+            .target
+            .prefill_chunks_with_multi_readback(&chunks, !self.device_taps)
+            .map_err(internal)?;
         let layout: Vec<_> = chunks
             .iter()
             .map(|&(s, ids)| (s, ids.len(), ids.len()))
