@@ -2968,6 +2968,21 @@ fn qkvz_bf16_option_switches_the_projection() {
 }
 
 #[test]
+fn dflash2_rank_with_no_trained_layers_serves_an_empty_tap_list() {
+    let ctx = context();
+    let package = tiny_package();
+    let directory = kernels();
+    let mut target = load(&ctx, &package, &directory);
+    target.enable_dflash2_taps().unwrap();
+    assert!(target.read_dflash2_taps(1).is_err());
+
+    let slot = target.acquire().unwrap();
+    target.step(&[decode(slot, 1)]).unwrap();
+    assert!(target.read_dflash2_taps(1).unwrap().is_empty());
+    assert!(target.read_dflash2_taps(2).is_err());
+}
+
+#[test]
 fn cuda_graph_capture_matches_eager_and_replays_with_one_launch() {
     let ctx = context();
     let package = tiny_package();

@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
@@ -272,11 +273,23 @@ class DFlash2Export(unittest.TestCase):
         self.assertFalse(torch.equal(normalized.bfloat16() * weight, expected))
         self.assertTrue(torch.equal(E.rms(x, weight, 1e-6), expected))
 
-    def test_bf16_runs(self):
+    def test_bf16_weights_use_fp32_attention(self):
         w = make_weights(dtype=torch.bfloat16)
         mod = E.DFlash2Draft(w, E.module_config(CONFIG)).eval()
         a, p, k, v, valid = padded_batch(w, [3, 6], T=8)
-        out = mod(a, p, k.bfloat16(), v.bfloat16(), valid)
+        attention = torch.nn.functional.scaled_dot_product_attention
+
+        def check_attention(q, k, v, attn_mask):
+            self.assertEqual((q.dtype, k.dtype, v.dtype), (torch.float32,) * 3)
+            out = attention(q, k, v, attn_mask=attn_mask)
+            scores = (q.double() @ k.double().transpose(-1, -2)) / math.sqrt(HD)
+            weights = scores.masked_fill(~attn_mask, -torch.inf).softmax(dim=-1)
+            torch.testing.assert_close(out, (weights @ v.double()).float(), atol=3e-6, rtol=2e-5)
+            return out
+
+        with patch.object(E.F, "scaled_dot_product_attention", side_effect=check_attention) as calls:
+            out = mod(a, p, k.bfloat16(), v.bfloat16(), valid)
+        self.assertEqual(calls.call_count, L)
         self.assertEqual(tuple(out.shape), (2, BLOCK - 1))
         kk, vv = mod.project(torch.randn(3, 3 * H, dtype=torch.bfloat16), torch.arange(3))
         self.assertEqual(kk.dtype, torch.bfloat16)
