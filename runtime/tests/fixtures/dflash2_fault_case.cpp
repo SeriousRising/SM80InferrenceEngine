@@ -7,7 +7,8 @@
 #include <thread>
 #include "instrumented.cpp"
 
-extern "C" void configure_tap_fault(const char *, CUdeviceptr, CUdeviceptr), enqueue_ring_write(CUstream);
+extern "C" void configure_tap_fault(const char *, CUdeviceptr, CUdeviceptr), enqueue_test_work(CUstream, char);
+extern "C" void clear_caller_stack();
 extern "C" int frame_depth(), context_id(), retained_contexts(), outstanding(char);
 
 namespace {
@@ -16,19 +17,28 @@ CUstream expected_stream{};
 std::string_view scenario;
 }
 void after_test_projection() {
-    if (std::this_thread::get_id() != submitter && scenario == "same-ordinal-private")
+    if (std::this_thread::get_id() == submitter) return;
+    assert(outstanding('u') == 0);
+    if (scenario == "same-ordinal-private")
         cuCtxSetCurrent(reinterpret_cast<CUcontext>(21));
+    if (scenario == "stream-project") {
+        auto side = c10::cuda::getStreamFromExternal(reinterpret_cast<CUstream>(0x200), 1);
+        c10::cuda::setCurrentCUDAStream(side);
+        enqueue_test_work(side.stream(), 'p');
+    }
 }
 void before_test_ring(int64_t lane) {
+    assert(outstanding('p') == 0);
     if (std::this_thread::get_id() != submitter && lane == 1 && scenario == "partial-ring")
         throw std::runtime_error("injected partial ring write");
 }
 void record_test_ring() {
     if (std::this_thread::get_id() == submitter) return; // legacy CPU append
     assert(c10::cuda::getCurrentCUDAStream(1).stream() == expected_stream);
-    if (scenario == "ring-private") cuCtxSetCurrent(reinterpret_cast<CUcontext>(21));
+    if (scenario == "ring-private" || scenario == "ring-displaced-fence" || scenario == "ring-permanent")
+        cuCtxSetCurrent(reinterpret_cast<CUcontext>(21));
     else assert(context_id() == 11);
-    enqueue_ring_write(expected_stream);
+    enqueue_test_work(expected_stream, 'r');
 }
 
 namespace c10::cuda {
@@ -54,6 +64,8 @@ cudaError_t SetDevice(DeviceIndex ordinal, bool) {
 int main(int argc, char **argv) {
     assert(argc == 3);
     std::string_view test = argv[1];
+    if (test == "ptds-null-restore") clear_caller_stack();
+    int initial_depth = frame_depth(), initial_context = context_id();
     expected_stream = reinterpret_cast<CUstream>(std::stoul(argv[2]));
     c10::cuda::setCurrentCUDAStream(c10::cuda::getStreamFromExternal(expected_stream, 1));
     void *handle = nullptr;
@@ -86,15 +98,21 @@ int main(int argc, char **argv) {
     assert(!append(0, 10));
     draft(1, 10);
     configure(argv[1]);
+    if (expected_stream == CU_STREAM_PER_THREAD) {
+        assert(cuCtxPushCurrent(reinterpret_cast<CUcontext>(11)) == CUDA_SUCCESS);
+        enqueue_test_work(expected_stream, 'u');
+        CUcontext popped{};
+        assert(cuCtxPopCurrent(&popped) == CUDA_SUCCESS);
+    }
     auto error = append(1, test == "project-error" ? 99 : 21);
-    bool success = test == "ordinary" || test == "fence-push" || test == "same-ordinal-private";
+    bool success = test == "ordinary" || test == "fence-push" || test == "same-ordinal-private" || test == "stream-project";
     bool poisoned = test == "partial-ring" || test == "release-error" || test == "restore-pop" ||
-                    test == "ring-sync" || test == "ring-private";
+                    test == "ring-sync" || test == "ring-private" || test == "final-get" || test == "ring-displaced-fence";
     int expected_position = success ? 2 : poisoned ? -1 : 1;
     assert((error == nullptr) == success);
     assert(model->slot(0).position == expected_position && model->slot(1).position == expected_position);
-    assert(frame_depth() == 2 && context_id() == 20 && retained_contexts() == 0);
-    assert(outstanding('s') == 0 && outstanding('r') == 0);
+    assert(frame_depth() == initial_depth && context_id() == initial_context && retained_contexts() == 0);
+    assert(outstanding('s') == 0 && outstanding('r') == 0 && outstanding('p') == 0 && outstanding('u') == 0);
 
     configure("ordinary");
     if (success) draft(2, 21);

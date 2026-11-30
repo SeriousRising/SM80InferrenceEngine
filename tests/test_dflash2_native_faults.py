@@ -69,8 +69,13 @@ class NativeTapFaults(unittest.TestCase):
                                       os.environ.get("LD_LIBRARY_PATH", "")}
             modes = ("ordinary", "project-error", "partial-ring", "sync-error", "release-error", "fence-push",
                      "restore-pop", "same-ordinal-private", "copy-push", "copy-pop", "ring-sync", "partial-copy",
-                     "ring-private", "quarantine")
-            for stream in ("0", "77"):
-                for mode in (*modes, *(("foreign-stream", "fence-query") if stream == "77" else ())):
+                     "ring-private", "quarantine", "final-get", "ring-displaced-fence", "stream-project")
+            per_thread = ("ordinary", "ptds-restore", "ptds-null-restore", "final-get", "ring-displaced-fence", "stream-project")
+            for stream, cases in (("0", modes), ("77", (*modes, "foreign-stream", "fence-query")), ("2", per_thread)):
+                for mode in cases:
                     with self.subTest(stream=stream, mode=mode):
                         subprocess.run([out / "fault-case", mode, stream], cwd=out, env=env, check=True, timeout=30)
+            with self.assertRaises(subprocess.TimeoutExpired) as blocked:
+                subprocess.run([out / "fault-case", "ring-permanent", "0"], cwd=out, env=env,
+                               capture_output=True, check=True, timeout=2)
+            self.assertIn(b"retained ring writes=4", blocked.exception.stderr)

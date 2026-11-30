@@ -4,8 +4,11 @@
 #include <array>
 #include <cassert>
 #include <cstring>
+#include <cstdio>
 #include <map>
 #include <string_view>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -14,12 +17,15 @@ thread_local std::vector<CUcontext> frames{context(10), context(20)};
 std::array<CUdeviceptr, 2> sources{};
 std::string_view fault;
 int pushes, pops, queries, copies, stream_fences, context_fences, retains;
-using Queue = std::pair<CUcontext, CUstream>;
+std::thread::id submitter;
+bool get_failed, restore_failed;
+int displaced_fences;
+using Queue = std::tuple<CUcontext, CUstream, std::thread::id>;
 std::map<Queue, std::vector<char>> pending;
 
 Queue queue(CUstream stream) {
     auto owner = uintptr_t(stream) > 2 ? context(fault == "foreign-stream" ? 21 : 11) : frames.back();
-    return {owner, stream};
+    return {owner, stream, stream == CU_STREAM_PER_THREAD ? std::this_thread::get_id() : std::thread::id{}};
 }
 }
 
@@ -28,11 +34,15 @@ void configure_tap_fault(const char *name, CUdeviceptr left, CUdeviceptr right) 
     fault = name;
     sources = {left, right};
     pushes = pops = queries = copies = stream_fences = context_fences = 0;
+    displaced_fences = 0;
+    get_failed = restore_failed = false;
+    submitter = std::this_thread::get_id();
 }
 int frame_depth() { return int(frames.size()); }
 int context_id() { return frames.empty() ? 0 : int(uintptr_t(frames.back())); }
 int retained_contexts() { return retains; }
-void enqueue_ring_write(CUstream stream) { pending[queue(stream)].push_back('r'); }
+void clear_caller_stack() { frames.clear(); }
+void enqueue_test_work(CUstream stream, char kind) { pending[queue(stream)].push_back(kind); }
 int outstanding(char kind) {
     int count = 0;
     for (const auto &[key, work] : pending) count += int(std::count(work.begin(), work.end(), kind));
@@ -49,7 +59,14 @@ CUresult cuDevicePrimaryCtxRelease(CUdevice) {
     --retains;
     return fault == "release-error" ? CUDA_ERROR_INVALID_CONTEXT : CUDA_SUCCESS;
 }
-CUresult cuCtxGetCurrent(CUcontext *out) { *out = frames.empty() ? nullptr : frames.back(); return CUDA_SUCCESS; }
+CUresult cuCtxGetCurrent(CUcontext *out) {
+    if (fault == "final-get" && !get_failed && outstanding('r') > 0) {
+        get_failed = true;
+        return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    *out = frames.empty() ? nullptr : frames.back();
+    return CUDA_SUCCESS;
+}
 CUresult cuCtxPushCurrent(CUcontext ctx) {
     ++pushes;
     if ((fault == "copy-push" && pushes == 2) || (fault == "fence-push" && pushes == 3))
@@ -66,6 +83,11 @@ CUresult cuCtxPopCurrent(CUcontext *out) {
     return CUDA_SUCCESS;
 }
 CUresult cuCtxSetCurrent(CUcontext ctx) {
+    if ((fault == "ptds-restore" || fault == "ptds-null-restore") && !restore_failed &&
+        std::this_thread::get_id() == submitter && context_id() == 11 && ctx != context(11)) {
+        restore_failed = true;
+        return CUDA_ERROR_INVALID_CONTEXT;
+    }
     if (!ctx) { if (!frames.empty()) frames.pop_back(); }
     else if (frames.empty()) frames.push_back(ctx);
     else frames.back() = ctx;
@@ -73,7 +95,7 @@ CUresult cuCtxSetCurrent(CUcontext ctx) {
 }
 CUresult cuStreamGetCtx(CUstream stream, CUcontext *out) {
     if (++queries == 2 && fault == "fence-query") return CUDA_ERROR_INVALID_HANDLE;
-    *out = queue(stream).first;
+    *out = std::get<0>(queue(stream));
     return CUDA_SUCCESS;
 }
 CUresult cuStreamSynchronize(CUstream stream) {
@@ -85,7 +107,12 @@ CUresult cuStreamSynchronize(CUstream stream) {
 }
 CUresult cuCtxSynchronize() {
     if (++context_fences <= 2 && fault == "quarantine") return CUDA_ERROR_INVALID_HANDLE;
-    std::erase_if(pending, [](const auto &entry) { return entry.first.first == frames.back(); });
+    if (context_id() == 21 && (fault == "ring-displaced-fence" || fault == "ring-permanent")) {
+        if (++displaced_fences == 2)
+            std::fprintf(stderr, "retained ring writes=%d on displaced context\n", outstanding('r'));
+        if (displaced_fences <= 2 || fault == "ring-permanent") return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    std::erase_if(pending, [](const auto &entry) { return std::get<0>(entry.first) == frames.back(); });
     return CUDA_SUCCESS;
 }
 CUresult cuPointerGetAttributes(unsigned n, CUpointer_attribute *attrs, void **values, CUdeviceptr ptr) {
