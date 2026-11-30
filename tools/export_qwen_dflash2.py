@@ -37,6 +37,7 @@ from torch import Tensor, nn
 
 FORMAT = "sm80-dflash2-torchscript/v1"
 GCONV2_OP = "sm80_dflash2::gconv2"
+GCONV2_SCHEMA = GCONV2_OP + "(Tensor x, Tensor delta, Tensor base, int group) -> Tensor"
 
 
 def rms(x: Tensor, w: Tensor, eps: float) -> Tensor:
@@ -429,26 +430,38 @@ def load_proposal_vocab(path: Path, vocab_size: int, top_k: int) -> tuple[Tensor
     return torch.tensor(ids, dtype=torch.long), hashlib.sha256(raw).hexdigest()
 
 
+def check_fused_schema():
+    actual = torch._C._dispatch_find_schema_or_throw(GCONV2_OP, "").schema()
+    if str(actual) != GCONV2_SCHEMA:
+        raise RuntimeError(f"incompatible operator schema {actual}, expected {GCONV2_SCHEMA}")
+
+
+def check_serving_bridge(path: Path):
+    import ctypes
+
+    torch.ops.load_library(str(path))
+    check_fused_schema()
+    if torch.version.cuda and not torch._C._dispatch_has_kernel_for_dispatch_key(GCONV2_OP, "CUDA"):
+        raise RuntimeError("the serving bridge is missing the CUDA implementation")
+    library = ctypes.CDLL(str(path))
+    for name in ("open", "append", "draft", "reset", "fork", "close"):
+        getattr(library, f"sm80_dflash2_{name}")
+
+
 def load_fused_bridge(output: Path):
     bridge = output.with_name("libsm80_dflash2.so").resolve()
     if not bridge.is_file():
         raise SystemExit(f"build {bridge} with --fused-gconv before exporting")
     # Operator registration is global. Validate this package even if another
     # bridge in the exporter process already registered the same schema.
-    probe = """
-import sys
-import torch
-torch.ops.load_library(sys.argv[1])
-torch._C._dispatch_find_schema_or_throw(sys.argv[2], "")
-if torch.version.cuda and not torch._C._dispatch_has_kernel_for_dispatch_key(sys.argv[2], "CUDA"):
-    raise RuntimeError("the serving bridge is missing the CUDA implementation")
-"""
-    result = subprocess.run([sys.executable, "-c", probe, str(bridge), GCONV2_OP],
+    probe = "import runpy, sys; runpy.run_path(sys.argv[1])['check_serving_bridge'](sys.argv[2])"
+    result = subprocess.run([sys.executable, "-c", probe, str(Path(__file__).resolve()), str(bridge)],
                             capture_output=True, text=True)
     if result.returncode:
         raise SystemExit(f"cannot use {bridge} for {GCONV2_OP}: {result.stderr.strip()}")
     if not hasattr(torch.ops.sm80_dflash2, "gconv2"):
         torch.ops.load_library(str(bridge))
+    check_fused_schema()
 
 
 def export(

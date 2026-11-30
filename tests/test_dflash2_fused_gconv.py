@@ -39,6 +39,23 @@ class DFlash2GconvAssemblyTest(unittest.TestCase):
 
 @unittest.skipUnless(torch is not None, "requires torch and safetensors")
 class DFlash2GconvConfigTest(unittest.TestCase):
+    def test_rejects_three_argument_serving_schema(self):
+        # A different serving package can register this name in its own process.
+        # Its three-argument operator cannot deserialize a four-argument archive.
+        code = """
+import runpy, sys, torch
+validate = runpy.run_path(sys.argv[1])["check_fused_schema"]
+registry = torch.library.Library("sm80_dflash2", "DEF")
+registry.define("gconv2(Tensor x, Tensor delta, Tensor base) -> Tensor")
+try:
+    validate()
+except RuntimeError as exc:
+    assert "incompatible operator schema" in str(exc), exc
+else:
+    raise AssertionError("accepted an obsolete gconv2 signature")
+"""
+        subprocess.run([sys.executable, "-c", code, str(Path(fixture.E.__file__).resolve())], check=True)
+
     def test_opt_in_rejects_unsupported_checkpoint_geometry(self):
         for taps, group in [(3, 4), (2, 0), (2, 3), (2, 64)]:
             d = {**fixture.CONFIG["dflash_config"], "conv_kernel_size": taps, "conv_group_size": group}
