@@ -16,7 +16,7 @@ fn internal(e: impl ToString) -> ApiError {
 }
 
 pub(super) struct Backend {
-    target: BatchedGenerator<'static, 'static>,
+    target: Box<BatchedGenerator<'static, 'static>>,
     model: Dflash2,
 }
 
@@ -28,7 +28,10 @@ impl Backend {
     ) -> Result<Self, String> {
         target.enable_dflash2_taps().map_err(|e| e.to_string())?;
         let model = Dflash2::load(path, device, target.slot_count())?;
-        Ok(Self { target, model })
+        Ok(Self {
+            target: Box::new(target),
+            model,
+        })
     }
 
     // The committed position comes from the target. Rejected rows still occupy their
@@ -184,7 +187,7 @@ impl BatchBackend for Backend {
         inputs: &[(Self::Slot, i64)],
         forced: &[ForcedRows],
     ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
-        let next = BatchBackend::decode_step(&mut self.target, inputs, forced)?;
+        let next = BatchBackend::decode_step(self.target.as_mut(), inputs, forced)?;
         self.absorb(&inputs.iter().map(|&(s, _)| (s, 1, 1)).collect::<Vec<_>>())?;
         Ok(next)
     }
