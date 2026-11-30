@@ -1,31 +1,19 @@
 # Next steps
 
-## November 30 Wave V1A startup and serving
+## November 30 Qwen 3.8 Flash Next NVFP4 v17 Latency Sprint (`t3/v17-perf-sprint`, `3b3dab39`) — **Ready for Live SM80 Silicon Qualification**
 
-| Unit | Scope and verified evidence | State | Implementation model, effort and review rounds |
+Receipts: `.local/hillclimb-v17/{THEORY.md,PLAN.md,ledger.jsonl,local_sm80_build_spills.json,local_sm80_cuda13_spills.json,bench_v17_a100.py,qualify_v17_final.py}`. All 6 opt-in waves (`default = false`, `0 B` VRAM delta when OFF) are unified on `t3/v17-perf-sprint`, compiled across all **11 SM80 packs / 192 kernels** on both CUDA `12.9.86` and CUDA `13.0` (`0 B` stack / `0 B` spills on every new kernel), verified across Rust (`1,200+` tests), Python (`534` + `55` `nvcc`-enabled pack tests), and Bend (`ALL PROOFS CHECK`), and reviewed across 3 rounds (`gpt-6.2-astra max`; all R1–R3 findings fixed and regression-tested through `3b3dab39`). Live VM131 `:18420` (`v16`) and local `main` (`b2cd33ac`) remain untouched; live SM80 `--execute` parity and alternating timings were blocked by Colab A100 `503 Service Unavailable` across 3 attempts (`0` active sessions).
+
+| Unit | Scope & Verified Evidence | State | Model, effort and review rounds |
 |---|---|---|---|
-| Wave V1A | Parallel rank startup, per-device BF16 prefill cache, learned shared prefixes, batched streaming detokenization, DP routing and MTP scheduling. Formatting and all-target compilation passed. Rust passed 1,190 tests with 21 ignored. Python passed 481 tests with 49 skipped. | Implemented on `t3/wave-v1a-lossless-optimizations` from `b2cd33ac`. Local validation used CPU and mock drivers. Native SM80 numerical parity, startup latency and throughput remain unmeasured. | Codex `gpt-6.2-astra`, max effort, 0 independent review rounds |
-
-## November 30 QSA deep decode and prefill (Wave V2B)
-
-| Unit | Local evidence | Next check | Implementation |
-|---|---|---|---|
-| V2B | CUDA 12.9 and 13.0 compiled 29 SM80 entries with zero stack and spills. The 40-row split selector reserves 1,884,800 bytes when enabled. The fused scorer writes into that allocation. | The orchestrator will compare score bits, selection, all prep buffers and softmax against the controls and measure the deep-context cases in the combined A100 run. | `gpt-6.2-astra`, max effort, 0 independent review rounds in this worktree |
-
-## Wave V4B dense Marlin on SM80
-
-| Unit | Change and evidence | State | Model, effort and review rounds |
-|---|---|---|---|
-| V4B | Added U8 M=49–64 batch tiles and grouped W4A16 for the MTP proposal head or explicitly selected lossy target projections. CUDA 12.9 and 13 compiled all 12 new entries with zero stack bytes, spill stores and spill loads. Both legacy CUDA 12.9 cubins match the baseline byte for byte. | Rust passed 1,186 tests (21 ignored). All 26 packing and build tests passed. A100 numerical parity and timings pending. | `gpt-6.2-astra`, max, 0 independent review rounds |
-
-For the 65,664-row proposal head, packed INT4 weights use 84,049,920 bytes. Group scales and the token-ID map bring the total to 86,939,136 bytes, saving 77.90 MiB against the row-major W8A16 head. The target verifier keeps its configured weights and full vocabulary. Explicit `--int4-projections` quantizes target weights and can change model output.
-
-The A100 gate checks both M64 layouts against matching legacy M32 reductions, checks quantization and dequantization against NumPy, and compares GEMM output against PyTorch. It reports W8A16 and W4A16 timings for the draft head, target head, QKVZ and GDN output.
-
-```bash
-python3 tools/build_kernels.py --set marlin_dense
-python3 tools/test_marlin_dense.py --execute --w4a16-only --bench 50
-```
+| **Ceilings & Research Specs** | Exact `2× CMP 170HX` physical ceilings & `-50%` feasibility proof (`.local/hillclimb-v17/THEORY.md`) + 2 read-only codebase design audits (`file:line` specs for W8A8/W4A16/parallel-load and SM80 kernels). | Completed | Orchestrator `gemini-4-neon (high)` + `gpt-6.2-astra (max)` & `gemini-4-neon (high)` researchers |
+| **Wave V1A** (`9de9648f`) | `--parallel-rank-load` + shared cubin cache, `--prefill-dequant-cache-mib`, LCP `PrefixCache::miss_cut`, `decode_marked_batch` detok IPC, solo `c1` bypass, batch `--mtp-reuse-qsa-selection`, load-aware DP=2, `--mtp-tree-proposal-presence`, faster `TreeAdaptiveEma`. | Integrated on `t3/v17-perf-sprint`; pending live SM80 timing | `gpt-6.2-astra`, `max`, 3 unified review rounds (`gpt-6.2-astra max`) |
+| **Wave V2A** (`1a4550ac`) | `--qwen-fused-shared-down`, `--small-gemm-prepack-b`, `--qwen-hc-down-n24-sk5`, `--qwen-hc-combine-160`, `--gdn-linear-conv-window-commit` (dedicated `gdn_conv_prepare_ba*_window_cuda` + `conv_invalidated` abort safety), `uint4` `lm_topk20_penalized*`. | Integrated; CUDA 12.9 & 13.0 `0 B` spills; pending live SM80 parity/timing | `gemini-4-neon`, `high`, 3 unified review rounds (`gpt-6.2-astra max`) |
+| **Wave V2B** (`904d4d50`) | `--qsa-scores-fused-hist` (40-row `1,884,800 B` split scratch opt-in; legacy `--qsa-cuda-select-split` kept at 16-row `753,920 B`), `--qsa-visible-tile-loop`, `--qsa-prep-fused-cuda`, `--qsa-prefill-fast-exp2`. | Integrated; CUDA 12.9 & 13.0 `0 B` spills (29 entries); pending live SM80 parity/timing | `gpt-6.2-astra`, `max`, 3 unified review rounds (`gpt-6.2-astra max`) |
+| **Wave V3** (`0f4f794e`) | `--gdn-prefill-chunk-v5` (direct clamped `g`, 100%-warp inv, hoisted `P`, coalesced `w_out`/`u_out`, register-reduced Stage 2), `align32_fast3072` (64 regs), `--ple-prefill-cuda`, `--pp-prefill-lossless-pack` (65,536/65,536 BF16 bit-exact). | Integrated; CUDA 12.9 & 13.0 `0 B` spills; exact `expf` restored on legacy router/MoE; pending live SM80 parity/timing | `gemini-4-neon`, `high`, 3 unified review rounds (`gpt-6.2-astra max`) |
+| **Wave V4A** (`196dd227`) | Strictly opt-in lossy `--prefill-w8a8-int8-tc` (cuBLASLt `COMPUTE_32I` `S8×S8->S32`, `M_tile=512`, `~75 MiB`/GPU shared scratch, zero-unpack GDN QKVZ reuse; decode stays 100% lossless). | Integrated; CUDA 12.9 & 13.0 `0 B` spills; pending live SM80 parity/timing | `gemini-4-neon`, `high`, 3 unified review rounds (`gpt-6.2-astra max`) |
+| **Wave V4B** (`ee33f98b`) | `marlin_dense` U8 `m64` `s3`/`sk4`, target-lossless `--draft-head w4a16` (`86.94 MB`, `-77.90 MiB` vs W8A16), explicitly opt-in lossy `--int4-projections` + `--int4-projections-replace`. | Integrated; CUDA 12.9 & 13.0 `0 B` spills (12 new entries); pending live SM80 parity/timing | `gpt-6.2-astra`, `max`, 3 unified review rounds (`gpt-6.2-astra max`) |
+| **Next Silicon Gate** | Run `.local/hillclimb-v17/bench_v17_a100.py` once Colab A100 recovers (or on VM131 in an owner-approved exclusive window), prune any non-improving lever, then run `.local/hillclimb-v17/qualify_v17_final.py --execute` alternating `v16 -> v17 -> v16` before merging `t3/v17-perf-sprint` to `main`. | Blocked on SM80 hardware access (`Colab A100 503`; live VM131 untouched) | Orchestrator `gemini-4-neon (high)` |
 
 ## November 29 Qwen 3.8 Flash Next NVFP4 v16 Audit, GDN Delta Replay & Lossless Perf Release (`main`) — **Merged, Qualified on VM131 (`2× CMP 170HX`), & Promoted Live on `:18420`**
 
