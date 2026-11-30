@@ -18,6 +18,7 @@ fn internal(e: impl ToString) -> ApiError {
 pub(super) struct Backend {
     target: Box<BatchedGenerator<'static, 'static>>,
     model: Dflash2,
+    verify_tokens: usize,
 }
 
 impl Backend {
@@ -25,12 +26,14 @@ impl Backend {
         mut target: BatchedGenerator<'static, 'static>,
         path: &Path,
         device: i32,
+        verify_tokens: usize,
     ) -> Result<Self, String> {
         target.enable_dflash2_taps().map_err(|e| e.to_string())?;
         let model = Dflash2::load(path, device, target.slot_count())?;
         Ok(Self {
             target: Box::new(target),
             model,
+            verify_tokens,
         })
     }
 
@@ -60,7 +63,7 @@ impl Backend {
                 Ok((slot.rank0.slot_index(), pos + 1, i64::from(token)))
             })
             .collect::<Result<Vec<_>, ApiError>>()?;
-        let drafts = self.model.draft(&requests).map_err(internal)?;
+        let mut drafts = self.model.draft(&requests).map_err(internal)?;
         if drafts.len() != requests.len() || drafts.iter().any(|d| d.len() != K) {
             return Err(internal("unexpected DFlash2 draft block shape"));
         }
@@ -70,6 +73,9 @@ impl Backend {
             .any(|&id| !(0..crate::executor::VOCAB_SIZE as i32).contains(&id))
         {
             return Err(internal("DFlash2 returned an invalid target vocabulary ID"));
+        }
+        for block in &mut drafts {
+            block.truncate(self.verify_tokens);
         }
         Ok(drafts)
     }
@@ -98,7 +104,7 @@ impl BatchBackend for Backend {
         self.target.slot_count()
     }
     fn draft_count(&self) -> usize {
-        K
+        self.verify_tokens
     }
     fn admit(&mut self) -> Result<Self::Slot, ApiError> {
         let slot = self.target.admit().map_err(internal)?;
@@ -204,7 +210,7 @@ impl BatchBackend for Backend {
         forced: &[ForcedRows],
         stop: &MtpDraftStop,
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        if inputs.iter().any(|i| i.2.len() != K)
+        if inputs.iter().any(|i| i.2.len() != self.verify_tokens)
             || !(forced.is_empty() || forced.len() == inputs.len())
         {
             return Err(internal("invalid DFlash2 verification batch"));
@@ -215,7 +221,7 @@ impl BatchBackend for Backend {
         let mut target_time = Duration::ZERO;
         let mut absorb_time = Duration::ZERO;
         // Sampled target top-k supports up to 64 flattened rows.
-        let page = self.target.max_step_tokens().min(64) / (K + 1);
+        let page = self.target.max_step_tokens().min(64) / (self.verify_tokens + 1);
         for batch in inputs.chunks(page) {
             let start = results.len();
             let verify: Vec<_> = batch
@@ -236,7 +242,7 @@ impl BatchBackend for Backend {
             let layout: Vec<_> = batch
                 .iter()
                 .zip(&outcomes)
-                .map(|(i, o)| (i.0, K + 1, 1 + o.accepted.count))
+                .map(|(i, o)| (i.0, i.2.len() + 1, 1 + o.accepted.count))
                 .collect();
             let started = Instant::now();
             self.absorb(&layout)?;
@@ -262,7 +268,7 @@ impl BatchBackend for Backend {
         eprintln!(
             "DFlash2 verify: requests={} drafted={} accepted={} target_us={} absorb_us={} draft_us={}",
             inputs.len(),
-            inputs.len() * K,
+            inputs.len() * self.verify_tokens,
             results.iter().map(|r| r.accepted).sum::<usize>(),
             target_time.as_micros(),
             absorb_time.as_micros(),

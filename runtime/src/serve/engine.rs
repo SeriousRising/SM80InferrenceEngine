@@ -67,6 +67,7 @@ pub struct EngineConfig {
     pub rank0_package: Option<PathBuf>,
     pub rank1_package: Option<PathBuf>,
     pub dflash2: Option<PathBuf>,
+    pub dflash2_verify_tokens: Option<usize>,
     pub mtp_package: Option<PathBuf>,
     pub mtp: usize,
     /// Optional single-request (`c1`) Qwen 3.8 MTP draft width (`--mtp-c1-drafts N`, `1..=7`,
@@ -249,6 +250,7 @@ impl Default for EngineConfig {
             rank0_package: None,
             rank1_package: None,
             dflash2: None,
+            dflash2_verify_tokens: None,
             mtp_package: None,
             mtp: 0,
             mtp_c1_drafts: None,
@@ -1163,6 +1165,13 @@ impl EngineConfig {
     /// Cross-flag checks both binaries share; resolves `--gemm`.
     pub fn finish(&mut self) -> Result<(), String> {
         let inkling2 = self.is_inkling2();
+        if let Some(n) = self.dflash2_verify_tokens {
+            if self.dflash2.is_none() || !(1..=super::dflash2_engine::K).contains(&n) {
+                return Err(
+                    "--dflash2-verify-tokens requires --dflash2 and a width in 1..=7".into(),
+                );
+            }
+        }
         if self.dflash2.is_some() {
             if inkling2 || self.mtp != 0 || self.mtp_package.is_some() || self.draft_sampling {
                 return Err("--dflash2 requires a two-rank Qwen target without an MTP drafter or --draft-sampling".into());
@@ -2401,7 +2410,8 @@ impl EngineConfig {
     /// Effective speculative draft count (`0..=7` for both Inkling-2 and Qwen).
     pub fn effective_drafts(&self) -> usize {
         if self.dflash2.is_some() {
-            super::dflash2_engine::K
+            self.dflash2_verify_tokens
+                .unwrap_or(super::dflash2_engine::K)
         } else if self.is_inkling2() {
             self.effective_dspark_drafts()
         } else {
@@ -8668,10 +8678,9 @@ pub fn native_batched_engine(
         .into_batched()
         .map_err(|error| error.to_string())?;
     if let Some(path) = &config.dflash2 {
-        let backend = super::dflash2_engine::Backend::new(generator, path, config.device1)?;
-        eprintln!(
-            "DFlash2 k=7, synchronous target verification and prefill, no speculative pipeline"
-        );
+        let width = config.effective_drafts();
+        let backend = super::dflash2_engine::Backend::new(generator, path, config.device1, width)?;
+        eprintln!("DFlash2 k={width}, synchronous target verification and prefill");
         return Ok(Box::new(
             BatchedScheduler::new(
                 backend,

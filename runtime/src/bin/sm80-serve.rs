@@ -74,7 +74,8 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --dp N                       data-parallel independent replicas (1 or 2, default 1; --dp 2 runs zero-PCIe multi-GPU replicas for single-GPU Inkling-2 packages or --mock-engine)\n\
                      --default-max-tokens N       completion cap when the request sets none (default 256); a request's max_tokens above the room its prompt leaves in --max-context is lowered to that room\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
-                     --dflash2 FILE               native scripted Qwen DFlash2, seven drafts with synchronous target verification\n\
+                     --dflash2 FILE               native scripted Qwen DFlash2 with synchronous target verification\n\
+                     --dflash2-verify-tokens N    verify the first N proposals of each seven-token block (1..=7, default 7)\n\
                      --max-batch N                concurrent greedy requests decoded together, 1..=--slots (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
                      --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1 and no --mtp; default off)\n\
                      --pp-pipeline-mtp            pipeline two batched-MTP request groups across the devices (only with --max-batch > 1 and --mtp K; default off)\n\
@@ -126,6 +127,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             }
             "--listen"
             | "--model"
+            | "--dflash2-verify-tokens"
             | "--dp"
             | "--default-max-tokens"
             | "--max-queued"
@@ -146,6 +148,11 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                             .map_err(|_| "--listen must be an IP:port address".to_owned())?
                     }
                     "--model" => serve.model = value,
+                    "--dflash2-verify-tokens" => {
+                        engine.dflash2_verify_tokens = Some(value.parse().map_err(|_| {
+                            "--dflash2-verify-tokens must be an integer in 1..=7".to_owned()
+                        })?);
+                    }
                     "--dp" => {
                         dp = value
                             .parse::<usize>()
@@ -969,6 +976,33 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<super::Arguments>, String> {
         arguments_from(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn dflash2_verifies_the_requested_prefix_with_the_same_target_capacity() {
+        let base = [
+            "--rank0-package",
+            "a",
+            "--rank1-package",
+            "b",
+            "--kernels",
+            "kernels",
+        ];
+        for width in [1usize, 3, 5, 7] {
+            let value = width.to_string();
+            let flags = ["--dflash2-verify-tokens", &value, "--dflash2", "draft.pt"];
+            let cfg = parse(&[base.as_slice(), &flags].concat())
+                .unwrap()
+                .unwrap()
+                .engine;
+            assert_eq!(cfg.effective_drafts(), width);
+            assert_eq!(cfg.options.max_decode_tokens, Some(8));
+        }
+        for width in ["0", "8", "x"] {
+            let flags = ["--dflash2", "draft.pt", "--dflash2-verify-tokens", width];
+            assert!(parse(&[base.as_slice(), &flags].concat()).is_err());
+        }
+        assert!(parse(&[base.as_slice(), &["--dflash2-verify-tokens", "3"]].concat()).is_err());
     }
 
     #[test]
