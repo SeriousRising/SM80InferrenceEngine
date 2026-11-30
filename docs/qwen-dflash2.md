@@ -43,3 +43,5 @@ On the real drafter weights, the corrected CPU export matched all 235,520 BF16 k
 The original v16 service returned within 7 minutes 28 seconds of the pause. Its binary and argument hashes matched the preflight values. It served the expected Qwen model, answered both checks correctly and reported zero requests in flight.
 
 [Benchmark data and binary hashes](../baselines/2026-11-29-qwen38-dflash2-conc8.json) · [Upstream workload](https://github.com/misericorde98/a100pro-qwen38-flash-next-vllm/blob/d4bba8ae3cc43ac2345953d3c8da0a8f36ae5561/bench/conc8.py) · [Draft checkpoint](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/tree/a22a1744e85c17364dcc54a6a420af7135d4c7f6)
+
+The subsequent [A100 Pro and TensorFold comparison](upstream-sm80-transfer.md) measures native grouped attention, a fused temporal convolution, a restricted draft head and opt-in padded CUDA graphs on the same eight prompts. It includes output comparisons, controls across fresh server launches and the CUDA graph memory-recovery behavior.
