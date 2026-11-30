@@ -4987,14 +4987,15 @@ fn normalize_verify_batch<'a>(
 }
 
 /// Pure gating helper for routing solo `c1` rounds directly to `mtp_round_with_stop`
-/// when `--pp-pipeline-mtp` is active and there is no second group or pending staged group.
+/// when `--pp-pipeline-mtp` + `--mtp-tree` are active and there is no second group or
+/// pending staged group.
 fn should_bypass_pipeline_for_solo_tree(
-    _mtp_tree_enabled: bool,
+    mtp_tree_enabled: bool,
     has_pending: bool,
     inputs_len: usize,
     live_slots: usize,
 ) -> bool {
-    !has_pending && inputs_len == 1 && live_slots <= 1
+    mtp_tree_enabled && !has_pending && inputs_len == 1 && live_slots <= 1
 }
 
 impl BatchedMtpBackend {
@@ -20382,10 +20383,10 @@ mod tests {
 
     #[test]
     fn solo_tree_pipeline_bypass_transitions_cleanly() {
-        // Solo `c1` with empty pipeline bypasses 2-group staging unconditionally
-        // (both with and without `--mtp-tree`).
+        // Solo `c1` with `--mtp-tree` and empty pipeline bypasses 2-group staging.
         assert!(should_bypass_pipeline_for_solo_tree(true, false, 1, 1));
-        assert!(should_bypass_pipeline_for_solo_tree(false, false, 1, 1));
+        // Without `--mtp-tree`, existing 2-group pipeline staging semantics stay unchanged.
+        assert!(!should_bypass_pipeline_for_solo_tree(false, false, 1, 1));
         // Pending staged pipeline group (e.g. `c2 -> c1` drain) must finish before bypassing.
         assert!(!should_bypass_pipeline_for_solo_tree(true, true, 1, 1));
         assert!(!should_bypass_pipeline_for_solo_tree(false, true, 1, 1));

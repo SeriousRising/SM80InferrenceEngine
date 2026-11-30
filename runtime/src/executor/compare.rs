@@ -607,7 +607,7 @@ pub fn selection_tie(
     let Some(tied_blocks) = tied_blocks.filter(|blocks| blocks.len() > 1) else {
         return false;
     };
-    let blocks = |row: &[i32]| -> Option<(BTreeSet<usize>, Vec<i32>, usize)> {
+    let parse_row = |row: &[i32]| -> Option<(BTreeMap<usize, u64>, Vec<i32>, usize)> {
         if ratio == 0 || ratio > 64 {
             return None;
         }
@@ -634,39 +634,60 @@ pub fn selection_tie(
                 tail.push(token);
             }
         }
-        let full_mask = if ratio == 64 {
-            u64::MAX
-        } else {
-            (1u64 << ratio) - 1
-        };
-        let mut blocks = BTreeSet::new();
-        for (block, mask) in block_masks {
-            if mask != full_mask {
-                // Every complete block must contain all `ratio` distinct positions.
-                return None;
-            }
-            blocks.insert(block);
-        }
-        Some((blocks, tail, count))
+        Some((block_masks, tail, count))
     };
     let (
-        Some((actual, actual_tail, actual_count)),
-        Some((expected, expected_tail, expected_count)),
-    ) = (blocks(actual), blocks(expected))
+        Some((actual_masks, actual_tail, actual_count)),
+        Some((expected_masks, expected_tail, expected_count)),
+    ) = (parse_row(actual), parse_row(expected))
     else {
         return false;
     };
-    let gained: Vec<_> = actual.difference(&expected).collect();
-    let lost: Vec<_> = expected.difference(&actual).collect();
+    let full_mask = if ratio == 64 {
+        u64::MAX
+    } else {
+        (1u64 << ratio) - 1
+    };
+    let expected_all_full = expected_masks.values().all(|&m| m == full_mask);
+    if expected_all_full && !actual_masks.values().all(|&m| m == full_mask) {
+        // Real QSA selections emit every token of each complete block; partial blocks fail.
+        return false;
+    }
+    let actual_blocks: BTreeSet<usize> = actual_masks.keys().copied().collect();
+    let expected_blocks: BTreeSet<usize> = expected_masks.keys().copied().collect();
+    for shared in actual_blocks.intersection(&expected_blocks) {
+        if actual_masks[shared] != expected_masks[shared] {
+            return false;
+        }
+    }
+    let gained: Vec<_> = actual_blocks
+        .difference(&expected_blocks)
+        .copied()
+        .collect();
+    let lost: Vec<_> = expected_blocks
+        .difference(&actual_blocks)
+        .copied()
+        .collect();
+    let mut gained_counts: Vec<u32> = gained
+        .iter()
+        .map(|b| actual_masks[b].count_ones())
+        .collect();
+    let mut lost_counts: Vec<u32> = lost
+        .iter()
+        .map(|b| expected_masks[b].count_ones())
+        .collect();
+    gained_counts.sort_unstable();
+    lost_counts.sort_unstable();
     actual_count == expected_count
         && actual_tail == expected_tail
         && !gained.is_empty()
         && gained.len() == lost.len()
         && gained.len() <= MAX_SELECTION_TIE_SWAPS
+        && gained_counts == lost_counts
         && gained
             .iter()
             .chain(&lost)
-            .all(|block| tied_blocks.contains(*block))
+            .all(|block| tied_blocks.contains(block))
 }
 
 #[derive(Default)]

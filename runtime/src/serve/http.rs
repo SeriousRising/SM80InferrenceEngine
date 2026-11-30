@@ -1088,20 +1088,7 @@ fn run_detok_loop(
     let mut states: HashMap<u64, DetokState> = HashMap::new();
     let mut inkling2_ids: Option<Option<inkling2::Inkling2TokenIds>> = None;
     let mut qwen_think_close_id: Option<Option<i32>> = None;
-    let mut pending: VecDeque<DetokMsg> = VecDeque::new();
-    loop {
-        if pending.is_empty() {
-            match rx.recv() {
-                Ok(msg) => pending.push_back(msg),
-                Err(_) => break,
-            }
-        }
-        while let Ok(msg) = rx.try_recv() {
-            pending.push_back(msg);
-        }
-        let Some(message) = pending.pop_front() else {
-            break;
-        };
+    for message in rx {
         match message {
             DetokMsg::Register {
                 id,
@@ -1148,43 +1135,12 @@ fn run_detok_loop(
                     },
                 );
             }
-            DetokMsg::Tokens { id, mut tokens } => {
+            DetokMsg::Tokens { id, tokens } => {
                 // Unknown ids already reached a terminal state here
                 // (failed or disconnected); never resurrect them.
                 let Some(state) = states.get_mut(&id) else {
                     continue;
                 };
-                // Coalesce additional already-queued `Tokens` messages for this same
-                // request up to its first non-`Tokens` control message while keeping
-                // the active `WindowDetokenizer` slice within `DETOK_WINDOW_MAX + 1`.
-                let max_total_len = state.detokenizer.start + DETOK_WINDOW_MAX + 1;
-                let mut i = 0usize;
-                while i < pending.len() {
-                    match &pending[i] {
-                        DetokMsg::Tokens {
-                            id: other_id,
-                            tokens: extra,
-                        } if *other_id == id
-                            && (fast_detok && !state.stream
-                                || state.ids.len() + tokens.len() + extra.len()
-                                    <= max_total_len) =>
-                        {
-                            if let Some(DetokMsg::Tokens { tokens: extra, .. }) = pending.remove(i)
-                            {
-                                tokens.extend_from_slice(&extra);
-                            }
-                        }
-                        DetokMsg::Tokens { id: other_id, .. } if *other_id == id => break,
-                        DetokMsg::Register { id: other_id, .. }
-                        | DetokMsg::Finish { id: other_id, .. }
-                        | DetokMsg::Abort { id: other_id }
-                            if *other_id == id =>
-                        {
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
                 let (window, from) = (state.detokenizer.start, state.ids.len());
                 state.ids.extend_from_slice(&tokens);
                 state.completion_tokens += tokens.len();
@@ -1289,12 +1245,12 @@ fn run_detok_loop(
                                 None => (unmark(text), None, None, Vec::new()),
                             };
                         let _ = state.events.send(Event::Finished {
-                            finish_reason: if !stop {
-                                "length"
-                            } else if !tool_calls.is_empty() {
+                            finish_reason: if !tool_calls.is_empty() {
                                 "tool_calls"
-                            } else {
+                            } else if stop {
                                 "stop"
+                            } else {
+                                "length"
                             },
                             prompt_tokens: state.prompt_tokens,
                             completion_tokens,
@@ -8647,7 +8603,7 @@ mod tests {
     }
 
     #[test]
-    fn detok_coalesces_queued_tokens_and_uses_o1_think_close_id() {
+    fn detok_uses_o1_think_close_id_and_propagates_fallback_error() {
         struct CountingThinkTokenizer {
             calls: Arc<AtomicUsize>,
             fail_fallback: bool,
@@ -8751,10 +8707,10 @@ mod tests {
             finished,
             Some((Some(3), "ok".to_owned(), Some("ab".to_owned())))
         );
-        // No per-token O(step) fallback scan when `</think>` ID is known.
+        // 3 per-step streaming decodes + 1 finish, with zero extra `</think>` fallback decodes.
         assert!(
-            calls.load(Ordering::Relaxed) <= 3,
-            "expected <= 3 decode calls with O(1) close ID, got {}",
+            calls.load(Ordering::Relaxed) <= 4,
+            "expected <= 4 decode calls with O(1) close ID, got {}",
             calls.load(Ordering::Relaxed)
         );
 

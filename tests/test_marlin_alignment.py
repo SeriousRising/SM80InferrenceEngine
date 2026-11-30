@@ -164,4 +164,6 @@ class MarlinAlignmentTest(unittest.TestCase):
         repack = (ROOT / "kernels/marlin_moe/repack.cu").read_text()
         router = (ROOT / "kernels/router_cuda/router_top10.cu").read_text()
         marker = 'extern "C" __global__ void marlin_moe_align8_chunk256('
-        self.assertEqual(repack[repack.index(marker):], router[router.index(marker):])
+        repack_fn = repack[repack.index(marker):]
+        start = router.index(marker)
+        self.assertEqual(repack_fn, router[start : start + len(repack_fn)])

@@ -16700,8 +16700,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         if !fused_norm_ran {
-            let use_cuda_norm =
-                (!is_prefill && self.gdn_decode_fast) || (is_prefill && self.gdn_prefill_norm_cuda);
+            let use_cuda_norm = self.gdn_decode_fast || (is_prefill && self.gdn_prefill_norm_cuda);
             if let Some(gdn_cuda) = self
                 .gdn_cuda
                 .as_ref()
@@ -16716,7 +16715,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (tokens as i32).into(),
                     (QKVZ_WIDTH as i32).into(),
                 ];
-                if tokens >= 16 && gdn_cuda.has_gated_rms_norm_v2() {
+                if tokens >= 32 && gdn_cuda.has_gated_rms_norm_v2() {
                     self.timed(
                         || gdn_cuda::GATED_RMS_NORM_V2_KERNEL.to_owned(),
                         || gdn_cuda.launch_gated_rms_norm_v2(&self.stream, tokens, &norm_args),

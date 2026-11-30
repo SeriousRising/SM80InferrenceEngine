@@ -723,9 +723,10 @@ def verify_qsa_tree_kernels(
                 stream_ptr,
             )
             torch.cuda.synchronize()
-            if scores[0, sentinel_blk].item() != 1.0e30:
+            expected_sentinel = torch.tensor(1.0e30, dtype=torch.float32).item()
+            if scores[0, sentinel_blk].item() != expected_sentinel:
                 raise AssertionError(
-                    f"sentinel -2 failed: got {scores[0, sentinel_blk].item()}, expected 1.0e30"
+                    f"sentinel -2 failed: got {scores[0, sentinel_blk].item()}, expected {expected_sentinel}"
                 )
             for t in range(M):
                 for s_i in range(2):

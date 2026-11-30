@@ -668,11 +668,16 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "gdn_conv_prepare_ba_cuda",
                     "gdn_conv_prepare_ba_k8_cuda",
                     "gdn_gated_rms_norm_cuda",
+                    "gdn_gated_rms_norm_v2_cuda",
                     "gdn_batch_commit_restore_cuda",
                     "gdn_recurrent_warp_k8_fused_norm",
                     "gdn_recurrent_warp_tree_k8",
                     "gdn_conv_prepare_ba_tree_k8_cuda",
                     "ple_short_conv_tree_k8_cuda",
+                    "gdn_recurrent_delta_replay_k8",
+                    "gdn_recurrent_delta_replay_k8_fused_norm",
+                    "gdn_recurrent_delta_replay_tree_k8",
+                    "gdn_flush_delta_replay_cuda",
                 },
             )
             for kernel in by_name.values():
