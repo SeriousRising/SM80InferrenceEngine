@@ -164,8 +164,9 @@ def run_checks(gpu=False, splitk_only=False):
         act = np.empty((len(routing), n), dtype=np.float32)
         for pair, expert in enumerate(routing):
             gate_up = from_bf16(x[pair // topk]) @ dequant_bf16(w13[expert], s13[expert]).T
-            gate_up *= g13[expert, 0]
             gate, up = np.split(gate_up, 2)
+            gate *= g13[expert, 0]
+            up *= g13[expert, 1]
             act[pair] = bf16_round(gate * (1.0 / (1.0 + np.exp(-gate))) * up)
         out = np.empty((len(routing), k), dtype=np.float32)
         for pair, expert in enumerate(routing):
@@ -349,8 +350,9 @@ def run_checks(gpu=False, splitk_only=False):
         act2 = np.empty((pairs2, n2), dtype=np.float32)
         for pair, expert in enumerate(ids2):
             gate_up = from_bf16(x2[pair // topk]) @ dequant_bf16(w13_2[expert], s13_2[expert]).T
-            gate_up *= g13_2[expert, 0]
             gate, up = np.split(gate_up, 2)
+            gate *= g13_2[expert, 0]
+            up *= g13_2[expert, 1]
             act2[pair] = bf16_round(gate * (1.0 / (1.0 + np.exp(-gate))) * up)
         out2 = np.empty((pairs2, k2), dtype=np.float32)
         for pair, expert in enumerate(ids2):
