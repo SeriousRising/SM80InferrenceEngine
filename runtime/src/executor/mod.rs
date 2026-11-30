@@ -19559,7 +19559,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
                 already_aligned = true;
             } else if self.qwen_router_align_v2_batch
-                && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M64_V2_MAX_TOKENS).contains(&batch)
+                // Empirical CMP 170HX cap: fused single-CTA m64_v2 wins 1.69x at M=16 and
+                // 1.17x at M=40, while M=64 regresses 0.88x vs unfused router+align8.
+                && (1..=48).contains(&batch)
                 && block_size == 8
                 && !self.scratch.diagnostics
                 && self.moe_backend.use_marlin_for(batch)

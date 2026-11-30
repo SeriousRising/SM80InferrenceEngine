@@ -5144,12 +5144,7 @@ impl TreeAdaptiveEma {
             Some(max_d) if accepted >= max_d => Self::CENSORED_CEILING_CREDIT,
             _ => accepted as f64,
         };
-        let alpha = if self.rounds <= Self::MIN_ROUNDS {
-            0.35
-        } else {
-            Self::ALPHA
-        };
-        self.ema = (1.0 - alpha) * self.ema + alpha * sample;
+        self.ema = (1.0 - Self::ALPHA) * self.ema + Self::ALPHA * sample;
         if self.use_tree {
             if self.ema > self.exit_tree {
                 self.use_tree = false;
@@ -20437,15 +20432,6 @@ mod tests {
         assert!(batched_opts.mtp_tree.enabled);
         let non_batched_opts = mtp_drafter_options(&cfg, None, None, false);
         assert!(!non_batched_opts.mtp_tree.enabled);
-
-        let mut cold = TreeAdaptiveEma::new(0.80);
-        let mut expected = TreeAdaptiveEma::INITIAL_EMA;
-        for round in 1..=5 {
-            cold.observe(0, None);
-            expected *= if round <= 4 { 0.65 } else { 0.85 };
-            assert!((cold.ema - expected).abs() < 1e-12);
-            assert_eq!(cold.use_tree(), round >= 4);
-        }
 
         // Right-censored EMA hysteresis stays linear on high acceptance, switches to Fork5 on
         // sustained low acceptance, and exits promptly back to linear on ceiling hits.
