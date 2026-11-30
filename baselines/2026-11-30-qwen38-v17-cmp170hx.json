@@ -1,0 +1,160 @@
+{
+  "date": "2026-11-30",
+  "release": "v17",
+  "environment_scope": "vm131_dual_cmp170hx_pp2_qualification",
+  "hardware": {
+    "gpus": "2x NVIDIA GA100 CMP 170HX (64 GiB HBM2e each = 128 GiB total, 74 SMs, 175 W enforced power cap, SM80)",
+    "pcie": "PCIe Gen2 x16 (GPU 0) + PCIe Gen2 x4 (GPU 1)",
+    "cpu": "16x Intel Xeon E5-2697 v4 @ 2.30 GHz, ~104 GiB guest RAM",
+    "testing_caveat": "Tested and qualified only on NVIDIA CMP 170HX (SM80) and NVIDIA A100 (SM80)."
+  },
+  "model": {
+    "name": "Qwen3.8-Flash-Next-NVFP4",
+    "quantization": "NVFP4 routed MoE (dual gate/up global scales) + W8A16 dense/draft + INT8 GDN-out/QSA/LM-head + host FP8 PLE table",
+    "parallelism": "PP=2 (--pp-split 26), lossless M<=8 adaptive MTP tree speculation (Fork5 M=5 / linear single-graph M=8) + native Rust ByteLevel detokenizer + single-pass parallel startup"
+  },
+  "git_code_commit": "bb626cc7",
+  "binary_sha256": "7a8f6d8a27eb196d1913e0835a17df5e30824e7cf3c38326cea7cb2ea5085e30",
+  "v16_control_binary_sha256": "464fd90c5835563f37dfe72c59970fe49e37290d8232017cea5372d2c0d29262",
+  "kernels_verified_sm80": {
+    "status": "PASS",
+    "compiler": "CUDA 12.9.86 nvcc -arch=sm_80 (dual-audited on CUDA 13.0)",
+    "stack_frame_bytes": 0,
+    "local_spill_bytes": 0,
+    "packs": {
+      "gdn_chunk_cuda_v17": {
+        "kernels": 8,
+        "manifest_sha256": "3151e11ba7fab6c7b650c2dd6ed5909da0a18b6026fdc8f5809a9a7eac71d5f3"
+      },
+      "gdn_cuda_v17": {
+        "kernels": 20,
+        "manifest_sha256": "59650f58c01ef0550955077e443f2e72356f6d809f46625a3216faf47e8205e9"
+      },
+      "hc_cuda_v17": {
+        "kernels": 17,
+        "manifest_sha256": "791bb7c2e526519c5e53013053e15928012dd07c63938de566204b320887b017"
+      },
+      "marlin_dense_v17": {
+        "kernels": 49,
+        "manifest_sha256": "1f2e73019849080edcd1bc96837022bcebf409d8e8694d03f8a3a449c31d9c65"
+      },
+      "marlin_moe_fast_v17": {
+        "kernels": 28,
+        "manifest_sha256": "ed8ec9c5b59bd027fbc7d1daf26bb4e334e1ff98fdc44340248c30acc3cd87b3"
+      },
+      "qsa_cuda_v17": {
+        "kernels": 12,
+        "manifest_sha256": "b8067029363a097d5f56e1ff5f607bf136c51b56df2f9090d8b29a3f2cd172fd"
+      },
+      "qsa_prefill_cuda_v17": {
+        "kernels": 5,
+        "manifest_sha256": "12fde9c4fc3ab5e9441c987a4d6ba396f870f7e1e256fa981c1b17177cd0e9ff"
+      },
+      "qsa_scores_cuda_v17": {
+        "kernels": 13,
+        "manifest_sha256": "a50e10cec5841bb8f2c7a968ab0cfa1e498870bec4049e88f8013388b06ee777"
+      },
+      "router_cuda_v17": {
+        "kernels": 20,
+        "manifest_sha256": "2e29ab6493f7bb3a733221b91450db6ec7ed0df46278f239c1e0853700e02dfa"
+      },
+      "small_gemm_cuda_v17": {
+        "kernels": 9,
+        "manifest_sha256": "4c6543d063202754761ee61b425207a97beb1f74867ee9567c22e6dc5530535b"
+      },
+      "topk_cuda_v17": {
+        "kernels": 16,
+        "manifest_sha256": "151b3fd421bdc7425235bd5904dcd29ae4c95b88436d22fc67a5d2e75262f3cf"
+      }
+    }
+  },
+  "v17_opt_in_flags_kept_over_v16": [
+    "--fast-startup-parallel",
+    "--fast-startup-single-pass",
+    "--fast-native-detokenizer",
+    "--prefill-dequant-cache-mib 768",
+    "--qwen-hc-down-n24-sk5",
+    "--qwen-hc-combine-160",
+    "--gdn-linear-conv-window-commit",
+    "--qsa-scores-fused-hist",
+    "--qsa-prep-fused-cuda",
+    "--gdn-prefill-chunk-v5",
+    "--ple-prefill-cuda",
+    "--pp-prefill-lossless-pack",
+    "--qwen-router-align-v2-batch"
+  ],
+  "v17_opt_in_flags_pruned_live": [
+    "--qwen-fused-shared-down",
+    "--qwen-fused-shared-down-n16",
+    "--small-gemm-prepack-b",
+    "--qwen-small-bf16-tc",
+    "--mtp-tree-proposal-presence",
+    "--qsa-prefill-attn-tc",
+    "--gdn-delta-replay-v2",
+    "--qsa-visible-tile-loop",
+    "--draft-head w4a16",
+    "--prefill-w8a8-int8-tc"
+  ],
+  "substep_latency_reductions_cmp170hx": {
+    "streaming_detokenize_config_a_ms": {"v16_mean": 55.15, "v17": 0.296, "delta_pct": -99.46},
+    "streaming_detokenize_config_b_ms": {"v16_mean": 43.37, "v17": 1.112, "delta_pct": -97.44},
+    "gdn_conv_commits_c16_ms": {"v16": 0.05, "v17": 0.01, "delta_pct": -80.0},
+    "qsa_prep_m3072_ms": {"v16": 1.83, "v17": 0.65, "delta_pct": -64.5},
+    "qsa_prep_m1_to_m64_us": {"v16_range": [78, 101], "v17_range": [39, 52], "delta_pct_range": [-49.0, -51.0]},
+    "router_align8_m16_speedup_x": 1.69,
+    "router_align8_m40_speedup_x": 1.17,
+    "gdn_chunk_v5_t1024_delta_pct": -31.0,
+    "gdn_chunk_v5_t3072_delta_pct": -15.4,
+    "cold_startup_config_b_s": {"v16_mean": 139.42, "v17": 99.61, "delta_pct": -28.55},
+    "cold_startup_config_a_s": {"v16_mean": 131.41, "v17": 107.11, "v17_stage4_cool": 89.63, "delta_pct": -18.49},
+    "hc_down_m7_m8_delta_pct_range": [-16.0, -20.4],
+    "gdn_conv_prepare_c8_c16_delta_pct_range": [-16.7, -17.0],
+    "qsa_deep_scores_m8_delta_pct_range": [-11.2, -12.2],
+    "ple_prefill_m3072_ms": {"v16": 1.782, "v17": 1.627, "delta_pct": -8.7},
+    "moe_align32_m3072_ms": {"v16": 1.693, "v17": 1.575, "delta_pct": -7.0},
+    "pp_prefill_payload_m3072_mb": {"v16": 62.91, "v17": 49.37, "ratio": 0.7848}
+  },
+  "alternating_qualification": {
+    "config_a_262k_5slot_chunk3072": {
+      "bracket": "A_v16_ctl1 -> A_v17_champ -> A_v16_ctl2",
+      "vram_idle_mib": [61478, 61360],
+      "vram_post_244k_mib": [61588, 61758],
+      "startup_s": {"v16_flanking": [127.17, 135.65], "v16_mean": 131.41, "v17": 107.11, "v17_stage4_cool": 89.63},
+      "detokenize_avg_ms": {"v16_flanking": [54.214, 56.088], "v16_mean": 55.151, "v17": 0.296, "v17_max_ms": 1.005},
+      "c1_short_ttft_ms": {"code_45t": 40.54, "math_32t": 31.55, "json_52t": 40.31},
+      "c1_greedy_avg_tok_s": {
+        "v16_flanking": [342.38, 340.24],
+        "v16_mean": 341.31,
+        "v17": 340.80,
+        "prompts_v17": {"code": 298.35, "math": 293.01, "json": 431.03}
+      },
+      "c1_sampled_t06_avg_tok_s": {"v16_flanking": [324.53, 321.86], "v16_mean": 323.20, "v17": 323.44},
+      "c1_high_entropy_tree_avg_tok_s": {"v16_flanking": [174.14, 173.76], "v16_mean": 173.95, "v17": 171.44},
+      "cold_prefill_and_deep_decode": {
+        "needles_passed": "7/7",
+        "pf_13789t_tok_s": {"v16_mean": 6387.0, "v16_warm_ctl2": 6322.9, "v17": 6488.0, "ttft_ms": 2125.32, "warm_lcp_ttft_ms": 399.37},
+        "pf_80694t_tok_s": {"v16_mean": 7772.9, "v16_warm_ctl2": 7687.0, "v17": 7864.3, "ttft_ms": 10260.77},
+        "pf_113728t_tok_s": {"v16_mean": 7807.6, "v16_warm_ctl2": 7729.7, "v17": 7956.9, "v17_stage4_cool": 8101.7, "warm_ttft_ms": 68.42},
+        "pf_174229t_tok_s": {"v16_mean": 7647.2, "v16_warm_ctl2": 7556.8, "v17": 7771.6, "warm_ttft_ms": 585.39},
+        "pf_243876t_near_limit_tok_s": {"v16_mean": 7568.4, "v16_warm_ctl2": 7470.0, "v17": 7683.4, "ttft_ms": 31740.57, "needle_ok": true},
+        "decode_113728t_greedy_tok_s": {"v16_mean": 202.86, "v17": 210.23, "gain_pct": 3.63},
+        "decode_113728t_sampled_tok_s": {"v16_mean": 182.33, "v17": 173.90, "v17_stage4": 194.66},
+        "decode_174229t_greedy_tok_s": {"v16_mean": 214.83, "v17": 205.61, "v17_total_wall_s": 23.03, "v16_total_wall_s": [23.10, 23.65]},
+        "decode_174229t_sampled_tok_s": {"v16_mean": 208.98, "v17": 200.02}
+      }
+    },
+    "config_b_16k_16slot_chunk2048": {
+      "bracket": "B_v16_ctl1 -> B_v17_champ -> B_v16_ctl2",
+      "vram_idle_mib": [49056, 46176],
+      "startup_s": {"v16_flanking": [140.66, 138.17], "v16_mean": 139.42, "v17": 99.61, "delta_pct": -28.55},
+      "detokenize_avg_ms": {"v16_flanking": [44.898, 41.832], "v16_mean": 43.365, "v17": 1.112, "v17_max_ms": 1.636},
+      "live_c1_to_c4_join_pass": true,
+      "c1_post_ms_per_call": {"v16_flanking": [12.96, 12.93], "v17": 12.72},
+      "c8_greedy_agg_tok_s": {"v16_flanking": [771.19, 788.11], "v16_mean": 779.65, "v17": 806.02, "gain_pct": 3.38},
+      "c8_sampled_agg_tok_s": {"v16_flanking": [746.51, 772.75], "v16_mean": 759.63, "v17": 735.35, "v17_stage3": 792.82},
+      "c16_greedy_agg_tok_s": {"v16_flanking": [1109.53, 1123.24], "v16_mean": 1116.39, "v17": 1100.78},
+      "c16_sampled_agg_tok_s": {"v16_flanking": [1057.30, 1097.87], "v16_mean": 1077.59, "v17": 1025.20},
+      "c16_steady_step_ms": {"v16_flanking": [18.32, 18.27], "v17": 18.17}
+    }
+  }
+}

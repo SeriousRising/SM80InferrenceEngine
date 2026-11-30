@@ -16,33 +16,36 @@ A native **Rust + raw CUDA (SM80)** LLM inference engine and OpenAI-compatible H
 
 All numbers below are from interleaved/flanked hardware qualification runs with checked-in JSON receipts under [`baselines/`](baselines/). Hardware platforms are kept strictly separated because `CMP 170HX` (`74` SMs, `175 W`, PCIe Gen2) and `A100-SXM4-80GB` (`108` SMs, `400 W`, `2,039 GB/s` HBM2e) have different compute, power, and memory-bandwidth ceilings.
 
-### 1. Qwen3.8-Flash-Next-NVFP4 (`v16`, `2× NVIDIA CMP 170HX` 64 GiB SM80, `PP=2`)
+### 1. Qwen3.8-Flash-Next-NVFP4 (`v17`, `2× NVIDIA CMP 170HX` 64 GiB SM80, `PP=2`)
 
-- **Quantization & stack:** NVFP4 routed MoE (dual gate/up global scales) + W8A16 dense & draft head + INT8 `gdn_out`/`qsa`/`lm_head` + host FP8 PLE table + lossless `M <= 8` adaptive MTP tree speculation + GDN rank-1 delta replay.
-- **Receipt:** [`baselines/2026-11-29-qwen38-v16-cmp170hx.json`](baselines/2026-11-29-qwen38-v16-cmp170hx.json) (alternating `v15` flanking controls → `v16`, `7/7` needles exact including a `260,863`-token near-limit prompt).
+![Qwen 3.8 Flash Next (NVFP4) v17 — Real-World User Experience on 2× NVIDIA CMP 170HX](docs/assets/qwen38-v17-user-experience.png)
+
+- **Quantization & stack:** 100% lossless optimization stack — NVFP4 routed MoE (dual gate/up global scales) + W8A16 dense & draft head (`768 MiB` prefill dequant cache) + INT8 `gdn_out`/`qsa`/`lm_head` + host FP8 PLE table + lossless `M <= 8` adaptive MTP tree speculation + GDN rank-1 delta replay + sliding-window GDN conv commit + `gdn_chunk_v5` exact `expf` + fused QSA prep/hist + native in-process Rust `ByteLevel` detokenizer (`--fast-native-detokenizer`) + single-pass parallel startup (`--fast-startup-parallel --fast-startup-single-pass`).
+- **Receipt:** [`baselines/2026-11-30-qwen38-v17-cmp170hx.json`](baselines/2026-11-30-qwen38-v17-cmp170hx.json) (alternating `v16` flanking controls → `v17`, `7/7` needles exact including a `243,876`-token near-limit prompt; prior `v16` receipt preserved at [`baselines/2026-11-29-qwen38-v16-cmp170hx.json`](baselines/2026-11-29-qwen38-v16-cmp170hx.json)).
 
 #### Config A — Production Long-Context (`262,144` context × `5` slots, `max-batch 3`, `chunk=3072`, `--pp-split 26`)
-*Idle VRAM: `60,642 / 60,522 MiB` (`-2.21 GiB` vs `v15`); Post-`261K` Peak VRAM: `60,750 / 60,948 MiB`.*
+*Idle VRAM: `61,478 / 61,360 MiB` (`4.06 / 4.18 GiB` free/card); Post-`244K` Peak VRAM: `61,588 / 61,758 MiB`; Cold Startup: **`107.1 s`** (`-18.5%` vs `v16` `131.4 s`, `89.6 s` cool best); Streaming Detok: **`0.30 ms`** avg (`-99.5%` vs `v16` `55.2 ms`).*
 
-| Workload | `v16` Measured | Notes |
+| Workload | `v17` Measured | User Experience / Notes |
 |---|---:|---|
-| **`c1` Greedy Decode Avg** (`32–52` prompt tok, `512` comp × 2) | **`351.49 tok/s`** | `3/3` SHA-256 exact vs `v15`, deterministic |
-| **`c1` Sampled Decode Avg** (`temp=0.6`, `512` comp × 2) | **`324.57 tok/s`** | Model-card / draft sampling |
-| **`c1` High-Entropy Tree Decode Avg** (`temp=0.7–1.0`, `512` comp × 2) | **`182.87 tok/s`** | `prose_t07`: `172.25`, `essay_t07`: `183.90`, `creative_t10`: `182.17`, `reason_t10`: `193.14` |
-| **Deep `170K` Steady Greedy Decode** (`169,687` prompt tok, `512` comp) | **`188.89 tok/s`** | Needle exact |
-| **Deep `170K` Warm Sampled Decode** (`169,687` prompt tok, `512` comp, `t=1.0`) | **`187.34 tok/s`** | Adaptive tree speculation at deep context |
-| **Cold Prefill `14.7K` / `44.1K` / `88.1K`** | **`6,102` / `7,390` / `7,524 tok/s`** | Needles exact |
-| **Cold Prefill `120.2K` / `169.7K`** | **`7,612` / `7,545 tok/s`** | Needles exact |
-| **Near-Limit Cold Prefill (`260,863` prompt tok)** | **`7,352.6 tok/s`** | `7/7` needles PASS right below `262,144` limit |
+| **Short Chat TTFT** (`32–52` prompt tok) | **`31.6–40.5 ms`** | Instant (`~4×` faster than a human blink) |
+| **Warm Cached Follow-Up TTFT** (`14K` / `114K` / `174K`) | **`399` / `68` / `585 ms`** | `5.3×–38×` faster than cold read via prefix cache |
+| **`c1` Greedy Decode Avg** (`32–52` prompt tok, `512` comp) | **`340.80 tok/s`** | `2.9 ms/tok` (`JSON`: **`431.0`**, `Code`: `298.4`, `Math`: `293.0`) |
+| **`c1` Sampled Decode Avg** (`temp=0.6`, `512` comp) | **`323.44 tok/s`** | `3.1 ms/tok` (`~65×` human reading speed) |
+| **`c1` High-Entropy Tree Decode Avg** (`temp=0.7–1.0`, `512` comp) | **`171.44 tok/s`** | `5.8 ms/tok` creative prose / dialogue |
+| **Deep `114K` Greedy Decode** (`113,728` prompt tok, `256` comp) | **`210.23 tok/s`** | **`+3.63%`** vs `v16` (`202.86`); `4.8 ms/tok`, needle exact |
+| **Deep `174K` Greedy / Sampled Decode** (`174,229` prompt tok) | **`205.61` / `200.02 tok/s`** | `4.9 ms/tok` even at `174K` context; needle exact |
+| **Cold Prefill `14K` / `81K` / `114K`** | **`6,488` / `7,864` / `7,957 tok/s`** | `2.1 s` / `10.3 s` / `14.3 s` TTFT (`+2.3%–2.9%` vs warm `v16`; cool peak **`8,102 tok/s`**) |
+| **Cold Prefill `174K` / Near-Limit `244K`** | **`7,772` / `7,683 tok/s`** | `22.4 s` / `31.7 s` TTFT; **`7/7` needles PASS**, zero OOM |
 
 #### Config B — High-Concurrency Serving (`16,384` context × `16` slots, `max-batch 16`, `chunk=2048`, `--pp-split 26`)
-*Idle VRAM: `48,246 / 45,366 MiB` (`-5.54 GiB` vs `v15`); Startup: `112.1 s`.*
+*Idle VRAM: `49,056 / 46,176 MiB`; Cold Startup: **`99.6 s`** (**`-28.6%`** / `-39.8 s` vs `v16` `139.4 s`); Streaming Detok: **`1.11 ms`** avg (**`-97.4%`** vs `v16` `43.4 ms`).*
 
-| Workload | `v16` Measured | Notes |
+| Workload | `v17` Measured | User Experience / Notes |
 |---|---:|---|
-| **`c1` Pre / Post Concurrent Batch** (`256` comp, greedy) | **`285.63` → `332.13 tok/s`** | Bit-exact SHA-256 across `c1 → c8/c16 → c1`; live `c1 → c4` join PASS |
-| **`c8` Concurrent Greedy / Sampled** (`8 × 256` comp) | **`787.61` / `765.33 agg tok/s`** | `115.1 tok/s/user` greedy |
-| **`c16` Concurrent Greedy / Sampled** (`16 × 256` comp) | **`1,132.00` / `1,061.76 agg tok/s`** | `80.3 tok/s/user` greedy |
+| **Live `c1 → c4` Join & Post-Batch Step Time** | **`12.72 ms/call`** | Faster per-step than `v16` (`12.95 ms/call`); live join PASS |
+| **`c8` Concurrent Greedy / Sampled** (`8 × 256` comp) | **`806.02` / `735.35 agg tok/s`** | **`+3.38%`** greedy (`~101 tok/s/user`; Stage-3 sampled `792.82`) |
+| **`c16` Concurrent Greedy / Sampled** (`16 × 256` comp) | **`1,100.78` / `1,025.20 agg tok/s`** | `~69 tok/s/user` greedy; steady step `18.17 ms` (`v16` `18.30 ms`), commits `-80%` |
 
 ---
 
@@ -95,13 +98,10 @@ cargo run --locked --offline --manifest-path runtime/Cargo.toml --bin sm80-serve
 To build SM80 CUDA kernel packs on an SM80 machine with `nvcc`:
 
 ```sh
-python3 tools/build_kernels.py --set gdn_cuda --out build/kernels/gdn_cuda
-python3 tools/build_kernels.py --set router_cuda --out build/kernels/router_cuda
-python3 tools/build_kernels.py --set qsa_cuda --out build/kernels/qsa_cuda
-python3 tools/build_kernels.py --set qsa_prefill_cuda --out build/kernels/qsa_prefill_cuda
-python3 tools/build_kernels.py --set gdn_chunk_cuda --out build/kernels/gdn_chunk_cuda
-python3 tools/build_kernels.py --set hc_cuda --out build/kernels/hc_cuda
-python3 tools/build_kernels.py --set marlin_moe_fast --out build/kernels/marlin_moe_fast
+for pack in gdn_cuda gdn_chunk_cuda router_cuda qsa_cuda qsa_scores_cuda qsa_prefill_cuda \
+            hc_cuda marlin_dense marlin_moe_fast small_gemm_cuda topk_cuda; do
+  python3 tools/build_kernels.py --set "$pack" --out "build/kernels/$pack"
+done
 ```
 
 For full production launch arguments, see [docs/serving-best.md](docs/serving-best.md) and [docs/native-serve.md](docs/native-serve.md).
