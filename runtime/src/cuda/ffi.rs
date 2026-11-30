@@ -2186,7 +2186,7 @@ pub(crate) mod mock {
                     "router_top10_align8_fused_e512_k10" | "router_top10_align8_m8_v2_e512_k10" => {
                         (10, &[6, 7, 8, 9])
                     }
-                    "hc_combine_norm_cuda" => (10, &[7, 8, 9]),
+                    "hc_combine_norm_cuda" | "hc_combine_norm_160_cuda" => (10, &[7, 8, 9]),
                     "hc_down_bf16_fused_cuda" => (9, &[6, 7, 8]),
                     "hc_down_w8a16_fused_cuda" => (10, &[7, 8, 9]),
                     "hc_up_gated_mix_bf16_cuda" => (5, &[4]),
@@ -2195,7 +2195,9 @@ pub(crate) mod mock {
                     "hc_up_gated_mix_w8a16_repacked_cuda" => (6, &[5]),
                     "hc_repack_down_w8a16_cuda" => (3, &[1, 2]),
                     "hc_combine_norm_down_w8a16_repacked_m8_cuda" => (17, &[13, 14, 15, 16]),
-                    "hc_down_w8a16_repacked_fused_cuda" => (10, &[7, 8, 9]),
+                    "hc_down_w8a16_repacked_fused_cuda" | "hc_down_w8a16_repacked_n24_sk5_cuda" => {
+                        (10, &[7, 8, 9])
+                    }
                     "hc_up_gated_mix_w8a16_repacked_m8_cuda" => (8, &[7]),
                     "hc_down_w8a16_repacked_fused_m64_cuda" => (10, &[7, 8, 9]),
                     "hc_up_gated_mix_w8a16_repacked_m64_cuda" => (6, &[5]),
@@ -2288,7 +2290,13 @@ pub(crate) mod mock {
                     | "router_gemm_bf16_cuda"
                     | "bf16_gemm_tc_reg_bf16_cuda"
                     | "bf16_gemm_tc_reg_f32_cuda" => (6, &[3, 4, 5]),
-                    "bf16_gemm_tc_m8_n8_cuda" | "bf16_gemm_tc_m8_n16_cuda" => (7, &[3, 4, 5, 6]),
+                    "bf16_gemm_tc_m8_n8_cuda"
+                    | "bf16_gemm_tc_m8_n16_cuda"
+                    | "bf16_gemm_tc_m8_n8_prepacked_cuda" => (7, &[3, 4, 5, 6]),
+                    "bf16_silu_mul_gemm_tc_m8_n8_cuda"
+                    | "bf16_silu_mul_gemm_tc_m8_n16_cuda"
+                    | "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda" => (8, &[3, 4, 5, 6, 7]),
+                    "bf16_repack_b_tc_m8_cuda" => (4, &[2, 3]),
                     // Triton expert projections, for the hybrid backend's
                     // original-vs-repacked weight pointer checks.
                     "nvfp4_gate_up_kernel" => (10, &[9]),

@@ -907,10 +907,12 @@ __device__ __forceinline__ void gdn_conv_prepare_ba_impl(
     }
 
     __nv_bfloat16* snap_base =
-        snapshot_ptr +
-        (conv_state_idx - 1) * static_cast<int64_t>(MAX_TOK) *
-            (static_cast<int64_t>(GDN_CONV_DIM) * 3) +
-        feat * 3;
+        (snapshot_ptr != nullptr)
+            ? (snapshot_ptr +
+               (conv_state_idx - 1) * static_cast<int64_t>(MAX_TOK) *
+                   (static_cast<int64_t>(GDN_CONV_DIM) * 3) +
+               feat * 3)
+            : nullptr;
 
     for (int64_t idx_token = 0; idx_token < req_seqlen; ++idx_token) {
         const int64_t token = query_start + idx_token;
@@ -920,7 +922,7 @@ __device__ __forceinline__ void gdn_conv_prepare_ba_impl(
             conv_base[2 + idx_token] = x_bf16;
         }
 
-        if (idx_token < MAX_TOK) {
+        if (snapshot_ptr != nullptr && idx_token < MAX_TOK) {
             __nv_bfloat16* snap_tok =
                 snap_base + idx_token * (static_cast<int64_t>(GDN_CONV_DIM) * 3);
             snap_tok[0] = col1;

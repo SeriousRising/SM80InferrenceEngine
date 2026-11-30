@@ -560,9 +560,19 @@ fn fused_mlp_slices() -> [FusedMlpSlice; 3] {
 
 /// Device bytes of one layer's concatenated fused MLP weight.
 const FUSED_MLP_LAYER_BYTES: usize = FUSED_MLP_N * HIDDEN_SIZE * 2;
+/// Device bytes of one layer's `shared_expert.down_proj.weight` (`[2560, 640]` BF16).
+const SHARED_DOWN_LAYER_BYTES: usize = HIDDEN_SIZE * SHARED_DOWN_K * 2;
 
 fn fused_mlp_weight_name(layer: u32) -> String {
     format!("layers.{layer}.mlp.small_gemm_fused.weight")
+}
+
+fn fused_mlp_prepacked_weight_name(layer: u32) -> String {
+    format!("layers.{layer}.mlp.small_gemm_fused.weight.tc_m8_prepacked")
+}
+
+fn shared_down_prepacked_weight_name(layer: u32) -> String {
+    format!("layers.{layer}.mlp.shared_expert.down_proj.weight.tc_m8_prepacked")
 }
 
 /// Concatenates the router, shared gate_up and shared gate BF16 weight
@@ -1301,6 +1311,12 @@ pub struct ExecutorOptions {
     /// 2 rows/slot (freeing ~1.0–2.8 GiB VRAM) and replaces per-token 3 MiB FP32 state writes
     /// during decode/MTP verify with compact 33 KiB rank-1 deltas (`0 ULP` bit-exact).
     pub gdn_delta_replay: bool,
+    /// Wave V2A (`--gdn-linear-conv-window-commit`): opt-in O(1) sliding-window commit for linear
+    /// GDN decode (`token_count <= 5`, non-tree, non-diagnostics). Passes `snapshot_ptr = nullptr`
+    /// to `gdn_conv_prepare_ba*` (saving `60 KiB/layer * 36 layers` of snapshot writes) and tracks
+    /// each slot's `conv_offset` (`0..=4`) so `commit_many` skips `gdn_batch_commit_restore_cuda`
+    /// / `gdn_restore_conv` (`0 B` extra VRAM; requires `--gdn-decode-fast`; default off).
+    pub gdn_linear_conv_window_commit: bool,
     /// Wave P5a (`--gdn-prefill-conv-fused`): opt-in fused SM80 CUDA prefill causal conv1d +
     /// SiLU + final conv_state update + L2-normalized q/k + v + direct in_proj_ba decay/beta
     /// (`gdn_conv_prepare_ba_prefill_cuda` in `gdn_chunk_cuda`), eliminating `split_ba_bf16`,
@@ -1678,6 +1694,14 @@ pub struct ExecutorOptions {
     /// `hc_up_gated_mix_w8a16_repacked_cuda`; `0 B` extra steady-state VRAM; requires
     /// `--qwen-hc-cuda w8a16` and an 11-entry `hc_cuda` pack).
     pub qwen_hc_cuda_v5: bool,
+    /// Wave V2A (`--qwen-hc-down-n24-sk5`): opt-in `N_TILE=24, SPLIT_K=5` (`70 CTAs`, `k_slice=2048`)
+    /// W8A16 repacked `hc_down_w8a16_repacked_n24_sk5_cuda` + 160-thread `hc_combine_norm_160_cuda`
+    /// for `M <= 8` (`0 B` extra VRAM; requires `--qwen-hc-cuda w8a16 --qwen-hc-cuda-v5`; default off).
+    pub qwen_hc_down_n24_sk5: bool,
+    /// Wave V2A (`--qwen-hc-combine-160`): opt-in 160-thread zero-divergence
+    /// `hc_combine_norm_160_cuda` (`2 uint4`/thread, `warp_sums[5]`) replacing
+    /// `hc_combine_norm_cuda` (`0 B` extra VRAM; requires `--qwen-hc-cuda bf16|w8a16`; default off).
+    pub qwen_hc_combine_160: bool,
     /// Wave P5b (`--qwen-hc-gated-mix-cuda`): opt-in vectorized `uint4` SM80 CUDA
     /// `hc_gated_mix_chunks_cuda` replacing Triton `hc_gated_mix_chunks` on the prefill
     /// path (`M > qwen_hc_cuda_max_m`, arbitrary `M = 1..=4096`). Requires `--qwen-hc-cuda bf16|w8a16`
@@ -1707,7 +1731,18 @@ pub struct ExecutorOptions {
     /// at `1 <= M <= 8`; leaves `M > 8` and all other GEMMs on cuBLASLt).
     /// Requires `--small-gemm fused`; `0 B` extra VRAM; 100% BF16 lossless; default off.
     pub qwen_fused_mlp_tc: bool,
-    /// `tools/build_kernels.py --set small_gemm_cuda` output for `--qwen-fused-mlp-tc`.
+    /// Wave V2A (`--qwen-fused-shared-down`): opt-in fused `silu_and_mul + shared_down` SM80
+    /// Tensor-Core BF16 kernel (`bf16_silu_mul_gemm_tc_m8_n8_cuda`) for `1 <= M <= 8`,
+    /// `[2560, 640]`, eliminating `silu_and_mul_strided_bf16`, the `shared_hidden` HBM
+    /// round-trip, and cuBLASLt `shared_down` (`0 B` extra VRAM; default off).
+    pub qwen_fused_shared_down: bool,
+    /// Wave V2A (`--small-gemm-prepack-b`): opt-in load-time tile-major MMA prepack of
+    /// `small_gemm_cuda` BF16 weights (`fused_mlp` and/or `shared_down`) into dedicated
+    /// pre-accounted VRAM buffers, leaving row-major BF16 weights untouched for `M > 8`
+    /// cuBLASLt fallback (requires `--qwen-fused-mlp-tc` or `--qwen-fused-shared-down`; default off).
+    pub small_gemm_prepack_b: bool,
+    /// `tools/build_kernels.py --set small_gemm_cuda` output for `--qwen-fused-mlp-tc`
+    /// and/or `--qwen-fused-shared-down`.
     /// Defaults to the sibling `small_gemm_cuda` directory next to `--kernels`.
     pub small_gemm_cuda_kernels: Option<PathBuf>,
     /// Wave Q3b / Q6a (`--int8-projections`): opt-in W8A16 dense projection families on Marlin dense
@@ -1800,6 +1835,7 @@ impl Default for ExecutorOptions {
             gdn_decode_fast: false,
             gdn_fused_norm: false,
             gdn_delta_replay: false,
+            gdn_linear_conv_window_commit: false,
             gdn_prefill_conv_fused: false,
             gdn_prefill_norm_cuda: false,
             gdn_cuda_kernels: None,
@@ -1902,6 +1938,8 @@ impl Default for ExecutorOptions {
             qwen_hc_cuda_max_m: HC_CUDA_DEFAULT_MAX_M,
             qwen_hc_up_repacked: false,
             qwen_hc_cuda_v5: false,
+            qwen_hc_down_n24_sk5: false,
+            qwen_hc_combine_160: false,
             qwen_hc_gated_mix_cuda: false,
             qwen_prefill_last_logits: false,
             qwen_skip_prefill_final_hc: false,
@@ -1909,6 +1947,8 @@ impl Default for ExecutorOptions {
             qwen_skinny_bf16: SkinnyBf16Mode::default(),
             qwen_skinny_bf16_kernels: None,
             qwen_fused_mlp_tc: false,
+            qwen_fused_shared_down: false,
+            small_gemm_prepack_b: false,
             small_gemm_cuda_kernels: None,
             int8_projections: Vec::new(),
             int8_projections_replace: false,
@@ -3383,6 +3423,9 @@ struct GraphKey {
     marlin_dense_sk4_decode: bool,
     /// Opt-in `--mtp-tree`: step uses tree-spec GDN/PLE/QSA/presence-topk kernels.
     tree_mode: bool,
+    /// Wave V2A (`--gdn-linear-conv-window-commit`): step passes `snapshot_ptr = nullptr`
+    /// to `gdn_conv_prepare_ba*` and relies on O(1) sliding-window commit.
+    gdn_skip_conv_snapshot: bool,
     /// Wave P1b (`--marlin-dense-batch-decode`): M=9..64 multi-CTA + SK4 batch decode mode.
     marlin_dense_batch_decode: bool,
 }
@@ -3703,6 +3746,7 @@ struct StagedStep {
     qsa_skip_ring_write: bool,
     qsa_reuse_selection: bool,
     tree_mode: bool,
+    gdn_skip_conv_snapshot: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3730,6 +3774,7 @@ pub(crate) struct PreparedHostStaging {
     ple_gather_seconds: f64,
     ple_dequant_seconds: f64,
     fast_gpu_embed_ple: bool,
+    gdn_skip_conv_snapshot: bool,
 }
 
 /// Pure-CPU pre-gathered embedding + PLE rows for the next single-request
@@ -3787,6 +3832,12 @@ struct Slot {
     delta_step_base_row: usize,
     /// Delta bank (0 or 1) written by the currently pending decode step.
     delta_step_write_bank: u8,
+    /// Wave V2A (`--gdn-linear-conv-window-commit`): column offset (`0..=4`) inside `pool.conv`
+    /// where the slot's committed 3-tap causal conv window `[conv_offset..conv_offset+3)` lives.
+    conv_offset: usize,
+    /// True when the pending decode step skipped `conv_snapshots` writes (`snapshot_ptr = nullptr`)
+    /// so `commit_many` can advance `conv_offset` in O(1) without launching conv restore.
+    used_conv_window_commit: bool,
 }
 
 impl Slot {
@@ -3805,6 +3856,8 @@ impl Slot {
             delta_pending: None,
             delta_step_base_row: 0,
             delta_step_write_bank: 0,
+            conv_offset: 0,
+            used_conv_window_commit: false,
         }
     }
 
@@ -3842,6 +3895,7 @@ impl Slot {
                 self.used_qsa_ring_snapshot = false;
                 self.uses_c1_shared_recurrent = false;
                 self.active_tree = None;
+                self.used_conv_window_commit = false;
                 Ok(())
             }
             SlotState::Free => Err(ExecutorError::DoubleRelease),
@@ -4307,6 +4361,7 @@ pub struct Layer0Executor<'ctx> {
     gdn_fused_norm_scratch: Option<GdnFusedNormScratch<'ctx>>,
     gdn_delta_replay: bool,
     gdn_delta_replay_scratch: Option<GdnDeltaReplayScratch<'ctx>>,
+    gdn_linear_conv_window_commit: bool,
     fast_pipeline_stage: bool,
     fast_ple_stage: bool,
     fast_commit: bool,
@@ -4351,10 +4406,15 @@ pub struct Layer0Executor<'ctx> {
     deferred_replaced_lm_head_bytes: Option<usize>,
     skinny_gemm: Option<skinny_gemm::SkinnyGemmBackend<'ctx>>,
     small_gemm_cuda: Option<small_gemm_cuda::SmallGemmCudaBackend<'ctx>>,
+    qwen_fused_mlp_tc: bool,
+    qwen_fused_shared_down: bool,
+    small_gemm_prepack_b: bool,
     hc_cuda: Option<hc_cuda::HcCudaBackend<'ctx>>,
     qwen_hc_cuda_max_m: usize,
     qwen_hc_up_repacked: bool,
     qwen_hc_cuda_v5: bool,
+    qwen_hc_down_n24_sk5: bool,
+    qwen_hc_combine_160: bool,
     qwen_hc_gated_mix_cuda: bool,
     qwen_moe_block_size: QwenMoeBlockSize,
     qwen_moe_fused_swiglu: bool,
@@ -5168,6 +5228,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--qwen-hc-cuda-v5 requires --qwen-hc-cuda w8a16".to_owned(),
             ));
         }
+        if options.qwen_hc_combine_160 && !options.qwen_hc_cuda.is_enabled() {
+            return Err(ExecutorError::Manifest(
+                "--qwen-hc-combine-160 requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
+            ));
+        }
+        if options.qwen_hc_down_n24_sk5
+            && (!options.qwen_hc_cuda.uses_w8a16() || !options.qwen_hc_cuda_v5)
+        {
+            return Err(ExecutorError::Manifest(
+                "--qwen-hc-down-n24-sk5 requires --qwen-hc-cuda w8a16 and --qwen-hc-cuda-v5"
+                    .to_owned(),
+            ));
+        }
         if options.qwen_hc_gated_mix_cuda && !options.qwen_hc_cuda.is_enabled() {
             return Err(ExecutorError::Manifest(
                 "--qwen-hc-gated-mix-cuda requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
@@ -5196,9 +5269,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--qwen-skinny-bf16 requires --gemm cublas".to_owned(),
             ));
         }
-        if !options.qwen_fused_mlp_tc && options.small_gemm_cuda_kernels.is_some() {
+        if !options.qwen_fused_mlp_tc
+            && !options.qwen_fused_shared_down
+            && options.small_gemm_cuda_kernels.is_some()
+        {
             return Err(ExecutorError::Manifest(
-                "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc".to_owned(),
+                "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc or --qwen-fused-shared-down"
+                    .to_owned(),
             ));
         }
         if options.qwen_fused_mlp_tc {
@@ -5230,6 +5307,43 @@ impl<'ctx> Layer0Executor<'ctx> {
         options
             .validate_int4_projections()
             .map_err(ExecutorError::Manifest)?;
+        if options.qwen_fused_shared_down {
+            if matches!(options.gemm, GemmBackend::Triton) {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-fused-shared-down requires --gemm cublas".to_owned(),
+                ));
+            }
+            if options.shared_int8 {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-fused-shared-down conflicts with --shared-int8".to_owned(),
+                ));
+            }
+            if options
+                .int8_projections
+                .contains(&Int8ProjectionFamily::Shared)
+            {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-fused-shared-down conflicts with --int8-projections shared".to_owned(),
+                ));
+            }
+            if options
+                .gemm_triton_families
+                .contains(&GemmFamily::SharedExpert)
+            {
+                return Err(ExecutorError::Manifest(
+                    "--qwen-fused-shared-down conflicts with --gemm-triton-ops shared".to_owned(),
+                ));
+            }
+        }
+        if options.small_gemm_prepack_b
+            && !options.qwen_fused_mlp_tc
+            && !options.qwen_fused_shared_down
+        {
+            return Err(ExecutorError::Manifest(
+                "--small-gemm-prepack-b requires --qwen-fused-mlp-tc or --qwen-fused-shared-down"
+                    .to_owned(),
+            ));
+        }
         if !options.int8_projections.is_empty() {
             if !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
                 return Err(ExecutorError::Manifest(
@@ -5802,6 +5916,20 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             + if scratch_cfg.small_gemm_fused {
                 layers.len() * FUSED_MLP_LAYER_BYTES
+            } else {
+                0
+            }
+            + if options.small_gemm_prepack_b {
+                layers.len()
+                    * (if options.qwen_fused_mlp_tc && scratch_cfg.small_gemm_fused {
+                        FUSED_MLP_LAYER_BYTES
+                    } else {
+                        0
+                    } + if options.qwen_fused_shared_down {
+                        SHARED_DOWN_LAYER_BYTES
+                    } else {
+                        0
+                    })
             } else {
                 0
             }
@@ -6532,6 +6660,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--gdn-fused-norm requires --gdn-decode-fast".to_owned(),
             ));
         }
+        if options.gdn_linear_conv_window_commit && !options.gdn_decode_fast {
+            return Err(ExecutorError::Manifest(
+                "--gdn-linear-conv-window-commit requires --gdn-decode-fast".to_owned(),
+            ));
+        }
         if options.gdn_prefill_conv_fused && options.gdn_kernels != GdnKernels::CudaChunk {
             return Err(ExecutorError::Manifest(
                 "--gdn-prefill-conv-fused requires --gdn-kernels cuda-chunk".to_owned(),
@@ -6989,16 +7122,29 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
-        let small_gemm_cuda = if options.qwen_fused_mlp_tc {
+        let small_gemm_cuda = if options.qwen_fused_mlp_tc || options.qwen_fused_shared_down {
             let directory = options.small_gemm_cuda_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
                     .parent()
                     .unwrap_or_else(|| Path::new("."))
                     .join("small_gemm_cuda")
             });
-            Some(small_gemm_cuda::SmallGemmCudaBackend::load(
-                ctx, &directory,
-            )?)
+            let loaded = small_gemm_cuda::SmallGemmCudaBackend::load(ctx, &directory)?;
+            if options.qwen_fused_shared_down && !loaded.has_fused_shared_down() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--qwen-fused-shared-down requires `{}` in small_gemm_cuda (rebuild small_gemm_cuda)",
+                    small_gemm_cuda::TC_M8_SILU_MUL_N8_KERNEL
+                )));
+            }
+            if options.small_gemm_prepack_b && !loaded.has_prepack_b() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--small-gemm-prepack-b requires `{}`, `{}`, and `{}` in small_gemm_cuda (rebuild small_gemm_cuda)",
+                    small_gemm_cuda::TC_M8_REPACK_B_KERNEL,
+                    small_gemm_cuda::TC_M8_N8_PREPACKED_KERNEL,
+                    small_gemm_cuda::TC_M8_SILU_MUL_N8_PREPACKED_KERNEL
+                )));
+            }
+            Some(loaded)
         } else {
             None
         };
@@ -7023,6 +7169,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                 return Err(ExecutorError::Manifest(format!(
                     "--qwen-hc-up-bf16-fused-large-m requires `{}` in hc_cuda (rebuild hc_cuda)",
                     hc_cuda::UP_GATED_MIX_BF16_LARGE_M_KERNEL
+                )));
+            }
+            if (options.qwen_hc_combine_160 || options.qwen_hc_down_n24_sk5)
+                && !loaded.has_combine_norm_160()
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "--qwen-hc-combine-160 / --qwen-hc-down-n24-sk5 requires `{}` in hc_cuda (rebuild hc_cuda)",
+                    hc_cuda::COMBINE_NORM_160_KERNEL
+                )));
+            }
+            if options.qwen_hc_down_n24_sk5 && !loaded.has_down_n24_sk5() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--qwen-hc-down-n24-sk5 requires `{}` in hc_cuda (rebuild hc_cuda)",
+                    hc_cuda::DOWN_W8A16_REPACKED_N24_SK5_KERNEL
                 )));
             }
             Some(loaded)
@@ -7137,6 +7297,58 @@ impl<'ctx> Layer0Executor<'ctx> {
         ) {
             for &layer in &layers {
                 concat_fused_mlp_weight(ctx, &stream, &mut tensors, layer)?;
+            }
+        }
+        if options.small_gemm_prepack_b
+            && let Some(sg) = small_gemm_cuda.as_ref()
+        {
+            let mut needs_sync = false;
+            if options.qwen_fused_mlp_tc && scratch_cfg.small_gemm_fused {
+                for &layer in &layers {
+                    let src_name = fused_mlp_weight_name(layer);
+                    let src = match tensors.get(&src_name) {
+                        Some(TensorBuffer::Bf16(buf)) => buf.share(),
+                        _ => return Err(ExecutorError::MissingTensor(src_name)),
+                    };
+                    let dst = ctx.allocate::<u16>(FUSED_MLP_N * HIDDEN_SIZE)?;
+                    sg.launch_repack_b(
+                        &stream,
+                        &src,
+                        &dst,
+                        FUSED_MLP_N as u32,
+                        HIDDEN_SIZE as u32,
+                    )?;
+                    tensors.insert(
+                        fused_mlp_prepacked_weight_name(layer),
+                        TensorBuffer::Bf16(dst),
+                    );
+                    needs_sync = true;
+                }
+            }
+            if options.qwen_fused_shared_down {
+                for &layer in &layers {
+                    let src_name = format!("layers.{layer}.mlp.shared_expert.down_proj.weight");
+                    let src = match tensors.get(&src_name) {
+                        Some(TensorBuffer::Bf16(buf)) => buf.share(),
+                        _ => return Err(ExecutorError::MissingTensor(src_name)),
+                    };
+                    let dst = ctx.allocate::<u16>(HIDDEN_SIZE * SHARED_DOWN_K)?;
+                    sg.launch_repack_b(
+                        &stream,
+                        &src,
+                        &dst,
+                        HIDDEN_SIZE as u32,
+                        SHARED_DOWN_K as u32,
+                    )?;
+                    tensors.insert(
+                        shared_down_prepacked_weight_name(layer),
+                        TensorBuffer::Bf16(dst),
+                    );
+                    needs_sync = true;
+                }
+            }
+            if needs_sync {
+                stream.synchronize()?;
             }
         }
         let need_fast_align = options.moe_backend.uses_marlin()
@@ -7762,6 +7974,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 gdn_fused_norm_scratch,
                 gdn_delta_replay,
                 gdn_delta_replay_scratch,
+                gdn_linear_conv_window_commit: options.gdn_linear_conv_window_commit,
                 fast_pipeline_stage: options.fast_pipeline_stage,
                 fast_ple_stage: options.fast_ple_stage,
                 fast_commit: options.fast_commit,
@@ -7814,10 +8027,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 deferred_replaced_lm_head_bytes,
                 skinny_gemm,
                 small_gemm_cuda,
+                qwen_fused_mlp_tc: options.qwen_fused_mlp_tc,
+                qwen_fused_shared_down: options.qwen_fused_shared_down,
+                small_gemm_prepack_b: options.small_gemm_prepack_b,
                 hc_cuda,
                 qwen_hc_cuda_max_m: options.qwen_hc_cuda_max_m,
                 qwen_hc_up_repacked: options.qwen_hc_up_repacked,
                 qwen_hc_cuda_v5: options.qwen_hc_cuda_v5,
+                qwen_hc_down_n24_sk5: options.qwen_hc_down_n24_sk5,
+                qwen_hc_combine_160: options.qwen_hc_combine_160,
                 qwen_hc_gated_mix_cuda: options.qwen_hc_gated_mix_cuda,
                 qwen_moe_block_size: options.qwen_moe_block_size,
                 qwen_moe_fused_swiglu: options.qwen_moe_fused_swiglu,
@@ -8617,6 +8835,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         slot.delta_pending = None;
         slot.delta_step_base_row = 0;
         slot.delta_step_write_bank = 0;
+        slot.conv_offset = 0;
+        slot.used_conv_window_commit = false;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
         if let Some(bp) = &mut self.batch_presence_topk {
@@ -8645,13 +8865,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         if self.gdn_delta_replay {
             self.flush_gdn_delta_replay_slot(from)?;
         }
-        let (from_recurrent_index, from_position, from_ngram_context, from_qsa_ring_max_written) = {
+        let (
+            from_recurrent_index,
+            from_position,
+            from_ngram_context,
+            from_qsa_ring_max_written,
+            from_conv_offset,
+        ) = {
             let slot = &self.slots[from];
             (
                 slot.recurrent_index,
                 slot.position,
                 slot.ngram_context,
                 slot.qsa_ring_max_written,
+                slot.conv_offset,
             )
         };
         let index = self
@@ -8741,6 +8968,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         dst.delta_pending = None;
         dst.delta_step_base_row = 0;
         dst.delta_step_write_bank = 0;
+        dst.conv_offset = from_conv_offset;
+        dst.used_conv_window_commit = false;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
         if let Some(bp) = &mut self.batch_presence_topk {
@@ -8929,6 +9158,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.slots[index].delta_pending = None;
         self.slots[index].delta_step_base_row = 0;
         self.slots[index].delta_step_write_bank = 0;
+        self.slots[index].conv_offset = 0;
+        self.slots[index].used_conv_window_commit = false;
         Ok(())
     }
 
@@ -9025,6 +9256,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.slots[index].delta_pending = None;
         self.slots[index].delta_step_base_row = 0;
         self.slots[index].delta_step_write_bank = 0;
+        self.slots[index].conv_offset = 0;
+        self.slots[index].used_conv_window_commit = false;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
         if let Some(bp) = &mut self.batch_presence_topk {
@@ -11894,6 +12127,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .as_ref()
                 .is_some_and(|dense| dense.sk4_decode_enabled()),
             tree_mode: staged.tree_mode,
+            gdn_skip_conv_snapshot: staged.gdn_skip_conv_snapshot,
             marlin_dense_batch_decode: self
                 .marlin_dense
                 .as_ref()
@@ -11949,6 +12183,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_uniform_five: key.qsa_uniform_five,
             qsa_extended_ring: key.qsa_extended_ring,
             qsa_skip_ring_write: key.qsa_skip_ring_write,
+            gdn_skip_conv_snapshot: key.gdn_skip_conv_snapshot,
             ..staged
         };
         if let Some(exec) = self.graphs.get(&key) {
@@ -12302,6 +12537,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     // Wave D3: reuse absorb's final-row QSA selection on Layer 48's chained steps.
                     qsa_reuse_selection: key.qsa_reuse_selection,
                     tree_mode: false,
+                    gdn_skip_conv_snapshot: false,
                 };
                 self.launch_step(staged_one, 1, false)?;
             }
@@ -12391,6 +12627,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     qsa_skip_ring_write: step_idx + 1 >= 6,
                     qsa_reuse_selection: key.qsa_reuse_selection,
                     tree_mode: false,
+                    gdn_skip_conv_snapshot: false,
                 };
                 self.launch_step(staged_b, key.batch, false)?;
             }
@@ -13493,10 +13730,21 @@ impl<'ctx> Layer0Executor<'ctx> {
             && (tree_mode
                 || (stride > MAX_TOKENS
                     && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)));
+        let gdn_skip_conv_snapshot = self.gdn_linear_conv_window_commit
+            && self.gdn_decode_fast
+            && self.gdn_cuda.is_some()
+            && self.step_kind.get().is_generation()
+            && !prefill_madvise
+            && !self.scratch.diagnostics
+            && !tree_mode
+            && batch
+                .iter()
+                .all(|decode| decode.token_count() <= MAX_TOKENS);
         for decode in batch {
             let slot = &mut self.slots[decode.request.slot_index()];
             slot.step_tokens[..decode.token_ids.len()].copy_from_slice(&decode.token_ids);
             slot.used_qsa_ring_snapshot = qsa_extended_ring;
+            slot.used_conv_window_commit = gdn_skip_conv_snapshot;
             slot.active_tree = active_tree;
         }
         let matched_lookahead = lookahead.filter(|cached| {
@@ -13650,6 +13898,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     staging.conv_indices.as_mut_slice()?[request_index] = slot_index as i32 + 1;
                 }
                 if !fast || self.has_gdn {
+                    let conv_accepted_val = if self.gdn_linear_conv_window_commit {
+                        (self.slots[slot_index].conv_offset + 1) as i32
+                    } else {
+                        1
+                    };
                     if prefill_madvise && (stride > MAX_TOKENS || self.gdn_delta_replay) {
                         // Prefill GDN kernels (`gdn_conv_prefill`, `gdn_conv_final_state`,
                         // `gdn_prefill_warp`, `gdn_chunk64_*`) use stride 5. Map each slot's
@@ -13657,7 +13910,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         // its initial state to offset 1 (`init_tok = 1 < 5`).
                         staging.causal_conv_indices.as_mut_slice()?[request_index * MAX_TOKENS] =
                             slot_index as i32 + 1;
-                        staging.conv_accepted.as_mut_slice()?[request_index] = 1;
+                        staging.conv_accepted.as_mut_slice()?[request_index] = conv_accepted_val;
                         let recurrent_slice = staging.recurrent_indices.as_mut_slice()?;
                         recurrent_slice[request_index * MAX_TOKENS] =
                             (1 + slot_index * self.recurrent_slot_stride) as i32;
@@ -13677,7 +13930,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     } else if self.gdn_delta_replay {
                         staging.causal_conv_indices.as_mut_slice()?[request_index * stride] =
                             slot_index as i32 + 1;
-                        staging.conv_accepted.as_mut_slice()?[request_index] = 1;
+                        staging.conv_accepted.as_mut_slice()?[request_index] = conv_accepted_val;
                         if let Some(dr_scratch) = &mut self.gdn_delta_replay_scratch {
                             let slot = &mut self.slots[slot_index];
                             let write_bank = slot.delta_write_bank;
@@ -13713,7 +13966,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     } else {
                         staging.causal_conv_indices.as_mut_slice()?[request_index * stride] =
                             slot_index as i32 + 1;
-                        staging.conv_accepted.as_mut_slice()?[request_index] = 1;
+                        staging.conv_accepted.as_mut_slice()?[request_index] = conv_accepted_val;
                         staging.recurrent_accepted.as_mut_slice()?[request_index] =
                             recurrent_index as i32 + 1;
                         let recurrent_slice = staging.recurrent_indices.as_mut_slice()?;
@@ -14103,6 +14356,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ple_gather_seconds,
                 ple_dequant_seconds,
                 fast_gpu_embed_ple,
+                gdn_skip_conv_snapshot,
             },
             lookahead_hit,
         ))
@@ -14138,6 +14392,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ple_gather_seconds,
             ple_dequant_seconds,
             fast_gpu_embed_ple,
+            gdn_skip_conv_snapshot,
         } = prepared;
         let qsa_before = stage.qsa_seconds;
         let fast = self.fast_pipeline_stage;
@@ -14532,6 +14787,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             qsa_skip_ring_write,
             qsa_reuse_selection: self.reuse_batch_draft_selection,
             tree_mode: active_tree.is_some(),
+            gdn_skip_conv_snapshot,
         })
     }
 
@@ -14761,7 +15017,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     return Ok(());
                 }
             } else {
-                self.launch_gdn(position, layer, tokens, batch, &self.scratch.attn_input)?;
+                self.launch_gdn(
+                    position,
+                    layer,
+                    tokens,
+                    batch,
+                    &self.scratch.attn_input,
+                    staged.gdn_skip_conv_snapshot,
+                )?;
             }
             self.set_timing_section(perf::TimingSection::Hc);
             if fused {
@@ -15083,24 +15346,45 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && (original_tokens as usize) > self.qwen_hc_cuda_max_m
             {
                 let norm_arg = self.tensor(NORM_W)?.as_arg();
-                self.timed(
-                    || hc_cuda::COMBINE_NORM_KERNEL.to_owned(),
-                    || {
-                        hc.launch_combine_norm(
-                            &self.stream,
-                            row_streams.clone(),
-                            row_streams.clone(),
-                            self.scratch.pending_injection.as_arg(),
-                            self.scratch.ones.as_arg(),
-                            norm_arg.clone(),
-                            row_streams.clone(),
-                            self.scratch.normed.as_arg(),
-                            false,
-                            RMS_EPS,
-                            1,
-                        )
-                    },
-                )?;
+                if self.qwen_hc_combine_160 || self.qwen_hc_down_n24_sk5 {
+                    self.timed(
+                        || hc_cuda::COMBINE_NORM_160_KERNEL.to_owned(),
+                        || {
+                            hc.launch_combine_norm_160(
+                                &self.stream,
+                                row_streams.clone(),
+                                row_streams.clone(),
+                                self.scratch.pending_injection.as_arg(),
+                                self.scratch.ones.as_arg(),
+                                norm_arg.clone(),
+                                row_streams.clone(),
+                                self.scratch.normed.as_arg(),
+                                false,
+                                RMS_EPS,
+                                1,
+                            )
+                        },
+                    )?;
+                } else {
+                    self.timed(
+                        || hc_cuda::COMBINE_NORM_KERNEL.to_owned(),
+                        || {
+                            hc.launch_combine_norm(
+                                &self.stream,
+                                row_streams.clone(),
+                                row_streams.clone(),
+                                self.scratch.pending_injection.as_arg(),
+                                self.scratch.ones.as_arg(),
+                                norm_arg.clone(),
+                                row_streams.clone(),
+                                self.scratch.normed.as_arg(),
+                                false,
+                                RMS_EPS,
+                                1,
+                            )
+                        },
+                    )?;
+                }
                 self.gemm(
                     &self.scratch.normed,
                     DOWN_W,
@@ -15827,6 +16111,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if let Some(hc) = &self.hc_cuda {
             let norm_arg = self.tensor(norm_weight)?.as_arg();
             if self.qwen_hc_cuda_v5
+                && !self.qwen_hc_down_n24_sk5
                 && tokens as usize <= self.qwen_hc_cuda_max_m
                 && tokens <= hc_cuda::HC_V5_STREAM_FUSED_MAX_M
             {
@@ -15889,24 +16174,45 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
                 return Ok(());
             }
-            self.timed(
-                || hc_cuda::COMBINE_NORM_KERNEL.to_owned(),
-                || {
-                    hc.launch_combine_norm(
-                        &self.stream,
-                        streams.clone(),
-                        block.clone(),
-                        injection.clone(),
-                        has_pending.clone(),
-                        norm_arg.clone(),
-                        combined.clone(),
-                        self.scratch.normed.as_arg(),
-                        combine,
-                        RMS_EPS,
-                        tokens,
-                    )
-                },
-            )?;
+            if self.qwen_hc_combine_160 || self.qwen_hc_down_n24_sk5 {
+                self.timed(
+                    || hc_cuda::COMBINE_NORM_160_KERNEL.to_owned(),
+                    || {
+                        hc.launch_combine_norm_160(
+                            &self.stream,
+                            streams.clone(),
+                            block.clone(),
+                            injection.clone(),
+                            has_pending.clone(),
+                            norm_arg.clone(),
+                            combined.clone(),
+                            self.scratch.normed.as_arg(),
+                            combine,
+                            RMS_EPS,
+                            tokens,
+                        )
+                    },
+                )?;
+            } else {
+                self.timed(
+                    || hc_cuda::COMBINE_NORM_KERNEL.to_owned(),
+                    || {
+                        hc.launch_combine_norm(
+                            &self.stream,
+                            streams.clone(),
+                            block.clone(),
+                            injection.clone(),
+                            has_pending.clone(),
+                            norm_arg.clone(),
+                            combined.clone(),
+                            self.scratch.normed.as_arg(),
+                            combine,
+                            RMS_EPS,
+                            tokens,
+                        )
+                    },
+                )?;
+            }
             if tokens as usize <= self.qwen_hc_cuda_max_m {
                 match hc.mode() {
                     QwenHcCudaMode::Bf16 => {
@@ -16001,8 +16307,46 @@ impl<'ctx> Layer0Executor<'ctx> {
                                         )
                                     },
                                 )?;
+                            } else if self.qwen_hc_down_n24_sk5
+                                && tokens <= hc_cuda::HC_CUDA_V5_MAX_M
+                            {
+                                // Wave V2A: 1 <= M <= 8 with N_TILE=24, SPLIT_K=5 (70 CTAs,
+                                // exact k_slice = 2048 = 4 K=64 steps/warp) + hc_up_v2.
+                                // hc_down_w8a16_repacked_n24_sk5 writes pending_injection directly.
+                                self.timed(
+                                    || hc_cuda::DOWN_W8A16_REPACKED_N24_SK5_KERNEL.to_owned(),
+                                    || {
+                                        hc.launch_down_w8a16_repacked_n24_sk5(
+                                            &self.stream,
+                                            &self.scratch.normed,
+                                            down_q,
+                                            down_scales,
+                                            &self.scratch.lowrank,
+                                            &self.scratch.pending_injection,
+                                            tokens,
+                                            down_n,
+                                            HC_WIDTH as u32,
+                                        )
+                                    },
+                                )?;
+                                self.timed(
+                                    || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL.to_owned(),
+                                    || {
+                                        hc.launch_up_gated_mix_w8a16_repacked_m8(
+                                            &self.stream,
+                                            &self.scratch.lowrank,
+                                            up_q,
+                                            up_scales,
+                                            &self.scratch.normed,
+                                            output,
+                                            None,
+                                            tokens,
+                                        )
+                                    },
+                                )?;
                             } else {
-                                // 6 <= M <= 16: W_down_q and W_up_q are pre-repacked;
+                                // 6 <= M <= 16 (or 9 <= M <= 16 when --qwen-hc-down-n24-sk5 is on):
+                                // W_down_q and W_up_q are pre-repacked;
                                 // hc_down_w8a16_repacked_fused_cuda writes pending_injection directly.
                                 self.timed(
                                     || hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL.to_owned(),
@@ -16351,6 +16695,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         tokens: u32,
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
+        gdn_skip_conv_snapshot: bool,
     ) -> Result<(), ExecutorError> {
         self.set_timing_section(perf::TimingSection::GdnProjection);
         let name = |suffix: &str| format!("layers.{layer}.linear_attn.{suffix}");
@@ -16640,6 +16985,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             } else {
                 if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
+                    let snapshot_arg = if gdn_skip_conv_snapshot {
+                        0_u64.into()
+                    } else {
+                        states.conv_snapshots.as_arg()
+                    };
                     let conv_out_arg = if self.scratch.diagnostics {
                         self.scratch.conv_output.as_arg()
                     } else {
@@ -16652,7 +17002,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         self.scratch.causal_conv_indices.as_arg(),
                         self.scratch.conv_accepted.as_arg(),
                         self.scratch.query_starts.as_arg(),
-                        states.conv_snapshots.as_arg(),
+                        snapshot_arg,
                         conv_out_arg,
                         self.scratch.prepared_q.as_arg(),
                         self.scratch.prepared_k.as_arg(),
@@ -18559,10 +18909,34 @@ impl<'ctx> Layer0Executor<'ctx> {
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
         let weight_name = fused_mlp_weight_name(layer);
-        if let Some(small_gemm_cuda) = &self.small_gemm_cuda
+        if self.qwen_fused_mlp_tc
+            && let Some(small_gemm_cuda) = &self.small_gemm_cuda
             && let Some(tile) =
                 small_gemm_cuda.select(batch, FUSED_MLP_N as u32, HIDDEN_SIZE as u32)
         {
+            if self.small_gemm_prepack_b {
+                let prepacked_name = fused_mlp_prepacked_weight_name(layer);
+                let TensorBuffer::Bf16(weight) = self.tensor(&prepacked_name)? else {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "{prepacked_name} is not a BF16 tensor"
+                    )));
+                };
+                return self.timed(
+                    || small_gemm_cuda::TC_M8_N8_PREPACKED_KERNEL.to_owned(),
+                    || {
+                        small_gemm_cuda.launch_prepacked(
+                            &self.stream,
+                            input,
+                            weight,
+                            &self.scratch.small_gemm_fused,
+                            batch,
+                            FUSED_MLP_N as u32,
+                            HIDDEN_SIZE as u32,
+                            FUSED_MLP_N as u32,
+                        )
+                    },
+                );
+            }
             let TensorBuffer::Bf16(weight) = self.tensor(&weight_name)? else {
                 return Err(ExecutorError::InvalidPackage(format!(
                     "{weight_name} is not a BF16 tensor"
@@ -18696,6 +19070,62 @@ impl<'ctx> Layer0Executor<'ctx> {
                     SHARED_GATE_UP_N as u32,
                     HIDDEN_SIZE as u32,
                 )?;
+            }
+            if self.qwen_fused_shared_down
+                && batch <= small_gemm_cuda::TC_M8_MAX_M
+                && HIDDEN_SIZE == 2560
+                && SHARED_DOWN_K == 640
+                && let Some(small_gemm_cuda) = &self.small_gemm_cuda
+            {
+                let (gate_up_arg, gate_up_len, lda) =
+                    if gate_up_done && self.moe_zero_copy_overlap && self.router_cuda.is_some() {
+                        let slices = fused_mlp_slices();
+                        (
+                            self.scratch.small_gemm_fused.as_arg_at(slices[1].offset)?,
+                            self.scratch.small_gemm_fused.len() - slices[1].offset,
+                            FUSED_MLP_N as u32,
+                        )
+                    } else {
+                        (
+                            self.scratch.shared_gate_up.as_arg(),
+                            self.scratch.shared_gate_up.len(),
+                            SHARED_GATE_UP_N as u32,
+                        )
+                    };
+                let down_name = if self.small_gemm_prepack_b {
+                    shared_down_prepacked_weight_name(layer)
+                } else {
+                    name("shared_expert.down_proj.weight")
+                };
+                let TensorBuffer::Bf16(down_weight) = self.tensor(&down_name)? else {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "{down_name} is not a BF16 tensor"
+                    )));
+                };
+                let kname = if self.small_gemm_prepack_b {
+                    small_gemm_cuda::TC_M8_SILU_MUL_N8_PREPACKED_KERNEL
+                } else {
+                    small_gemm_cuda::TC_M8_SILU_MUL_N8_KERNEL
+                };
+                return self.timed_on(
+                    stream,
+                    || kname.to_owned(),
+                    || {
+                        small_gemm_cuda.launch_silu_mul(
+                            stream,
+                            self.small_gemm_prepack_b,
+                            gate_up_arg.clone(),
+                            gate_up_len,
+                            down_weight,
+                            &self.scratch.shared_output,
+                            batch,
+                            HIDDEN_SIZE as u32,
+                            SHARED_DOWN_K as u32,
+                            lda,
+                            HIDDEN_SIZE as u32,
+                        )
+                    },
+                );
             }
             if self.moe_zero_copy_overlap
                 && let Some(rc) = &self.router_cuda
@@ -20966,9 +21396,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             // except extended-ring (>5 decode tokens) snapshots below.
             // Prefill's causal-convolution build already wrote the final committed state.
             if !self.slots[slot].pending_kind()?.is_prefill() {
-                slots |= (slot as u64) << (4 * restores);
-                accepted_rows |= (accepted as u64) << (4 * restores);
-                restores += 1;
+                // Wave V2A: when the pending linear step skipped `conv_snapshots` writes
+                // (`used_conv_window_commit`) and `accepted < MAX_TOKENS` (`<= 4`), `pool.conv`
+                // already holds the committed 3-tap window at `[accepted..accepted+3)`, so
+                // `commit_state_inner` advances `slot.conv_offset = accepted` in O(1) with
+                // zero conv restore launches.
+                if !(self.slots[slot].used_conv_window_commit && accepted < MAX_TOKENS) {
+                    slots |= (slot as u64) << (4 * restores);
+                    accepted_rows |= (accepted as u64) << (4 * restores);
+                    restores += 1;
+                }
                 if self.slots[slot].used_qsa_ring_snapshot {
                     let first_pos = (self.slots[slot].position + 1) as usize;
                     let last_pos = first_pos + accepted;
@@ -21170,6 +21607,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         let slot = &mut self.slots[index];
+        if !prefill {
+            slot.conv_offset = if slot.used_conv_window_commit && accepted < MAX_TOKENS {
+                accepted
+            } else {
+                0
+            };
+        }
+        slot.used_conv_window_commit = false;
         slot.used_qsa_ring_snapshot = false;
         slot.uses_c1_shared_recurrent = false;
         // The sampler counts the reply tokens among them; a prefill chunk has none.
@@ -21620,6 +22065,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
 
         let slot = &mut self.slots[index];
+        slot.conv_offset = 0;
+        slot.used_conv_window_commit = false;
         slot.used_qsa_ring_snapshot = false;
         slot.uses_c1_shared_recurrent = false;
         if let Some(sampler) = &mut self.samplers[index] {

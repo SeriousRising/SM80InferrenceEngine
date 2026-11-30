@@ -2563,6 +2563,43 @@ mod tests {
             enabled.engine.options.small_gemm_cuda_kernels,
             Some(std::path::PathBuf::from("small_gemm_cuda"))
         );
+
+        // Wave V2A opt-in flags: default off, validated, and wired cleanly through sm80-serve.
+        assert!(!default.engine.options.qwen_fused_shared_down);
+        assert!(!default.engine.options.small_gemm_prepack_b);
+        assert!(!default.engine.options.qwen_hc_down_n24_sk5);
+        assert!(!default.engine.options.qwen_hc_combine_160);
+        assert!(!default.engine.options.gdn_linear_conv_window_commit);
+        assert!(parse(&["--mock-engine", "--small-gemm-prepack-b"]).is_err());
+        assert!(parse(&["--mock-engine", "--qwen-hc-down-n24-sk5"]).is_err());
+        assert!(parse(&["--mock-engine", "--gdn-linear-conv-window-commit"]).is_err());
+        let v2a = parse(&[
+            "--mock-engine",
+            "--gemm",
+            "cublas",
+            "--qwen-fused-shared-down",
+            "--small-gemm-prepack-b",
+            "--small-gemm-cuda-kernels",
+            "small_gemm_cuda",
+            "--hc-kernels",
+            "fused-exact",
+            "--qwen-hc-cuda",
+            "w8a16",
+            "--qwen-hc-cuda-v5",
+            "--qwen-hc-down-n24-sk5",
+            "--qwen-hc-combine-160",
+            "--gdn-kernels",
+            "cuda-chunk",
+            "--gdn-decode-fast",
+            "--gdn-linear-conv-window-commit",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(v2a.engine.options.qwen_fused_shared_down);
+        assert!(v2a.engine.options.small_gemm_prepack_b);
+        assert!(v2a.engine.options.qwen_hc_down_n24_sk5);
+        assert!(v2a.engine.options.qwen_hc_combine_160);
+        assert!(v2a.engine.options.gdn_linear_conv_window_commit);
     }
 
     #[test]

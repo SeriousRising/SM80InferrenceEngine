@@ -1094,6 +1094,7 @@ fn native_qsa_full80_flat_attention_falls_back_without_a_staged_proof() {
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
         tree_mode: false,
+        gdn_skip_conv_snapshot: false,
     };
     mock::clear_launches();
     executor.launch_qsa(3, 3, unproven, 1).unwrap();
@@ -1898,6 +1899,7 @@ fn qsa_scores_cuda_default_off_validation_dispatch_and_decode_invariance() {
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
         tree_mode: false,
+        gdn_skip_conv_snapshot: false,
     };
     mock::clear_launches();
     exec.launch_qsa(3, 3, noncontig_80, 1).unwrap();
@@ -1984,6 +1986,7 @@ fn qsa_scores_cuda_default_off_validation_dispatch_and_decode_invariance() {
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
         tree_mode: false,
+        gdn_skip_conv_snapshot: false,
     };
     mock::clear_launches();
     exec_256.launch_qsa(3, 3, noncontig_256, 1).unwrap();
@@ -2402,6 +2405,7 @@ fn qsa_decode_cuda_default_off_validation_zero_vram_and_dispatch() {
             qsa_skip_ring_write: false,
             qsa_reuse_selection: false,
             tree_mode: false,
+            gdn_skip_conv_snapshot: false,
         },
         1,
     )
@@ -2540,6 +2544,7 @@ fn qsa_decode_cuda_cuda_graph_static_splits_and_contiguous_key() {
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
         tree_mode: false,
+        gdn_skip_conv_snapshot: false,
     };
     b_exec.qsa.as_mut().unwrap().max_position = 4095;
     let key_4095 = b_exec.graph_key(&b_batch, staged_b).expect("key at 4095");
@@ -2664,6 +2669,7 @@ fn qsa_decode_cuda_cuda_graph_static_splits_and_contiguous_key() {
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
         tree_mode: false,
+        gdn_skip_conv_snapshot: false,
     };
     let staged_noncontig = StagedStep {
         qsa_contiguous_pages: false,
@@ -2839,6 +2845,7 @@ fn qsa_scores_cuda_decode_validation_dispatch_buckets_and_legacy_fallback() {
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
         tree_mode: false,
+        gdn_skip_conv_snapshot: false,
     };
     let staged_nc = StagedStep {
         qsa_contiguous_pages: false,

@@ -263,6 +263,7 @@ fn mtp_tree_rank0_verify_and_commit_tree_launches_tree_kernels_and_tracks_branch
         qsa_skip_ring_write: false,
         qsa_reuse_selection: false,
         tree_mode: false,
+        gdn_skip_conv_snapshot: false,
     };
     let mut staged_tree = staged_linear;
     staged_tree.tree_mode = true;

@@ -52,9 +52,13 @@ pub(crate) const UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL: &str =
     "hc_up_gated_mix_w8a16_repacked_m64_cuda";
 pub(crate) const GATED_MIX_CHUNKS_KERNEL: &str = "hc_gated_mix_chunks_cuda";
 pub(crate) const UP_GATED_MIX_BF16_LARGE_M_KERNEL: &str = "hc_up_gated_mix_bf16_large_m_cuda";
+pub(crate) const DOWN_W8A16_REPACKED_N24_SK5_KERNEL: &str = "hc_down_w8a16_repacked_n24_sk5_cuda";
+pub(crate) const COMBINE_NORM_160_KERNEL: &str = "hc_combine_norm_160_cuda";
 pub(crate) const HC_CUDA_GATED_MIX_CHUNKS: u32 = 5;
 pub(crate) const HC_CUDA_UP_LARGE_M_BM: u32 = 32;
 pub(crate) const HC_CUDA_UP_LARGE_M_N_TILES: u32 = 40;
+pub(crate) const HC_CUDA_DOWN_SK5: u32 = 5;
+pub(crate) const HC_CUDA_DOWN_SK5_K_ALIGN: u32 = 320;
 
 pub const HC_CUDA_DEFAULT_MAX_M: usize = 16;
 pub(crate) const HC_CUDA_M16_MAX_M: u32 = 16;
@@ -1054,6 +1058,131 @@ impl<'ctx> HcCudaBackend<'ctx> {
             .contains_key(UP_GATED_MIX_BF16_LARGE_M_KERNEL)
     }
 
+    pub fn has_down_n24_sk5(&self) -> bool {
+        self.functions
+            .contains_key(DOWN_W8A16_REPACKED_N24_SK5_KERNEL)
+    }
+
+    pub fn has_combine_norm_160(&self) -> bool {
+        self.functions.contains_key(COMBINE_NORM_160_KERNEL)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_combine_norm_160(
+        &self,
+        stream: &Stream<'ctx>,
+        streams: KernelArg<'ctx, '_>,
+        block: KernelArg<'ctx, '_>,
+        injection: KernelArg<'ctx, '_>,
+        has_pending: KernelArg<'ctx, '_>,
+        weight: KernelArg<'ctx, '_>,
+        combined_out: KernelArg<'ctx, '_>,
+        normed_out: KernelArg<'ctx, '_>,
+        combine: bool,
+        eps: f32,
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let spec = self.specs.get(COMBINE_NORM_160_KERNEL).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "hc_cuda kernel set is missing {COMBINE_NORM_160_KERNEL}"
+            ))
+        })?;
+        let function = self.functions.get(COMBINE_NORM_160_KERNEL).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "hc_cuda kernel set is missing {COMBINE_NORM_160_KERNEL}"
+            ))
+        })?;
+        let config = LaunchConfig::new(
+            [tokens, 4, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            function,
+            config,
+            &[
+                streams,
+                block,
+                injection,
+                has_pending,
+                weight,
+                combined_out,
+                normed_out,
+                i32::from(combine).into(),
+                eps.into(),
+                (tokens as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_down_w8a16_repacked_n24_sk5(
+        &self,
+        stream: &Stream<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w_q_repacked: &DeviceBuffer<'ctx, i8>,
+        w_scales: &DeviceBuffer<'ctx, f32>,
+        lowrank_out: &DeviceBuffer<'ctx, u16>,
+        injection_out: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<(), ExecutorError> {
+        if m == 0
+            || m > HC_CUDA_V5_MAX_M
+            || n == 0
+            || n as usize > HC_CUDA_MAX_DOWN_N
+            || k == 0
+            || !k.is_multiple_of(HC_CUDA_DOWN_SK5_K_ALIGN)
+        {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "hc_down_w8a16_repacked_n24_sk5_cuda invalid dims m={m} n={n} k={k}"
+            )));
+        }
+        let spec = self
+            .specs
+            .get(DOWN_W8A16_REPACKED_N24_SK5_KERNEL)
+            .ok_or_else(|| {
+                ExecutorError::Manifest(format!(
+                    "hc_cuda kernel set is missing {DOWN_W8A16_REPACKED_N24_SK5_KERNEL}"
+                ))
+            })?;
+        let function = self
+            .functions
+            .get(DOWN_W8A16_REPACKED_N24_SK5_KERNEL)
+            .ok_or_else(|| {
+                ExecutorError::Manifest(format!(
+                    "hc_cuda kernel set is missing {DOWN_W8A16_REPACKED_N24_SK5_KERNEL}"
+                ))
+            })?;
+        let config = LaunchConfig::new(
+            [n.div_ceil(HC_CUDA_DOWN_V5_N_TILE), HC_CUDA_DOWN_SK5, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        stream.launch(
+            function,
+            config,
+            &[
+                x.as_arg(),
+                w_q_repacked.as_arg(),
+                w_scales.as_arg(),
+                lowrank_out.as_arg(),
+                injection_out.as_arg(),
+                self.partials.as_arg(),
+                self.split_counters.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+                (k as i32).into(),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn launch_up_gated_mix_bf16_large_m(
         &self,
         stream: &Stream<'ctx>,
@@ -1319,6 +1448,38 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ],
                 4,
                 "(cdiv(M, 32), 40, 1)",
+            ),
+            DOWN_W8A16_REPACKED_N24_SK5_KERNEL => (
+                &[
+                    ("x", "*bf16"),
+                    ("w_q_repacked", "*i8"),
+                    ("w_scales", "*fp32"),
+                    ("lowrank_out", "*bf16"),
+                    ("injection_out", "*bf16"),
+                    ("partials", "*fp32"),
+                    ("split_counters", "*u32"),
+                    ("m", "i32"),
+                    ("n", "i32"),
+                    ("k", "i32"),
+                ],
+                8,
+                "(cdiv(N, 24), 5, 1)",
+            ),
+            COMBINE_NORM_160_KERNEL => (
+                &[
+                    ("streams", "*bf16"),
+                    ("block", "*bf16"),
+                    ("injection", "*bf16"),
+                    ("has_pending", "*i32"),
+                    ("weight", "*bf16"),
+                    ("combined_out", "*bf16"),
+                    ("normed_out", "*bf16"),
+                    ("combine", "i32"),
+                    ("eps", "fp32"),
+                    ("tokens", "i32"),
+                ],
+                5,
+                "(M, 4, 1)",
             ),
             _ => {
                 return Err(ExecutorError::Manifest(format!(
@@ -1616,6 +1777,40 @@ fn write_mock_pack_entries(
             ],
             "(cdiv(M, 32), 40, 1)",
             4,
+        ));
+        entries.push((
+            DOWN_W8A16_REPACKED_N24_SK5_KERNEL,
+            &[
+                ("x", "*bf16"),
+                ("w_q_repacked", "*i8"),
+                ("w_scales", "*fp32"),
+                ("lowrank_out", "*bf16"),
+                ("injection_out", "*bf16"),
+                ("partials", "*fp32"),
+                ("split_counters", "*u32"),
+                ("m", "i32"),
+                ("n", "i32"),
+                ("k", "i32"),
+            ],
+            "(cdiv(N, 24), 5, 1)",
+            8,
+        ));
+        entries.push((
+            COMBINE_NORM_160_KERNEL,
+            &[
+                ("streams", "*bf16"),
+                ("block", "*bf16"),
+                ("injection", "*bf16"),
+                ("has_pending", "*i32"),
+                ("weight", "*bf16"),
+                ("combined_out", "*bf16"),
+                ("normed_out", "*bf16"),
+                ("combine", "i32"),
+                ("eps", "fp32"),
+                ("tokens", "i32"),
+            ],
+            "(M, 4, 1)",
+            5,
         ));
     }
 
@@ -2437,6 +2632,56 @@ mod tests {
         assert!(
             legacy13_backend
                 .launch_gated_mix_chunks(&stream, &bf16, &bf16, &bf16, 3072)
+                .is_err()
+        );
+
+        // Wave V2A: hc_combine_norm_160_cuda (Block=160) and hc_down_w8a16_repacked_n24_sk5_cuda
+        // (Grid=(14, 5, 1)=70 CTAs, Block=256) launch cleanly and reject legacy packs / bad dims.
+        assert!(backend.has_combine_norm_160());
+        assert!(backend.has_down_n24_sk5());
+        assert!(!legacy13_backend.has_combine_norm_160());
+        assert!(!legacy13_backend.has_down_n24_sk5());
+        mock::clear_launches();
+        backend
+            .launch_combine_norm_160(
+                &stream,
+                bf16.as_arg(),
+                bf16.as_arg(),
+                bf16.as_arg(),
+                i32_buf.as_arg(),
+                bf16.as_arg(),
+                bf16.as_arg(),
+                bf16.as_arg(),
+                true,
+                1e-6,
+                5,
+            )
+            .unwrap();
+        backend
+            .launch_down_w8a16_repacked_n24_sk5(
+                &stream, &bf16, &i8_buf, &f32_buf, &bf16, &bf16, 5, 336, 10240,
+            )
+            .unwrap();
+        let v2a_launches = mock::launches();
+        assert_eq!(v2a_launches.len(), 2);
+        assert_eq!(v2a_launches[0].name, COMBINE_NORM_160_KERNEL);
+        assert_eq!(v2a_launches[0].grid, [5, 4, 1]);
+        assert_eq!(v2a_launches[0].block, [160, 1, 1]);
+        assert_eq!(v2a_launches[1].name, DOWN_W8A16_REPACKED_N24_SK5_KERNEL);
+        assert_eq!(v2a_launches[1].grid, [14, 5, 1]);
+        assert_eq!(v2a_launches[1].block, [256, 1, 1]);
+        assert!(
+            backend
+                .launch_down_w8a16_repacked_n24_sk5(
+                    &stream, &bf16, &i8_buf, &f32_buf, &bf16, &bf16, 9, 336, 10240
+                )
+                .is_err()
+        );
+        assert!(
+            backend
+                .launch_down_w8a16_repacked_n24_sk5(
+                    &stream, &bf16, &i8_buf, &f32_buf, &bf16, &bf16, 5, 336, 256
+                )
                 .is_err()
         );
     }

@@ -896,6 +896,79 @@ def check_conv_prepare_ba_parity(driver: Driver, functions: dict[str, Any], devi
         f"  conv_ba_nullptr_o                PASS (conv/snap exact, q_max={q_null_max:.3e}, k_max={k_null_max:.3e})"
     )
 
+    # Wave V2A (--gdn-linear-conv-window-commit): multi-round linear window commit with
+    # snapshot_ptr = nullptr (0) and sliding conv_offset in 0..=4 without any snapshot restore.
+    win_data0 = make_conv_prepare_ba_inputs([5, 4], [1, 1], device, seed=9292)
+    conv_win = win_data0["conv_state"].clone()
+    conv_restore_ref = win_data0["conv_state"].clone()
+    accepted_rounds = ([3, 2], [4, 0], [1, 3])
+    conv_offsets = [0, 0]
+    for r_idx, acc_pair in enumerate(accepted_rounds):
+        r_data = make_conv_prepare_ba_inputs(
+            [5, 4], [conv_offsets[0] + 1, conv_offsets[1] + 1], device, seed=9300 + r_idx
+        )
+        r_ref_in = dict(
+            r_data,
+            conv_state=conv_restore_ref.clone(),
+            num_accepted=torch.tensor([1, 1], dtype=torch.int32, device=device),
+        )
+        ref_r = run_conv_prepare_ba_reference(r_ref_in)
+        # Restore reference conv[0..3] from snapshot[acc] for next round.
+        for s_i, acc in enumerate(acc_pair):
+            conv_restore_ref[s_i + 1, :, 0:3] = ref_r["snapshot"][s_i, acc, :, :]
+
+        q_w = torch.full((r_data["rows"], H, K), -5.0, dtype=torch.float32, device=device)
+        k_w = torch.full((r_data["rows"], H, K), -5.0, dtype=torch.float32, device=device)
+        v_w = torch.full((r_data["rows"], HV, V), -5.0, dtype=torch.bfloat16, device=device)
+        d_w = torch.full((r_data["rows"], HV), -5.0, dtype=torch.float32, device=device)
+        b_w = torch.full((r_data["rows"], HV), -5.0, dtype=torch.float32, device=device)
+        driver.launch(
+            entry,
+            (r_data["batch"], CONV_DIM // K, 1),
+            [
+                r_data["qkvz"],
+                r_data["weight"],
+                conv_win,
+                r_data["conv_state_indices"],
+                r_data["num_accepted"],
+                r_data["query_start_loc"],
+                0,  # nullptr snapshot_ptr (skip 10.55 MiB/verify snapshot writes)
+                0,  # nullptr o_ptr
+                q_w,
+                k_w,
+                v_w,
+                r_data["A_log"],
+                r_data["ba"],
+                r_data["dt_bias"],
+                d_w,
+                b_w,
+                Q_SCALE,
+                1.0,
+                20.0,
+                r_data["batch"],
+                r_data["num_cache_lines"],
+                QKVZ_STRIDE,
+                CONV_DIM,
+            ],
+            stream_ptr,
+        )
+        torch.cuda.synchronize()
+        for s_i, acc in enumerate(acc_pair):
+            if not torch.equal(conv_win[s_i + 1, :, acc : acc + 3], conv_restore_ref[s_i + 1, :, 0:3]):
+                raise AssertionError(
+                    f"conv_ba_nullptr_snapshot round {r_idx} slot {s_i}: sliding conv window mismatch"
+                )
+            conv_offsets[s_i] = acc
+        assert_bf16_ulp(v_w, ref_r["v"].float(), f"conv_ba_nullptr_snapshot r{r_idx} v")
+        if (
+            float((q_w - ref_r["q"]).abs().max().item()) > 1e-3
+            or float((k_w - ref_r["k"]).abs().max().item()) > 1e-2
+            or float((d_w - ref_r["decay"]).abs().max().item()) > 1e-5
+            or float((b_w - ref_r["beta"]).abs().max().item()) > 1e-5
+        ):
+            raise AssertionError(f"conv_ba_nullptr_snapshot round {r_idx} output mismatch")
+    print("  conv_ba_nullptr_snapshot_window  PASS (3-round sliding window 0-ULP bit-exact)")
+
 
 def check_k8_parity(driver: Driver, functions: dict[str, Any], device: str) -> None:
     """Wave Q27 live parity for gdn_conv_prepare_ba_k8_cuda + gdn_recurrent_warp_k8 (T=1..8, null/edge slots)."""

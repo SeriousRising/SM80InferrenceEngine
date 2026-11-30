@@ -176,6 +176,9 @@ class TopkCudaPackTests(unittest.TestCase):
         self.assertIn("f32_to_order_key", source)
         self.assertIn("order_key_f32_to_f32", source)
         self.assertIn("flush_batch_topk20", source)
+        self.assertIn("compute_pen_bits8", source)
+        self.assertIn("lm_topk20_penalized_split_vec8_impl", source)
+        self.assertIn("lm_topk20_penalized_tree_split_cuda", source)
 
     def test_harness_default_is_dry_run_and_covers_v8_cases(self) -> None:
         from tools.test_topk_cuda import (

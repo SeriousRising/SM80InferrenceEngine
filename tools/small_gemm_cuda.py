@@ -1,4 +1,4 @@
-"""Build the raw SM80 CUDA zero-global-split-K Tensor-Core small BF16 GEMM pack (Wave D7 / Q47)."""
+"""Build the raw SM80 CUDA zero-global-split-K Tensor-Core small BF16 GEMM pack (Wave D7 / Q47 + Wave V2A)."""
 
 from __future__ import annotations
 
@@ -35,10 +35,57 @@ GEMM_ARGUMENTS: list[tuple[str, str]] = [
     ("ldc", "i32"),
 ]
 
-# (name, n_tile, grid, num_stages)
-KERNEL_CONFIGS: list[tuple[str, int, str, int]] = [
-    ("bf16_gemm_tc_m8_n8_cuda", TC_M8_N8_TILE, "(cdiv(N, 8), 1, 1)", 4),
-    ("bf16_gemm_tc_m8_n16_cuda", TC_M8_N16_TILE, "(cdiv(N, 16), 1, 1)", 3),
+SILU_MUL_GEMM_ARGUMENTS: list[tuple[str, str]] = [
+    ("gate_up_ptr", "*bf16"),
+    ("b_ptr", "*bf16"),
+    ("c_ptr", "*bf16"),
+    ("m", "i32"),
+    ("n", "i32"),
+    ("k", "i32"),
+    ("lda", "i32"),
+    ("ldc", "i32"),
+]
+
+REPACK_B_ARGUMENTS: list[tuple[str, str]] = [
+    ("b_in_ptr", "*bf16"),
+    ("b_out_ptr", "*bf16"),
+    ("n", "i32"),
+    ("k", "i32"),
+]
+
+# (name, n_tile, grid, num_stages, arguments)
+KERNEL_CONFIGS: list[tuple[str, int, str, int, list[tuple[str, str]]]] = [
+    ("bf16_gemm_tc_m8_n8_cuda", TC_M8_N8_TILE, "(cdiv(N, 8), 1, 1)", 4, GEMM_ARGUMENTS),
+    ("bf16_gemm_tc_m8_n16_cuda", TC_M8_N16_TILE, "(cdiv(N, 16), 1, 1)", 3, GEMM_ARGUMENTS),
+    (
+        "bf16_silu_mul_gemm_tc_m8_n8_cuda",
+        TC_M8_N8_TILE,
+        "(cdiv(N, 8), 1, 1)",
+        4,
+        SILU_MUL_GEMM_ARGUMENTS,
+    ),
+    (
+        "bf16_silu_mul_gemm_tc_m8_n16_cuda",
+        TC_M8_N16_TILE,
+        "(cdiv(N, 16), 1, 1)",
+        3,
+        SILU_MUL_GEMM_ARGUMENTS,
+    ),
+    ("bf16_repack_b_tc_m8_cuda", TC_M8_N8_TILE, "(cdiv(N, 8), 1, 1)", 1, REPACK_B_ARGUMENTS),
+    (
+        "bf16_gemm_tc_m8_n8_prepacked_cuda",
+        TC_M8_N8_TILE,
+        "(cdiv(N, 8), 1, 1)",
+        4,
+        GEMM_ARGUMENTS,
+    ),
+    (
+        "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
+        TC_M8_N8_TILE,
+        "(cdiv(N, 8), 1, 1)",
+        4,
+        SILU_MUL_GEMM_ARGUMENTS,
+    ),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
@@ -171,11 +218,11 @@ def manifest_for_digest(
     ptxas_stats: dict[str, dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     kernels = []
-    for name, n_tile, grid, num_stages in KERNEL_CONFIGS:
+    for name, n_tile, grid, num_stages, arg_spec in KERNEL_CONFIGS:
         entry: dict[str, Any] = {
             "name": name,
             "entry_symbol": name,
-            "arguments": _arguments(GEMM_ARGUMENTS),
+            "arguments": _arguments(arg_spec),
             "hidden_arguments": [],
             "constexprs": {
                 "MAX_M": TC_M8_MAX_M,
