@@ -5,6 +5,8 @@ from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -52,6 +54,11 @@ class Driver:
         ctx = c.c_void_p()
         self.call("cuCtxGetCurrent", c.byref(ctx))
         return ctx.value
+
+    def primary_active(self, ordinal):
+        flags, active = c.c_uint(), c.c_int()
+        self.call("cuDevicePrimaryCtxGetState", c.c_int(ordinal), c.byref(flags), c.byref(active))
+        return bool(active.value)
 
     @contextmanager
     def pushed(self, ctx):
@@ -206,6 +213,21 @@ class RealArchiveDeviceTest(unittest.TestCase):
         rank0, rank1 = map(int, os.environ["SM80_TEST_DFLASH2_TAP_GPUS"].split(","))
         self.assertNotEqual(rank0, rank1)
         archive = os.fsencode(os.environ["SM80_TEST_DFLASH2_REAL_MODEL"])
+        selected = os.environ.get("SM80_TEST_DFLASH2_CONTEXT_MODE")
+        tls_modes = ("private0", "deferred1")
+        if selected is None:
+            # Each case requires a process in which GPU 0's primary has never
+            # been created. A new worker thread alone cannot provide that.
+            for mode in tls_modes:
+                subprocess.run([sys.executable, __file__, "RealArchiveDeviceTest"], check=True,
+                               env={**os.environ, "SM80_TEST_DFLASH2_CONTEXT_MODE": mode})
+        observer = None
+        if helper := os.environ.get("SM80_TEST_DFLASH2_C10_PROBE"):
+            observer = c.CDLL(helper)
+            observer.sm80_test_c10_device.argtypes = [c.POINTER(c.c_int)]
+            observer.sm80_test_c10_maybe_set_device.argtypes = [c.c_int]
+        if selected in tls_modes:
+            self.assertIsNotNone(observer, "set SM80_TEST_DFLASH2_C10_PROBE to the pinned c10 test helper")
         lib = load_bridge()
         driver = Driver()
         cudart = c.CDLL("libcudart.so." + torch.version.cuda.split(".")[0])
@@ -222,6 +244,11 @@ class RealArchiveDeviceTest(unittest.TestCase):
             self.assertEqual(cudart.cudaGetDevice(c.byref(device)), 0)
             return device.value
 
+        def logical_device():
+            device = c.c_int(-1)
+            self.assertEqual(observer.sm80_test_c10_device(c.byref(device)), 0)
+            return device.value
+
         with ExitStack() as allocations:
             left = allocations.enter_context(driver.uploaded(features[:, :7680], rank0, 0, 3))
             right = allocations.enter_context(driver.uploaded(features[:, 7680:], rank1, 3, 2))
@@ -229,13 +256,35 @@ class RealArchiveDeviceTest(unittest.TestCase):
 
             def run(mode):
                 handle = c.c_void_p()
-                self.assertIsNone(lib.sm80_dflash2_open(archive, rank1, 1, c.byref(handle)))
+                def open_model():
+                    self.assertIsNone(lib.sm80_dflash2_open(archive, rank1, 1, c.byref(handle)))
                 try:
                     with ExitStack() as state:
+                        if mode in tls_modes:
+                            state.enter_context(driver.pushed(left.context))
+                            self.assertFalse(driver.primary_active(rank0), "use a fresh process")
+                            if mode == "deferred1":
+                                self.assertFalse(driver.primary_active(rank1), "defer before model load")
+                                self.assertEqual(observer.sm80_test_c10_maybe_set_device(rank1), 0)
+                            self.assertEqual(logical_device(), rank1 if mode == "deferred1" else rank0)
+                            self.assertEqual(runtime_device(), rank0)
+                            self.assertEqual(driver.current(), left.context)
+                            def load_on_draft_gpu():
+                                self.assertEqual(cudart.cudaSetDevice(rank1), 0)
+                                open_model()
+                            with ThreadPoolExecutor(max_workers=1) as loader:
+                                loader.submit(load_on_draft_gpu).result()
+                            self.assertTrue(driver.primary_active(rank1))
+                            self.assertFalse(driver.primary_active(rank0))
+                        else:
+                            open_model()
                         if mode in ("runtime0", "runtime1", "null"):
                             device = rank1 if mode == "runtime1" else rank0
                             torch.cuda.set_device(device)
                             self.assertEqual(cudart.cudaSetDevice(device), 0)
+                        if mode == "runtime1":
+                            explicit_stream = torch.cuda.Stream(device=rank1)
+                            state.enter_context(torch.cuda.stream(explicit_stream))
                         if mode == "null":
                             driver.call("cuCtxSetCurrent", c.c_void_p())
                             self.assertIsNone(driver.current())
@@ -245,17 +294,35 @@ class RealArchiveDeviceTest(unittest.TestCase):
                         # In cold/null mode even cudaGetDevice may initialize
                         # the runtime. Observe the unmodified driver state first.
                         ordinal = None if mode in ("cold", "null") else runtime_device()
-                        self.assertEqual(driver.current(), before)
+                        logical = logical_device() if observer and ordinal is not None else None
+                        def check_caller():
+                            self.assertEqual(driver.current(), before, mode)
+                            if ordinal is not None:
+                                self.assertEqual(runtime_device(), ordinal, mode)
+                            if logical is not None:
+                                self.assertEqual(logical_device(), logical, mode)
+                            if mode == "runtime1":
+                                self.assertEqual(torch.cuda.current_stream(rank1), explicit_stream)
+                            if mode in tls_modes:
+                                for ctx, dev in ((left.context, rank0), (right.context, rank1)):
+                                    with driver.pushed(ctx):
+                                        self.assertEqual(runtime_device(), dev)
+                                        self.assertEqual(logical_device(), rank1 if mode == "deferred1" else dev)
+                        check_caller()
+                        if mode in tls_modes:
+                            invalid = (Matrix * 2)(left, right)
+                            invalid[1].context = left.context
+                            error = lib.sm80_dflash2_append_device_v1(handle, spans, 1, physical, invalid, 2)
+                            self.assertIn(b"source allocation", error)
+                            check_caller()
                         error = lib.sm80_dflash2_append_device_v1(handle, spans, 1, physical, matrices, 2)
                         after = driver.current()
                         self.assertIsNone(error, f"{mode} entry={before!r} exit={after!r}: {error!r}")
-                        self.assertEqual(after, before, mode)
-                        if ordinal is not None:
-                            self.assertEqual(runtime_device(), ordinal, mode)
+                        check_caller()
                         # Fail on a stale cache position and verify error cleanup as well.
                         error = lib.sm80_dflash2_append_device_v1(handle, spans, 1, physical, matrices, 2)
                         self.assertIn(b"expected 0", error)
-                        self.assertEqual(driver.current(), before, mode)
+                        check_caller()
                     result = (c.c_int32 * 7)()
                     self.assertIsNone(lib.sm80_dflash2_draft(handle, draft, 1, result))
                     device_ids = list(result)
@@ -264,16 +331,16 @@ class RealArchiveDeviceTest(unittest.TestCase):
                     self.assertIsNone(lib.sm80_dflash2_draft(handle, draft, 1, result))
                     self.assertEqual(device_ids, list(result), mode)
                     print(f"real DFlash2 project {mode}: entry={before!r} exit={after!r} "
-                          f"runtime_device={ordinal!r} proposals={device_ids}", flush=True)
+                          f"runtime_device={ordinal!r} c10_device={logical!r} proposals={device_ids}", flush=True)
                     return device_ids
                 finally:
-                    lib.sm80_dflash2_close(handle)
+                    if handle.value:
+                        lib.sm80_dflash2_close(handle)
 
             reference = None
             modes = ("cold", "runtime0", "runtime1", "null", "foreign0", "foreign1")
-            selected = os.environ.get("SM80_TEST_DFLASH2_CONTEXT_MODE")
             if selected:
-                self.assertIn(selected, modes)
+                self.assertIn(selected, modes + tls_modes)
             for mode in ((selected,) if selected else modes):
                 with self.subTest(mode=mode), ThreadPoolExecutor(max_workers=1) as worker:
                     proposals = worker.submit(run, mode).result()

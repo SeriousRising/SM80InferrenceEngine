@@ -10,15 +10,19 @@ struct TapRange { int64_t source, destination, count; };
 #ifdef SM80_DFLASH2_DEVICE_TAPS
 #include <ATen/DeviceAccelerator.h>
 #include <ATen/DynamicLibrary.h>
+#include <ATen/ThreadLocalState.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "tap_worker.h"
 
 namespace dflash2 {
 constexpr int64_t tap_width = 2560, tap_layers = 5;
@@ -59,6 +63,7 @@ struct TapDriver {
     decltype(&cuStreamWaitEvent) wait = symbol<decltype(wait)>("cuStreamWaitEvent");
     decltype(&cuMemcpy3DPeerAsync) copy_peer = symbol<decltype(copy_peer)>("cuMemcpy3DPeerAsync");
     decltype(&cuStreamSynchronize) sync = symbol<decltype(sync)>("cuStreamSynchronize");
+    decltype(&cuCtxSynchronize) context_sync = symbol<decltype(context_sync)>("cuCtxSynchronize");
 
     void check(CUresult status, const char *operation) const {
         if (status != CUDA_SUCCESS) {
@@ -75,11 +80,45 @@ struct TapDriver {
         return context;
     }
 
+    // Called while the destination primary is still bound, directly after
+    // submission, including an exception halfway through the borrowed reads.
+    void drain(CUstream stream) const {
+        auto status = sync(stream);
+        if (status == CUDA_SUCCESS) return;
+        auto fallback = context_sync();
+        if (fallback != CUDA_SUCCESS) {
+            // The ABI caller owns the memory. Keep this call (and its Rust
+            // leases) in flight until a fence proves it can be recycled.
+            std::fprintf(stderr, "DFlash2 CUDA work quarantined: stream fence=%d context fence=%d; waiting for completion\n",
+                         int(status), int(fallback));
+            while (fallback != CUDA_SUCCESS && sync(stream) != CUDA_SUCCESS) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                fallback = context_sync();
+            }
+        }
+        check(status, "cuStreamSynchronize (drained after failure)");
+    }
+
+    // ATen guards can rebind the driver context independently of a stream.
+    // Drain that context before switching back to the projection's primary.
+    bool rebind_worker(CUcontext primary, CUdevice device) const {
+        auto active = current();
+        if (active == primary) return false;
+        if (active) check(context_sync(), "drain displaced worker context");
+        C10_CUDA_CHECK(c10::cuda::SetDevice(c10::DeviceIndex(device), true));
+        TORCH_CHECK(current() == primary, "DFlash2 worker failed to restore primary ", primary,
+                    " from ", active, " on GPU ", device);
+        return true;
+    }
+
     // CUDA runtime device guards can replace the top driver frame. Check
     // what the caller actually gets back, including a null or private context.
     void restore_frame(CUcontext caller, CUcontext expected_top, int ordinal) const {
         CUcontext popped{};
         auto status = pop(&popped);
+        // An unsuccessful pop may have left our frame on the stack even
+        // when its handle is identical to the frame below it.
+        if (status != CUDA_SUCCESS) check(pop(&popped), "retry cuCtxPopCurrent");
         auto restored = current();
         if (restored != caller) check(set(caller), "cuCtxSetCurrent restoring caller");
         TORCH_CHECK(status == CUDA_SUCCESS && restored == caller && (!expected_top || popped == expected_top),
@@ -87,18 +126,20 @@ struct TapDriver {
                     " caller=", caller, " restored=", restored, " popped=", popped, " expected_top=", expected_top);
     }
 
+    void validate_stream(CUcontext primary, CUstream stream) const {
+        if (stream) {
+            CUcontext owner{};
+            check(stream_context(stream, &owner), "cuStreamGetCtx");
+            TORCH_CHECK(owner == primary, "DFlash2 stream belongs to ", owner, " expected ", primary);
+        }
+    }
+
     template<class Work>
     void on_stream(CUcontext primary, CUdevice ordinal, CUstream stream, Work work) const {
         auto caller = current();
         check(push(primary), "cuCtxPushCurrent for transfer");
-        with_cleanup([&] {
-            if (stream) {
-                CUcontext owner{};
-                check(stream_context(stream, &owner), "cuStreamGetCtx");
-                TORCH_CHECK(owner == primary, "DFlash2 stream belongs to ", owner, " expected ", primary);
-            }
-            work();
-        }, [&] { restore_frame(caller, primary, ordinal); });
+        with_cleanup([&] { validate_stream(primary, stream); work(); },
+                     [&] { restore_frame(caller, primary, ordinal); });
     }
 
     void validate_source(const TapMatrix &m, size_t bytes, CUdevice device) const {
@@ -169,40 +210,36 @@ struct TapDriver {
     }
 };
 
-template<class Work> void with_primary(int ordinal, Work work) {
+template<class Work> void with_retained_primary(int ordinal, Work work) {
     static const TapDriver cuda;
     CUdevice device;
     CUcontext primary;
     cuda.check(cuda.device_get(&device, ordinal), "cuDeviceGet");
     cuda.check(cuda.retain(&primary, device), "cuDevicePrimaryCtxRetain");
-    with_cleanup([&] {
-        auto caller = cuda.current();
-        c10::DeviceIndex previous = -1;
-        // GetDevice can initialize the runtime on a previously unbound thread.
-        with_cleanup([&] { C10_CUDA_CHECK(c10::cuda::GetDevice(&previous)); }, [&] {
-            if (cuda.current() != caller) cuda.check(cuda.set(caller), "cuCtxSetCurrent after GetDevice");
-        });
+    with_cleanup([&] { work(cuda, device, primary); },
+                 [&] { cuda.check(cuda.release(device), "cuDevicePrimaryCtxRelease"); });
+}
+
+// Only call on the model's private TapWorker. There is no public libtorch
+// operation to restore a deferred target once its primary context is active.
+template<class Work> void with_worker_primary(int ordinal, Work work) {
+    with_retained_primary(ordinal, [&](auto &cuda, CUdevice device, CUcontext primary) {
+        auto entry = cuda.current();
         cuda.check(cuda.push(primary), "cuCtxPushCurrent");
         with_cleanup([&] {
-            // A driver push does not clear libtorch's deferred CUDA device.
-            // Force its logical device before any tensor allocation or BLAS call.
             C10_CUDA_CHECK(c10::cuda::SetDevice(c10::DeviceIndex(ordinal), /*force=*/true));
             auto active = cuda.current();
             TORCH_CHECK(active == primary, "DFlash2 set device ", ordinal, " selected ", active,
-                        " expected primary ", primary, " from caller ", caller, " device ", int(previous));
+                        " expected worker primary ", primary, " from ", entry);
             work(cuda, device, primary);
         }, [&] {
-            // Restore libtorch's device inside our frame. That restore may
-            // itself replace the active primary. The frame below is the caller's.
-            with_cleanup([&] {
-                if (std::getenv("SM80_DFLASH2_CONTEXT_TRACE"))
-                    std::fprintf(stderr, "DFlash2 context: entry=%p previous_device=%d primary=%p model_device=%d after_project=%p\n",
-                                 static_cast<void *>(caller), int(previous), static_cast<void *>(primary), ordinal,
-                                 static_cast<void *>(cuda.current()));
-                C10_CUDA_CHECK(c10::cuda::MaybeSetDevice(previous));
-            }, [&] { cuda.restore_frame(caller, nullptr, ordinal); });
+            if (std::getenv("SM80_DFLASH2_CONTEXT_TRACE"))
+                std::fprintf(stderr, "DFlash2 worker context: entry=%p primary=%p model_device=%d after_project=%p\n",
+                             static_cast<void *>(entry), static_cast<void *>(primary), ordinal,
+                             static_cast<void *>(cuda.current()));
+            cuda.restore_frame(entry, nullptr, ordinal);
         });
-    }, [&] { cuda.check(cuda.release(device), "cuDevicePrimaryCtxRelease"); });
+    });
 }
 }
 #endif

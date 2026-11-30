@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -29,6 +30,10 @@ struct Model {
     std::vector<Slot> slots;
 #ifdef SM80_DFLASH2_GRAPHS
     dflash2::DraftGraphs graphs;
+#endif
+#ifdef SM80_DFLASH2_DEVICE_TAPS
+    dflash2::TapWorker tap_worker;
+    std::once_flag tap_streams_ready;
 #endif
     Model(const char *path, int ordinal, int64_t count)
         : device(ordinal < 0 ? at::Device(at::kCPU) : at::Device(at::kCUDA, ordinal)),
@@ -86,7 +91,8 @@ struct Model {
     }
 
     template<class Gather>
-    void append(const Span *spans, int64_t n, const int64_t *physical, int64_t total, Gather &&gather) {
+    void append(const Span *spans, int64_t n, const int64_t *physical, int64_t total, Gather &&gather,
+                const std::function<void()> &before_ring = {}) {
         validate(spans, n);
         TORCH_CHECK(total > 0 && total <= std::numeric_limits<int64_t>::max() / feature_width,
                     "invalid DFlash2 feature count");
@@ -117,6 +123,7 @@ struct Model {
         TORCH_CHECK(keys.sizes() == shape && values.sizes() == shape &&
                     keys.scalar_type() == at::kBFloat16 && values.scalar_type() == at::kBFloat16 &&
                     keys.device() == device && values.device() == device, "invalid DFlash2 projected KV");
+        if (before_ring) before_ring();
         // Finish all allocations before the first copy can overwrite a live ring.
         auto new_rings = retry_after_graph_oom("append ring", [&] {
             std::vector<std::pair<Slot *, Slot>> pending;
@@ -262,33 +269,68 @@ const char *sm80_dflash2_append_device_v1(Model *m, const Span *s, int64_t n, co
     return checked([&] {
         TORCH_CHECK(m && m->device.is_cuda() && s && physical && matrices && ranks >= 1 && ranks <= 2,
                     "invalid DFlash2 device tap arguments");
-        auto rows = matrices[0].rows;
-        bool rings_written = false;
-        try {
-            dflash2::with_primary(m->device.index(), [&](auto &cuda, CUdevice device, CUcontext primary) {
-                auto stream = static_cast<CUstream>(at::accelerator::getCurrentStream(m->device.index()).native_handle());
-                dflash2::with_cleanup([&] {
-                    m->append(s, n, physical, rows, [&](const auto &ranges, int64_t kept) {
-                        static_assert(feature_width == dflash2::tap_width * layers);
-                        auto result = at::empty({kept, feature_width},
-                                                at::TensorOptions().device(m->device).dtype(at::kBFloat16));
-                        cuda.on_stream(primary, device, stream, [&] {
-                            cuda.copy(matrices, ranks, ranges, rows, kept, device, primary, stream,
-                                      reinterpret_cast<CUdeviceptr>(result.data_ptr()));
-                        });
-                        return result;
-                    });
-                    rings_written = true;
-                }, [&] {
-                    cuda.on_stream(primary, device, stream, [&] { cuda.check(cuda.sync(stream), "cuStreamSynchronize"); });
+        auto ordinal = m->device.index();
+        // Complete libtorch's process-wide stream initialization on our worker.
+        // The explicit-device getter then only reads the submitter's stream TLS.
+        std::call_once(m->tap_streams_ready, [&] {
+            m->tap_worker.run([&] {
+                dflash2::with_worker_primary(ordinal, [&](auto &, CUdevice, CUcontext) {
+                    (void)c10::cuda::getCurrentCUDAStream(ordinal);
                 });
             });
-        } catch (...) {
-            // An asynchronous error discovered at the fence may have left
-            // only some device ring writes visible. Require reset to reuse.
-            if (rings_written) for (int64_t i = 0; i < n; ++i) m->slot(s[i].slot).position = -1;
-            throw;
+        });
+        auto caller_stream = c10::cuda::getCurrentCUDAStream(ordinal);
+        if (caller_stream == c10::cuda::getStreamFromExternal(cudaStreamPerThread, ordinal)) {
+            // CUDA's per-thread stream handle selects a different queue on
+            // another thread. Complete its pending work before we hand off.
+            dflash2::with_retained_primary(ordinal, [&](auto &cuda, CUdevice d, CUcontext p) {
+                auto caller = cuda.current();
+                if (caller != p) cuda.check(cuda.set(p), "bind caller per-thread stream");
+                dflash2::with_cleanup([&] { cuda.drain(CU_STREAM_PER_THREAD); }, [&] {
+                    if (caller != p) cuda.check(cuda.set(caller), "restore caller of per-thread stream");
+                    TORCH_CHECK(cuda.current() == caller, "DFlash2 per-thread stream lost caller ", caller,
+                                " on GPU ", d);
+                });
+            });
         }
+        m->tap_worker.run(at::wrapPropagateTLSState([&] {
+            auto rows = matrices[0].rows;
+            bool rings_written = false;
+            try {
+                dflash2::with_worker_primary(ordinal, [&](auto &cuda, CUdevice device, CUcontext primary) {
+                    c10::cuda::setCurrentCUDAStream(caller_stream);
+                    auto stream = static_cast<CUstream>(caller_stream.stream());
+                    cuda.validate_stream(primary, stream);
+                    dflash2::with_cleanup([&] {
+                        m->append(s, n, physical, rows, [&](const auto &ranges, int64_t kept) {
+                            static_assert(feature_width == dflash2::tap_width * layers);
+                            auto result = at::empty({kept, feature_width},
+                                                    at::TensorOptions().device(m->device).dtype(at::kBFloat16));
+                            cuda.on_stream(primary, device, stream, [&] {
+                                    dflash2::with_cleanup([&] {
+                                        cuda.copy(matrices, ranks, ranges, rows, kept, device, primary, stream,
+                                                  reinterpret_cast<CUdeviceptr>(result.data_ptr()));
+                                    }, [&] { cuda.drain(stream); });
+                            });
+                            return result;
+                            }, [&] {
+                                cuda.rebind_worker(primary, device);
+                                c10::cuda::setCurrentCUDAStream(caller_stream);
+                            });
+                        rings_written = true;
+                    }, [&] {
+                        auto displaced = cuda.rebind_worker(primary, device);
+                        cuda.drain(stream);
+                        TORCH_CHECK(!displaced || !rings_written, "DFlash2 ring writes changed the worker CUDA context");
+                    });
+                });
+            } catch (...) {
+                // An asynchronous error discovered at the fence may have left
+                // only some device ring writes visible. Require reset to reuse.
+                if (rings_written) for (int64_t i = 0; i < n; ++i) m->slot(s[i].slot).position = -1;
+                throw;
+            }
+        }));
     });
 }
 #endif
