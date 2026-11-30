@@ -3562,7 +3562,7 @@
   },
   "attempts": {
     "042-df-pipeline-device-gate": "First real target prefill failed CUDA context restoration. Excluded from throughput.",
-    "058-df-pipeline-device-gate": "Skipped after the standalone GPU gate found different first-device and following-host proposals. No throughput measurement.",
+    "058-corrected-pipeline-device-gate": "Skipped after the standalone GPU gate found different first-device and following-host proposals. No throughput measurement.",
     "063-df-sync-device": "Skipped in the same window after the standalone GPU gate.",
     "064-df-pipeline-device": "Skipped in the same window after the standalone GPU gate.",
     "059-df-kernel-trace": "HTTP gate completed. CUPTI registration returned device unsupported."
