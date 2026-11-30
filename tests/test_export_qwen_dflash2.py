@@ -55,15 +55,16 @@ CONFIG = {
 }
 
 
-def make_weights(seed=0, dtype=None):
+def make_weights(seed=0, dtype=None, config=CONFIG):
     g = torch.Generator().manual_seed(seed)
     w = {
         n: torch.randn(s, generator=g) * (0.3 if len(s) > 1 else 1.0)
         + (1.0 if len(s) == 1 else 0.0)
-        for n, s in E.expected_shapes(CONFIG).items()
+        for n, s in E.expected_shapes(config).items()
     }
-    w["embed_tokens.weight"] = torch.randn(V, H, generator=g)
-    w["lm_head.weight"] = torch.randn(V, H, generator=g)
+    vocab_shape = (config["vocab_size"], config["hidden_size"])
+    w["embed_tokens.weight"] = torch.randn(vocab_shape, generator=g)
+    w["lm_head.weight"] = torch.randn(vocab_shape, generator=g)
     return {k: t.to(dtype) for k, t in w.items()} if dtype else w
 
 
@@ -241,6 +242,24 @@ class DFlash2Export(unittest.TestCase):
         )
         self.assertTrue(torch.equal(full, wide))
 
+    def test_grouped_ragged_scores_match_unpadded_requests(self):
+        grouped = E.DFlash2Draft(self.w, E.module_config(CONFIG, grouped_attention=True))
+        lens = [0, 12, 3]
+        a, p, k, v, valid = padded_batch(self.w, lens, T=14)
+        # Include future block keys on either side of the strict sliding-window boundary.
+        p = p[:, :1] + torch.tensor([0, 1, WIN, WIN + 1])
+        cand, scores = grouped.forward_scores(a, p, k, v, valid)
+        ids = grouped(a, p, k, v, valid)
+        for row, n in enumerate(lens):
+            with self.subTest(row=row):
+                r = slice(row, row + 1)
+                args = a[r], p[r], k[:, r, :n], v[:, r, :n], valid[r, :n]
+                solo_cand, solo_scores = self.mod.forward_scores(*args)
+                self.assertTrue(torch.equal(cand[r], solo_cand))
+                torch.testing.assert_close(scores[r], solo_scores)
+                ref = r_draft(self.w, int(a[row]), p[row].tolist(), k[:, row, :n], v[:, row, :n])
+                self.assertEqual(ids[row].tolist(), ref)
+
     def test_scores_shape_and_walk(self):
         a, p, k, v, valid = padded_batch(self.w, [4], T=4)
         cand, sc = self.mod.forward_scores(a, p, k, v, valid)
@@ -253,6 +272,37 @@ class DFlash2Export(unittest.TestCase):
             ids.append(int(cand[0, s, prev]))
         self.assertEqual(ids, self.mod(a, p, k, v, valid)[0].tolist())
 
+    def test_shortlist_scores_match_full_head_with_excluded_logits_masked(self):
+        support = [1, 4, 5, 9, 23, 28, 35, 40, 45]
+        cfg = E.module_config(CONFIG)
+        subset = E.DFlash2Draft(self.w, cfg, proposal_ids=torch.tensor(support)).eval()
+        args = padded_batch(self.w, [4, 9], T=10)
+        original = E.F.linear
+        def mask_head(x, weight, bias=None):
+            scores = original(x, weight, bias)
+            if weight is self.mod.lm_head:
+                excluded = torch.ones(V, dtype=torch.bool)
+                excluded[support] = False
+                scores[..., excluded] = -torch.inf
+            return scores
+        with patch.object(E.F, "linear", side_effect=mask_head):
+            expected = self.mod.forward_scores(*args)
+            expected_walk = self.mod(*args)
+        scripted = torch.jit.script(subset)
+        torch.testing.assert_close(scripted.forward_scores(*args), expected)
+        self.assertTrue(torch.equal(scripted(*args), expected_walk))
+        self.assertEqual(subset.lm_head.shape, (128, H))
+        self.assertTrue(all(anchor not in support for anchor in args[0].tolist()))
+
+    def test_proposal_vocab_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "ids.json"
+            for invalid in ([], [0, 1], [2, 1, 4, 5], [0, 1, 1, 4], [0, 1, 2, V],
+                            [-1, 1, 2, 3], [False, 1, 2, 3], {"ids": [0, 1, 2, 3]}):
+                path.write_text(json.dumps(invalid))
+                with self.subTest(ids=invalid), self.assertRaises(ValueError):
+                    E.load_proposal_vocab(path, V, K)
+
     def test_explicit_causality_and_sliding_window_override(self):
         implicit = {k: v for k, v in CONFIG.items() if k != "is_causal"}
         with self.assertRaisesRegex(SystemExit, "explicit non-causal"):
@@ -264,6 +314,12 @@ class DFlash2Export(unittest.TestCase):
         }
         self.assertEqual(E.module_config(force)["windows"], [WIN] * L)
 
+    def test_grouped_attention_requires_complete_query_groups(self):
+        for nh, nkv in [(3, 2), (2, 4), (4, 0)]:
+            config = {**CONFIG, "num_attention_heads": nh, "num_key_value_heads": nkv}
+            with self.subTest(heads=nh, kv_heads=nkv), self.assertRaisesRegex(SystemExit, "ratio"):
+                E.module_config(config, grouped_attention=True)
+
     def test_bf16_norm_rounds_after_the_learned_weight(self):
         gen = torch.Generator().manual_seed(2789)
         x = torch.randn(8, 128, generator=gen).bfloat16()
@@ -274,25 +330,36 @@ class DFlash2Export(unittest.TestCase):
         self.assertTrue(torch.equal(E.rms(x, weight, 1e-6), expected))
 
     def test_bf16_weights_use_fp32_attention(self):
-        w = make_weights(dtype=torch.bfloat16)
-        mod = E.DFlash2Draft(w, E.module_config(CONFIG)).eval()
+        # As in v16, the query projection is wider than the model and each KV head serves four heads.
+        config = {**CONFIG, "num_attention_heads": 4 * NKV}
+        w = make_weights(dtype=torch.bfloat16, config=config)
         a, p, k, v, valid = padded_batch(w, [3, 6], T=8)
+        args = a, p, k.bfloat16(), v.bfloat16(), valid
         attention = torch.nn.functional.scaled_dot_product_attention
 
         def check_attention(q, k, v, attn_mask):
             self.assertEqual((q.dtype, k.dtype, v.dtype), (torch.float32,) * 3)
+            self.assertEqual(tuple(q.shape), (2, heads, query_rows, HD))
+            for cache in (k, v):
+                self.assertEqual(tuple(cache.shape), (2, heads, 8 + BLOCK, HD))
+                self.assertEqual(
+                    cache.untyped_storage().nbytes(), cache.numel() * cache.element_size()
+                )
             out = attention(q, k, v, attn_mask=attn_mask)
             scores = (q.double() @ k.double().transpose(-1, -2)) / math.sqrt(HD)
             weights = scores.masked_fill(~attn_mask, -torch.inf).softmax(dim=-1)
             torch.testing.assert_close(out, (weights @ v.double()).float(), atol=3e-6, rtol=2e-5)
             return out
 
-        with patch.object(E.F, "scaled_dot_product_attention", side_effect=check_attention) as calls:
-            out = mod(a, p, k.bfloat16(), v.bfloat16(), valid)
-        self.assertEqual(calls.call_count, L)
-        self.assertEqual(tuple(out.shape), (2, BLOCK - 1))
+        outputs = []
+        for grouped, heads, query_rows in [(False, 4 * NKV, BLOCK), (True, NKV, 4 * BLOCK)]:
+            mod = E.DFlash2Draft(w, E.module_config(config, grouped_attention=grouped))
+            with patch.object(E.F, "scaled_dot_product_attention", side_effect=check_attention) as calls:
+                outputs.append(mod.forward_scores(*args))
+            self.assertEqual(calls.call_count, L)
+        torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
         kk, vv = mod.project(torch.randn(3, 3 * H, dtype=torch.bfloat16), torch.arange(3))
-        self.assertEqual(kk.dtype, torch.bfloat16)
+        self.assertEqual((kk.dtype, vv.dtype), (torch.bfloat16,) * 2)
 
     def test_export_roundtrip_and_validation(self):
         with tempfile.TemporaryDirectory() as d:
@@ -336,6 +403,16 @@ class DFlash2Export(unittest.TestCase):
             self.assertTrue(torch.equal(loaded(a, p, k, v, valid), ref(a, p, k, v, valid)))
             feats, pos = torch.randn(4, 3 * H), torch.arange(4)
             torch.testing.assert_close(loaded.project(feats, pos)[0], ref.project(feats, pos)[0])
+
+            self.assertNotIn("grouped_attention", json.loads(extra["manifest.json"])["config"])
+            grouped_file = d / "grouped.pt"
+            E.export(d / "drafter", d / "target", grouped_file, grouped_attention=True)
+            grouped = torch.jit.load(str(grouped_file), _extra_files=extra)
+            self.assertTrue(json.loads(extra["manifest.json"])["config"]["grouped_attention"])
+            args = a, p, k, v, valid
+            self.assertTrue(torch.equal(grouped(*args), loaded(*args)))
+            torch.testing.assert_close(grouped.forward_scores(*args), loaded.forward_scores(*args))
+            torch.testing.assert_close(grouped.project(feats, pos), loaded.project(feats, pos))
             # a missing tensor is rejected
             bad = {
                 k2: t

@@ -23,6 +23,7 @@ weights and rounds the result before the output projection.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -34,6 +35,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 FORMAT = "sm80-dflash2-torchscript/v1"
+GCONV2_OP = "sm80_dflash2::gconv2"
 
 
 def rms(x: Tensor, w: Tensor, eps: float) -> Tensor:
@@ -67,9 +69,13 @@ def gconv(x: Tensor, delta: Tensor, base: Tensor, group: int) -> Tensor:
 
 
 class Layer(nn.Module):
+    __constants__ = ["grouped_attention", "fused_gconv"]
+
     def __init__(self, w: dict, cfg: dict, window: int):
         super().__init__()
         self.nh, self.nkv, self.hd = cfg["heads"], cfg["kv_heads"], cfg["head_dim"]
+        self.grouped_attention = cfg.get("grouped_attention", False)
+        self.fused_gconv = cfg.get("fused_gconv", False)
         self.eps, self.group, self.window = cfg["eps"], cfg["group"], window
         self.taps = w["attention_conv.base_kernel"].shape[1]
         p = lambda n: nn.Parameter(w[n], requires_grad=False)
@@ -87,6 +93,13 @@ class Layer(nn.Module):
             p("attention_conv.base_kernel"),
         )
         self.m_proj, self.m_base = p("mlp_conv.kernel_projection.weight"), p("mlp_conv.base_kernel")
+
+    def convolve(self, x: Tensor, delta: Tensor, base: Tensor) -> Tensor:
+        # TorchScript eliminates the constant branch before resolving its custom operator.
+        if self.fused_gconv:
+            if x.is_cuda:
+                return torch.ops.sm80_dflash2.gconv2(x, delta, base, self.group)
+        return gconv(x, delta, base, self.group)
 
     def kv(self, x: Tensor, inv_freq: Tensor, pos: Tensor) -> tuple[Tensor, Tensor]:
         # Context K/V from the normed fc output x [N, H]; pos [N].
@@ -109,7 +122,7 @@ class Layer(nn.Module):
         res = res + h
         x = rms(res, self.in_ln, self.eps)
         coef = F.linear(x, self.a_proj).view(b, s, 2, self.taps, -1)
-        x = gconv(x, coef[:, :, 0], self.a_base[0], self.group)
+        x = self.convolve(x, coef[:, :, 0], self.a_base[0])
         q = rope(
             rms(F.linear(x, self.q_w).view(b, s, self.nh, self.hd), self.q_norm, self.eps),
             pos,
@@ -132,24 +145,33 @@ class Layer(nn.Module):
         values = vv.transpose(1, 2)
         if query.dtype == torch.bfloat16 or query.dtype == torch.float16:
             query, keys, values = query.float(), keys.float(), values.float()
+        if self.grouped_attention:
+            # Each KV head serves rep query heads. Pack each head's entire block in order.
+            query = query.reshape(b, self.nkv, rep * s, self.hd)
+            if self.window > 0:
+                vis = vis.repeat(1, rep, 1)
+        else:
+            keys = keys.repeat_interleave(rep, 1)
+            values = values.repeat_interleave(rep, 1)
         a = F.scaled_dot_product_attention(
-            query,
-            keys.repeat_interleave(rep, 1),
-            values.repeat_interleave(rep, 1),
-            attn_mask=vis.unsqueeze(1),
+            query, keys, values, attn_mask=vis.unsqueeze(1)
         ).to(q.dtype)
+        if self.grouped_attention:
+            a = a.reshape(b, self.nh, s, self.hd)
         o = F.linear(a.transpose(1, 2).reshape(b, s, self.nh * self.hd), self.o_w)
-        o = gconv(o, coef[:, :, 1], self.a_base[1], self.group)
+        o = self.convolve(o, coef[:, :, 1], self.a_base[1])
         res = res + o
         x = rms(res, self.post_ln, self.eps)
         coef = F.linear(x, self.m_proj).view(b, s, 2, self.taps, -1)
-        x = gconv(x, coef[:, :, 0], self.m_base[0], self.group)
+        x = self.convolve(x, coef[:, :, 0], self.m_base[0])
         x = F.linear(F.silu(F.linear(x, self.gate_w)) * F.linear(x, self.up_w), self.down_w)
-        return gconv(x, coef[:, :, 1], self.m_base[1], self.group), res
+        return self.convolve(x, coef[:, :, 1], self.m_base[1]), res
 
 
 class DFlash2Draft(nn.Module):
-    def __init__(self, w: dict, cfg: dict):
+    __constants__ = ["restricted_vocab"]
+
+    def __init__(self, w: dict, cfg: dict, proposal_ids: Tensor | None = None):
         super().__init__()
         self.eps, self.block, self.top_k = cfg["eps"], cfg["block"], cfg["top_k"]
         self.mask_id, self.embed_scale = cfg["mask_id"], cfg["embed_scale"]
@@ -180,7 +202,14 @@ class DFlash2Draft(nn.Module):
             p("candidate_selector.predecessor_codebook"),
             p("candidate_selector.successor_codebook"),
         )
-        self.embed, self.lm_head = p("embed_tokens.weight"), p("lm_head.weight")
+        self.embed = p("embed_tokens.weight")
+        self.restricted_vocab = proposal_ids is not None
+        self.register_buffer("proposal_ids", torch.empty(0, dtype=torch.long) if proposal_ids is None else proposal_ids)
+        head = w["lm_head.weight"]
+        if proposal_ids is not None:
+            head = head.index_select(0, proposal_ids)
+            head = F.pad(head, (0, 0, 0, -head.shape[0] % 128))
+        self.lm_head = nn.Parameter(head, requires_grad=False)
         inv = 1.0 / (
             cfg["rope_theta"]
             ** (torch.arange(0, cfg["head_dim"], 2, dtype=torch.float32) / cfg["head_dim"])
@@ -214,7 +243,12 @@ class DFlash2Draft(nn.Module):
             h, res = layer(h, res, positions, self.inv_freq, keys[i], values[i], kpos, valid)
             i += 1
         hid = rms(res + h, self.norm, self.eps)[:, 1:]
-        vals, cand = F.linear(hid, self.lm_head).topk(self.top_k, dim=-1)
+        logits = F.linear(hid, self.lm_head)
+        if self.restricted_vocab:
+            logits = logits[..., : self.proposal_ids.numel()]
+        vals, cand = logits.topk(self.top_k, dim=-1)
+        if self.restricted_vocab:
+            cand = self.proposal_ids[cand]
         vals = vals.float() * self.out_scale
         if self.softcap > 0.0:
             vals = torch.tanh(vals / self.softcap) * self.softcap
@@ -286,7 +320,7 @@ def expected_shapes(c: dict) -> dict:
     return s
 
 
-def module_config(c: dict) -> dict:
+def module_config(c: dict, *, grouped_attention: bool = False, fused_gconv: bool = False) -> dict:
     d = c["dflash_config"]
     rp = c.get("rope_parameters") or {}
     if rp.get("rope_type", "default") != "default" or c.get("partial_rotary_factor", 1.0) != 1.0:
@@ -307,7 +341,7 @@ def module_config(c: dict) -> dict:
     if any(sliding) and width <= 0:
         raise SystemExit("sliding attention without a window size")
     windows = [width if use_window else 0 for use_window in sliding]
-    return {
+    cfg = {
         "layers": c["num_hidden_layers"],
         "heads": c["num_attention_heads"],
         "kv_heads": c["num_key_value_heads"],
@@ -323,6 +357,17 @@ def module_config(c: dict) -> dict:
         "rope_theta": float(rp.get("rope_theta", c.get("rope_theta", 1000000))),
         "windows": windows,
     }
+    if grouped_attention:
+        nh, nkv = cfg["heads"], cfg["kv_heads"]
+        if nkv <= 0 or nh < nkv or nh % nkv:
+            raise SystemExit("grouped attention requires a positive integer ratio of query to KV heads")
+        cfg["grouped_attention"] = True
+    if fused_gconv:
+        group = cfg["group"]
+        if d["conv_kernel_size"] != 2 or group <= 0 or group & (group - 1) or c["hidden_size"] % group:
+            raise SystemExit("fused gconv requires two taps and a power-of-two group dividing hidden_size")
+        cfg["fused_gconv"] = True
+    return cfg
 
 
 def validate_v16_config(checkpoint: dict) -> None:
@@ -373,12 +418,38 @@ def load_target(target: Path, vocab: int, hidden: int) -> dict:
     return found
 
 
-def export(drafter: Path, target: Path, output: Path, *, native_v16: bool = False) -> dict:
+def load_proposal_vocab(path: Path, vocab_size: int, top_k: int) -> tuple[Tensor, str]:
+    raw = path.read_bytes()
+    ids = json.loads(raw)
+    if (not isinstance(ids, list) or len(ids) < top_k
+            or any(type(i) is not int or not 0 <= i < vocab_size for i in ids)
+            or any(a >= b for a, b in zip(ids, ids[1:]))):
+        raise ValueError(f"proposal vocabulary must have at least {top_k} sorted, unique target IDs in range")
+    return torch.tensor(ids, dtype=torch.long), hashlib.sha256(raw).hexdigest()
+
+
+def export(
+    drafter: Path,
+    target: Path,
+    output: Path,
+    *,
+    native_v16: bool = False,
+    grouped_attention: bool = False,
+    draft_vocab: Path | None = None,
+    fused_gconv: bool = False,
+) -> dict:
     from safetensors.torch import load_file
 
     c = json.loads((drafter / "config.json").read_text())
     if native_v16:
         validate_v16_config(c)
+    cfg = module_config(c, grouped_attention=grouped_attention, fused_gconv=fused_gconv)
+    if fused_gconv and not hasattr(torch.ops.sm80_dflash2, "gconv2"):
+        bridge = output.with_name("libsm80_dflash2.so")
+        if bridge.is_file():
+            torch.ops.load_library(str(bridge.resolve()))
+        if not hasattr(torch.ops.sm80_dflash2, "gconv2"):
+            raise SystemExit(f"build {bridge} with --fused-gconv to register {GCONV2_OP}")
     shapes = expected_shapes(c)
     w = load_file(str(drafter / "model.safetensors"))
     if set(w) != set(shapes):
@@ -390,7 +461,7 @@ def export(drafter: Path, target: Path, output: Path, *, native_v16: bool = Fals
         if tuple(w[n].shape) != s:
             raise SystemExit(f"{n}: shape {tuple(w[n].shape)} != {s}")
     w.update(load_target(target, c["vocab_size"], c["hidden_size"]))
-    if native_v16 and any(tensor.dtype != torch.bfloat16 for tensor in w.values()):
+    if (native_v16 or fused_gconv) and any(tensor.dtype != torch.bfloat16 for tensor in w.values()):
         raise SystemExit("native Qwen v16 export requires BF16 draft weights and target tables")
     mask_file = drafter / "mask_embedding.pt"
     if mask_file.exists():  # vLLM overrides embed[mask_token_id] with this tensor
@@ -400,14 +471,21 @@ def export(drafter: Path, target: Path, output: Path, *, native_v16: bool = Fals
         w["embed_tokens.weight"][c["dflash_config"]["mask_token_id"]] = m.to(
             w["embed_tokens.weight"].dtype
         )
-    cfg = module_config(c)
-    module = torch.jit.script(DFlash2Draft(w, cfg).eval())
+    ids, support_sha256 = (None, None) if draft_vocab is None else load_proposal_vocab(
+        draft_vocab, c["vocab_size"], cfg["top_k"]
+    )
+    module = torch.jit.script(DFlash2Draft(w, cfg, ids).eval())
     manifest = {
         "format": FORMAT,
         "config": cfg,
         "checkpoint_tensors": len(shapes),
         "source_config": c,
     }
+    if fused_gconv:
+        manifest["required_ops"] = [GCONV2_OP]
+    if ids is not None:
+        manifest["draft_vocab"] = {"sha256": support_sha256, "rows": ids.numel(),
+                                  "padded_rows": module.lm_head.shape[0]}
     with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".pt", delete=False) as scratch:
         tmp = Path(scratch.name)
     try:
@@ -423,8 +501,22 @@ def main(argv=None) -> int:
     ap.add_argument("--drafter", type=Path, required=True)
     ap.add_argument("--target", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument(
+        "--fused-gconv", action="store_true",
+        help="Use the native CUDA two-tap operator. Build its bridge beside the output file first.",
+    )
+    ap.add_argument("--draft-vocab", type=Path, help="Restrict draft-head rows to this JSON array of sorted target token IDs.")
+    ap.add_argument(
+        "--grouped-attention",
+        action="store_true",
+        help="Group query rows per KV head to avoid copying the cache for each query head.",
+    )
     a = ap.parse_args(argv)
-    m = export(a.drafter, a.target, a.output, native_v16=True)
+    m = export(
+        a.drafter, a.target, a.output, native_v16=True, grouped_attention=a.grouped_attention,
+        draft_vocab=a.draft_vocab,
+        fused_gconv=a.fused_gconv,
+    )
     print(f"wrote {a.output}: {m['checkpoint_tensors']} drafter tensors + target embed/lm_head")
     return 0
 

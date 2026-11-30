@@ -1,0 +1,85 @@
+// One CTA covers a tile of channels in one request's draft row.
+// delta starts at the selected projection side; its strides are in BF16 elements.
+.version 7.1
+.target sm_80
+.address_size 64
+
+.visible .entry dflash2_gconv2(
+    .param .u64 input, .param .u64 delta, .param .u64 base, .param .u64 output,
+    .param .u32 hidden, .param .u32 group_shift,
+    .param .u64 delta_batch_stride, .param .u64 delta_row_stride, .param .u64 delta_tap_stride
+) {
+    .reg .pred outside, has_previous;
+    .reg .u32 channel, tile, lane, threads, width, shift, group, batch, pos, rows, row;
+    .reg .u64 x, d, w, y, batch_stride, row_stride, tap_stride;
+    .reg .u64 b64, s64, g64, c64, offset, row_bytes, address;
+    .reg .b16 x0, x1, w0, w1, d0, d1, result;
+    .reg .f32 current, previous, base0, base1, delta0, delta1, term0, term1;
+
+    ld.param.u32 width, [hidden];
+    mov.u32 tile, %ctaid.x;
+    mov.u32 lane, %tid.x;
+    mov.u32 threads, %ntid.x;
+    mad.lo.u32 channel, tile, threads, lane;
+    setp.ge.u32 outside, channel, width;
+    @outside ret;
+
+    ld.param.u64 x, [input];
+    ld.param.u64 d, [delta];
+    ld.param.u64 w, [base];
+    ld.param.u64 y, [output];
+    ld.param.u32 shift, [group_shift];
+    ld.param.u64 batch_stride, [delta_batch_stride];
+    ld.param.u64 row_stride, [delta_row_stride];
+    ld.param.u64 tap_stride, [delta_tap_stride];
+
+    mov.u32 batch, %ctaid.z;
+    mov.u32 pos, %ctaid.y;
+    mov.u32 rows, %nctaid.y;
+    mad.lo.u32 row, batch, rows, pos;
+    cvt.u64.u32 c64, channel;
+    mad.wide.u32 offset, row, width, c64;
+    shl.b64 offset, offset, 1;
+    add.u64 x, x, offset;
+    add.u64 y, y, offset;
+    mul.wide.u32 row_bytes, width, 2;
+    ld.global.b16 x0, [x];
+    mov.b16 x1, 0;
+    setp.ne.u32 has_previous, pos, 0;
+    sub.u64 address, x, row_bytes;
+    @has_previous ld.global.b16 x1, [address];
+
+    shl.b64 offset, c64, 1;
+    add.u64 w, w, offset;
+    ld.global.b16 w0, [w];
+    add.u64 address, w, row_bytes;
+    ld.global.b16 w1, [address];
+
+    shr.u32 group, channel, shift;
+    cvt.u64.u32 g64, group;
+    cvt.u64.u32 b64, batch;
+    cvt.u64.u32 s64, pos;
+    mad.lo.u64 offset, b64, batch_stride, g64;
+    mad.lo.u64 offset, s64, row_stride, offset;
+    shl.b64 offset, offset, 1;
+    add.u64 d, d, offset;
+    ld.global.b16 d0, [d];
+    shl.b64 offset, tap_stride, 1;
+    add.u64 address, d, offset;
+    ld.global.b16 d1, [address];
+
+    cvt.f32.bf16 current, x0;
+    cvt.f32.bf16 previous, x1;
+    cvt.f32.bf16 base0, w0;
+    cvt.f32.bf16 base1, w1;
+    cvt.f32.bf16 delta0, d0;
+    cvt.f32.bf16 delta1, d1;
+    add.rn.f32 term0, base0, delta0;
+    add.rn.f32 term1, base1, delta1;
+    mul.rn.f32 term0, term0, current;
+    mul.rn.f32 term1, term1, previous;
+    add.rn.f32 term0, term0, term1;
+    cvt.rn.bf16.f32 result, term0;
+    st.global.b16 [y], result;
+    ret;
+}
