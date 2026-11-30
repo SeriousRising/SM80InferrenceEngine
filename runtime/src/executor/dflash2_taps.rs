@@ -35,9 +35,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 );
             }
         }
-        if outputs.is_empty() || self.mtp_head {
+        if self.mtp_head {
             return Err(ExecutorError::InvalidPackage(
-                "DFlash2 needs a target rank containing a checkpoint tap".into(),
+                "DFlash2 taps require a target executor".into(),
             ));
         }
         let mean = self
@@ -136,6 +136,13 @@ mod tests {
         };
         assert_eq!(local(0..24), [5, 15]);
         assert_eq!(local(24..48), [25, 35, 45]);
+        for split in MIN_PP_SPLIT..=LAST_LAYER {
+            let combined: Vec<_> = local(0..split)
+                .into_iter()
+                .chain(local(split..48))
+                .collect();
+            assert_eq!(combined, TARGET_LAYERS);
+        }
     }
 
     #[test]
