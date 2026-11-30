@@ -18,8 +18,8 @@ Query block: [anchor token, mask token x steps] at `positions`, non-causal. Slid
 keeps keys with |key_pos - query_pos| < W (vLLM symmetrizes the non-causal window).
 
 Limits: greedy (argmax) selector walk only, ties go to the lowest candidate index; sampled
-drafting must use forward_scores. Norm/rope/conv numerics follow vLLM's native (non-fused)
-paths, not its fused CUDA/Triton kernels bit for bit.
+drafting must use forward_scores. Norm scales the float32 result before rounding. Attention computes in float32 for BF16
+weights and rounds the result before the output projection.
 """
 
 import argparse
@@ -39,7 +39,7 @@ FORMAT = "sm80-dflash2-torchscript/v1"
 def rms(x: Tensor, w: Tensor, eps: float) -> Tensor:
     xf = x.float()
     xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
-    return xf.to(x.dtype) * w
+    return (xf * w.float()).to(x.dtype)
 
 
 def rope(x: Tensor, pos: Tensor, inv_freq: Tensor) -> Tensor:
@@ -127,12 +127,17 @@ class Layer(nn.Module):
         if self.window > 0:
             vis = vis & ((allpos.unsqueeze(1) - pos.unsqueeze(2)).abs() < self.window)
         rep = self.nh // self.nkv
+        query = q.transpose(1, 2)
+        keys = kk.transpose(1, 2)
+        values = vv.transpose(1, 2)
+        if query.dtype == torch.bfloat16 or query.dtype == torch.float16:
+            query, keys, values = query.float(), keys.float(), values.float()
         a = F.scaled_dot_product_attention(
-            q.transpose(1, 2),
-            kk.transpose(1, 2).repeat_interleave(rep, 1),
-            vv.transpose(1, 2).repeat_interleave(rep, 1),
+            query,
+            keys.repeat_interleave(rep, 1),
+            values.repeat_interleave(rep, 1),
             attn_mask=vis.unsqueeze(1),
-        )
+        ).to(q.dtype)
         o = F.linear(a.transpose(1, 2).reshape(b, s, self.nh * self.hd), self.o_w)
         o = gconv(o, coef[:, :, 1], self.a_base[1], self.group)
         res = res + o
@@ -286,23 +291,22 @@ def module_config(c: dict) -> dict:
     rp = c.get("rope_parameters") or {}
     if rp.get("rope_type", "default") != "default" or c.get("partial_rotary_factor", 1.0) != 1.0:
         raise SystemExit("only default full-head rope is implemented")
-    if (
-        c.get("is_causal")
-        or d.get("causal")
-        or d.get("attention_sink_bias")
-        or c.get("attention_bias")
-    ):
-        raise SystemExit("causal / sink-bias / attention-bias DFlash2 variants are not implemented")
+    causal = c.get("is_causal")
+    if causal is None:
+        causal = d.get("causal")
+    if causal is not False or d.get("attention_sink_bias") or c.get("attention_bias"):
+        raise SystemExit(
+            "the native DFlash2 drafter requires explicit non-causal attention without biases"
+        )
     if d.get("use_aux_hidden_state", True) is not True:
         raise SystemExit("drafter without aux hidden state is not implemented")
     types = c.get("layer_types") or [None] * c["num_hidden_layers"]
     width = d.get("swa_window_size", c.get("sliding_window")) or 0
-    windows = [
-        width if (t == "sliding_attention" or (t is None and d.get("use_swa"))) else 0
-        for t in types
-    ]
-    if any(t == "sliding_attention" for t in types) and width <= 0:
+    force_window = bool(d.get("use_swa")) and "sliding_attention" not in types
+    sliding = [force_window or kind == "sliding_attention" for kind in types]
+    if any(sliding) and width <= 0:
         raise SystemExit("sliding attention without a window size")
+    windows = [width if use_window else 0 for use_window in sliding]
     return {
         "layers": c["num_hidden_layers"],
         "heads": c["num_attention_heads"],

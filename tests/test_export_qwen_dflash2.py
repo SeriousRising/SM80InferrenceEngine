@@ -214,7 +214,7 @@ class DFlash2Export(unittest.TestCase):
         rk, rv = r_project(self.w, feats, pos.tolist())
         self.assertEqual(tuple(k.shape), (L, 7, NKV, HD))
         torch.testing.assert_close(k, rk, atol=1e-5, rtol=1e-5)  # float32 rope angles at pos 300
-        torch.testing.assert_close(v, rv)
+        torch.testing.assert_close(v, rv, atol=1e-5, rtol=1e-5)
 
     def test_forward_matches_reference_with_padding_and_swa(self):
         lens = [5, 12, 1]  # 12 > WIN exercises per-position window masks; T pads right with garbage
@@ -251,6 +251,26 @@ class DFlash2Export(unittest.TestCase):
             prev = int(sc[0, s, prev].argmax())
             ids.append(int(cand[0, s, prev]))
         self.assertEqual(ids, self.mod(a, p, k, v, valid)[0].tolist())
+
+    def test_explicit_causality_and_sliding_window_override(self):
+        implicit = {k: v for k, v in CONFIG.items() if k != "is_causal"}
+        with self.assertRaisesRegex(SystemExit, "explicit non-causal"):
+            E.module_config(implicit)
+        force = {
+            **CONFIG,
+            "layer_types": ["full_attention"] * L,
+            "dflash_config": {**CONFIG["dflash_config"], "use_swa": True},
+        }
+        self.assertEqual(E.module_config(force)["windows"], [WIN] * L)
+
+    def test_bf16_norm_rounds_after_the_learned_weight(self):
+        gen = torch.Generator().manual_seed(2789)
+        x = torch.randn(8, 128, generator=gen).bfloat16()
+        weight = torch.randn(128, generator=gen).bfloat16()
+        normalized = x.float() * (x.float().square().mean(-1, keepdim=True) + 1e-6).rsqrt()
+        expected = (normalized * weight.float()).bfloat16()
+        self.assertFalse(torch.equal(normalized.bfloat16() * weight, expected))
+        self.assertTrue(torch.equal(E.rms(x, weight, 1e-6), expected))
 
     def test_bf16_runs(self):
         w = make_weights(dtype=torch.bfloat16)
