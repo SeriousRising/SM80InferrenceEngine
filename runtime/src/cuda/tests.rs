@@ -2112,6 +2112,166 @@ mod blas {
     }
 
     #[test]
+    fn gemm_s8_s32_plan_layout_alignment_workspace_and_bf16_isolation() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let ws = context.allocate::<u8>(WORKSPACE).unwrap();
+        let x = context.allocate::<i8>(512 * 256 + 16).unwrap();
+        let w = context.allocate::<i8>(128 * 256 + 16).unwrap();
+        let y = context.allocate::<i32>(512 * 128 + 16).unwrap();
+
+        // 1. Dimension validation: M>0 (any integer), K%4==0, N%4==0.
+        assert!(matches!(
+            blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 0, 128, 256),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        assert!(matches!(
+            blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 17, 126, 256),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        assert!(matches!(
+            blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 17, 128, 254),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        // 2. Pointer alignment: < 4-byte aligned rejected; 4-byte allowed; 16-byte preferred.
+        assert!(matches!(
+            blas.gemm_s8_s32_with_offsets(&stream, &ws, &x, &w, &y, [1, 0, 0], 17, 128, 256),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+
+        // 3. 16-byte aligned dispatch with odd M=17 verifies exact COL descriptors and host i32 alpha=1, beta=0.
+        blas_mock::clear_calls();
+        blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 17, 128, 256)
+            .unwrap();
+        let calls = blas_mock::calls();
+        assert!(calls.contains(&Call::DescCreate {
+            compute: cublaslt::COMPUTE_32I,
+            scale: cublaslt::R_32I,
+        }));
+        assert!(calls.contains(&Call::DescSetAttribute {
+            attribute: cublaslt::DESC_TRANSA,
+            value: cublaslt::OP_T,
+        }));
+        assert!(calls.contains(&Call::DescSetAttribute {
+            attribute: cublaslt::DESC_TRANSB,
+            value: cublaslt::OP_N,
+        }));
+        assert!(calls.contains(&Call::LayoutCreate {
+            data_type: cublaslt::R_8I,
+            rows: 256,
+            cols: 128,
+            ld: 256,
+        }));
+        assert!(calls.contains(&Call::LayoutCreate {
+            data_type: cublaslt::R_8I,
+            rows: 256,
+            cols: 17,
+            ld: 256,
+        }));
+        assert!(calls.contains(&Call::LayoutCreate {
+            data_type: cublaslt::R_32I,
+            rows: 128,
+            cols: 17,
+            ld: 128,
+        }));
+        assert!(calls.contains(&Call::PreferenceSetAttribute {
+            attribute: cublaslt::PREF_MIN_ALIGNMENT_A_BYTES,
+            value: 16,
+        }));
+        assert!(calls.contains(&Call::PreferenceSetAttribute {
+            attribute: cublaslt::PREF_MIN_ALIGNMENT_D_BYTES,
+            value: 16,
+        }));
+        let int8_matmuls: Vec<_> = calls
+            .iter()
+            .filter(|call| matches!(call, Call::MatmulInt8 { .. }))
+            .collect();
+        assert_eq!(int8_matmuls.len(), 1);
+        assert!(matches!(
+            int8_matmuls[0],
+            Call::MatmulInt8 {
+                a,
+                b,
+                c,
+                d,
+                alpha: 1,
+                beta: 0,
+                workspace,
+                workspace_bytes,
+                stream: st,
+                ..
+            } if *a == w.raw_address()
+                && *b == x.raw_address()
+                && *c == y.raw_address()
+                && *d == y.raw_address()
+                && *workspace == ws.raw_address()
+                && *workspace % 256 == 0
+                && *workspace_bytes == blas_mock::HEURISTIC_WORKSPACE
+                && *st == stream.raw_handle()
+        ));
+
+        // 4. 4-byte aligned (not 16-byte aligned) offset selects a separate 4-byte-aligned plan.
+        blas_mock::clear_calls();
+        blas.gemm_s8_s32_with_offsets(&stream, &ws, &x, &w, &y, [4, 0, 0], 17, 128, 256)
+            .unwrap();
+        let align4_calls = blas_mock::calls();
+        assert!(align4_calls.contains(&Call::PreferenceSetAttribute {
+            attribute: cublaslt::PREF_MIN_ALIGNMENT_B_BYTES,
+            value: 4,
+        }));
+        assert!(blas.has_s8_s32_plan(17, 128, 256, 16));
+        assert!(blas.has_s8_s32_plan(17, 128, 256, 4));
+        assert_eq!(blas.cached_s8_s32_plan_count(), 2);
+
+        // 5. Strictly isolated from BF16 plans and BF16 tuning JSON export.
+        assert_eq!(blas.cached_plan_count(), 0);
+        assert!(blas.export_tuning().entries.is_empty());
+
+        // 6. Undersized workspace rejected; stream capture rejects uncached plan creation.
+        let tiny_ws = context.allocate::<u8>(256).unwrap();
+        assert!(matches!(
+            blas.gemm_s8_s32(&stream, &tiny_ws, &x, &w, &y, 512, 128, 256),
+            Err(CudaError::InvalidLength {
+                what: "cuBLASLt workspace",
+                ..
+            })
+        ));
+        stream
+            .begin_capture(crate::cuda::CaptureMode::ThreadLocal)
+            .unwrap();
+        assert!(matches!(
+            blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 512, 128, 256),
+            Err(CudaError::InvalidLaunch(_))
+        ));
+        // Cached plan succeeds during capture without querying heuristics.
+        let before = blas_mock::heuristics_during_capture();
+        blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 17, 128, 256)
+            .unwrap();
+        assert_eq!(blas_mock::heuristics_during_capture(), before);
+        let _graph = stream.end_capture().unwrap();
+
+        // 7. Dropping Blas destroys every INT8 plan cleanly.
+        blas_mock::clear_calls();
+        drop(blas);
+        let drop_calls = blas_mock::calls();
+        assert_eq!(
+            drop_calls
+                .iter()
+                .filter(|c| matches!(c, Call::DescDestroy))
+                .count(),
+            2
+        );
+        assert_eq!(
+            drop_calls
+                .iter()
+                .filter(|c| matches!(c, Call::LayoutDestroy))
+                .count(),
+            6
+        );
+    }
+
+    #[test]
     #[ignore = "set SM80_CUBLASLT_LIBRARY to a real libcublasLt.so to check symbol names"]
     fn real_library_exports_every_symbol() {
         let path = std::env::var_os("SM80_CUBLASLT_LIBRARY").expect("SM80_CUBLASLT_LIBRARY");

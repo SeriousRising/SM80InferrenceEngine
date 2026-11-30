@@ -1307,6 +1307,11 @@ pub struct ExecutorOptions {
     /// Tensor-Core BF16 GEMM using one reusable scratch buffer capped at `16384 * 2560 * 2 B`
     /// (`80 MiB`/GPU when on, `0 B` when off; never dequants `lm_head` / `draft_head`; default off).
     pub marlin_dense_dequant_cublas: bool,
+    /// Wave V4A (`--prefill-w8a8-int8-tc`): strictly opt-in lossy W8A8 INT8 Tensor Core
+    /// prefill acceleration (`M >= 512`, tiled in `<= 512`-row chunks, `~75 MiB`/GPU reusable
+    /// scratch when on, `0 B` when off). Decode remains 100% lossless (`step_kind.is_prefill()`
+    /// gated). Requires `--w8a16-backend marlin --gemm cublas`; default off.
+    pub prefill_w8a8_int8_tc: bool,
     /// Wave P1b (`--marlin-dense-batch-decode`): opt-in multi-CTA occupancy + coalesced
     /// `Split-K=4` 3-stage SM80 batch-decode dispatch for `9 <= M <= 64` with exact per-kernel
     /// shared memory (leaves `M <= 8` and `M > 64` untouched; `0 B` extra VRAM; default off).
@@ -1738,6 +1743,7 @@ impl Default for ExecutorOptions {
             marlin_dense_n32_decode: false,
             marlin_dense_sk4_decode: false,
             marlin_dense_dequant_cublas: false,
+            prefill_w8a8_int8_tc: false,
             marlin_dense_batch_decode: false,
             marlin_dense_decode_config: None,
             w8a16_tuning: None,
@@ -1962,11 +1968,13 @@ pub struct SharedQsaStepScratch<'ctx> {
     max_flat_rows: usize,
 }
 
-/// Shareable handle to rank 1's Wave P1a `--marlin-dense-dequant-cublas` BF16
-/// scratch buffer, reused by the co-resident sequential GPU-1 MTP drafter so
-/// GPU 1 pays only ONE `80 MiB` buffer across rank 1 + drafter.
+/// Shareable handle to rank 1's Wave P1a (`--marlin-dense-dequant-cublas`) BF16
+/// scratch buffer and Wave V4A (`--prefill-w8a8-int8-tc`) M-tiled INT8 scratch,
+/// reused by the co-resident sequential GPU-1 MTP drafter so GPU 1 pays only ONE
+/// allocation across rank 1 + drafter.
 pub(crate) struct SharedMarlinDequantScratch<'ctx> {
-    buffer: DeviceBuffer<'ctx, u16>,
+    buffer: Option<DeviceBuffer<'ctx, u16>>,
+    prefill_w8a8: Option<marlin_dense::PrefillW8a8Scratch<'ctx>>,
     context_raw: usize,
 }
 
@@ -4236,6 +4244,7 @@ pub struct Layer0Executor<'ctx> {
     marlin_fast: Option<marlin_fast::MarlinFastBackend<'ctx>>,
     w8a16_backend: W8a16Backend,
     marlin_dense: Option<marlin_dense::MarlinDenseBackend<'ctx>>,
+    prefill_w8a8_int8_tc: bool,
     fast_draft_sampling: bool,
     fast_argmax_cuda: bool,
     fast_presence_topk20: bool,
@@ -5132,6 +5141,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ));
             }
         }
+        if options.prefill_w8a8_int8_tc {
+            if !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
+                return Err(ExecutorError::Manifest(
+                    "--prefill-w8a8-int8-tc requires --w8a16-backend marlin".to_owned(),
+                ));
+            }
+            if matches!(options.gemm, GemmBackend::Triton) {
+                return Err(ExecutorError::Manifest(
+                    "--prefill-w8a8-int8-tc requires --gemm cublas".to_owned(),
+                ));
+            }
+        }
         if !options.marlin_dense_fast_decode && options.marlin_dense_decode_config.is_some() {
             return Err(ExecutorError::Manifest(
                 "--marlin-dense-decode-config requires --marlin-dense-fast-decode".to_owned(),
@@ -5358,21 +5379,29 @@ impl<'ctx> Layer0Executor<'ctx> {
             };
         let marlin_dense_dequant_alloc_elems = if shared_marlin_dequant
             .as_ref()
-            .is_some_and(|shared| shared.buffer.len() >= marlin_dense_dequant_elems)
+            .and_then(|shared| shared.buffer.as_ref())
+            .is_some_and(|buf| buf.len() >= marlin_dense_dequant_elems)
         {
             0
         } else {
             marlin_dense_dequant_elems
         };
+        let marlin_dense_alloc_w8a8 = options.prefill_w8a8_int8_tc
+            && marlin_dense_sms.is_some()
+            && shared_marlin_dequant
+                .as_ref()
+                .and_then(|shared| shared.prefill_w8a8.as_ref())
+                .is_none();
         let marlin_dense_scratch = marlin_dense_sms
             .map(|sms| {
-                marlin_dense::MarlinDenseBackend::device_bytes_with_p1(
+                marlin_dense::MarlinDenseBackend::device_bytes_with_v4a(
                     sms,
                     options.marlin_dense_tiles,
                     options.marlin_dense_fast_decode,
                     mtp_fc_overlap,
                     options.marlin_dense_dequant_cublas,
                     marlin_dense_dequant_alloc_elems,
+                    marlin_dense_alloc_w8a8,
                 )
             })
             .unwrap_or(0);
@@ -6534,7 +6563,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_dense")
             });
-            let backend = marlin_dense::MarlinDenseBackend::load_with_p1_options(
+            let (shared_dequant_bf16, shared_prefill_w8a8) = match shared_marlin_dequant {
+                Some(shared) => (shared.buffer, shared.prefill_w8a8),
+                None => (None, None),
+            };
+            let backend = marlin_dense::MarlinDenseBackend::load_with_v4a_options(
                 ctx,
                 &stream,
                 &directory,
@@ -6547,7 +6580,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.marlin_dense_batch_decode,
                 options.marlin_dense_dequant_cublas,
                 marlin_dense_dequant_elems,
-                shared_marlin_dequant.map(|shared| shared.buffer),
+                shared_dequant_bf16,
+                options.prefill_w8a8_int8_tc,
+                shared_prefill_w8a8,
             )?;
             for &layer in &layers {
                 if is_qsa(layer) {
@@ -7520,6 +7555,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 marlin_fast,
                 w8a16_backend: options.w8a16_backend,
                 marlin_dense,
+                prefill_w8a8_int8_tc: options.prefill_w8a8_int8_tc,
                 fast_draft_sampling: options.fast_draft_sampling,
                 fast_argmax_cuda: options.fast_argmax_cuda,
                 fast_presence_topk20: options.fast_presence_topk20,
@@ -7697,15 +7733,23 @@ impl<'ctx> Layer0Executor<'ctx> {
         })
     }
 
-    /// Exports rank 1's Wave P1a `--marlin-dense-dequant-cublas` reusable BF16 scratch
-    /// buffer for the co-resident sequential GPU-1 MTP drafter (`0 B` duplicate VRAM).
+    /// Exports rank 1's Wave P1a (`--marlin-dense-dequant-cublas`) BF16 scratch and/or
+    /// Wave V4A (`--prefill-w8a8-int8-tc`) M-tiled INT8 scratch for the co-resident
+    /// sequential GPU-1 MTP drafter (`0 B` duplicate VRAM).
     pub(crate) fn shared_marlin_dense_dequant_scratch(
         &self,
     ) -> Option<SharedMarlinDequantScratch<'ctx>> {
         let dense = self.marlin_dense.as_ref()?;
-        let buf = dense.dequant_bf16_buffer()?;
+        let buffer = dense.dequant_bf16_buffer().map(DeviceBuffer::share);
+        let prefill_w8a8 = dense
+            .prefill_w8a8_scratch()
+            .map(marlin_dense::PrefillW8a8Scratch::share);
+        if buffer.is_none() && prefill_w8a8.is_none() {
+            return None;
+        }
         Some(SharedMarlinDequantScratch {
-            buffer: buf.share(),
+            buffer,
+            prefill_w8a8,
             context_raw: self.context.raw_handle(),
         })
     }
@@ -15892,10 +15936,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .marlin_dense
                 .as_ref()
                 .expect("Marlin dense backend loaded");
-            // Resolve both Marlin tensors BEFORE forking `aux.stream` so no early `?`
+            // Resolve both Marlin tensors (and optional resident raw signed s8 + f32 scale for
+            // Wave V4A zero-unpack prefill) BEFORE forking `aux.stream` so no early `?`
             // can bypass `join_stream` during CUDA-graph capture.
             let qkvz_q = self.tensor(&name("in_proj_qkvz.sm80_w8a16_q.marlin"))?;
             let qkvz_scale = self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?;
+            let raw_qkvz = match (
+                self.tensors.get(&name("in_proj_qkvz.sm80_w8a16_q")),
+                self.tensors.get(&name("in_proj_qkvz.sm80_w8a16_scale")),
+            ) {
+                (Some(TensorBuffer::I8(q)), Some(TensorBuffer::F32(s))) => Some((q, s)),
+                _ => None,
+            };
             self.stream.record_sync_event(&aux.fork_event)?;
             aux.stream.wait_sync_event(&aux.fork_event)?;
             let ba_result = self.gemm_on(
@@ -15909,11 +15961,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 2560,
             );
             let qkvz_result = if ba_result.is_ok() {
-                self.launch_marlin_dense_gemm(
+                self.launch_marlin_dense_gemm_with_raw(
                     dense,
                     input,
                     qkvz_q,
                     qkvz_scale,
+                    raw_qkvz,
                     &self.scratch.qkvz,
                     tokens,
                     QKVZ_WIDTH as u32,
@@ -15945,11 +15998,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .marlin_dense
                     .as_ref()
                     .expect("Marlin dense backend loaded");
-                self.launch_marlin_dense_gemm(
+                let raw_qkvz = match (
+                    self.tensors.get(&name("in_proj_qkvz.sm80_w8a16_q")),
+                    self.tensors.get(&name("in_proj_qkvz.sm80_w8a16_scale")),
+                ) {
+                    (Some(TensorBuffer::I8(q)), Some(TensorBuffer::F32(s))) => Some((q, s)),
+                    _ => None,
+                };
+                self.launch_marlin_dense_gemm_with_raw(
                     dense,
                     input,
                     self.tensor(&name("in_proj_qkvz.sm80_w8a16_q.marlin"))?,
                     self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?,
+                    raw_qkvz,
                     &self.scratch.qkvz,
                     tokens,
                     QKVZ_WIDTH as u32,
@@ -18500,49 +18561,6 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_marlin_dense_gemm(
-        &self,
-        dense: &marlin_dense::MarlinDenseBackend<'ctx>,
-        input: &DeviceBuffer<'ctx, u16>,
-        weight: &TensorBuffer<'ctx>,
-        scales: &TensorBuffer<'ctx>,
-        output: &DeviceBuffer<'ctx, u16>,
-        prob_m: u32,
-        prob_n: u32,
-        prob_k: u32,
-    ) -> Result<(), ExecutorError> {
-        self.launch_marlin_dense_gemm_on(
-            &self.stream,
-            dense,
-            input,
-            weight,
-            scales,
-            output,
-            prob_m,
-            prob_n,
-            prob_k,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch_marlin_dense_gemm_on(
-        &self,
-        stream: &Stream<'ctx>,
-        dense: &marlin_dense::MarlinDenseBackend<'ctx>,
-        input: &DeviceBuffer<'ctx, u16>,
-        weight: &TensorBuffer<'ctx>,
-        scales: &TensorBuffer<'ctx>,
-        output: &DeviceBuffer<'ctx, u16>,
-        prob_m: u32,
-        prob_n: u32,
-        prob_k: u32,
-    ) -> Result<(), ExecutorError> {
-        self.launch_marlin_dense_gemm_on_offset(
-            stream, dense, input, 0, weight, scales, output, prob_m, prob_n, prob_k,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn launch_marlin_dense_gemm_on_offset(
         &self,
         stream: &Stream<'ctx>,
@@ -18573,6 +18591,37 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn launch_marlin_dense_gemm_with_raw(
+        &self,
+        dense: &marlin_dense::MarlinDenseBackend<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        weight: &TensorBuffer<'ctx>,
+        scales: &TensorBuffer<'ctx>,
+        raw_s8_weight: Option<(&DeviceBuffer<'ctx, i8>, &DeviceBuffer<'ctx, f32>)>,
+        output: &DeviceBuffer<'ctx, u16>,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+    ) -> Result<(), ExecutorError> {
+        self.launch_marlin_dense_gemm_inner(
+            &self.stream,
+            self.blas.as_ref().map(|(_, workspace)| workspace),
+            dense,
+            input,
+            0,
+            weight,
+            scales,
+            raw_s8_weight,
+            output,
+            prob_m,
+            prob_n,
+            prob_k,
+            false,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn launch_marlin_dense_gemm_on_offset_workspace(
         &self,
         stream: &Stream<'ctx>,
@@ -18588,6 +18637,235 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_k: u32,
         use_aux_workspace: bool,
     ) -> Result<(), ExecutorError> {
+        self.launch_marlin_dense_gemm_inner(
+            stream,
+            blas_workspace,
+            dense,
+            input,
+            input_offset,
+            weight,
+            scales,
+            None,
+            output,
+            prob_m,
+            prob_n,
+            prob_k,
+            use_aux_workspace,
+            true,
+        )
+    }
+
+    /// Wave V4A (`--prefill-w8a8-int8-tc`): strictly opt-in lossy SM80 W8A8 INT8 Tensor Core
+    /// prefill acceleration (`M >= 512`, tiled in `<= 512`-row chunks). Decode remains 100%
+    /// lossless (`step_kind.is_prefill()` must be true). Returns `Ok(true)` if handled, or
+    /// `Ok(false)` to fall through cleanly to Wave P1a / Marlin dense.
+    #[allow(clippy::too_many_arguments)]
+    fn try_launch_prefill_w8a8_int8_tc(
+        &self,
+        stream: &Stream<'ctx>,
+        blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
+        dense: &marlin_dense::MarlinDenseBackend<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        input_offset: usize,
+        weight: &TensorBuffer<'ctx>,
+        scales: &TensorBuffer<'ctx>,
+        raw_s8_weight: Option<(&DeviceBuffer<'ctx, i8>, &DeviceBuffer<'ctx, f32>)>,
+        output: &DeviceBuffer<'ctx, u16>,
+        prob_m: u32,
+        logical_n: u32,
+        prob_k: u32,
+        use_aux_workspace: bool,
+    ) -> Result<bool, ExecutorError> {
+        if !self.prefill_w8a8_int8_tc
+            || !self.step_kind.get().is_prefill()
+            || prob_m < marlin_dense::PREFILL_W8A8_MIN_M
+            || use_aux_workspace
+            || stream.raw_handle() != self.stream.raw_handle()
+            || !logical_n.is_multiple_of(4)
+            || !prob_k.is_multiple_of(4)
+            || self.context.is_capturing()
+            || stream.capture_status()? != crate::cuda::CaptureStatus::None
+        {
+            return Ok(false);
+        }
+        let Some(w8a8) = dense.prefill_w8a8_scratch() else {
+            return Ok(false);
+        };
+        let Some((blas, default_workspace)) = self.blas.as_ref() else {
+            return Ok(false);
+        };
+        if (logical_n as usize) > marlin_dense::PREFILL_W8A8_MAX_N {
+            return Ok(false);
+        }
+        let Some(weight_elems) = (logical_n as usize).checked_mul(prob_k as usize) else {
+            return Ok(false);
+        };
+        let Some(out_elems) = (prob_m as usize).checked_mul(logical_n as usize) else {
+            return Ok(false);
+        };
+        if out_elems > output.len() {
+            return Ok(false);
+        }
+        // Eligible W8 weight sources:
+        //  1. Already-resident raw signed i8 + f32 scale (GDN `in_proj_qkvz`): zero unpack, zero extra VRAM.
+        //  2. `.marlin`-repacked U8 + BF16 scales fitting the 40 MiB reusable unpack scratch.
+        let use_raw = match raw_s8_weight {
+            Some((wq_raw, sw_raw))
+                if wq_raw.len() >= weight_elems && sw_raw.len() >= logical_n as usize =>
+            {
+                Some((wq_raw, sw_raw))
+            }
+            _ => None,
+        };
+        if use_raw.is_none() {
+            if !prob_k.is_multiple_of(16)
+                || weight_elems > w8a8.wq_s8.len()
+                || (logical_n as usize) > w8a8.sw.len()
+            {
+                return Ok(false);
+            }
+            let padded = marlin_dense::padded_n(logical_n as usize);
+            let Some(packed_bytes) = padded.checked_mul(prob_k as usize) else {
+                return Ok(false);
+            };
+            let marlin_valid = matches!(weight, TensorBuffer::U8(buf) if buf.len() >= packed_bytes)
+                && matches!(scales, TensorBuffer::Bf16(buf) if buf.len() >= padded);
+            if !marlin_valid {
+                return Ok(false);
+            }
+        }
+        // Tile M in chunks of <= 512 rows (M = 3072 -> 6 clean 512 x N x K INT8 TC GEMMs).
+        let max_tile_x = (w8a8.xq.len() / prob_k as usize).min(w8a8.sx.len());
+        let max_tile_acc = w8a8.acc_i32.len() / logical_n as usize;
+        let mut tile_m_cap = marlin_dense::PREFILL_W8A8_M_TILE
+            .min(max_tile_x)
+            .min(max_tile_acc);
+        if tile_m_cap == 0 {
+            return Ok(false);
+        }
+        if tile_m_cap < marlin_dense::PREFILL_W8A8_M_TILE && tile_m_cap >= 16 {
+            tile_m_cap &= !15;
+        }
+
+        let (wq_buf, sw_buf): (&DeviceBuffer<'ctx, i8>, &DeviceBuffer<'ctx, f32>) =
+            if let Some((wq_raw, sw_raw)) = use_raw {
+                (wq_raw, sw_raw)
+            } else {
+                let padded = marlin_dense::padded_n(logical_n as usize) as u32;
+                self.timed_on(
+                    stream,
+                    || marlin_dense::UNPACK_S8.to_owned(),
+                    || {
+                        dense.launch_unpack_s8(
+                            stream,
+                            weight,
+                            scales,
+                            &w8a8.wq_s8,
+                            &w8a8.sw,
+                            logical_n,
+                            prob_k,
+                            padded,
+                        )
+                    },
+                )?;
+                (&w8a8.wq_s8, &w8a8.sw)
+            };
+
+        let workspace = blas_workspace.unwrap_or(default_workspace);
+        let mut row_offset = 0usize;
+        while row_offset < prob_m as usize {
+            let tile_m = (prob_m as usize - row_offset).min(tile_m_cap) as u32;
+            self.timed_on(
+                stream,
+                || marlin_dense::QUANTIZE_BF16_ROWS.to_owned(),
+                || {
+                    dense.launch_quantize_bf16_rows_into(
+                        stream,
+                        input,
+                        input_offset + row_offset * prob_k as usize,
+                        &w8a8.xq,
+                        &w8a8.sx,
+                        tile_m,
+                        prob_k,
+                    )
+                },
+            )?;
+            self.timed_on(
+                stream,
+                || "cublas_s8_s32_gemm".to_owned(),
+                || {
+                    Ok(blas.gemm_s8_s32(
+                        stream,
+                        workspace,
+                        &w8a8.xq,
+                        wq_buf,
+                        &w8a8.acc_i32,
+                        tile_m,
+                        logical_n,
+                        prob_k,
+                    )?)
+                },
+            )?;
+            self.timed_on(
+                stream,
+                || marlin_dense::RESCALE_S32_TO_BF16.to_owned(),
+                || {
+                    dense.launch_rescale_s32_to_bf16(
+                        stream,
+                        &w8a8.acc_i32,
+                        &w8a8.sx,
+                        sw_buf,
+                        output,
+                        row_offset * logical_n as usize,
+                        tile_m,
+                        logical_n,
+                    )
+                },
+            )?;
+            row_offset += tile_m as usize;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_marlin_dense_gemm_inner(
+        &self,
+        stream: &Stream<'ctx>,
+        blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
+        dense: &marlin_dense::MarlinDenseBackend<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        input_offset: usize,
+        weight: &TensorBuffer<'ctx>,
+        scales: &TensorBuffer<'ctx>,
+        raw_s8_weight: Option<(&DeviceBuffer<'ctx, i8>, &DeviceBuffer<'ctx, f32>)>,
+        output: &DeviceBuffer<'ctx, u16>,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+        use_aux_workspace: bool,
+        allow_w8a8: bool,
+    ) -> Result<(), ExecutorError> {
+        // Wave V4A (`--prefill-w8a8-int8-tc`): opt-in lossy W8A8 INT8 Tensor Core prefill
+        // acceleration (inserted right before P1a; decode remains 100% lossless).
+        if allow_w8a8
+            && self.try_launch_prefill_w8a8_int8_tc(
+                stream,
+                blas_workspace,
+                dense,
+                input,
+                input_offset,
+                weight,
+                scales,
+                raw_s8_weight,
+                output,
+                prob_m,
+                prob_n,
+                prob_k,
+                use_aux_workspace,
+            )?
+        {
+            return Ok(());
+        }
         // Wave P1a (`--marlin-dense-dequant-cublas`): on eager prefill (`M >= 512`)
         // when the projection fits the reusable BF16 scratch (`<= 80 MiB`, excluding
         // `lm_head` / `draft_head`) and cuBLASLt is available, dequantize `.marlin`
@@ -18794,12 +19072,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     )?;
                     return Ok(true);
                 }
-                let padded_buf = self
-                    .scratch
-                    .int8_padded_output
-                    .as_ref()
-                    .expect("int8 padded output scratch allocated");
-                self.launch_marlin_dense_gemm_on_offset_workspace(
+                // Wave V4A: try W8A8 INT8 TC directly on logical `n` (never reading/writing
+                // 336-row HC as 384 rows or touching `padded_buf`); fall through to padded P1a/Marlin
+                // with `allow_w8a8 = false` when ineligible.
+                if self.try_launch_prefill_w8a8_int8_tc(
                     stream,
                     blas_workspace,
                     dense,
@@ -18807,10 +19083,34 @@ impl<'ctx> Layer0Executor<'ctx> {
                     input_offset,
                     self.tensor(&repacked_q)?,
                     self.tensor(&repacked_scale)?,
+                    None,
+                    output,
+                    m,
+                    n,
+                    k,
+                    use_aux_workspace,
+                )? {
+                    return Ok(true);
+                }
+                let padded_buf = self
+                    .scratch
+                    .int8_padded_output
+                    .as_ref()
+                    .expect("int8 padded output scratch allocated");
+                self.launch_marlin_dense_gemm_inner(
+                    stream,
+                    blas_workspace,
+                    dense,
+                    input,
+                    input_offset,
+                    self.tensor(&repacked_q)?,
+                    self.tensor(&repacked_scale)?,
+                    None,
                     padded_buf,
                     m,
                     padded as u32,
                     k,
+                    false,
                     false,
                 )?;
                 stream.copy_device_strided(

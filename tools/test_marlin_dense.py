@@ -38,7 +38,9 @@ from tools.marlin_dense import (
     FAST_DECODE_GEMM_CONFIGS,
     N32_DECODE_GEMM_CONFIGS,
     QUANTIZE_BF16_ROWS,
+    RESCALE_S32_TO_BF16,
     SK4_DECODE_GEMM_CONFIGS,
+    UNPACK_S8,
     build_marlin_dense,
     kernel_cache_size,
 )
@@ -108,7 +110,7 @@ def check_quantize_manifest():
     ):
         directory = Path(tmp)
         manifest = build_marlin_dense(directory, nvcc="mock")
-        assert len(manifest["kernels"]) == 35
+        assert len(manifest["kernels"]) == 37
         spec, = [k for k in manifest["kernels"] if k["name"] == QUANTIZE_BF16_ROWS]
         assert spec["entry_symbol"] == QUANTIZE_BF16_ROWS
         assert spec["cubin"] == "repack.cubin"
@@ -130,6 +132,29 @@ def check_quantize_manifest():
         assert [(arg["name"], arg["type"]) for arg in deq["arguments"]] == [
             ("b_q_weight", "*u8"), ("scales", "*bf16"), ("output", "*bf16"),
             ("size_n", "i32"), ("size_k", "i32"), ("size_n_padded", "i32"),
+        ]
+        unp, = [k for k in manifest["kernels"] if k["name"] == UNPACK_S8]
+        assert unp["entry_symbol"] == UNPACK_S8
+        assert unp["cubin"] == "repack.cubin"
+        assert unp["sha256"] == hashlib.sha256((directory / unp["cubin"]).read_bytes()).hexdigest()
+        assert unp["num_warps"] == 4
+        assert unp["shared_memory_bytes"] == 0
+        assert unp["grid"] == "(1, 1, 1)"
+        assert [(arg["name"], arg["type"]) for arg in unp["arguments"]] == [
+            ("b_q_weight", "*u8"), ("scales", "*bf16"), ("output_q", "*i8"),
+            ("output_scales", "*fp32"), ("size_n", "i32"), ("size_k", "i32"),
+            ("size_n_padded", "i32"),
+        ]
+        rsc, = [k for k in manifest["kernels"] if k["name"] == RESCALE_S32_TO_BF16]
+        assert rsc["entry_symbol"] == RESCALE_S32_TO_BF16
+        assert rsc["cubin"] == "repack.cubin"
+        assert rsc["sha256"] == hashlib.sha256((directory / rsc["cubin"]).read_bytes()).hexdigest()
+        assert rsc["num_warps"] == 8
+        assert rsc["shared_memory_bytes"] == 0
+        assert rsc["grid"] == "(1, 1, 1)"
+        assert [(arg["name"], arg["type"]) for arg in rsc["arguments"]] == [
+            ("acc", "*i32"), ("sx", "*fp32"), ("sw", "*fp32"), ("output", "*bf16"),
+            ("size_m", "i32"), ("size_n", "i32"),
         ]
         by_name = {k["name"]: k for k in manifest["kernels"]}
         for name, thread_k, thread_n, threads, m8, m_blocks, stages in (
@@ -162,6 +187,14 @@ def check_quantize_manifest():
     )
     assert re.search(
         rf'extern "C" __global__ __launch_bounds__\(128,\s*4\) void {DEQUANT_BF16}\(',
+        source,
+    )
+    assert re.search(
+        rf'extern "C" __global__ __launch_bounds__\(128,\s*4\) void {UNPACK_S8}\(',
+        source,
+    )
+    assert re.search(
+        rf'extern "C" __global__ __launch_bounds__\(256,\s*4\) void {RESCALE_S32_TO_BF16}\(',
         source,
     )
     dense_source = (ROOT / "kernels/marlin_dense/marlin_dense.cu").read_text()
@@ -929,18 +962,20 @@ def check_sk4_decode(driver, functions, sms, max_shared, stream, device, bench):
 
 
 def check_p1_zero_spills(driver, functions):
-    """Wave P1: verify CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0 (0 B spills/stack)
-    on every new Wave P1 CUDA kernel (dequant + all 6 batch-decode tiles)."""
+    """Wave P1 + Wave V4A: verify CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0
+    (0 B spills/stack) on every Wave P1 & V4A CUDA kernel."""
     cu_func_attribute_local_size_bytes = 3
     cu_func_attribute_num_regs = 4
-    names = [DEQUANT_BF16] + [name for name, *_ in BATCH_DECODE_GEMM_CONFIGS]
+    names = [DEQUANT_BF16, UNPACK_S8, RESCALE_S32_TO_BF16] + [
+        name for name, *_ in BATCH_DECODE_GEMM_CONFIGS
+    ]
     for name in names:
         _, function = functions[name]
         local_bytes = driver.func_attribute(function, cu_func_attribute_local_size_bytes)
         num_regs = driver.func_attribute(function, cu_func_attribute_num_regs)
         assert local_bytes == 0, f"{name}: non-zero local spills/stack ({local_bytes} B)"
         print(
-            f"PASS Wave P1 zero-spill {name}: LOCAL_SIZE_BYTES=0, NUM_REGS={num_regs}",
+            f"PASS zero-spill {name}: LOCAL_SIZE_BYTES=0, NUM_REGS={num_regs}",
             flush=True,
         )
 
@@ -1206,6 +1241,471 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
             )
 
 
+class _CublasLtHeuristicResult(ctypes.Structure):
+    _fields_ = [
+        ("algo_data", ctypes.c_uint64 * 8),
+        ("workspace_size", ctypes.c_size_t),
+        ("state", ctypes.c_int),
+        ("waves_count", ctypes.c_float),
+        ("reserved", ctypes.c_int * 4),
+    ]
+
+
+class CublasLtInt8:
+    """Thin ctypes wrapper matching runtime/src/cuda/cublaslt.rs `plan_s8_s32` / `matmul_s8_s32`:
+    COMPUTE_32I (72), scale R_32I (10), A=Wq R_8I (3) [K,N] OP_T, B=Xq R_8I (3) [K,M] OP_N,
+    C=D=acc R_32I (10) [N,M], host i32 alpha=1, beta=0."""
+
+    COMPUTE_32I = 72
+    R_8I = 3
+    R_32I = 10
+    OP_N = 0
+    OP_T = 1
+    DESC_TRANSA = 3
+    DESC_TRANSB = 4
+    PREF_MAX_WORKSPACE_BYTES = 1
+    PREF_MIN_ALIGNMENT_A = 5
+    PREF_MIN_ALIGNMENT_B = 6
+    PREF_MIN_ALIGNMENT_C = 7
+    PREF_MIN_ALIGNMENT_D = 8
+
+    def __init__(self):
+        lib = None
+        for name in (None, "libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"):
+            try:
+                cand = ctypes.CDLL(name)
+                if hasattr(cand, "cublasLtCreate") and hasattr(cand, "cublasLtMatmul"):
+                    lib = cand
+                    break
+            except OSError:
+                continue
+        if lib is None:
+            raise RuntimeError("libcublasLt.so not found for Wave V4A INT8 TC check")
+        self.lib = lib
+        self.lib.cublasLtCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        self.lib.cublasLtDestroy.argtypes = [ctypes.c_void_p]
+        self.lib.cublasLtMatmulDescCreate.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_int,
+        ]
+        self.lib.cublasLtMatmulDescDestroy.argtypes = [ctypes.c_void_p]
+        self.lib.cublasLtMatmulDescSetAttribute.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        self.lib.cublasLtMatrixLayoutCreate.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_int64,
+        ]
+        self.lib.cublasLtMatrixLayoutDestroy.argtypes = [ctypes.c_void_p]
+        self.lib.cublasLtMatmulPreferenceCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        self.lib.cublasLtMatmulPreferenceDestroy.argtypes = [ctypes.c_void_p]
+        self.lib.cublasLtMatmulPreferenceSetAttribute.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        self.lib.cublasLtMatmulAlgoGetHeuristic.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.POINTER(_CublasLtHeuristicResult), ctypes.POINTER(ctypes.c_int),
+        ]
+        self.lib.cublasLtMatmul.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+        ]
+        self.handle = ctypes.c_void_p()
+        self._check(self.lib.cublasLtCreate(ctypes.byref(self.handle)), "cublasLtCreate")
+        self._plans = {}
+
+    @staticmethod
+    def _check(status, op):
+        if status != 0:
+            raise RuntimeError(f"{op} failed with cuBLASLt status {status}")
+
+    def plan(self, m, n, k, workspace_limit, min_align=16):
+        key = (m, n, k, min_align)
+        if key in self._plans:
+            return self._plans[key]
+        desc = ctypes.c_void_p()
+        a_lay = ctypes.c_void_p()
+        b_lay = ctypes.c_void_p()
+        c_lay = ctypes.c_void_p()
+        pref = ctypes.c_void_p()
+        self._check(
+            self.lib.cublasLtMatmulDescCreate(ctypes.byref(desc), self.COMPUTE_32I, self.R_32I),
+            "cublasLtMatmulDescCreate",
+        )
+        op_t = ctypes.c_int32(self.OP_T)
+        op_n = ctypes.c_int32(self.OP_N)
+        self._check(
+            self.lib.cublasLtMatmulDescSetAttribute(
+                desc, self.DESC_TRANSA, ctypes.byref(op_t), ctypes.sizeof(op_t)
+            ),
+            "cublasLtMatmulDescSetAttribute(TRANSA)",
+        )
+        self._check(
+            self.lib.cublasLtMatmulDescSetAttribute(
+                desc, self.DESC_TRANSB, ctypes.byref(op_n), ctypes.sizeof(op_n)
+            ),
+            "cublasLtMatmulDescSetAttribute(TRANSB)",
+        )
+        self._check(
+            self.lib.cublasLtMatrixLayoutCreate(ctypes.byref(a_lay), self.R_8I, k, n, k),
+            "cublasLtMatrixLayoutCreate(A)",
+        )
+        self._check(
+            self.lib.cublasLtMatrixLayoutCreate(ctypes.byref(b_lay), self.R_8I, k, m, k),
+            "cublasLtMatrixLayoutCreate(B)",
+        )
+        self._check(
+            self.lib.cublasLtMatrixLayoutCreate(ctypes.byref(c_lay), self.R_32I, n, m, n),
+            "cublasLtMatrixLayoutCreate(C)",
+        )
+        self._check(
+            self.lib.cublasLtMatmulPreferenceCreate(ctypes.byref(pref)),
+            "cublasLtMatmulPreferenceCreate",
+        )
+        ws_lim = ctypes.c_uint64(workspace_limit)
+        self._check(
+            self.lib.cublasLtMatmulPreferenceSetAttribute(
+                pref, self.PREF_MAX_WORKSPACE_BYTES, ctypes.byref(ws_lim), ctypes.sizeof(ws_lim)
+            ),
+            "cublasLtMatmulPreferenceSetAttribute(WS)",
+        )
+        align_val = ctypes.c_uint32(min_align)
+        for attr in (
+            self.PREF_MIN_ALIGNMENT_A, self.PREF_MIN_ALIGNMENT_B,
+            self.PREF_MIN_ALIGNMENT_C, self.PREF_MIN_ALIGNMENT_D,
+        ):
+            self._check(
+                self.lib.cublasLtMatmulPreferenceSetAttribute(
+                    pref, attr, ctypes.byref(align_val), ctypes.sizeof(align_val)
+                ),
+                "cublasLtMatmulPreferenceSetAttribute(ALIGN)",
+            )
+        result = _CublasLtHeuristicResult()
+        found = ctypes.c_int(0)
+        self._check(
+            self.lib.cublasLtMatmulAlgoGetHeuristic(
+                self.handle, desc, a_lay, b_lay, c_lay, c_lay, pref, 1,
+                ctypes.byref(result), ctypes.byref(found),
+            ),
+            "cublasLtMatmulAlgoGetHeuristic",
+        )
+        self.lib.cublasLtMatmulPreferenceDestroy(pref)
+        if found.value < 1 or result.state != 0:
+            raise RuntimeError(f"no INT8 cuBLASLt algorithm for ({m},{n},{k}), state={result.state}")
+        entry = (desc, a_lay, b_lay, c_lay, result)
+        self._plans[key] = entry
+        return entry
+
+    def gemm_s8_s32(self, x_q, w_q, acc, workspace, m, n, k, stream):
+        desc, a_lay, b_lay, c_lay, result = self.plan(m, n, k, workspace.numel())
+        alpha = ctypes.c_int32(1)
+        beta = ctypes.c_int32(0)
+        ws_bytes = result.workspace_size
+        ws_ptr = workspace.data_ptr() if ws_bytes > 0 else 0
+        self._check(
+            self.lib.cublasLtMatmul(
+                self.handle, desc, ctypes.byref(alpha),
+                ctypes.c_void_p(w_q.data_ptr()), a_lay,
+                ctypes.c_void_p(x_q.data_ptr()), b_lay,
+                ctypes.byref(beta),
+                ctypes.c_void_p(acc.data_ptr()), c_lay,
+                ctypes.c_void_p(acc.data_ptr()), c_lay,
+                ctypes.byref(result.algo_data),
+                ctypes.c_void_p(ws_ptr), ws_bytes, stream,
+            ),
+            "cublasLtMatmul(INT8)",
+        )
+
+    def close(self):
+        for desc, a_lay, b_lay, c_lay, _ in self._plans.values():
+            self.lib.cublasLtMatrixLayoutDestroy(a_lay)
+            self.lib.cublasLtMatrixLayoutDestroy(b_lay)
+            self.lib.cublasLtMatrixLayoutDestroy(c_lay)
+            self.lib.cublasLtMatmulDescDestroy(desc)
+        self._plans.clear()
+        if self.handle:
+            self.lib.cublasLtDestroy(self.handle)
+            self.handle = None
+
+
+W8A8_UNPACK_SHAPES = (
+    ("in_proj_qkvz", 16384, 2560),
+    ("qsa_qkv_idx", 13952, 2560),
+    ("gdn_out", 2560, 6144),
+    ("qsa_out", 2560, 4096),
+    ("mtp_fc", 2560, 2560),
+    ("shared_gate_up", 1280, 2560),
+    ("hc_down_padded336", 336, 10240),
+    ("padded_n1000_k2560", 1000, 2560),
+    ("edge_k16", 128, 16),
+    ("edge_k48", 256, 48),
+    ("edge_k80_padded", 130, 80),
+)
+
+W8A8_BENCH_SHAPES = (
+    ("in_proj_qkvz", 16384, 2560),
+    ("qwen_6144x2560", 6144, 2560),
+    ("qsa_qkv_idx", 13952, 2560),
+    ("gdn_out", 2560, 6144),
+)
+
+
+def check_w8a8_int8_tc(driver, functions, sms, stream, device, bench):
+    """Wave V4A: verify bit-exact marlin_dense_unpack_s8_cuda round-trip, 0-ULP
+    marlin_dense_rescale_s32_to_bf16_cuda, end-to-end W8A8 INT8 TC parity vs
+    NumPy/PyTorch reference, and M=3072 SM80 microbenchmark vs BF16 cuBLASLt."""
+    import numpy as np
+
+    torch.manual_seed(20261130)
+
+    # 1. Bit-exact marlin_dense_unpack_s8_cuda round-trip (weights + f32(bf16_scale)).
+    for label, size_n, size_k in W8A8_UNPACK_SHAPES:
+        weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
+        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
+        _, marlin_weight, marlin_scales, padded = repack(
+            driver, functions, weight, scales, sms, stream
+        )
+        out_q = torch.full((size_n, size_k), -128, dtype=torch.int8, device=device)
+        out_s = torch.full((size_n,), float("nan"), dtype=torch.float32, device=device)
+        grid = (padded // 64, (size_k + 127) // 128, 1)
+        launch(
+            driver, functions, UNPACK_S8, grid, 128, 0,
+            [marlin_weight, marlin_scales, out_q, out_s, size_n, size_k, padded], stream,
+        )
+        torch.cuda.synchronize()
+        expected_s = scales.to(torch.bfloat16).to(torch.float32)
+        assert torch.equal(out_q, weight), f"unpack_s8 {label} [{size_n},{size_k}]: int8 mismatch"
+        assert torch.equal(out_s.view(torch.int32), expected_s.view(torch.int32)), (
+            f"unpack_s8 {label} [{size_n},{size_k}]: f32(bf16_scale) bit mismatch"
+        )
+        print(
+            f"PASS unpack_s8 {label} [{size_n}, {size_k}] (padded {padded}, grid={grid}): "
+            "bit-exact int8 weights + f32(bf16_scale)",
+            flush=True,
+        )
+        del weight, marlin_weight, out_q, out_s
+        torch.cuda.empty_cache()
+
+    # Invalid dimensions must be clean no-ops for unpack_s8.
+    dummy_w = torch.zeros(128 * 16, dtype=torch.uint8, device=device)
+    dummy_s = torch.zeros(128, dtype=torch.bfloat16, device=device)
+    for bad_n, bad_k, bad_pad in (
+        (0, 16, 128), (-1, 16, 128), (64, 0, 128), (64, 24, 128), (129, 16, 128), (64, 16, 96)
+    ):
+        guard_q = torch.full((128, 16), 55, dtype=torch.int8, device=device)
+        guard_s = torch.full((128,), -7.25, dtype=torch.float32, device=device)
+        launch(
+            driver, functions, UNPACK_S8, (2, 1, 1), 128, 0,
+            [dummy_w, dummy_s, guard_q, guard_s, bad_n, bad_k, bad_pad], stream,
+        )
+        torch.cuda.synchronize()
+        assert torch.all(guard_q == 55), f"unpack_s8 invalid ({bad_n},{bad_k},{bad_pad}) wrote q"
+        assert torch.all(guard_s == -7.25), f"unpack_s8 invalid ({bad_n},{bad_k},{bad_pad}) wrote s"
+
+    # 2. 0-ULP bit-exact marlin_dense_rescale_s32_to_bf16_cuda parity (vector + scalar fallback).
+    for label, m, n, out_off in (
+        ("aligned_512x16384", 512, 16384, 0),
+        ("aligned_512x2560", 512, 2560, 0),
+        ("hc_336", 17, 336, 0),
+        ("odd_n_1027", 9, 1027, 0),
+        ("unaligned_out_off1", 7, 64, 1),
+    ):
+        acc = torch.randint(-500000, 500001, (m, n), dtype=torch.int32, device=device)
+        sx = (torch.rand(m, dtype=torch.float32, device=device) * 0.05 + 1e-4)
+        sw = (torch.rand(n, dtype=torch.float32, device=device) * 0.02 + 1e-4)
+        out_storage = torch.full((m * n + out_off,), float("nan"), dtype=torch.bfloat16, device=device)
+        out_y = out_storage[out_off:].view(m, n)
+        grid = ((n + 1023) // 1024, m, 1)
+        launch(
+            driver, functions, RESCALE_S32_TO_BF16, grid, 256, 0,
+            [acc, sx, sw, out_y, m, n], stream,
+        )
+        torch.cuda.synchronize()
+        acc_np = acc.cpu().numpy().astype(np.float32)
+        sx_np = sx.cpu().numpy().astype(np.float32)
+        sw_np = sw.cpu().numpy().astype(np.float32)
+        expected_f32 = (acc_np * sx_np[:, None]) * sw_np[None, :]
+        expected_bf16 = torch.from_numpy(expected_f32).to(torch.bfloat16)
+        assert torch.equal(out_y.cpu().view(torch.int16), expected_bf16.view(torch.int16)), (
+            f"rescale_s32_to_bf16 {label} [{m},{n}]: BF16 bit mismatch"
+        )
+        print(
+            f"PASS rescale_s32_to_bf16 {label} [{m}, {n}] (grid={grid}): 0-ULP bit-exact vs NumPy",
+            flush=True,
+        )
+
+    # Invalid dimensions must be clean no-ops for rescale_s32_to_bf16.
+    dummy_acc = torch.zeros((4, 16), dtype=torch.int32, device=device)
+    dummy_sx = torch.ones((4,), dtype=torch.float32, device=device)
+    dummy_sw = torch.ones((16,), dtype=torch.float32, device=device)
+    for bad_m, bad_n in ((0, 16), (-1, 16), (4, 0), (4, -1)):
+        guard_y = torch.full((4, 16), 2.5, dtype=torch.bfloat16, device=device)
+        launch(
+            driver, functions, RESCALE_S32_TO_BF16, (1, 4, 1), 256, 0,
+            [dummy_acc, dummy_sx, dummy_sw, guard_y, bad_m, bad_n], stream,
+        )
+        torch.cuda.synchronize()
+        assert torch.all(guard_y == 2.5), f"rescale invalid ({bad_m},{bad_n}) modified output"
+
+    # 3. End-to-end W8A8 INT8 TC parity + M=3072 SM80 microbenchmark vs BF16 cuBLASLt.
+    lt = CublasLtInt8()
+    try:
+        m_tile = 512
+        ws = torch.empty(32 * 1024 * 1024, dtype=torch.uint8, device=device)
+        xq_scratch = torch.empty(m_tile * 6144, dtype=torch.int8, device=device)
+        sx_scratch = torch.empty(m_tile, dtype=torch.float32, device=device)
+        acc_scratch = torch.empty(m_tile * 16384, dtype=torch.int32, device=device)
+        wq_scratch = torch.empty(16384 * 2560, dtype=torch.int8, device=device)
+        sw_scratch = torch.empty(16384, dtype=torch.float32, device=device)
+        deq_bf16_scratch = torch.empty(16384 * 2560, dtype=torch.bfloat16, device=device)
+
+        def run_w8a8_tiled(x_bf16, m_total, n, k, w_src, s_src, *, from_marlin, padded, out_bf16):
+            if from_marlin:
+                wq_view = wq_scratch[: n * k].view(n, k)
+                sw_view = sw_scratch[:n]
+                launch(
+                    driver, functions, UNPACK_S8, (padded // 64, (k + 127) // 128, 1), 128, 0,
+                    [w_src, s_src, wq_view, sw_view, n, k, padded], stream,
+                )
+            else:
+                wq_view = w_src
+                sw_view = s_src
+            for row_off in range(0, m_total, m_tile):
+                tm = min(m_tile, m_total - row_off)
+                xq_view = xq_scratch[: tm * k].view(tm, k)
+                sx_view = sx_scratch[:tm]
+                acc_view = acc_scratch[: tm * n].view(tm, n)
+                launch(
+                    driver, functions, QUANTIZE_BF16_ROWS, (tm, 1, 1), 128, 0,
+                    [x_bf16[row_off:], xq_view, sx_view, tm, k], stream,
+                )
+                lt.gemm_s8_s32(xq_view, wq_view, acc_view, ws, tm, n, k, stream)
+                launch(
+                    driver, functions, RESCALE_S32_TO_BF16, ((n + 1023) // 1024, tm, 1), 256, 0,
+                    [acc_view, sx_view, sw_view, out_bf16[row_off:], tm, n], stream,
+                )
+
+        # Parity check at M=768 (2 tiles: 512 + 256) on both resident-s8 and marlin-unpack paths.
+        for label, size_n, size_k, from_marlin in (
+            ("qkvz_resident_s8", 16384, 2560, False),
+            ("qsa_qkv_unpack", 13952, 2560, True),
+            ("gdn_out_unpack", 2560, 6144, True),
+            ("padded_n336_k2560", 336, 2560, True),
+        ):
+            m_test = 768
+            x_bf16 = (torch.randn(m_test, size_k, device=device) * 0.5).to(torch.bfloat16)
+            weight_i8 = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
+            scales_f32 = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
+            _, marlin_w, marlin_s, padded = repack(
+                driver, functions, weight_i8, scales_f32, sms, stream
+            )
+            out_w8a8 = torch.empty((m_test, size_n), dtype=torch.bfloat16, device=device)
+            run_w8a8_tiled(
+                x_bf16, m_test, size_n, size_k,
+                marlin_w if from_marlin else weight_i8,
+                marlin_s if from_marlin else scales_f32,
+                from_marlin=from_marlin, padded=padded, out_bf16=out_w8a8,
+            )
+            torch.cuda.synchronize()
+            # Exact W8A8 CPU/GPU integer reference:
+            xq_ref_np, sx_ref_np = reference_quantize_rows(x_bf16.cpu().view(torch.int16).numpy())
+            xq_ref = torch.from_numpy(xq_ref_np).to(device=device, dtype=torch.int32)
+            wq_ref = weight_i8.to(torch.int32)
+            acc_ref = (xq_ref.to(torch.float64) @ wq_ref.to(torch.float64).t()).to(torch.int32)
+            sw_ref = (
+                scales_f32.to(torch.bfloat16).to(torch.float32) if from_marlin else scales_f32
+            )
+            sx_ref = torch.from_numpy(sx_ref_np).to(device=device)
+            expected_w8a8 = ((acc_ref.float() * sx_ref[:, None]) * sw_ref[None, :]).to(torch.bfloat16)
+            assert torch.equal(out_w8a8.view(torch.int16), expected_w8a8.view(torch.int16)), (
+                f"W8A8 e2e {label} [{m_test},{size_n},{size_k}]: mismatch vs exact INT8 reference"
+            )
+            # Also report lossy delta vs BF16 reference.
+            w_bf16 = (weight_i8.float() * sw_ref[:, None]).to(torch.bfloat16)
+            ref_bf16 = torch.matmul(x_bf16, w_bf16.t()).float()
+            rel_err = (out_w8a8.float() - ref_bf16).norm() / ref_bf16.norm().clamp_min(1e-8)
+            print(
+                f"PASS W8A8 e2e {label} M={m_test} [{size_n},{size_k}]: "
+                f"0-ULP exact vs INT8 ref (lossy rel_l2 vs BF16={rel_err.item():.4%})",
+                flush=True,
+            )
+            del x_bf16, weight_i8, marlin_w, out_w8a8, acc_ref, w_bf16, ref_bf16
+            torch.cuda.empty_cache()
+
+        # 4. SM80 M=3072 microbenchmark: W8A8 INT8 TC (6x512 tiles) vs BF16 cuBLASLt & P1a.
+        if bench:
+            m_bench = 3072
+            rows = []
+            for label, size_n, size_k in W8A8_BENCH_SHAPES:
+                x_bf16 = (torch.randn(m_bench, size_k, device=device) * 0.5).to(torch.bfloat16)
+                weight_i8 = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
+                scales_f32 = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
+                _, marlin_w, marlin_s, padded = repack(
+                    driver, functions, weight_i8, scales_f32, sms, stream
+                )
+                w_bf16 = (
+                    weight_i8.float() * scales_f32.to(torch.bfloat16).float()[:, None]
+                ).to(torch.bfloat16)
+                out_bf16 = torch.empty((m_bench, size_n), dtype=torch.bfloat16, device=device)
+                deq_view = deq_bf16_scratch[: size_n * size_k].view(size_n, size_k)
+
+                def time_fn(fn):
+                    for _ in range(5):
+                        fn()
+                    start = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    start.record()
+                    for _ in range(bench):
+                        fn()
+                    end.record()
+                    end.synchronize()
+                    return start.elapsed_time(end) * 1000.0 / bench
+
+                bf16_us = time_fn(lambda: torch.matmul(x_bf16, w_bf16.t(), out=out_bf16))
+
+                def run_p1a():
+                    launch(
+                        driver, functions, DEQUANT_BF16,
+                        (padded // 64, (size_k + 63) // 64, 1), 128, 0,
+                        [marlin_w, marlin_s, deq_view, size_n, size_k, padded], stream,
+                    )
+                    torch.matmul(x_bf16, deq_view.t(), out=out_bf16)
+
+                p1a_us = time_fn(run_p1a)
+                w8a8_unpack_us = time_fn(
+                    lambda: run_w8a8_tiled(
+                        x_bf16, m_bench, size_n, size_k, marlin_w, marlin_s,
+                        from_marlin=True, padded=padded, out_bf16=out_bf16,
+                    )
+                )
+                w8a8_res_us = time_fn(
+                    lambda: run_w8a8_tiled(
+                        x_bf16, m_bench, size_n, size_k, weight_i8, scales_f32,
+                        from_marlin=False, padded=padded, out_bf16=out_bf16,
+                    )
+                )
+                rows.append((label, size_n, size_k, bf16_us, p1a_us, w8a8_unpack_us, w8a8_res_us))
+                del x_bf16, weight_i8, marlin_w, w_bf16, out_bf16
+                torch.cuda.empty_cache()
+
+            print(
+                f"\n| shape [N,K] (M={m_bench}, 6x512 tiles) | BF16 cuBLAS us | P1a deq+BF16 us | "
+                f"W8A8 unpack us | W8A8 resident us | unpack/P1a | res/BF16 | ({bench} reps)"
+            )
+            print("|---|---|---|---|---|---|---|")
+            for label, n, k, bf16_us, p1a_us, unp_us, res_us in rows:
+                print(
+                    f"| {label} [{n},{k}] | {bf16_us:.1f} | {p1a_us:.1f} | "
+                    f"{unp_us:.1f} | {res_us:.1f} | {unp_us / p1a_us:.3f} | {res_us / bf16_us:.3f} |",
+                    flush=True,
+                )
+    finally:
+        lt.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/marlin_dense")
@@ -1239,6 +1739,10 @@ def main():
         parser.error(f"rebuild {args.kernels} to test Wave D8 sk4 kernels: {', '.join(missing_sk4)}")
     if DEQUANT_BF16 not in functions:
         parser.error(f"rebuild {args.kernels} to test Wave P1a {DEQUANT_BF16}")
+    if UNPACK_S8 not in functions or RESCALE_S32_TO_BF16 not in functions:
+        parser.error(
+            f"rebuild {args.kernels} to test Wave V4A {UNPACK_S8} and {RESCALE_S32_TO_BF16}"
+        )
     missing_batch = [name for name, *_ in BATCH_DECODE_GEMM_CONFIGS if name not in functions]
     if missing_batch:
         parser.error(
@@ -1252,6 +1756,9 @@ def main():
     check_preprocessing(driver, functions, sms, stream, args.device)
     check_dequant_bf16(driver, functions, sms, stream, args.device, args.bench)
     print("PASS Wave P1a marlin_dense_dequant_bf16_cuda 0-ULP parity on all Qwen & edge shapes",
+          flush=True)
+    check_w8a8_int8_tc(driver, functions, sms, stream, args.device, args.bench)
+    print("PASS Wave V4A W8A8 INT8 TC unpack_s8 + rescale_s32_to_bf16 + cuBLASLt INT8 parity",
           flush=True)
     check_gemm(driver, functions, sms, max_shared, stream, args.device)
     print("PASS dense Marlin W8A16 M=1..5,16 against Triton W8A16 and the float reference",

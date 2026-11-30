@@ -3272,4 +3272,37 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn cli_parses_wave_v4a_prefill_w8a8_int8_tc_flag() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
+        let default_args = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert!(!default_args.engine.options.prefill_w8a8_int8_tc);
+
+        // Requires --w8a16-backend marlin and --gemm cublas.
+        assert!(parse(&["--mock-engine", "--prefill-w8a8-int8-tc"]).is_err());
+        assert!(
+            parse(&[
+                "--mock-engine",
+                "--w8a16-backend",
+                "marlin",
+                "--gemm",
+                "triton",
+                "--prefill-w8a8-int8-tc",
+            ])
+            .is_err()
+        );
+
+        let enabled = parse(&[
+            "--mock-engine",
+            "--w8a16-backend",
+            "marlin",
+            "--gemm",
+            "cublas",
+            "--prefill-w8a8-int8-tc",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(enabled.engine.options.prefill_w8a8_int8_tc);
+    }
 }

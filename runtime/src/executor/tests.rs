@@ -21050,6 +21050,63 @@ pub(super) fn marlin_dense_kernels_with_p1() -> Directory {
     dir
 }
 
+pub(super) fn marlin_dense_kernels_with_v4a() -> Directory {
+    let dir = marlin_dense_kernels_with_p1();
+    let path = dir.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let repack_digest = entries
+        .iter()
+        .find(|entry| entry["cubin"] == "repack.cubin")
+        .unwrap()["sha256"]
+        .clone();
+    entries.push(serde_json::json!({
+        "name": marlin_dense::UNPACK_S8,
+        "entry_symbol": marlin_dense::UNPACK_S8,
+        "arguments": [
+            {"name": "b_q_weight", "type": "*u8"},
+            {"name": "scales", "type": "*bf16"},
+            {"name": "output_q", "type": "*i8"},
+            {"name": "output_scales", "type": "*fp32"},
+            {"name": "size_n", "type": "i32"},
+            {"name": "size_k", "type": "i32"},
+            {"name": "size_n_padded", "type": "i32"}
+        ],
+        "hidden_arguments": [],
+        "constexprs": {},
+        "num_warps": 4,
+        "num_stages": 4,
+        "shared_memory_bytes": 0,
+        "grid": "(1, 1, 1)",
+        "cubin": "repack.cubin",
+        "sha256": repack_digest
+    }));
+    entries.push(serde_json::json!({
+        "name": marlin_dense::RESCALE_S32_TO_BF16,
+        "entry_symbol": marlin_dense::RESCALE_S32_TO_BF16,
+        "arguments": [
+            {"name": "acc", "type": "*i32"},
+            {"name": "sx", "type": "*fp32"},
+            {"name": "sw", "type": "*fp32"},
+            {"name": "output", "type": "*bf16"},
+            {"name": "size_m", "type": "i32"},
+            {"name": "size_n", "type": "i32"}
+        ],
+        "hidden_arguments": [],
+        "constexprs": {},
+        "num_warps": 8,
+        "num_stages": 4,
+        "shared_memory_bytes": 0,
+        "grid": "(1, 1, 1)",
+        "cubin": "repack.cubin",
+        "sha256": repack_digest
+    }));
+    assert_eq!(entries.len(), 37);
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    dir
+}
+
 #[test]
 fn qwen_hillclimb_wave_q1_fast_align_and_block_sizes() {
     let ctx = context();

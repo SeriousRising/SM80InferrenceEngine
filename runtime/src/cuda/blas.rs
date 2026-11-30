@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value, json};
 
 use super::cublaslt::{
-    Algorithm, BatchedShape, Candidate, CublasLt, Handle, Plan, STRIDED_BATCH_ALIGNMENT_BYTES,
+    Algorithm, BatchedShape, Candidate, CublasLt, Handle, INT8_MIN_ALIGNMENT_BYTES,
+    INT8_PREF_ALIGNMENT_BYTES, Int8GemmPlan, Plan, STRIDED_BATCH_ALIGNMENT_BYTES,
 };
 use super::{CaptureStatus, Context, CudaError, DeviceBuffer, Resource, Result, Stream};
 
@@ -318,14 +319,18 @@ impl CublasLtTuning {
 }
 
 type BatchedPlanKey = BatchedShape;
+/// Cache key for SM80 INT8 Tensor Core plans: `([m, n, k], min_align_bytes)`.
+/// Strictly separate from BF16 `plans` and BF16 `CublasLtTuning` JSON.
+type Int8PlanKey = ([u32; 3], u32);
 
-/// cuBLASLt BF16 GEMMs with FP32 accumulation, loaded at runtime like the driver.
+/// cuBLASLt BF16/FP32 and INT8 Tensor Core GEMMs, loaded at runtime like the driver.
 pub struct Blas<'ctx> {
     context: &'ctx Context,
     library: Rc<CublasLt>,
     handle: Handle,
     plans: RefCell<HashMap<[u32; 3], Plan>>,
     plans_f32: RefCell<HashMap<[u32; 3], Plan>>,
+    plans_s8_s32: RefCell<HashMap<Int8PlanKey, Int8GemmPlan>>,
     batched_plans: RefCell<HashMap<BatchedPlanKey, Plan>>,
     batched_plans_f32: RefCell<HashMap<BatchedPlanKey, Plan>>,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
@@ -346,6 +351,7 @@ impl<'ctx> Blas<'ctx> {
             handle,
             plans: RefCell::new(HashMap::new()),
             plans_f32: RefCell::new(HashMap::new()),
+            plans_s8_s32: RefCell::new(HashMap::new()),
             batched_plans: RefCell::default(),
             batched_plans_f32: RefCell::default(),
             brand: PhantomData,
@@ -357,14 +363,28 @@ impl<'ctx> Blas<'ctx> {
         self.library.version()
     }
 
-    /// Whether a plan for `(m, n, k)` is already cached (from static JSON or startup tuning).
+    /// Whether a BF16 plan for `(m, n, k)` is already cached (from static JSON or startup tuning).
     pub fn has_plan(&self, m: u32, n: u32, k: u32) -> bool {
         self.plans.borrow().contains_key(&[m, n, k])
     }
 
-    /// Number of cached `(m, n, k)` plans currently held by this instance.
+    /// Number of cached BF16 `(m, n, k)` plans currently held by this instance.
     pub fn cached_plan_count(&self) -> usize {
         self.plans.borrow().len()
+    }
+
+    /// Whether an INT8 Tensor Core plan for `(m, n, k, min_align)` is already cached.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn has_s8_s32_plan(&self, m: u32, n: u32, k: u32, min_align: u32) -> bool {
+        self.plans_s8_s32
+            .borrow()
+            .contains_key(&([m, n, k], min_align))
+    }
+
+    /// Number of cached INT8 Tensor Core plans currently held by this instance.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn cached_s8_s32_plan_count(&self) -> usize {
+        self.plans_s8_s32.borrow().len()
     }
 
     fn validate_buffers<Y: super::Element>(
@@ -1033,6 +1053,271 @@ impl<'ctx> Blas<'ctx> {
         Ok(())
     }
 
+    /// Pre-populates a cached SM80 INT8 Tensor Core plan (`COMPUTE_32I`, scale `R_32I`) outside
+    /// stream capture. `k` and `n` must be multiples of 4; `min_align` must be 4 or 16.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn preplan_s8_s32(
+        &self,
+        workspace_limit: usize,
+        m: u32,
+        n: u32,
+        k: u32,
+        min_align: u32,
+    ) -> Result<()> {
+        self.context.make_current()?;
+        if m == 0 || n == 0 || k == 0 {
+            return Err(CudaError::InvalidLaunch(
+                "INT8 GEMM dimensions must be nonzero",
+            ));
+        }
+        if !k.is_multiple_of(4) || !n.is_multiple_of(4) {
+            return Err(CudaError::InvalidLaunch(
+                "INT8 GEMM requires K and N to be multiples of 4",
+            ));
+        }
+        if !matches!(
+            min_align,
+            INT8_MIN_ALIGNMENT_BYTES | INT8_PREF_ALIGNMENT_BYTES
+        ) {
+            return Err(CudaError::InvalidLaunch(
+                "INT8 GEMM minimum alignment must be 4 or 16 bytes",
+            ));
+        }
+        let key = ([m, n, k], min_align);
+        if self
+            .plans_s8_s32
+            .borrow()
+            .get(&key)
+            .is_some_and(|plan| plan.workspace_bytes <= workspace_limit)
+        {
+            return Ok(());
+        }
+        if self.context.is_capturing() {
+            return Err(CudaError::InvalidLaunch(
+                "cuBLASLt INT8 GEMM cannot plan during stream capture",
+            ));
+        }
+        let plan = self
+            .library
+            .plan_s8_s32(self.handle, m, n, k, min_align, workspace_limit)?;
+        if let Some(old_plan) = self.plans_s8_s32.borrow_mut().insert(key, plan) {
+            let _ = self.library.destroy_int8_plan(&old_plan);
+        }
+        Ok(())
+    }
+
+    /// Enqueues row-major SM80 INT8 Tensor Core `y_i32[m, n] = x_i8[m, k] * w_i8[n, k]^T`
+    /// (`CUBLAS_COMPUTE_32I`, scale `CUDA_R_32I`, `alpha = 1_i32`, `beta = 0_i32`, default epilogue)
+    /// on `stream`. Requires `k % 4 == 0`, `n % 4 == 0`, `>= 4`-byte pointer alignment (prefers
+    /// `16`-byte), and a `256`-byte aligned workspace matching the selected heuristic.
+    /// Keeps its plan cache strictly separate from BF16 plans and BF16 tuning JSON.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_s8_s32(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, i8>,
+        w: &DeviceBuffer<'ctx, i8>,
+        y: &DeviceBuffer<'ctx, i32>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        self.gemm_s8_s32_with_offsets(stream, workspace, x, w, y, [0, 0, 0], m, n, k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_s8_s32_with_offsets(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, i8>,
+        w: &DeviceBuffer<'ctx, i8>,
+        y: &DeviceBuffer<'ctx, i32>,
+        [x_offset, w_offset, y_offset]: [usize; 3],
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        self.context.make_current()?;
+        if m == 0 || n == 0 || k == 0 {
+            return Err(CudaError::InvalidLaunch(
+                "INT8 GEMM dimensions must be nonzero",
+            ));
+        }
+        if !k.is_multiple_of(4) || !n.is_multiple_of(4) {
+            return Err(CudaError::InvalidLaunch(
+                "INT8 GEMM requires K and N to be multiples of 4",
+            ));
+        }
+        let region = |what: &'static str,
+                      len: usize,
+                      base: u64,
+                      offset: usize,
+                      rows: u32,
+                      cols: u32,
+                      elem_bytes: usize|
+         -> Result<StridedBytes> {
+            let elems = (rows as usize)
+                .checked_mul(cols as usize)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            let end = offset
+                .checked_add(elems)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            if end > len {
+                return Err(CudaError::InvalidLength {
+                    what,
+                    expected: end,
+                    actual: len,
+                });
+            }
+            let byte_offset = offset
+                .checked_mul(elem_bytes)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            let byte_len = elems
+                .checked_mul(elem_bytes)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            let start = base
+                .checked_add(byte_offset as u64)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            start
+                .checked_add(byte_len as u64)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            Ok(StridedBytes {
+                base: start,
+                stride: 0,
+                len: byte_len as u64,
+                count: 1,
+            })
+        };
+        let x_bytes = region(
+            "INT8 GEMM input",
+            x.len(),
+            x.raw_address(),
+            x_offset,
+            m,
+            k,
+            size_of::<i8>(),
+        )?;
+        let w_bytes = region(
+            "INT8 GEMM weight",
+            w.len(),
+            w.raw_address(),
+            w_offset,
+            n,
+            k,
+            size_of::<i8>(),
+        )?;
+        let y_bytes = region(
+            "INT8 GEMM output",
+            y.len(),
+            y.raw_address(),
+            y_offset,
+            m,
+            n,
+            size_of::<i32>(),
+        )?;
+        if strided_intervals_overlap(y_bytes, x_bytes)
+            || strided_intervals_overlap(y_bytes, w_bytes)
+        {
+            return Err(CudaError::InvalidLaunch(
+                "INT8 GEMM output overlaps input or weight buffer",
+            ));
+        }
+        let addrs = [x_bytes.base, w_bytes.base, y_bytes.base];
+        if addrs
+            .iter()
+            .any(|addr| addr % u64::from(INT8_MIN_ALIGNMENT_BYTES) != 0)
+        {
+            return Err(CudaError::InvalidLaunch(
+                "INT8 GEMM device addresses must be at least 4-byte aligned",
+            ));
+        }
+        let min_align = if addrs
+            .iter()
+            .all(|addr| addr % u64::from(INT8_PREF_ALIGNMENT_BYTES) == 0)
+        {
+            INT8_PREF_ALIGNMENT_BYTES
+        } else {
+            INT8_MIN_ALIGNMENT_BYTES
+        };
+        let workspace_capacity = workspace.byte_len();
+        let key = ([m, n, k], min_align);
+        let needs_plan = self
+            .plans_s8_s32
+            .borrow()
+            .get(&key)
+            .is_none_or(|plan| plan.workspace_bytes > workspace_capacity);
+        if needs_plan {
+            if self.context.is_capturing() || stream.capture_status()? != CaptureStatus::None {
+                return Err(CudaError::InvalidLaunch(
+                    "cuBLASLt INT8 GEMM cannot plan during stream capture",
+                ));
+            }
+            let plan =
+                self.library
+                    .plan_s8_s32(self.handle, m, n, k, min_align, workspace_capacity)?;
+            if let Some(old_plan) = self.plans_s8_s32.borrow_mut().insert(key, plan) {
+                let _ = self.library.destroy_int8_plan(&old_plan);
+            }
+        }
+        let plans = self.plans_s8_s32.borrow();
+        let plan = &plans[&key];
+        if plan.workspace_bytes > workspace_capacity {
+            return Err(CudaError::InvalidLength {
+                what: "cuBLASLt workspace",
+                expected: plan.workspace_bytes,
+                actual: workspace_capacity,
+            });
+        }
+        let active_ws_bytes = plan.workspace_bytes;
+        let workspace_addr = if active_ws_bytes == 0 {
+            0
+        } else {
+            let address = workspace.raw_address();
+            if address % 256 != 0 {
+                return Err(CudaError::InvalidLaunch(
+                    "INT8 GEMM workspace address must be 256-byte aligned",
+                ));
+            }
+            address
+                .checked_add(active_ws_bytes as u64)
+                .ok_or(CudaError::SizeOverflow("cuBLASLt workspace"))?;
+            let workspace_region = StridedBytes {
+                base: address,
+                stride: 0,
+                len: active_ws_bytes as u64,
+                count: 1,
+            };
+            if [x_bytes, w_bytes, y_bytes]
+                .into_iter()
+                .any(|region| strided_intervals_overlap(workspace_region, region))
+            {
+                return Err(CudaError::InvalidLaunch(
+                    "INT8 GEMM workspace overlaps a matrix buffer",
+                ));
+            }
+            address
+        };
+        self.library.matmul_s8_s32(
+            self.handle,
+            plan,
+            w_bytes.base,
+            x_bytes.base,
+            y_bytes.base,
+            workspace_addr,
+            active_ws_bytes,
+            stream.inner.handle.get(),
+        )?;
+        stream.inner.submit([
+            Resource::Device(Rc::clone(&x.allocation)),
+            Resource::Device(Rc::clone(&w.allocation)),
+            Resource::Device(Rc::clone(&y.allocation)),
+            Resource::Device(Rc::clone(&workspace.allocation)),
+        ]);
+        Ok(())
+    }
+
     /// Startup-only per-shape autotuning (Unit P23): enumerates up to 16 candidates (8 for
     /// `n >= 65536`), including FP32-accumulated split-K `[2, 4]` variants for thin/deep decode
     /// shapes, benchmarks them on `stream`, caches the winning plan for `(m, n, k)`, and returns
@@ -1391,6 +1676,9 @@ impl Drop for Blas<'_> {
         }
         for plan in self.plans_f32.get_mut().values() {
             let _ = self.library.destroy_plan(plan);
+        }
+        for plan in self.plans_s8_s32.get_mut().values() {
+            let _ = self.library.destroy_int8_plan(plan);
         }
         for plan in self
             .batched_plans
