@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build the optional in-process DFlash2 library using the serving host's libtorch."""
+
 import argparse
 import os
 from pathlib import Path
@@ -16,11 +17,21 @@ def main():
     source = Path(__file__).resolve().parents[1] / "runtime/dflash2/bridge.cpp"
     args.output.parent.mkdir(parents=True, exist_ok=True)
     command = [
-        os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-fPIC", "-shared",
+        os.environ.get("CXX", "c++"),
+        "-std=c++20",
+        "-O2",
+        "-fPIC",
+        "-shared",
         f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
-        f"-I{root / 'include'}", f"-I{root / 'include/torch/csrc/api/include'}",
-        str(source), f"-L{root / 'lib'}", "-Wl,-rpath,$ORIGIN", "-Wl,--no-as-needed",
-        "-ltorch", "-ltorch_cpu", "-lc10",
+        f"-I{root / 'include'}",
+        f"-I{root / 'include/torch/csrc/api/include'}",
+        str(source),
+        f"-L{root / 'lib'}",
+        "-Wl,-rpath,$ORIGIN",
+        "-Wl,--no-as-needed",
+        "-ltorch",
+        "-ltorch_cpu",
+        "-lc10",
     ]
     if (root / "lib/libtorch_cuda.so").exists():
         command.append("-ltorch_cuda")

@@ -1,4 +1,5 @@
 """Exercise the native bridge with a scripted CPU fixture and the real cache layout."""
+
 import ctypes as c
 import os
 from pathlib import Path
@@ -17,13 +18,21 @@ class DFlash2BridgeTest(unittest.TestCase):
                 value = rows[:, 0].view(1, -1, 1, 1).expand(5, -1, 8, 128)
                 return value, value
 
-            def forward(self, anchors: torch.Tensor, positions: torch.Tensor,
-                        keys: torch.Tensor, values: torch.Tensor, valid: torch.Tensor):
+            def forward(
+                self,
+                anchors: torch.Tensor,
+                positions: torch.Tensor,
+                keys: torch.Tensor,
+                values: torch.Tensor,
+                valid: torch.Tensor,
+            ):
                 # Encode both ends of the cache to detect stale, misordered or cross-slot rows.
                 count = valid.long().sum(-1)
                 last = values[4, :, :, 7, 127].gather(1, (count - 1).unsqueeze(1)).flatten()
                 first = keys[0, :, 0, 0, 0]
-                return (first.long() + last.long() + anchors + count).unsqueeze(1) + positions[:, 1:]
+                return (first.long() + last.long() + anchors + count).unsqueeze(1) + positions[
+                    :, 1:
+                ]
 
         class Span(c.Structure):
             _fields_ = [("slot", c.c_int64), ("position", c.c_int64), ("n", c.c_int64)]
@@ -45,13 +54,15 @@ class DFlash2BridgeTest(unittest.TestCase):
         def append(spans, values):
             rows = torch.zeros(len(values), 12800, dtype=torch.bfloat16)
             rows[:, 0] = torch.tensor(values, dtype=torch.bfloat16)
-            return lib.sm80_dflash2_append(ctx, (Span * len(spans))(*spans), len(spans),
-                                           rows.data_ptr(), len(values))
+            return lib.sm80_dflash2_append(
+                ctx, (Span * len(spans))(*spans), len(spans), rows.data_ptr(), len(values)
+            )
 
         def draft(spans):
             out = (c.c_int32 * (len(spans) * 7))()
-            self.assertIsNone(lib.sm80_dflash2_draft(ctx, (Span * len(spans))(*spans),
-                                                     len(spans), out))
+            self.assertIsNone(
+                lib.sm80_dflash2_draft(ctx, (Span * len(spans))(*spans), len(spans), out)
+            )
             return list(out)
 
         with tempfile.TemporaryDirectory() as work:
@@ -63,8 +74,9 @@ class DFlash2BridgeTest(unittest.TestCase):
                 self.assertIsNone(lib.sm80_dflash2_fork(ctx, 0, 2))
                 self.assertIsNone(append([Span(2, 2, 1)], [20]))
                 self.assertIsNotNone(append([Span(0, 2, 1), Span(1, 7, 1)], [90, 80]))
-                self.assertEqual(draft([Span(0, 2, 4), Span(1, 1, 0), Span(2, 3, 2)])[::7],
-                                 [19, 25, 32])
+                self.assertEqual(
+                    draft([Span(0, 2, 4), Span(1, 1, 0), Span(2, 3, 2)])[::7], [19, 25, 32]
+                )
                 self.assertIsNone(lib.sm80_dflash2_reset(ctx, 1))
                 self.assertIsNone(append([Span(1, 0, 2049)], [80, 2] + [3] * 2046 + [7]))
                 self.assertEqual(draft([Span(1, 2049, 0)])[0], 2 + 7 + 2048 + 2050)

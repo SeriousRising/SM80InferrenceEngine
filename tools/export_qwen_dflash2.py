@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
@@ -76,8 +77,15 @@ class Layer(nn.Module):
         self.q_norm, self.k_norm = p("self_attn.q_norm.weight"), p("self_attn.k_norm.weight")
         self.q_w, self.k_w = p("self_attn.q_proj.weight"), p("self_attn.k_proj.weight")
         self.v_w, self.o_w = p("self_attn.v_proj.weight"), p("self_attn.o_proj.weight")
-        self.gate_w, self.up_w, self.down_w = p("mlp.gate_proj.weight"), p("mlp.up_proj.weight"), p("mlp.down_proj.weight")
-        self.a_proj, self.a_base = p("attention_conv.kernel_projection.weight"), p("attention_conv.base_kernel")
+        self.gate_w, self.up_w, self.down_w = (
+            p("mlp.gate_proj.weight"),
+            p("mlp.up_proj.weight"),
+            p("mlp.down_proj.weight"),
+        )
+        self.a_proj, self.a_base = (
+            p("attention_conv.kernel_projection.weight"),
+            p("attention_conv.base_kernel"),
+        )
         self.m_proj, self.m_base = p("mlp_conv.kernel_projection.weight"), p("mlp_conv.base_kernel")
 
     def kv(self, x: Tensor, inv_freq: Tensor, pos: Tensor) -> tuple[Tensor, Tensor]:
@@ -86,15 +94,32 @@ class Layer(nn.Module):
         v = F.linear(x, self.v_w).view(-1, self.nkv, self.hd)
         return rope(k, pos, inv_freq), v
 
-    def forward(self, h: Tensor, res: Tensor, pos: Tensor, inv_freq: Tensor, kc: Tensor, vc: Tensor,
-                kpos: Tensor, kvalid: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(
+        self,
+        h: Tensor,
+        res: Tensor,
+        pos: Tensor,
+        inv_freq: Tensor,
+        kc: Tensor,
+        vc: Tensor,
+        kpos: Tensor,
+        kvalid: Tensor,
+    ) -> tuple[Tensor, Tensor]:
         b, s, _ = h.shape
         res = res + h
         x = rms(res, self.in_ln, self.eps)
         coef = F.linear(x, self.a_proj).view(b, s, 2, self.taps, -1)
         x = gconv(x, coef[:, :, 0], self.a_base[0], self.group)
-        q = rope(rms(F.linear(x, self.q_w).view(b, s, self.nh, self.hd), self.q_norm, self.eps), pos, inv_freq)
-        k = rope(rms(F.linear(x, self.k_w).view(b, s, self.nkv, self.hd), self.k_norm, self.eps), pos, inv_freq)
+        q = rope(
+            rms(F.linear(x, self.q_w).view(b, s, self.nh, self.hd), self.q_norm, self.eps),
+            pos,
+            inv_freq,
+        )
+        k = rope(
+            rms(F.linear(x, self.k_w).view(b, s, self.nkv, self.hd), self.k_norm, self.eps),
+            pos,
+            inv_freq,
+        )
         v = F.linear(x, self.v_w).view(b, s, self.nkv, self.hd)
         kk, vv = torch.cat([kc, k], 1), torch.cat([vc, v], 1)
         allpos = torch.cat([kpos, pos], 1)
@@ -103,8 +128,11 @@ class Layer(nn.Module):
             vis = vis & ((allpos.unsqueeze(1) - pos.unsqueeze(2)).abs() < self.window)
         rep = self.nh // self.nkv
         a = F.scaled_dot_product_attention(
-            q.transpose(1, 2), kk.transpose(1, 2).repeat_interleave(rep, 1),
-            vv.transpose(1, 2).repeat_interleave(rep, 1), attn_mask=vis.unsqueeze(1))
+            q.transpose(1, 2),
+            kk.transpose(1, 2).repeat_interleave(rep, 1),
+            vv.transpose(1, 2).repeat_interleave(rep, 1),
+            attn_mask=vis.unsqueeze(1),
+        )
         o = F.linear(a.transpose(1, 2).reshape(b, s, self.nh * self.hd), self.o_w)
         o = gconv(o, coef[:, :, 1], self.a_base[1], self.group)
         res = res + o
@@ -123,14 +151,35 @@ class DFlash2Draft(nn.Module):
         self.out_scale, self.softcap = cfg["output_multiplier"], cfg["softcap"]
         windows = cfg["windows"]
         self.layers = nn.ModuleList(
-            [Layer({k[len(f"layers.{i}."):]: t for k, t in w.items() if k.startswith(f"layers.{i}.")}, cfg, windows[i])
-             for i in range(cfg["layers"])])
+            [
+                Layer(
+                    {
+                        k[len(f"layers.{i}.") :]: t
+                        for k, t in w.items()
+                        if k.startswith(f"layers.{i}.")
+                    },
+                    cfg,
+                    windows[i],
+                )
+                for i in range(cfg["layers"])
+            ]
+        )
         p = lambda n: nn.Parameter(w[n], requires_grad=False)
-        self.fc, self.hidden_norm, self.norm = p("fc.weight"), p("hidden_norm.weight"), p("norm.weight")
+        self.fc, self.hidden_norm, self.norm = (
+            p("fc.weight"),
+            p("hidden_norm.weight"),
+            p("norm.weight"),
+        )
         self.sel_proj = p("candidate_selector.hidden_projection.weight")
-        self.pred_cb, self.succ_cb = p("candidate_selector.predecessor_codebook"), p("candidate_selector.successor_codebook")
+        self.pred_cb, self.succ_cb = (
+            p("candidate_selector.predecessor_codebook"),
+            p("candidate_selector.successor_codebook"),
+        )
         self.embed, self.lm_head = p("embed_tokens.weight"), p("lm_head.weight")
-        inv = 1.0 / (cfg["rope_theta"] ** (torch.arange(0, cfg["head_dim"], 2, dtype=torch.float32) / cfg["head_dim"]))
+        inv = 1.0 / (
+            cfg["rope_theta"]
+            ** (torch.arange(0, cfg["head_dim"], 2, dtype=torch.float32) / cfg["head_dim"])
+        )
         self.register_buffer("inv_freq", inv)
 
     @torch.jit.export
@@ -145,8 +194,9 @@ class DFlash2Draft(nn.Module):
         return torch.stack(ks), torch.stack(vs)
 
     @torch.jit.export
-    def forward_scores(self, anchors: Tensor, positions: Tensor, keys: Tensor, values: Tensor,
-                       valid: Tensor) -> tuple[Tensor, Tensor]:
+    def forward_scores(
+        self, anchors: Tensor, positions: Tensor, keys: Tensor, values: Tensor, valid: Tensor
+    ) -> tuple[Tensor, Tensor]:
         b = anchors.shape[0]
         ids = torch.full_like(positions, self.mask_id)
         ids[:, 0] = anchors
@@ -165,10 +215,14 @@ class DFlash2Draft(nn.Module):
             vals = torch.tanh(vals / self.softcap) * self.softcap
         hp = F.linear(hid, self.sel_proj)
         pred_ids = torch.cat([anchors.view(b, 1, 1).expand(b, 1, self.top_k), cand[:, :-1]], 1)
-        edge = torch.einsum("blpr,blcr->blpc", self.pred_cb[pred_ids] * hp.unsqueeze(2), self.succ_cb[cand])
+        edge = torch.einsum(
+            "blpr,blcr->blpc", self.pred_cb[pred_ids] * hp.unsqueeze(2), self.succ_cb[cand]
+        )
         return cand, vals.unsqueeze(2) + edge
 
-    def forward(self, anchors: Tensor, positions: Tensor, keys: Tensor, values: Tensor, valid: Tensor) -> Tensor:
+    def forward(
+        self, anchors: Tensor, positions: Tensor, keys: Tensor, values: Tensor, valid: Tensor
+    ) -> Tensor:
         cand, scores = self.forward_scores(anchors, positions, keys, values, valid)
         b, steps = cand.shape[0], cand.shape[1]
         rows = torch.arange(b, device=cand.device)
@@ -182,23 +236,48 @@ class DFlash2Draft(nn.Module):
 
 
 def expected_shapes(c: dict) -> dict:
-    h, i, hd, nh, nkv = c["hidden_size"], c["intermediate_size"], c["head_dim"], c["num_attention_heads"], c["num_key_value_heads"]
+    h, i, hd, nh, nkv = (
+        c["hidden_size"],
+        c["intermediate_size"],
+        c["head_dim"],
+        c["num_attention_heads"],
+        c["num_key_value_heads"],
+    )
     d = c["dflash_config"]
-    taps, group, rank, v = d["conv_kernel_size"], d["conv_group_size"], d["selector_rank"], c["vocab_size"]
+    taps, group, rank, v = (
+        d["conv_kernel_size"],
+        d["conv_group_size"],
+        d["selector_rank"],
+        c["vocab_size"],
+    )
     fc_in = (c.get("target_hidden_size") or h) * len(d["target_layer_ids"])
-    s = {"fc.weight": (h, fc_in), "hidden_norm.weight": (h,), "norm.weight": (h,),
-         "candidate_selector.hidden_projection.weight": (rank, h),
-         "candidate_selector.predecessor_codebook": (v, rank), "candidate_selector.successor_codebook": (v, rank)}
+    s = {
+        "fc.weight": (h, fc_in),
+        "hidden_norm.weight": (h,),
+        "norm.weight": (h,),
+        "candidate_selector.hidden_projection.weight": (rank, h),
+        "candidate_selector.predecessor_codebook": (v, rank),
+        "candidate_selector.successor_codebook": (v, rank),
+    }
     for n in range(c["num_hidden_layers"]):
         for conv in ("attention_conv", "mlp_conv"):
             s[f"layers.{n}.{conv}.base_kernel"] = (2, taps, h)
             s[f"layers.{n}.{conv}.kernel_projection.weight"] = (2 * taps * (h // group), h)
-        s.update({f"layers.{n}.input_layernorm.weight": (h,), f"layers.{n}.post_attention_layernorm.weight": (h,),
-                  f"layers.{n}.self_attn.q_norm.weight": (hd,), f"layers.{n}.self_attn.k_norm.weight": (hd,),
-                  f"layers.{n}.self_attn.q_proj.weight": (nh * hd, h), f"layers.{n}.self_attn.k_proj.weight": (nkv * hd, h),
-                  f"layers.{n}.self_attn.v_proj.weight": (nkv * hd, h), f"layers.{n}.self_attn.o_proj.weight": (h, nh * hd),
-                  f"layers.{n}.mlp.gate_proj.weight": (i, h), f"layers.{n}.mlp.up_proj.weight": (i, h),
-                  f"layers.{n}.mlp.down_proj.weight": (h, i)})
+        s.update(
+            {
+                f"layers.{n}.input_layernorm.weight": (h,),
+                f"layers.{n}.post_attention_layernorm.weight": (h,),
+                f"layers.{n}.self_attn.q_norm.weight": (hd,),
+                f"layers.{n}.self_attn.k_norm.weight": (hd,),
+                f"layers.{n}.self_attn.q_proj.weight": (nh * hd, h),
+                f"layers.{n}.self_attn.k_proj.weight": (nkv * hd, h),
+                f"layers.{n}.self_attn.v_proj.weight": (nkv * hd, h),
+                f"layers.{n}.self_attn.o_proj.weight": (h, nh * hd),
+                f"layers.{n}.mlp.gate_proj.weight": (i, h),
+                f"layers.{n}.mlp.up_proj.weight": (i, h),
+                f"layers.{n}.mlp.down_proj.weight": (h, i),
+            }
+        )
     return s
 
 
@@ -207,28 +286,73 @@ def module_config(c: dict) -> dict:
     rp = c.get("rope_parameters") or {}
     if rp.get("rope_type", "default") != "default" or c.get("partial_rotary_factor", 1.0) != 1.0:
         raise SystemExit("only default full-head rope is implemented")
-    if c.get("is_causal") or d.get("causal") or d.get("attention_sink_bias") or c.get("attention_bias"):
+    if (
+        c.get("is_causal")
+        or d.get("causal")
+        or d.get("attention_sink_bias")
+        or c.get("attention_bias")
+    ):
         raise SystemExit("causal / sink-bias / attention-bias DFlash2 variants are not implemented")
     if d.get("use_aux_hidden_state", True) is not True:
         raise SystemExit("drafter without aux hidden state is not implemented")
     types = c.get("layer_types") or [None] * c["num_hidden_layers"]
     width = d.get("swa_window_size", c.get("sliding_window")) or 0
-    windows = [width if (t == "sliding_attention" or (t is None and d.get("use_swa"))) else 0 for t in types]
+    windows = [
+        width if (t == "sliding_attention" or (t is None and d.get("use_swa"))) else 0
+        for t in types
+    ]
     if any(t == "sliding_attention" for t in types) and width <= 0:
         raise SystemExit("sliding attention without a window size")
-    return {"layers": c["num_hidden_layers"], "heads": c["num_attention_heads"], "kv_heads": c["num_key_value_heads"],
-            "head_dim": c["head_dim"], "eps": float(c["rms_norm_eps"]), "group": d["conv_group_size"],
-            "block": d["block_size"], "top_k": d["selector_top_k"], "mask_id": d["mask_token_id"],
-            "embed_scale": float(d.get("input_embedding_scale", 1.0)),
-            "output_multiplier": float(d.get("output_multiplier", 1.0)),
-            "softcap": float(d.get("final_logit_softcapping") or 0.0),
-            "rope_theta": float(rp.get("rope_theta", c.get("rope_theta", 1000000))), "windows": windows}
+    return {
+        "layers": c["num_hidden_layers"],
+        "heads": c["num_attention_heads"],
+        "kv_heads": c["num_key_value_heads"],
+        "head_dim": c["head_dim"],
+        "eps": float(c["rms_norm_eps"]),
+        "group": d["conv_group_size"],
+        "block": d["block_size"],
+        "top_k": d["selector_top_k"],
+        "mask_id": d["mask_token_id"],
+        "embed_scale": float(d.get("input_embedding_scale", 1.0)),
+        "output_multiplier": float(d.get("output_multiplier", 1.0)),
+        "softcap": float(d.get("final_logit_softcapping") or 0.0),
+        "rope_theta": float(rp.get("rope_theta", c.get("rope_theta", 1000000))),
+        "windows": windows,
+    }
+
+
+def validate_v16_config(checkpoint: dict) -> None:
+    """Verify the dimensions, taps and attention window hard-coded in the native bridge."""
+    cfg = module_config(checkpoint)
+    d = checkpoint["dflash_config"]
+    actual = (
+        checkpoint["hidden_size"],
+        cfg["layers"],
+        cfg["kv_heads"],
+        cfg["head_dim"],
+        checkpoint["vocab_size"],
+        cfg["block"],
+        list(d["target_layer_ids"]),
+        cfg["windows"],
+    )
+    expected = (2560, 5, 8, 128, 248320, 8, [5, 15, 25, 35, 45], [2048] * 5)
+    if actual != expected:
+        raise SystemExit(
+            f"checkpoint is incompatible with the native Qwen v16 DFlash2 layout: {actual}"
+        )
 
 
 def load_target(target: Path, vocab: int, hidden: int) -> dict:
     from safetensors import safe_open
-    want = {"embed_tokens.weight": ("model.language_model.embed_tokens.weight", "model.embed_tokens.weight", "embed_tokens.weight"),
-            "lm_head.weight": ("lm_head.weight", "model.language_model.lm_head.weight")}
+
+    want = {
+        "embed_tokens.weight": (
+            "model.language_model.embed_tokens.weight",
+            "model.embed_tokens.weight",
+            "embed_tokens.weight",
+        ),
+        "lm_head.weight": ("lm_head.weight", "model.language_model.lm_head.weight"),
+    }
     found: dict = {}
     for shard in sorted(target.glob("*.safetensors")):
         with safe_open(shard, "pt", device="cpu") as f:
@@ -245,30 +369,48 @@ def load_target(target: Path, vocab: int, hidden: int) -> dict:
     return found
 
 
-def export(drafter: Path, target: Path, output: Path) -> dict:
+def export(drafter: Path, target: Path, output: Path, *, native_v16: bool = False) -> dict:
     from safetensors.torch import load_file
+
     c = json.loads((drafter / "config.json").read_text())
+    if native_v16:
+        validate_v16_config(c)
     shapes = expected_shapes(c)
     w = load_file(str(drafter / "model.safetensors"))
     if set(w) != set(shapes):
-        raise SystemExit(f"checkpoint tensors differ from the DFlash2 layout: missing {sorted(set(shapes) - set(w))[:5]}, "
-                         f"unexpected {sorted(set(w) - set(shapes))[:5]}")
+        raise SystemExit(
+            f"checkpoint tensors differ from the DFlash2 layout: missing {sorted(set(shapes) - set(w))[:5]}, "
+            f"unexpected {sorted(set(w) - set(shapes))[:5]}"
+        )
     for n, s in shapes.items():
         if tuple(w[n].shape) != s:
             raise SystemExit(f"{n}: shape {tuple(w[n].shape)} != {s}")
     w.update(load_target(target, c["vocab_size"], c["hidden_size"]))
+    if native_v16 and any(tensor.dtype != torch.bfloat16 for tensor in w.values()):
+        raise SystemExit("native Qwen v16 export requires BF16 draft weights and target tables")
     mask_file = drafter / "mask_embedding.pt"
     if mask_file.exists():  # vLLM overrides embed[mask_token_id] with this tensor
         m = torch.load(mask_file, weights_only=True)
         m = (m["embedding"] if isinstance(m, dict) else m).reshape(-1)
         w["embed_tokens.weight"] = w["embed_tokens.weight"].clone()
-        w["embed_tokens.weight"][c["dflash_config"]["mask_token_id"]] = m.to(w["embed_tokens.weight"].dtype)
+        w["embed_tokens.weight"][c["dflash_config"]["mask_token_id"]] = m.to(
+            w["embed_tokens.weight"].dtype
+        )
     cfg = module_config(c)
     module = torch.jit.script(DFlash2Draft(w, cfg).eval())
-    manifest = {"format": FORMAT, "config": cfg, "checkpoint_tensors": len(shapes), "source_config": c}
-    tmp = output.with_name(output.name + ".tmp")
-    torch.jit.save(module, str(tmp), _extra_files={"manifest.json": json.dumps(manifest)})
-    os.replace(tmp, output)
+    manifest = {
+        "format": FORMAT,
+        "config": cfg,
+        "checkpoint_tensors": len(shapes),
+        "source_config": c,
+    }
+    with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".pt", delete=False) as scratch:
+        tmp = Path(scratch.name)
+    try:
+        torch.jit.save(module, str(tmp), _extra_files={"manifest.json": json.dumps(manifest)})
+        os.replace(tmp, output)
+    finally:
+        tmp.unlink(missing_ok=True)
     return manifest
 
 
@@ -278,7 +420,7 @@ def main(argv=None) -> int:
     ap.add_argument("--target", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
     a = ap.parse_args(argv)
-    m = export(a.drafter, a.target, a.output)
+    m = export(a.drafter, a.target, a.output, native_v16=True)
     print(f"wrote {a.output}: {m['checkpoint_tensors']} drafter tensors + target embed/lm_head")
     return 0
 
