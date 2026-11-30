@@ -1,5 +1,11 @@
 # Next steps
 
+## November 29 upstream CUDA comparison
+
+| Unit | Result on VM131 | State | Subagent model, effort and review rounds |
+| --- | --- | --- | --- |
+| A100 Pro vLLM and TensorFold transfers | Ten unseeded batches of the author's eight prompts per profile. Native MTP delivered 954.7 output tok/s. TensorFold's proposal support, compact query grouping and the fused vLLM temporal convolution raised native DFlash2 from 521.0 to 626.4 tok/s (+20.2%). On the same cards, keeping dense projections whole raised TensorFold TP2 from 85.0 to 92.5 tok/s over three unseeded batches. Forcing direct PCIe transfers through the host bridge yielded 58.0 tok/s. | Original live v16 MTP restored and verified. Opt-in benchmark profiles on `perf/upstream-sm80-transfer`. [Measurements, correctness and reproduction](docs/upstream-sm80-transfer.md) | GPT-6.2 Astra, Max throughout. Three independent review rounds. Final native serving review passed with zero findings. |
+
 ## November 29 Qwen DFlash2 on native v16
 
 | Unit | Result on VM131 | State | Subagent model, effort and review rounds |
