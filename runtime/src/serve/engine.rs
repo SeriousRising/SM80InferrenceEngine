@@ -66,6 +66,7 @@ pub struct EngineConfig {
     inkling_loop_cd_cli: LoopCdCli,
     pub rank0_package: Option<PathBuf>,
     pub rank1_package: Option<PathBuf>,
+    pub dflash2: Option<PathBuf>,
     pub mtp_package: Option<PathBuf>,
     pub mtp: usize,
     /// Optional single-request (`c1`) Qwen 3.8 MTP draft width (`--mtp-c1-drafts N`, `1..=7`,
@@ -247,6 +248,7 @@ impl Default for EngineConfig {
         Self {
             rank0_package: None,
             rank1_package: None,
+            dflash2: None,
             mtp_package: None,
             mtp: 0,
             mtp_c1_drafts: None,
@@ -1161,6 +1163,12 @@ impl EngineConfig {
     /// Cross-flag checks both binaries share; resolves `--gemm`.
     pub fn finish(&mut self) -> Result<(), String> {
         let inkling2 = self.is_inkling2();
+        if self.dflash2.is_some() {
+            if inkling2 || self.mtp != 0 || self.mtp_package.is_some() || self.draft_sampling {
+                return Err("--dflash2 requires a two-rank Qwen target without an MTP drafter or --draft-sampling".into());
+            }
+            self.options.max_decode_tokens = Some(super::dflash2_engine::K + 1);
+        }
         let prefill_limit = if inkling2 {
             MAX_INKLING2_STEP_TOKENS
         } else {
@@ -2392,7 +2400,9 @@ impl EngineConfig {
 
     /// Effective speculative draft count (`0..=7` for both Inkling-2 and Qwen).
     pub fn effective_drafts(&self) -> usize {
-        if self.is_inkling2() {
+        if self.dflash2.is_some() {
+            super::dflash2_engine::K
+        } else if self.is_inkling2() {
             self.effective_dspark_drafts()
         } else {
             self.mtp
@@ -3118,7 +3128,7 @@ fn load_engine_with(
                     .contains(&Int8ProjectionFamily::LmHead);
             let options1 = ExecutorOptions {
                 final_head: true,
-                head_multi: config.mtp > 0,
+                head_multi: config.mtp > 0 || config.dflash2.is_some(),
                 head_margins: record_margins,
                 head_topk_check: config.check_topk,
                 layers: Some(rank1_layers),
@@ -8657,6 +8667,27 @@ pub fn native_batched_engine(
     let mut generator = generator
         .into_batched()
         .map_err(|error| error.to_string())?;
+    if let Some(path) = &config.dflash2 {
+        let backend = super::dflash2_engine::Backend::new(generator, path, config.device1)?;
+        eprintln!(
+            "DFlash2 k=7, synchronous target verification and prefill, no speculative pipeline"
+        );
+        return Ok(Box::new(
+            BatchedScheduler::new(
+                backend,
+                max_batch,
+                config.prefill_chunk,
+                config.max_context(),
+                eos_ids,
+            )
+            .with_batched_prefill(batched_prefill)
+            .with_lookup_shadow(config.lookup_shadow)
+            .with_prefix_cache(prefix_cache)
+            .with_group_prefix_cache(config.group_prefix_cache)
+            .with_tool_call_header_newline(header)
+            .with_thinking_budget(budget),
+        ));
+    }
     generator
         .set_overlap_prefill(config.pp_overlap_prefill)
         .map_err(|error| error.to_string())?;

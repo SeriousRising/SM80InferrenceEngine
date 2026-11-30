@@ -4,6 +4,7 @@
 //! (`engine`), and the single-worker HTTP server (`http`).
 //! See docs/native-serve.md for the API surface and GPU commands.
 
+mod dflash2_engine;
 pub mod dp;
 pub mod engine;
 pub mod http;

@@ -5301,6 +5301,17 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         &self.rank0
     }
 
+    pub(crate) fn enable_dflash2_taps(&mut self) -> Result<(), ExecutorError> {
+        self.rank0.enable_dflash2_taps()?;
+        self.rank1.enable_dflash2_taps()
+    }
+
+    pub(crate) fn dflash2_features(&mut self, rows: usize) -> Result<Vec<u16>, ExecutorError> {
+        let mut taps = self.rank0.read_dflash2_taps(rows)?;
+        taps.extend(self.rank1.read_dflash2_taps(rows)?);
+        interleave_dflash2_taps(taps, rows)
+    }
+
     pub fn max_decode_tokens(&self) -> usize {
         self.rank0
             .max_decode_tokens()
@@ -5317,6 +5328,31 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     pub(crate) fn rank1_executor(&self) -> &Layer0Executor<'ctx1> {
         &self.rank1
     }
+}
+
+fn interleave_dflash2_taps(
+    mut taps: Vec<(usize, Vec<u16>)>,
+    rows: usize,
+) -> Result<Vec<u16>, ExecutorError> {
+    taps.sort_by_key(|(layer, _)| *layer);
+    if taps.iter().map(|(layer, _)| *layer).ne([5, 15, 25, 35, 45])
+        || taps
+            .iter()
+            .any(|(_, values)| values.len() != rows * super::HIDDEN_SIZE)
+    {
+        return Err(ExecutorError::InvalidBatch(
+            "incorrect DFlash2 target layer taps or row count".into(),
+        ));
+    }
+    let mut features = Vec::with_capacity(rows * 5 * super::HIDDEN_SIZE);
+    for row in 0..rows {
+        for (_, values) in &taps {
+            features.extend_from_slice(
+                &values[row * super::HIDDEN_SIZE..(row + 1) * super::HIDDEN_SIZE],
+            );
+        }
+    }
+    Ok(features)
 }
 
 /// The shared shape contract of every batched verify entry point:
@@ -5400,6 +5436,29 @@ impl Drop for BatchedGenerator<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dflash2_interleaves_rows_in_trained_layer_order() {
+        use super::super::HIDDEN_SIZE;
+        let taps: Vec<_> = [25, 5, 45, 15, 35]
+            .into_iter()
+            .map(|layer| {
+                let mut values = vec![layer as u16; HIDDEN_SIZE];
+                values.extend(std::iter::repeat_n(layer as u16 + 100, HIDDEN_SIZE));
+                (layer, values)
+            })
+            .collect();
+        let features = super::interleave_dflash2_taps(taps.clone(), 2).unwrap();
+        let labels: Vec<_> = features
+            .chunks_exact(HIDDEN_SIZE)
+            .map(|chunk| {
+                assert!(chunk.iter().all(|x| *x == chunk[0]));
+                chunk[0]
+            })
+            .collect();
+        assert_eq!(labels, [5, 15, 25, 35, 45, 105, 115, 125, 135, 145]);
+        assert!(super::interleave_dflash2_taps(taps, 1).is_err());
+    }
+
     use super::*;
 
     const BOTH: Option<PeerAccess> = Some(PeerAccess {

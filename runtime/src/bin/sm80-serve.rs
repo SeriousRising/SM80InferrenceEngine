@@ -74,6 +74,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --dp N                       data-parallel independent replicas (1 or 2, default 1; --dp 2 runs zero-PCIe multi-GPU replicas for single-GPU Inkling-2 packages or --mock-engine)\n\
                      --default-max-tokens N       completion cap when the request sets none (default 256); a request's max_tokens above the room its prompt leaves in --max-context is lowered to that room\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
+                     --dflash2 FILE               native scripted Qwen DFlash2, seven drafts with synchronous target verification\n\
                      --max-batch N                concurrent greedy requests decoded together, 1..=--slots (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
                      --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1 and no --mtp; default off)\n\
                      --pp-pipeline-mtp            pipeline two batched-MTP request groups across the devices (only with --max-batch > 1 and --mtp K; default off)\n\
@@ -116,6 +117,13 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--rebalance-groups" => engine.rebalance_groups = true,
             "--batched-prefill" => batched_prefill = true,
             "--group-prefix-cache" => engine.group_prefix_cache = true,
+            "--dflash2" => {
+                engine.dflash2 = Some(
+                    args.next()
+                        .ok_or("--dflash2 requires a scripted model file")?
+                        .into(),
+                )
+            }
             "--listen"
             | "--model"
             | "--dp"
@@ -226,6 +234,9 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         }
     }
     engine.finish()?;
+    if engine.dflash2.is_some() && mock_engine {
+        return Err("--dflash2 requires the native target".into());
+    }
     let inkling2 = engine.is_inkling2();
     if !inkling2 && max_batch > sm80_runtime::executor::MAX_REQUESTS {
         return Err(format!(
@@ -447,7 +458,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let mut arguments = arguments;
     arguments.serve.max_context = arguments.engine.max_context();
     let max_context = arguments.serve.max_context;
-    let batched = arguments.max_batch > 1;
+    let batched = arguments.max_batch > 1 || arguments.engine.dflash2.is_some();
     let batched_prefill = arguments.batched_prefill && batched;
     if arguments.pipeline_decode && !batched {
         eprintln!("--pp-pipeline-decode ignored without --max-batch > 1");
@@ -811,11 +822,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             arguments.max_batch,
             config.prefill_chunk,
             batched_prefill,
-            config.pp_overlap_prefill,
+            config.pp_overlap_prefill && config.dflash2.is_none(),
             config.pp_peer_double_buffer,
             config.pp_prefill_async_dma,
             overlap_mixed_turns,
-            arguments.pipeline_decode && config.mtp == 0,
+            arguments.pipeline_decode && config.mtp == 0 && config.dflash2.is_none(),
             config.mtp,
             config
                 .mtp_c1_drafts
@@ -958,6 +969,38 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<super::Arguments>, String> {
         arguments_from(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn dflash2_uses_seven_drafts_without_mtp_weights() {
+        let args = [
+            "--rank0-package",
+            "a.qep",
+            "--rank1-package",
+            "b.qep",
+            "--kernels",
+            "kernels",
+            "--dflash2",
+            "draft.pt",
+            "--max-batch",
+            "8",
+            "--slots",
+            "8",
+        ];
+        let config = parse(&args).unwrap().unwrap().engine;
+        assert_eq!(
+            config.dflash2.as_deref(),
+            Some(std::path::Path::new("draft.pt"))
+        );
+        assert_eq!(config.effective_drafts(), 7);
+        assert_eq!(config.options.max_decode_tokens, Some(8));
+        for incompatible in [
+            ["--mtp", "4"].as_slice(),
+            &["--mock-engine"],
+            &["--mtp-package", "draft.qep"],
+        ] {
+            assert!(parse(&[args.as_slice(), incompatible].concat()).is_err());
+        }
     }
 
     #[test]
