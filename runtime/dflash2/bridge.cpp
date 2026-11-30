@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "draft_forward.h"
 
 namespace {
 using at::Tensor;
@@ -24,12 +25,18 @@ struct Model {
     at::Device device;
     torch::jit::Module module;
     std::vector<Slot> slots;
+#ifdef SM80_DFLASH2_GRAPHS
+    dflash2::DraftGraphs graphs;
+#endif
     Model(const char *path, int ordinal, int64_t count)
         : device(ordinal < 0 ? at::Device(at::kCPU) : at::Device(at::kCUDA, ordinal)),
           module(torch::jit::load(path, device)), slots(count) {
         module.eval();
         module.get_method("project");
         module.get_method("forward");
+#ifdef SM80_DFLASH2_GRAPHS
+        graphs.enable(device);
+#endif
     }
 
     Slot &slot(int64_t id) {
@@ -116,6 +123,39 @@ struct Model {
         }
     }
 
+    void pack(dflash2::DraftInputs &in, int64_t length, const Span *spans,
+              const std::vector<int64_t> &anchors, const std::vector<int64_t> &starts,
+              const std::vector<int64_t> &lengths) {
+        int64_t n = starts.size();
+        auto options = at::TensorOptions().device(device);
+        if (!in.keys.defined()) {
+            in.keys = at::empty({layers, n, length, heads, width}, options.dtype(at::kBFloat16));
+            in.values = at::empty_like(in.keys);
+        }
+        // In particular, clear old tail rows after lane reorder, reset or reuse.
+        in.keys.zero_();
+        in.values.zero_();
+        for (int64_t i = 0; i < n; ++i) {
+            const auto &cache = slot(spans[i].slot);
+            int64_t first = starts[i] - lengths[i];
+            move_ring(cache.keys, in.keys.select(1, i).narrow(1, 0, lengths[i]), first, false);
+            move_ring(cache.values, in.values.select(1, i).narrow(1, 0, lengths[i]), first, false);
+        }
+        auto integer = options.dtype(at::kLong);
+        auto positions = at::tensor(starts, at::kLong).to(device).unsqueeze(1) + at::arange(block, integer);
+        auto valid = at::arange(length, integer) < at::tensor(lengths, at::kLong).to(device).unsqueeze(1);
+        auto tokens = at::tensor(anchors, at::kLong).to(device);
+        if (in.anchors.defined()) {
+            in.anchors.copy_(tokens);
+            in.positions.copy_(positions);
+            in.valid.copy_(valid);
+        } else {
+            in.anchors = std::move(tokens);
+            in.positions = std::move(positions);
+            in.valid = std::move(valid);
+        }
+    }
+
     void draft(const Span *spans, int64_t n, int32_t *out) {
         validate(spans, n);
         std::vector<int64_t> anchors, starts, lengths;
@@ -129,21 +169,18 @@ struct Model {
             lengths.push_back(std::min(window, s.position));
         }
         int64_t length = *std::max_element(lengths.begin(), lengths.end());
-        auto options = at::TensorOptions().device(device);
-        // Zero padding keeps masked attention finite even for allocators that recycle NaNs.
-        auto keys = at::zeros({layers, n, length, heads, width}, options.dtype(at::kBFloat16));
-        auto values = at::zeros_like(keys);
-        for (int64_t i = 0; i < n; ++i) {
-            const auto &cache = slot(spans[i].slot);
-            int64_t first = starts[i] - lengths[i];
-            move_ring(cache.keys, keys.select(1, i).narrow(1, 0, lengths[i]), first, false);
-            move_ring(cache.values, values.select(1, i).narrow(1, 0, lengths[i]), first, false);
+        auto fill = [&](dflash2::DraftInputs &in, int64_t capacity) {
+            pack(in, capacity, spans, anchors, starts, lengths);
+        };
+        Tensor tokens;
+#ifdef SM80_DFLASH2_GRAPHS
+        tokens = graphs.try_forward(module, n, length, fill);
+#endif
+        if (!tokens.defined()) {
+            dflash2::DraftInputs eager;
+            fill(eager, length);
+            tokens = eager.forward(module);
         }
-        auto integer = options.dtype(at::kLong);
-        auto positions = at::tensor(starts, at::kLong).to(device).unsqueeze(1) + at::arange(block, integer);
-        auto valid = at::arange(length, integer) < at::tensor(lengths, at::kLong).to(device).unsqueeze(1);
-        auto tokens = module.forward({at::tensor(anchors, at::kLong).to(device), positions,
-                                      keys, values, valid}).toTensor();
         TORCH_CHECK(tokens.dim() == 2 && tokens.size(0) == n && tokens.size(1) == block - 1 &&
                     tokens.scalar_type() == at::kLong, "invalid DFlash2 proposal block");
         auto ids = tokens.to(at::kCPU).contiguous();
