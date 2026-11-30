@@ -1,0 +1,250 @@
+{
+  "date": "2026-11-29",
+  "rig": "VM131, 2 x CMP 170HX, 74 SM per GPU, 175 W, PCIe Gen2 x16/x4",
+  "target": "Qwen3.8-Flash-Next-NVFP4",
+  "target_profile": {
+    "pipeline_split": [
+      26,
+      22
+    ],
+    "slots": 16,
+    "max_batch": 16,
+    "max_context": 16384,
+    "prefill_chunk": 2048,
+    "prefix_cache": 0
+  },
+  "comparison": {
+    "reference_tok_s": [
+      1121,
+      1129
+    ],
+    "reference_midpoint_tok_s": 1125,
+    "upstream_commit": "d4bba8ae3cc43ac2345953d3c8da0a8f36ae5561",
+    "upstream_workload": "https://github.com/misericorde98/a100pro-qwen38-flash-next-vllm/blob/d4bba8ae3cc43ac2345953d3c8da0a8f36ae5561/bench/conc8.py",
+    "upstream_hardware_and_engine": "Two unlocked CMP 170HX (126 / 124 SM), PCIe 3.0 x16, vLLM TP2+EP, heretic W4A16 target",
+    "qualification": "Only two sampled batches per native engine. The published run also changes hardware, quantization, engine and parallelism."
+  },
+  "protocol": {
+    "requests_per_batch": 8,
+    "warmup_output_cap": 64,
+    "measured_output_cap": 800,
+    "repetitions": 2,
+    "stop": "EOS or output cap",
+    "throughput": "sum of response completion tokens / monotonic wall time until the last response; pool by total tokens / total seconds",
+    "request": {
+      "model": "qwen3.8-flash-next",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "repetition_penalty": 1.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "stream": false,
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    "upstream_script_sha256": "c45f3c794c9ef96d05679dde9e1820707f5ba14af0b1f7f83ffdef8b8993fe54"
+  },
+  "checkpoint": {
+    "repository": "incoai/Qwen3.8-Flash-Next-DFlash2",
+    "revision": "a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+    "safetensors_sha256": "d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f",
+    "tap_layers": [
+      5,
+      15,
+      25,
+      35,
+      45
+    ],
+    "draft_length": 7,
+    "proposal": "greedy walk over learned conditional scores, sampled target"
+  },
+  "mtp": {
+    "runs": [
+      {
+        "label": "rep1",
+        "wall_s": 5.5564713689964265,
+        "completion_tokens": 5368,
+        "aggregate_tok_s": 966.0807450483693,
+        "peak_inflight": 8,
+        "per_request_completion_tokens": [
+          614,
+          800,
+          612,
+          800,
+          800,
+          735,
+          800,
+          207
+        ],
+        "finish_reasons": [
+          "stop",
+          "length",
+          "stop",
+          "length",
+          "length",
+          "stop",
+          "length",
+          "stop"
+        ]
+      },
+      {
+        "label": "rep2",
+        "wall_s": 6.004451544955373,
+        "completion_tokens": 5674,
+        "aggregate_tok_s": 944.9655738777673,
+        "peak_inflight": 8,
+        "per_request_completion_tokens": [
+          437,
+          800,
+          658,
+          800,
+          800,
+          579,
+          800,
+          800
+        ],
+        "finish_reasons": [
+          "stop",
+          "length",
+          "stop",
+          "length",
+          "length",
+          "stop",
+          "length",
+          "length"
+        ]
+      }
+    ],
+    "tokens": 11042,
+    "wall_s": 11.5609229139518,
+    "pooled_output_tok_s": 955.1140581237196,
+    "periodic_acceptance_all": {
+      "covered_request_rounds": 2560,
+      "accepted_per_request_round": 2.66885234375,
+      "drafted_per_request_round": 3.2597804687500003
+    },
+    "periodic_acceptance_full_groups": {
+      "covered_request_rounds": 1024,
+      "accepted_per_request_round": 2.45925,
+      "drafted_per_request_round": 2.996
+    },
+    "backend": "Qualified v16 MTP with sampled proposals, adaptive depth, typically three drafts per full group, and two overlapped four-request groups."
+  },
+  "dflash2": {
+    "runs": [
+      {
+        "label": "rep1",
+        "wall_s": 9.990206975024194,
+        "completion_tokens": 5600,
+        "aggregate_tok_s": 560.5489469837975,
+        "peak_inflight": 8,
+        "per_request_completion_tokens": [
+          800,
+          279,
+          800,
+          800,
+          800,
+          521,
+          800,
+          800
+        ],
+        "finish_reasons": [
+          "length",
+          "stop",
+          "length",
+          "length",
+          "length",
+          "stop",
+          "length",
+          "length"
+        ]
+      },
+      {
+        "label": "rep2",
+        "wall_s": 12.310872216010466,
+        "completion_tokens": 6153,
+        "aggregate_tok_s": 499.8021173510302,
+        "peak_inflight": 8,
+        "per_request_completion_tokens": [
+          800,
+          800,
+          686,
+          800,
+          800,
+          667,
+          800,
+          800
+        ],
+        "finish_reasons": [
+          "length",
+          "length",
+          "stop",
+          "length",
+          "length",
+          "stop",
+          "length",
+          "length"
+        ]
+      }
+    ],
+    "tokens": 11753,
+    "wall_s": 22.30107919103466,
+    "pooled_output_tok_s": 527.0148542732796,
+    "verification": {
+      "request_rounds": 2291,
+      "drafted": 16037,
+      "accepted": 9482,
+      "accepted_per_request_round": 4.138804015713662,
+      "mean_emitted_before_terminal_truncation": 5.138804015713662
+    },
+    "mean_phase_ms_all": {
+      "calls": 387,
+      "target_ms": 35.32923255813954,
+      "absorb_ms": 4.166622739018088,
+      "draft_ms": 16.99809819121447
+    },
+    "mean_phase_ms_eight": {
+      "calls": 163,
+      "target_ms": 43.64015337423313,
+      "absorb_ms": 4.718239263803682,
+      "draft_ms": 20.365595092024538
+    },
+    "backend": "Greedy DFlash2 proposals, native sampled target verification, synchronous pipeline ranks, host-staged target features, in-process C++ libtorch 2.13.0+cu130.",
+    "phase_timing_note": "Per-call host elapsed time in measured repetitions. Asynchronous cache projection may finish in the following draft interval. Full-width covers only eight-request calls."
+  },
+  "difference": {
+    "dflash_minus_mtp_tok_s": -428.09920385043995,
+    "relative_pct": -44.82178858213253,
+    "mtp_gap_tok_s": 169.8859418762804,
+    "dflash_gap_tok_s": 597.9851457267204,
+    "gap_closed_pct": -251.99213020357126,
+    "previous_native_mtp_tok_s": 963.8726982470789,
+    "gap_closed_vs_previous_pct": -271.1258981073823
+  },
+  "bins": {
+    "mtp": "464fd90c5835563f37dfe72c59970fe49e37290d8232017cea5372d2c0d29262",
+    "dflash2": "ba0c735a83b340921d3a2741d08e91af231e5201d2bea69461428267c139bbbe",
+    "bridge": "c44bc0504e4331dd233bc14473e2f5c7720ca4eb3f2415e0a169d6f0e40718f6",
+    "exported_model": "bb54eabf8a3f2bbf55c4fe7c6b70c15e3357551d5a2f14a4dacef7ecec3ec279"
+  },
+  "correctness": {
+    "gpu_vs_cpu_matched_proposals": 14,
+    "fixture_total_proposals": 14,
+    "greedy_gates": [
+      [
+        "391",
+        "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12"
+      ],
+      [
+        "391",
+        "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12"
+      ]
+    ],
+    "tap_cuda_graph_replay_passed": true,
+    "restoration_verified": true
+  },
+  "benchmark_commit": "a2bce81f"
+}
