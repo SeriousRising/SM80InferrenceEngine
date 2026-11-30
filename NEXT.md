@@ -1,5 +1,11 @@
 # Next steps
 
+## November 30 eight-request speculative scheduling
+
+| Unit | Result on VM131 | State | Subagent model, effort and review rounds |
+| --- | --- | --- | --- |
+| Per-request MTP, proposal vocabulary and two-rank DFlash2 | Incumbent three-proposal MTP pooled 969.27 unseeded output tok/s. Per-request K3 delivered 955.11. Neither shortlist consistently improved throughput. Direct GPU transfer reduced full-width feature handling from 4.60 to 2.90 ms, with 595.05 tok/s against the release host controls' 603.63. The combined DFlash2 pipeline delivered 546.90. | Opt-in experiments on `perf/qwen-spec-scheduling`. Live v16 restored and independently verified. [Results and reproduction](docs/qwen-spec-scheduling.md) · [Benchmark record](baselines/2026-11-30-qwen38-spec-scheduling.json) | GPT-6.2 Astra, Max. Three independent review rounds. Gemini 4 Neon, high, reran the interrupted final verification. |
+
 ## November 29 upstream CUDA comparison
 
 | Unit | Result on VM131 | State | Subagent model, effort and review rounds |
