@@ -2385,6 +2385,7 @@ pub(crate) mod mock {
                     "qsa_prefill_attn_direct_cuda" | "qsa_prefill_attn_split_cuda" => {
                         (14, &[6, 11, 12, 13])
                     }
+                    "qsa_prefill_attn_tc_cuda" => (15, &[6, 11, 12, 13, 14]),
                     "qsa_prefill_attn_merge_cuda" => (5, &[4]),
                     "_tile_topk" => (5, &[1, 4]),
                     "_join_runs" => (6, &[2, 4, 5]),

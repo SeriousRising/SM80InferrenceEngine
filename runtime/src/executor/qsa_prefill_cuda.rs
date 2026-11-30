@@ -28,10 +28,13 @@ pub(crate) const DIRECT_KERNEL: &str = "qsa_prefill_attn_direct_cuda";
 pub(crate) const SPLIT_KERNEL: &str = "qsa_prefill_attn_split_cuda";
 pub(crate) const MERGE_KERNEL: &str = "qsa_prefill_attn_merge_cuda";
 pub(crate) const MERGE_ONE_HEAD_KERNEL: &str = "qsa_prefill_attn_merge_one_head_cuda";
+pub(crate) const PREFILL_ATTN_TC_KERNEL: &str = "qsa_prefill_attn_tc_cuda";
 
 pub(crate) const KERNEL_NAMES: [&str; 3] = [DIRECT_KERNEL, SPLIT_KERNEL, MERGE_KERNEL];
 
 pub(crate) const BN: u32 = 32;
+pub(crate) const TC_QM: u32 = 4;
+pub(crate) const TC_NUM_WARPS: u32 = 6;
 pub(crate) const CUDA_MAX_SPLITS: u32 = 32;
 
 /// Minimum `step.max_position` for `--qsa-decode-cuda` dispatch.
@@ -61,6 +64,24 @@ const ATTN_ARGS: &[(&str, &str)] = &[
     ("num_splits", "i32"),
     ("scale", "fp32"),
     ("direct_pages", "i32"),
+];
+
+const TC_ATTN_ARGS: &[(&str, &str)] = &[
+    ("q_ptr", "*bf16"),
+    ("qkv_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("selection_ptr", "*i32"),
+    ("page_table_ptr", "*i32"),
+    ("page_table_stride", "i32"),
+    ("token_request_ptr", "*i32"),
+    ("out_ptr", "*bf16"),
+    ("partial_out_ptr", "*fp32"),
+    ("partial_lse_ptr", "*fp32"),
+    ("num_splits", "i32"),
+    ("scale", "fp32"),
+    ("direct_pages", "i32"),
+    ("num_tokens", "i32"),
 ];
 
 const MERGE_ARGS: &[(&str, &str)] = &[
@@ -266,8 +287,9 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
                 )));
             }
         }
-        let expected_len =
-            KERNEL_NAMES.len() + usize::from(specs.contains_key(MERGE_ONE_HEAD_KERNEL));
+        let expected_len = KERNEL_NAMES.len()
+            + usize::from(specs.contains_key(MERGE_ONE_HEAD_KERNEL))
+            + usize::from(specs.contains_key(PREFILL_ATTN_TC_KERNEL));
         if specs.len() != expected_len {
             return Err(ExecutorError::Manifest(
                 "qsa_prefill_cuda kernel set has unexpected entries".to_owned(),
@@ -338,6 +360,24 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
 
     pub fn has_merge_one_head(&self) -> bool {
         self.functions.contains_key(MERGE_ONE_HEAD_KERNEL)
+    }
+
+    pub fn has_prefill_attn_tc(&self) -> bool {
+        self.functions.contains_key(PREFILL_ATTN_TC_KERNEL)
+    }
+
+    pub fn launch_prefill_attn_tc(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        if !self.has_prefill_attn_tc() {
+            return Err(ExecutorError::Manifest(format!(
+                "qsa_prefill_cuda kernel set is missing {PREFILL_ATTN_TC_KERNEL}"
+            )));
+        }
+        self.launch(stream, PREFILL_ATTN_TC_KERNEL, tokens, 1, arguments)
     }
 
     pub fn launch_merge(
@@ -473,6 +513,20 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("MAX_SPLITS", CUDA_MAX_SPLITS),
             ],
         ),
+        PREFILL_ATTN_TC_KERNEL => (
+            TC_ATTN_ARGS,
+            "(cdiv(M, 4), 2, 1)",
+            &[
+                ("HEADS", qsa::NUM_HEADS as u32),
+                ("KV_HEADS", qsa::KV_HEADS as u32),
+                ("D", qsa::HEAD_DIM as u32),
+                ("BN", BN),
+                ("PAGE", qsa::PAGE as u32),
+                ("SEL_STRIDE", qsa::SELECTION_STRIDE as u32),
+                ("QKV_STRIDE", qsa::QKV_INDEX_ROWS as u32),
+                ("QM", TC_QM),
+            ],
+        ),
         _ => {
             return Err(ExecutorError::Manifest(format!(
                 "unknown qsa_prefill_cuda kernel {}",
@@ -494,10 +548,10 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
     if actual != expected_args {
         return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
     }
-    let expected_warps = if spec.name == MERGE_ONE_HEAD_KERNEL {
-        1
-    } else {
-        4
+    let expected_warps = match spec.name.as_str() {
+        MERGE_ONE_HEAD_KERNEL => 1,
+        PREFILL_ATTN_TC_KERNEL => TC_NUM_WARPS,
+        _ => 4,
     };
     if spec.num_warps != expected_warps || spec.shared_memory_bytes != 0 {
         return Err(ExecutorError::Manifest(format!(
@@ -535,16 +589,21 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
-    write_mock_pack_with_max_splits(directory, CUDA_MAX_SPLITS);
+    write_mock_pack_inner(directory, CUDA_MAX_SPLITS, true);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_legacy_16(directory: &Path) {
-    write_mock_pack_with_max_splits(directory, qsa::MAX_SPLITS);
+    write_mock_pack_inner(directory, qsa::MAX_SPLITS, false);
 }
 
 #[cfg(test)]
-fn write_mock_pack_with_max_splits(directory: &Path, max_splits: u32) {
+pub(crate) fn write_mock_pack_without_tc(directory: &Path) {
+    write_mock_pack_inner(directory, CUDA_MAX_SPLITS, false);
+}
+
+#[cfg(test)]
+fn write_mock_pack_inner(directory: &Path, max_splits: u32, include_tc: bool) {
     use std::fmt::Write as _;
 
     std::fs::create_dir_all(directory).unwrap();
@@ -560,6 +619,16 @@ fn write_mock_pack_with_max_splits(directory: &Path, max_splits: u32) {
         ("PAGE", qsa::PAGE as u32),
         ("SEL_STRIDE", qsa::SELECTION_STRIDE as u32),
         ("QKV_STRIDE", qsa::QKV_INDEX_ROWS as u32),
+    ];
+    let tc_attn_consts: &[(&str, u32)] = &[
+        ("HEADS", qsa::NUM_HEADS as u32),
+        ("KV_HEADS", qsa::KV_HEADS as u32),
+        ("D", qsa::HEAD_DIM as u32),
+        ("BN", BN),
+        ("PAGE", qsa::PAGE as u32),
+        ("SEL_STRIDE", qsa::SELECTION_STRIDE as u32),
+        ("QKV_STRIDE", qsa::QKV_INDEX_ROWS as u32),
+        ("QM", TC_QM),
     ];
     let merge_consts: &[(&str, u32)] = &[
         ("HEADS", qsa::NUM_HEADS as u32),
@@ -580,6 +649,15 @@ fn write_mock_pack_with_max_splits(directory: &Path, max_splits: u32) {
             "(M, 24, 1)",
             merge_consts,
             1,
+        ));
+    }
+    if include_tc {
+        entries.push((
+            PREFILL_ATTN_TC_KERNEL,
+            TC_ATTN_ARGS,
+            "(cdiv(M, 4), 2, 1)",
+            tc_attn_consts,
+            TC_NUM_WARPS,
         ));
     }
 
@@ -926,6 +1004,93 @@ mod tests {
         let err = QsaPrefillCudaBackend::load(&ctx, &bad_const.0)
             .err()
             .unwrap();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("constexprs")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn prefill_attn_tc_loads_launches_and_rejects_legacy_pack_without_symbol() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        let pack_with_tc = TempDir::new("with-tc");
+        write_mock_pack(&pack_with_tc.0);
+        let backend = QsaPrefillCudaBackend::load(&ctx, &pack_with_tc.0).unwrap();
+        assert!(backend.has_prefill_attn_tc());
+
+        let pack_legacy = TempDir::new("without-tc");
+        write_mock_pack_without_tc(&pack_legacy.0);
+        let legacy = QsaPrefillCudaBackend::load(&ctx, &pack_legacy.0).unwrap();
+        assert!(!legacy.has_prefill_attn_tc());
+
+        let stream = ctx.stream().unwrap();
+        let q = ctx.allocate::<u16>(17 * 24 * 256).unwrap();
+        let qkv = ctx.allocate::<u16>(17 * 13952).unwrap();
+        let k_cache = ctx.allocate::<u16>(4096 * 2 * 256).unwrap();
+        let v_cache = ctx.allocate::<u16>(4096 * 2 * 256).unwrap();
+        let selection = ctx.allocate::<i32>(17 * 2052).unwrap();
+        let page_table = ctx.allocate::<i32>(64).unwrap();
+        let token_req = ctx.allocate::<i32>(17).unwrap();
+        let out = ctx.allocate::<u16>(17 * 24 * 256).unwrap();
+        let partial_out = ctx.allocate::<f32>(1).unwrap();
+        let partial_lse = ctx.allocate::<f32>(1).unwrap();
+        let scale = (256.0_f32).sqrt().recip();
+
+        let tc_args = [
+            q.as_arg(),
+            qkv.as_arg(),
+            k_cache.as_arg(),
+            v_cache.as_arg(),
+            selection.as_arg(),
+            page_table.as_arg(),
+            64i32.into(),
+            token_req.as_arg(),
+            out.as_arg(),
+            partial_out.as_arg(),
+            partial_lse.as_arg(),
+            1i32.into(),
+            scale.into(),
+            1i32.into(),
+            17i32.into(),
+        ];
+
+        // Legacy pack without qsa_prefill_attn_tc_cuda fails loudly on launch.
+        let err = legacy
+            .launch_prefill_attn_tc(&stream, 17, &tc_args)
+            .unwrap_err();
+        assert!(
+            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(PREFILL_ATTN_TC_KERNEL)),
+            "{err}"
+        );
+
+        // New pack launches qsa_prefill_attn_tc_cuda with grid=(cdiv(17,4)=5, 2, 1), block=(192,1,1).
+        mock::clear_launches();
+        backend
+            .launch_prefill_attn_tc(&stream, 17, &tc_args)
+            .unwrap();
+        let launches = mock::launches();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].name, PREFILL_ATTN_TC_KERNEL);
+        assert_eq!(launches[0].grid, [5, 2, 1]);
+        assert_eq!(launches[0].block, [192, 1, 1]);
+        assert_eq!(launches[0].shared_memory_bytes, 0);
+        assert_eq!(launches[0].arguments.len(), 15);
+        assert_eq!(launches[0].arguments[11], 1);
+        assert_eq!(launches[0].arguments[13], 1);
+        assert_eq!(launches[0].arguments[14], 17);
+
+        // Wrong QM constexpr fails validation.
+        let bad_qm = TempDir::new("bad-qm");
+        write_mock_pack(&bad_qm.0);
+        let manifest = std::fs::read_to_string(bad_qm.0.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad_qm.0.join("manifest.json"),
+            manifest.replace("\"QM\": 4", "\"QM\": 8"),
+        )
+        .unwrap();
+        let err = QsaPrefillCudaBackend::load(&ctx, &bad_qm.0).err().unwrap();
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("constexprs")),
             "{err}"

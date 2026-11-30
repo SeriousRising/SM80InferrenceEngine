@@ -2651,6 +2651,23 @@ mod tests {
             Some(PathBuf::from("qsa_prefill_cuda"))
         );
 
+        // Wave V5A: --qsa-prefill-attn-tc defaults off and accepts --qsa-prefill-cuda-kernels.
+        assert!(!default.engine.options.qsa_prefill_attn_tc);
+        let tc = parse(&[
+            "--mock-engine",
+            "--qsa-prefill-attn-tc",
+            "--qsa-prefill-cuda-kernels",
+            "qsa_prefill_cuda",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(tc.engine.options.qsa_prefill_attn_tc);
+        assert!(!tc.engine.options.qsa_prefill_fast);
+        assert_eq!(
+            tc.engine.options.qsa_prefill_cuda_kernels,
+            Some(PathBuf::from("qsa_prefill_cuda"))
+        );
+
         // Wave D3 flags default off, validate requirements, and parse cleanly.
         assert!(!default.engine.options.qsa_decode_splits_v2);
         assert!(!default.engine.options.qsa_coarse_graph_buckets);
