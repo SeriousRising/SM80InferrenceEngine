@@ -502,6 +502,7 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
         "gdn_conv_prepare_ba_tree_k8_cuda": arguments(CONV_PREPARE_BA_TREE_ARGUMENTS),
         "ple_short_conv_tree_k8_cuda": arguments(PLE_SHORT_CONV_TREE_ARGUMENTS),
         "gdn_recurrent_delta_replay_k8": arguments(DELTA_REPLAY_COMMON_ARGUMENTS),
+        "gdn_recurrent_delta_replay_k8_v2": arguments(DELTA_REPLAY_COMMON_ARGUMENTS),
         "gdn_recurrent_delta_replay_k8_fused_norm": arguments(DELTA_REPLAY_FUSED_NORM_ARGUMENTS),
         "gdn_recurrent_delta_replay_tree_k8": arguments(DELTA_REPLAY_TREE_ARGUMENTS),
         "gdn_flush_delta_replay_cuda": arguments(FLUSH_DELTA_REPLAY_ARGUMENTS),
@@ -1596,6 +1597,183 @@ def check_fused_norm_parity(
     print(f"PASS gdn_recurrent_warp_k8_fused_norm parity ({len(DECODE_K8_CASES)} cases, 0 B local, self-clean)")
 
 
+DELTA_REPLAY_V2_CASES = [
+    ("c1_t5_acc0", [5], 0),
+    ("c1_t5_acc4", [5], 4),
+    ("c4_varlen_acc3", [1, 5, 3, 8], 3),
+    ("c8_t5_acc4", [5] * 8, 4),
+    ("c16_t4_acc4", [4] * 16, 4),
+]
+
+DELTA_REPLAY_V2_BENCH_SHAPES = [
+    ("c1_t5", [5], 4),
+    ("c8_t5", [5] * 8, 4),
+    ("c16_t4", [4] * 16, 3),
+]
+
+
+def _make_delta_replay_inputs(
+    seq_lens: list[int],
+    prev_acc: int,
+    device: str,
+    seed: int,
+) -> dict[str, Any]:
+    import torch
+
+    batch = len(seq_lens)
+    total_t = sum(seq_lens)
+    gen = torch.Generator(device=device).manual_seed(seed)
+    cu = [0]
+    for sl in seq_lens:
+        cu.append(cu[-1] + sl)
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=device)
+
+    # 2 ping-pong state rows per slot + slot 0 unused sentinel.
+    num_rows = 1 + batch * 2
+    h0 = torch.randn((num_rows, HV, V, K), dtype=torch.float32, device=device, generator=gen) * 0.25
+    decay = torch.sigmoid(torch.randn((total_t, HV), dtype=torch.float32, device=device, generator=gen))
+    beta = torch.sigmoid(torch.randn((total_t, HV), dtype=torch.float32, device=device, generator=gen))
+    q = torch.randn((total_t, H, K), dtype=torch.float32, device=device, generator=gen) * 0.25
+    k = torch.randn((total_t, H, K), dtype=torch.float32, device=device, generator=gen) * 0.25
+    v = torch.randn((total_t, HV, V), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+
+    max_steps = 8
+    entries = batch * 2 * max_steps
+    delta_decay = torch.sigmoid(torch.randn((entries, HV), dtype=torch.float32, device=device, generator=gen))
+    delta_k = torch.randn((entries, H, K), dtype=torch.float32, device=device, generator=gen) * 0.25
+    delta_dv = torch.randn((entries, HV, V), dtype=torch.float32, device=device, generator=gen) * 0.25
+    slot_ids = torch.arange(batch, dtype=torch.int32, device=device)
+    base_rows = torch.arange(1, 1 + batch * 2, 2, dtype=torch.int32, device=device)
+    dst_rows = base_rows + 1
+    meta_vals = []
+    for i in range(batch):
+        read_bank = i & 1
+        write_bank = read_bank ^ 1
+        path_packed = 0
+        for j in range(prev_acc):
+            path_packed |= (j & 0xF) << (4 * j)
+        meta = (prev_acc & 0xF) | ((read_bank & 1) << 4) | ((write_bank & 1) << 5) | (path_packed << 32)
+        meta_vals.append(meta)
+    # torch has no uint64 literal constructor on older builds; pack via int64 bit pattern.
+    meta_i64 = [val - (1 << 64) if val >= (1 << 63) else val for val in meta_vals]
+    delta_meta = torch.tensor(meta_i64, dtype=torch.int64, device=device)
+    return {
+        "N": batch,
+        "T": total_t,
+        "cu_seqlens": cu_seqlens,
+        "h0": h0,
+        "decay": decay,
+        "beta": beta,
+        "q": q,
+        "k": k,
+        "v": v,
+        "delta_decay": delta_decay,
+        "delta_k": delta_k,
+        "delta_dv": delta_dv,
+        "slot_ids": slot_ids,
+        "base_rows": base_rows,
+        "dst_rows": dst_rows,
+        "delta_meta": delta_meta,
+    }
+
+
+def check_delta_replay_v2_parity(
+    driver: Driver,
+    functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]],
+    device: str,
+) -> None:
+    import torch
+
+    stream_ptr = torch.cuda.current_stream(device).cuda_stream
+    entry_v1 = functions["gdn_recurrent_delta_replay_k8"]
+    entry_v2 = functions["gdn_recurrent_delta_replay_k8_v2"]
+    local_bytes = driver.local_size_bytes(entry_v2[1])
+    if local_bytes != 0:
+        raise AssertionError(
+            f"gdn_recurrent_delta_replay_k8_v2 has {local_bytes} B local memory (expected 0)"
+        )
+    v_tiles_v1 = int(entry_v1[0]["constexprs"]["V_TILES"])
+    v_tiles_v2 = int(entry_v2[0]["constexprs"]["V_TILES"])
+    for idx, (label, seq_lens, prev_acc) in enumerate(DELTA_REPLAY_V2_CASES):
+        data = _make_delta_replay_inputs(seq_lens, prev_acc, device, seed=13100 + idx)
+        h_v1 = data["h0"].clone()
+        h_v2 = data["h0"].clone()
+        o_v1 = torch.empty((data["T"], HV, V), dtype=torch.bfloat16, device=device)
+        o_v2 = torch.empty((data["T"], HV, V), dtype=torch.bfloat16, device=device)
+        dd_v1, dd_v2 = data["delta_decay"].clone(), data["delta_decay"].clone()
+        dk_v1, dk_v2 = data["delta_k"].clone(), data["delta_k"].clone()
+        dv_v1, dv_v2 = data["delta_dv"].clone(), data["delta_dv"].clone()
+
+        driver.launch(
+            entry_v1,
+            (v_tiles_v1, data["N"] * HV, 1),
+            [
+                data["decay"], data["beta"], data["q"], data["k"], data["v"], o_v1,
+                h_v1, h_v1, data["cu_seqlens"], data["N"], data["T"],
+                dd_v1, dk_v1, dv_v1, data["slot_ids"], data["base_rows"], data["dst_rows"],
+                data["delta_meta"],
+            ],
+            stream_ptr,
+        )
+        driver.launch(
+            entry_v2,
+            (v_tiles_v2, data["N"] * HV, 1),
+            [
+                data["decay"], data["beta"], data["q"], data["k"], data["v"], o_v2,
+                h_v2, h_v2, data["cu_seqlens"], data["N"], data["T"],
+                dd_v2, dk_v2, dv_v2, data["slot_ids"], data["base_rows"], data["dst_rows"],
+                data["delta_meta"],
+            ],
+            stream_ptr,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(h_v2, h_v1), f"delta_replay_v2/{label}: committed ht mismatch"
+        assert torch.equal(dd_v2, dd_v1), f"delta_replay_v2/{label}: delta_decay mismatch"
+        assert torch.equal(dk_v2, dk_v1), f"delta_replay_v2/{label}: delta_k mismatch"
+        dv_diff = float((dv_v2 - dv_v1).abs().max().item())
+        assert dv_diff <= 1e-5, f"delta_replay_v2/{label}: delta_dv max diff {dv_diff}"
+        assert_bf16_ulp(o_v2, o_v1.float(), f"delta_replay_v2/{label}", max_ulps=1)
+    print(f"PASS gdn_recurrent_delta_replay_k8_v2 parity ({len(DELTA_REPLAY_V2_CASES)} cases, 0 B local, ht bit-exact, o <= 1 ULP)")
+
+
+def run_delta_replay_v2_benchmark(
+    driver: Driver,
+    functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]],
+    device: str,
+    warmup: int,
+    reps: int,
+) -> None:
+    import torch
+
+    stream_ptr = torch.cuda.current_stream(device).cuda_stream
+    entry_v1 = functions["gdn_recurrent_delta_replay_k8"]
+    entry_v2 = functions["gdn_recurrent_delta_replay_k8_v2"]
+    v_tiles_v1 = int(entry_v1[0]["constexprs"]["V_TILES"])
+    v_tiles_v2 = int(entry_v2[0]["constexprs"]["V_TILES"])
+    print("=== Wave V5B GDN delta_replay_k8 v1 vs v2 timings (median of reps) ===")
+    for idx, (label, seq_lens, prev_acc) in enumerate(DELTA_REPLAY_V2_BENCH_SHAPES):
+        data = _make_delta_replay_inputs(seq_lens, prev_acc, device, seed=14100 + idx)
+        h_buf = data["h0"].clone()
+        o_buf = torch.empty((data["T"], HV, V), dtype=torch.bfloat16, device=device)
+        args = [
+            data["decay"], data["beta"], data["q"], data["k"], data["v"], o_buf,
+            h_buf, h_buf, data["cu_seqlens"], data["N"], data["T"],
+            data["delta_decay"], data["delta_k"], data["delta_dv"],
+            data["slot_ids"], data["base_rows"], data["dst_rows"], data["delta_meta"],
+        ]
+        t_v1 = time_fn(lambda: driver.launch(entry_v1, (v_tiles_v1, data["N"] * HV, 1), args, stream_ptr), warmup, reps)
+        t_v2 = time_fn(lambda: driver.launch(entry_v2, (v_tiles_v2, data["N"] * HV, 1), args, stream_ptr), warmup, reps)
+        rw_bytes = data["N"] * HV * V * K * 4 * (2 if prev_acc > 0 else 1)
+        gbps_v1 = (rw_bytes / (t_v1 * 1e-3)) / 1e9 if t_v1 > 0 else 0.0
+        gbps_v2 = (rw_bytes / (t_v2 * 1e-3)) / 1e9 if t_v2 > 0 else 0.0
+        speedup = t_v1 / t_v2 if t_v2 > 0 else 0.0
+        print(
+            f"  delta_replay {label:7s}: v1={t_v1*1000:6.1f} us ({gbps_v1:6.1f} GB/s)  "
+            f"v2={t_v2*1000:6.1f} us ({gbps_v2:6.1f} GB/s)  speedup={speedup:5.2f}x  "
+            f"(x20L: {t_v1*20:5.2f} -> {t_v2*20:5.2f} ms)"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/gdn_cuda")
@@ -1619,6 +1797,7 @@ def main() -> None:
         print(f"  gated_rms_norm M:     {GATED_RMS_NORM_TOKENS}")
         print("  batch_commit_restore: 20L GDN + 6L QSA, M=1..8, accepted=0..7, b=1/4/16, k5/k8")
         print(f"  fused_norm k8 cases:  {[label for label, _ in DECODE_K8_CASES]}")
+        print(f"  delta_replay v2 cases:{[label for label, _, _ in DELTA_REPLAY_V2_CASES]}")
         print(f"  benchmark shapes:     {[label for _, label, _ in BENCH_SHAPES]}")
         if args.sweep:
             print(f"  sweep geometries:     {SWEEP_GEOMETRIES}")
@@ -1646,10 +1825,15 @@ def main() -> None:
             check_batch_commit_restore_parity(driver, functions, device)
         if "gdn_recurrent_warp_k8_fused_norm" in functions:
             check_fused_norm_parity(driver, functions, device)
-        print("=== Isolated kernel timings (median of reps) ===")
-        base = run_benchmark(driver, functions, device, args.warmup, args.reps)
-        if "gdn_conv_prepare_ba_cuda" in functions and "gdn_gated_rms_norm_cuda" in functions:
-            run_decode_fast_benchmark(driver, functions, device, args.warmup, args.reps)
+        if "gdn_recurrent_delta_replay_k8" in functions and "gdn_recurrent_delta_replay_k8_v2" in functions:
+            check_delta_replay_v2_parity(driver, functions, device)
+        if args.bench or True:
+            print("=== Isolated kernel timings (median of reps) ===")
+            base = run_benchmark(driver, functions, device, args.warmup, args.reps)
+            if "gdn_conv_prepare_ba_cuda" in functions and "gdn_gated_rms_norm_cuda" in functions:
+                run_decode_fast_benchmark(driver, functions, device, args.warmup, args.reps)
+            if "gdn_recurrent_delta_replay_k8" in functions and "gdn_recurrent_delta_replay_k8_v2" in functions:
+                run_delta_replay_v2_benchmark(driver, functions, device, args.warmup, args.reps)
     finally:
         driver.unload(modules)
 

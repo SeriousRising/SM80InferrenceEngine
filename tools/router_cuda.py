@@ -21,6 +21,7 @@ ALIGN_FAST_KERNELS = {
 ALIGN_FAST3072_32_KERNEL = "marlin_moe_align32_fast3072_e512_k10"
 FUSED_ROUTER_ALIGN8_KERNEL = "router_top10_align8_fused_e512_k10"
 FUSED_ROUTER_ALIGN8_M8_V2_KERNEL = "router_top10_align8_m8_v2_e512_k10"
+FUSED_ROUTER_ALIGN8_M64_V2_KERNEL = "router_top10_align8_m64_v2_e512_k10"
 MOE_REDUCE_SHARED_GATE_V2_KERNEL = "moe_reduce_shared_gate_strided_bf16_v2"
 MOE_REDUCE_SHARED_GATE_V3_KERNEL = "moe_reduce_shared_gate_strided_bf16_v3"
 EMBED_BROADCAST_PLE_FP8_LUT_KERNEL = "embed_broadcast_ple_fp8_lut_cuda"
@@ -251,6 +252,14 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         0,
         "(cdiv(M, 4), 1, 1)",
         {"BLOCK_ELEMS": BF16_PP_BLOCK_ELEMS},
+    ),
+    (
+        FUSED_ROUTER_ALIGN8_M64_V2_KERNEL,
+        FUSED_ROUTER_ALIGN8_ARGS,
+        32,
+        0,
+        "(1, 1, 1)",
+        {"EXPERTS": 512, "MAX_TOKENS": 64, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
     ),
 ]
 

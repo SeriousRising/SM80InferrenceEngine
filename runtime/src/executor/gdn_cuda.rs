@@ -46,6 +46,7 @@ pub(crate) const RECURRENT_TREE_K8_KERNEL: &str = "gdn_recurrent_warp_tree_k8";
 pub(crate) const CONV_PREPARE_BA_TREE_K8_KERNEL: &str = "gdn_conv_prepare_ba_tree_k8_cuda";
 pub(crate) const PLE_SHORT_CONV_TREE_K8_KERNEL: &str = "ple_short_conv_tree_k8_cuda";
 pub(crate) const DELTA_REPLAY_K8_KERNEL: &str = "gdn_recurrent_delta_replay_k8";
+pub(crate) const DELTA_REPLAY_K8_V2_KERNEL: &str = "gdn_recurrent_delta_replay_k8_v2";
 pub(crate) const DELTA_REPLAY_K8_FUSED_NORM_KERNEL: &str =
     "gdn_recurrent_delta_replay_k8_fused_norm";
 pub(crate) const DELTA_REPLAY_TREE_K8_KERNEL: &str = "gdn_recurrent_delta_replay_tree_k8";
@@ -690,6 +691,10 @@ impl<'ctx> GdnCudaBackend<'ctx> {
             .all(|name| self.functions.contains_key(*name))
     }
 
+    pub fn has_delta_replay_v2(&self) -> bool {
+        self.functions.contains_key(DELTA_REPLAY_K8_V2_KERNEL)
+    }
+
     pub fn launch_delta_replay_k8(
         &self,
         stream: &Stream<'ctx>,
@@ -699,6 +704,18 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         debug_assert_eq!(args.len(), DELTA_REPLAY_ARGS.len());
         let function = &self.functions[DELTA_REPLAY_K8_KERNEL];
         let config = recurrent_config(&self.specs[DELTA_REPLAY_K8_KERNEL], batch);
+        Ok(stream.launch(function, config, args)?)
+    }
+
+    pub fn launch_delta_replay_k8_v2(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), DELTA_REPLAY_ARGS.len());
+        let function = &self.functions[DELTA_REPLAY_K8_V2_KERNEL];
+        let config = recurrent_config(&self.specs[DELTA_REPLAY_K8_V2_KERNEL], batch);
         Ok(stream.launch(function, config, args)?)
     }
 
@@ -764,7 +781,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         RECURRENT_TREE_K8_KERNEL => RECURRENT_TREE_ARGS,
         CONV_PREPARE_BA_TREE_K8_KERNEL => CONV_PREPARE_BA_TREE_ARGS,
         PLE_SHORT_CONV_TREE_K8_KERNEL => PLE_SHORT_CONV_TREE_ARGS,
-        DELTA_REPLAY_K8_KERNEL => DELTA_REPLAY_ARGS,
+        DELTA_REPLAY_K8_KERNEL | DELTA_REPLAY_K8_V2_KERNEL => DELTA_REPLAY_ARGS,
         DELTA_REPLAY_K8_FUSED_NORM_KERNEL => DELTA_REPLAY_FUSED_NORM_ARGS,
         DELTA_REPLAY_TREE_K8_KERNEL => DELTA_REPLAY_TREE_ARGS,
         FLUSH_DELTA_REPLAY_KERNEL => FLUSH_DELTA_REPLAY_ARGS,
@@ -975,6 +992,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     if matches!(
         spec.name.as_str(),
         DELTA_REPLAY_K8_KERNEL
+            | DELTA_REPLAY_K8_V2_KERNEL
             | DELTA_REPLAY_K8_FUSED_NORM_KERNEL
             | DELTA_REPLAY_TREE_K8_KERNEL
             | FLUSH_DELTA_REPLAY_KERNEL
@@ -1363,6 +1381,23 @@ fn write_mock_pack_entries(
             },
             "arguments": args_json(FLUSH_DELTA_REPLAY_ARGS),
         }));
+        kernels.push(serde_json::json!({
+            "name": DELTA_REPLAY_K8_V2_KERNEL,
+            "entry_symbol": DELTA_REPLAY_K8_V2_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 8,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(4, B * 48, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128,
+                "LANES_PER_ROW": 32, "R_V": 4, "WARPS_PER_BLOCK": 8, "V_TILES": 4,
+                "STREAMING_STORE": 1, "MAX_STEPS": 8,
+            },
+            "arguments": args_json(DELTA_REPLAY_ARGS),
+        }));
     }
     let manifest = serde_json::json!({
         "format": "sm80-cuda-kernels/v1",
@@ -1469,6 +1504,7 @@ mod tests {
         write_mock_pack_with_delta_replay(&dir.0);
         let backend = GdnCudaBackend::load(&ctx, &dir.0, true, true, true).unwrap();
         assert!(backend.has_delta_replay());
+        assert!(backend.has_delta_replay_v2());
         assert!(backend.has_gated_rms_norm_v2());
         let norm_v2 = backend.gated_rms_norm_v2_config(3072);
         assert_eq!(norm_v2.grid, [3072, 12, 1]);

@@ -42,6 +42,9 @@ pub(crate) const TC_M8_REPACK_B_KERNEL: &str = "bf16_repack_b_tc_m8_cuda";
 pub(crate) const TC_M8_N8_PREPACKED_KERNEL: &str = "bf16_gemm_tc_m8_n8_prepacked_cuda";
 pub(crate) const TC_M8_SILU_MUL_N8_PREPACKED_KERNEL: &str =
     "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda";
+pub(crate) const TC_M8_SILU_MUL_N16_PREPACKED_KERNEL: &str =
+    "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda";
+pub(crate) const TC_M8_SMALL_N_SK_KERNEL: &str = "bf16_gemm_tc_m8_small_n_sk_cuda";
 const CUBIN_NAME: &str = "small_gemm_cuda.cubin";
 
 pub(crate) const TC_M8_MAX_M: u32 = 8;
@@ -51,6 +54,11 @@ pub(crate) const TC_M8_K_ALIGN: u32 = 64;
 pub(crate) const TC_M8_N_ALIGN: u32 = 8;
 pub(crate) const TC_M8_N8_TILE: u32 = 8;
 pub(crate) const TC_M8_N16_TILE: u32 = 16;
+pub(crate) const TC_M8_SMALL_N_MAX_N: u32 = 512;
+pub(crate) const TC_M8_SMALL_N_MAX_SPLIT_K: u32 = 8;
+pub(crate) const TC_M8_SMALL_N_MAX_N_TILES: usize = (TC_M8_SMALL_N_MAX_N / TC_M8_N8_TILE) as usize;
+pub(crate) const TC_M8_SMALL_N_PARTIALS_FLOATS: usize =
+    TC_M8_SMALL_N_MAX_N_TILES * (TC_M8_SMALL_N_MAX_SPLIT_K as usize) * 64;
 
 const GEMM_ARGS: &[(&str, &str)] = &[
     ("a_ptr", "*bf16"),
@@ -60,6 +68,19 @@ const GEMM_ARGS: &[(&str, &str)] = &[
     ("n", "i32"),
     ("k", "i32"),
     ("ldc", "i32"),
+];
+
+const SMALL_N_SK_GEMM_ARGS: &[(&str, &str)] = &[
+    ("a_ptr", "*bf16"),
+    ("b_ptr", "*bf16"),
+    ("c_ptr", "*bf16"),
+    ("partials_ptr", "*fp32"),
+    ("locks_ptr", "*u32"),
+    ("m", "i32"),
+    ("n", "i32"),
+    ("k", "i32"),
+    ("ldc", "i32"),
+    ("split_k", "i32"),
 ];
 
 const SILU_MUL_GEMM_ARGS: &[(&str, &str)] = &[
@@ -154,12 +175,52 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
         self.functions.contains_key(TC_M8_SILU_MUL_N8_KERNEL)
     }
 
+    pub fn has_fused_shared_down_n16(&self) -> bool {
+        self.functions.contains_key(TC_M8_SILU_MUL_N16_KERNEL)
+    }
+
+    pub fn has_fused_shared_down_n16_prepacked(&self) -> bool {
+        self.functions.contains_key(TC_M8_REPACK_B_KERNEL)
+            && self
+                .functions
+                .contains_key(TC_M8_SILU_MUL_N16_PREPACKED_KERNEL)
+    }
+
+    pub fn has_small_n_sk(&self) -> bool {
+        self.functions.contains_key(TC_M8_SMALL_N_SK_KERNEL)
+    }
+
     pub fn has_prepack_b(&self) -> bool {
         self.functions.contains_key(TC_M8_REPACK_B_KERNEL)
             && self.functions.contains_key(TC_M8_N8_PREPACKED_KERNEL)
             && self
                 .functions
                 .contains_key(TC_M8_SILU_MUL_N8_PREPACKED_KERNEL)
+    }
+
+    /// Selects the Split-K factor for small-N BF16 GEMMs (`1 <= M <= 8`,
+    /// `8 <= N <= 512`, `N % 8 == 0`, `K >= 64`, `K % 64 == 0`), or `None`
+    /// when the shape should stay on the existing GEMM path.
+    pub fn select_small_n_split_k(&self, m: u32, n: u32, k: u32) -> Option<u32> {
+        if !(1..=TC_M8_MAX_M).contains(&m)
+            || n < TC_M8_N_ALIGN
+            || n > TC_M8_SMALL_N_MAX_N
+            || !n.is_multiple_of(TC_M8_N_ALIGN)
+            || k < TC_M8_K_ALIGN
+            || !k.is_multiple_of(TC_M8_K_ALIGN)
+            || !self.has_small_n_sk()
+        {
+            return None;
+        }
+        let target = if n <= 128 {
+            8
+        } else if n <= 256 {
+            4
+        } else {
+            2
+        };
+        let max_by_k = (k / TC_M8_K_ALIGN).max(1);
+        Some(target.min(max_by_k).min(TC_M8_SMALL_N_MAX_SPLIT_K))
     }
 
     /// Selects the default SM80 tile for `(m, n, k)`, or `None` when the shape
@@ -365,6 +426,108 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn launch_small_n_sk(
+        &self,
+        stream: &Stream<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        weight: &DeviceBuffer<'ctx, u16>,
+        output: &DeviceBuffer<'ctx, u16>,
+        partials: &DeviceBuffer<'ctx, f32>,
+        locks: &DeviceBuffer<'ctx, u32>,
+        m: u32,
+        n: u32,
+        k: u32,
+        ldc: u32,
+        split_k: u32,
+    ) -> Result<(), ExecutorError> {
+        if !(1..=TC_M8_MAX_M).contains(&m)
+            || n < TC_M8_N_ALIGN
+            || n > TC_M8_SMALL_N_MAX_N
+            || !n.is_multiple_of(TC_M8_N_ALIGN)
+            || k < TC_M8_K_ALIGN
+            || !k.is_multiple_of(TC_M8_K_ALIGN)
+            || ldc < n
+            || !(1..=TC_M8_SMALL_N_MAX_SPLIT_K).contains(&split_k)
+        {
+            return Err(CudaError::InvalidLaunch(
+                "bf16_gemm_tc_m8_small_n_sk_cuda requires 1<=M<=8, 8<=N<=512, N%8==0, K%64==0, ldc>=N, 1<=split_k<=8",
+            )
+            .into());
+        }
+        for (what, actual, rows, cols) in [
+            ("small_gemm_cuda small_n_sk input", input.len(), m, k),
+            ("small_gemm_cuda small_n_sk weight", weight.len(), n, k),
+            ("small_gemm_cuda small_n_sk output", output.len(), m, ldc),
+        ] {
+            let needed = (rows as usize)
+                .checked_mul(cols as usize)
+                .ok_or(CudaError::SizeOverflow(what))?;
+            if actual < needed {
+                return Err(CudaError::InvalidLength {
+                    what,
+                    expected: needed,
+                    actual,
+                }
+                .into());
+            }
+        }
+        let n_tiles = (n / TC_M8_N8_TILE) as usize;
+        if split_k > 1 {
+            let needed_partials = n_tiles
+                .checked_mul(split_k as usize)
+                .and_then(|v| v.checked_mul(64))
+                .ok_or(CudaError::SizeOverflow(
+                    "small_gemm_cuda small_n_sk partials",
+                ))?;
+            if partials.len() < needed_partials {
+                return Err(CudaError::InvalidLength {
+                    what: "small_gemm_cuda small_n_sk partials",
+                    expected: needed_partials,
+                    actual: partials.len(),
+                }
+                .into());
+            }
+            if locks.len() < n_tiles {
+                return Err(CudaError::InvalidLength {
+                    what: "small_gemm_cuda small_n_sk locks",
+                    expected: n_tiles,
+                    actual: locks.len(),
+                }
+                .into());
+            }
+        }
+        let spec = self.specs.get(TC_M8_SMALL_N_SK_KERNEL).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "small_gemm_cuda kernel set is missing {TC_M8_SMALL_N_SK_KERNEL}"
+            ))
+        })?;
+        let function = self.functions.get(TC_M8_SMALL_N_SK_KERNEL).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "small_gemm_cuda kernel set is missing {TC_M8_SMALL_N_SK_KERNEL}"
+            ))
+        })?;
+        let grid = spec.grid.evaluate(GridVariables { m, b: split_k, n })?;
+        let args = [
+            input.as_arg(),
+            weight.as_arg(),
+            output.as_arg(),
+            partials.as_arg(),
+            locks.as_arg(),
+            (m as i32).into(),
+            (n as i32).into(),
+            (k as i32).into(),
+            (ldc as i32).into(),
+            (split_k as i32).into(),
+        ];
+        stream.launch(
+            function,
+            LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
+            &args,
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn launch_silu_mul(
         &self,
         stream: &Stream<'ctx>,
@@ -379,10 +542,43 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
         lda: u32,
         ldc: u32,
     ) -> Result<(), ExecutorError> {
-        let name = if prepacked {
-            TC_M8_SILU_MUL_N8_PREPACKED_KERNEL
-        } else {
-            TC_M8_SILU_MUL_N8_KERNEL
+        self.launch_silu_mul_tiled(
+            stream,
+            SmallGemmTile::N8,
+            prepacked,
+            gate_up,
+            gate_up_len,
+            weight,
+            output,
+            m,
+            n,
+            k,
+            lda,
+            ldc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_silu_mul_tiled(
+        &self,
+        stream: &Stream<'ctx>,
+        tile: SmallGemmTile,
+        prepacked: bool,
+        gate_up: KernelArg<'ctx, '_>,
+        gate_up_len: usize,
+        weight: &DeviceBuffer<'ctx, u16>,
+        output: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+        lda: u32,
+        ldc: u32,
+    ) -> Result<(), ExecutorError> {
+        let name = match (tile, prepacked) {
+            (SmallGemmTile::N8, false) => TC_M8_SILU_MUL_N8_KERNEL,
+            (SmallGemmTile::N8, true) => TC_M8_SILU_MUL_N8_PREPACKED_KERNEL,
+            (SmallGemmTile::N16, false) => TC_M8_SILU_MUL_N16_KERNEL,
+            (SmallGemmTile::N16, true) => TC_M8_SILU_MUL_N16_PREPACKED_KERNEL,
         };
         if !(1..=TC_M8_MAX_M).contains(&m)
             || n < TC_M8_N_ALIGN
@@ -475,7 +671,10 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         TC_M8_SILU_MUL_N8_KERNEL | TC_M8_SILU_MUL_N8_PREPACKED_KERNEL => {
             (TC_M8_N8_TILE, "(cdiv(N, 8), 1, 1)", SILU_MUL_GEMM_ARGS)
         }
-        TC_M8_SILU_MUL_N16_KERNEL => (TC_M8_N16_TILE, "(cdiv(N, 16), 1, 1)", SILU_MUL_GEMM_ARGS),
+        TC_M8_SILU_MUL_N16_KERNEL | TC_M8_SILU_MUL_N16_PREPACKED_KERNEL => {
+            (TC_M8_N16_TILE, "(cdiv(N, 16), 1, 1)", SILU_MUL_GEMM_ARGS)
+        }
+        TC_M8_SMALL_N_SK_KERNEL => (TC_M8_N8_TILE, "(cdiv(N, 8), B, 1)", SMALL_N_SK_GEMM_ARGS),
         TC_M8_REPACK_B_KERNEL => (TC_M8_N8_TILE, "(cdiv(N, 8), 1, 1)", REPACK_B_ARGS),
         _ => {
             return Err(ExecutorError::Manifest(format!(
@@ -611,6 +810,22 @@ fn write_mock_pack_entries(directory: &Path, include_v2a: bool) {
                 4u32,
                 SILU_MUL_GEMM_ARGS,
                 1152,
+            ),
+            (
+                TC_M8_SILU_MUL_N16_PREPACKED_KERNEL,
+                TC_M8_N16_TILE,
+                "(cdiv(N, 16), 1, 1)",
+                3u32,
+                SILU_MUL_GEMM_ARGS,
+                2560,
+            ),
+            (
+                TC_M8_SMALL_N_SK_KERNEL,
+                TC_M8_N8_TILE,
+                "(cdiv(N, 8), B, 1)",
+                4u32,
+                SMALL_N_SK_GEMM_ARGS,
+                1156,
             ),
         ]);
     }
@@ -903,5 +1118,88 @@ mod tests {
         .unwrap();
         let err = SmallGemmCudaBackend::load(&ctx, &bad_grid.0).err().unwrap();
         assert!(matches!(err, ExecutorError::Manifest(_)), "{err}");
+    }
+
+    #[test]
+    fn wave_v5b_small_n_sk_and_n16_prepacked_dispatch_and_validate() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+
+        let dir = TempDir::new("wave-v5b");
+        write_mock_pack(&dir.0);
+        let backend = SmallGemmCudaBackend::load(&ctx, &dir.0).unwrap();
+        assert!(backend.has_fused_shared_down_n16());
+        assert!(backend.has_fused_shared_down_n16_prepacked());
+        assert!(backend.has_small_n_sk());
+
+        // Split-K selection across small-N shapes.
+        assert_eq!(backend.select_small_n_split_k(1, 96, 2560), Some(8));
+        assert_eq!(backend.select_small_n_split_k(8, 256, 2560), Some(4));
+        assert_eq!(backend.select_small_n_split_k(5, 512, 2560), Some(2));
+        assert_eq!(backend.select_small_n_split_k(1, 8, 64), Some(1));
+        assert_eq!(backend.select_small_n_split_k(0, 96, 2560), None);
+        assert_eq!(backend.select_small_n_split_k(9, 96, 2560), None);
+        assert_eq!(backend.select_small_n_split_k(5, 520, 2560), None);
+        assert_eq!(backend.select_small_n_split_k(5, 96, 32), None);
+
+        let a = ctx.allocate::<u16>(8 * 2560).unwrap();
+        let b_ba = ctx.allocate::<u16>(96 * 2560).unwrap();
+        let c_ba = ctx.allocate::<u16>(8 * 96).unwrap();
+        let partials = ctx.allocate::<f32>(TC_M8_SMALL_N_PARTIALS_FLOATS).unwrap();
+        let locks = ctx.allocate::<u32>(TC_M8_SMALL_N_MAX_N_TILES).unwrap();
+        let fused_buf = ctx.allocate::<u16>(8 * 1800).unwrap();
+        let down_w = ctx.allocate::<u16>(2560 * 640).unwrap();
+        let down_out = ctx.allocate::<u16>(8 * 2560).unwrap();
+
+        mock::clear_launches();
+        backend
+            .launch_small_n_sk(
+                &stream, &a, &b_ba, &c_ba, &partials, &locks, 5, 96, 2560, 96, 8,
+            )
+            .unwrap();
+        backend
+            .launch_silu_mul_tiled(
+                &stream,
+                SmallGemmTile::N16,
+                false,
+                fused_buf.as_arg_at(512).unwrap(),
+                fused_buf.len() - 512,
+                &down_w,
+                &down_out,
+                8,
+                2560,
+                640,
+                1800,
+                2560,
+            )
+            .unwrap();
+        backend
+            .launch_silu_mul_tiled(
+                &stream,
+                SmallGemmTile::N16,
+                true,
+                fused_buf.as_arg_at(512).unwrap(),
+                fused_buf.len() - 512,
+                &down_w,
+                &down_out,
+                5,
+                2560,
+                640,
+                1800,
+                2560,
+            )
+            .unwrap();
+
+        let launches = mock::launches();
+        assert_eq!(launches.len(), 3);
+        assert_eq!(launches[0].name, TC_M8_SMALL_N_SK_KERNEL);
+        assert_eq!(launches[0].grid, [12, 8, 1]);
+        assert_eq!(launches[0].block, [128, 1, 1]);
+        assert_eq!(launches[0].arguments[5..], [5, 96, 2560, 96, 8]);
+        assert_eq!(launches[1].name, TC_M8_SILU_MUL_N16_KERNEL);
+        assert_eq!(launches[1].grid, [160, 1, 1]);
+        assert_eq!(launches[2].name, TC_M8_SILU_MUL_N16_PREPACKED_KERNEL);
+        assert_eq!(launches[2].grid, [160, 1, 1]);
     }
 }

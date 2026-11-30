@@ -2187,9 +2187,9 @@ pub(crate) mod mock {
                     "ple_short_conv_prefill_cuda" => (10, &[9]),
                     "bf16_pp_pack_cuda" => (4, &[2, 3]),
                     "bf16_pp_unpack_cuda" => (3, &[2]),
-                    "router_top10_align8_fused_e512_k10" | "router_top10_align8_m8_v2_e512_k10" => {
-                        (10, &[6, 7, 8, 9])
-                    }
+                    "router_top10_align8_fused_e512_k10"
+                    | "router_top10_align8_m8_v2_e512_k10"
+                    | "router_top10_align8_m64_v2_e512_k10" => (10, &[6, 7, 8, 9]),
                     "hc_combine_norm_cuda" | "hc_combine_norm_160_cuda" => (10, &[7, 8, 9]),
                     "hc_down_bf16_fused_cuda" => (9, &[6, 7, 8]),
                     "hc_down_w8a16_fused_cuda" => (10, &[7, 8, 9]),
@@ -2299,7 +2299,9 @@ pub(crate) mod mock {
                     | "bf16_gemm_tc_m8_n8_prepacked_cuda" => (7, &[3, 4, 5, 6]),
                     "bf16_silu_mul_gemm_tc_m8_n8_cuda"
                     | "bf16_silu_mul_gemm_tc_m8_n16_cuda"
-                    | "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda" => (8, &[3, 4, 5, 6, 7]),
+                    | "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda"
+                    | "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda" => (8, &[3, 4, 5, 6, 7]),
+                    "bf16_gemm_tc_m8_small_n_sk_cuda" => (10, &[5, 6, 7, 8, 9]),
                     "bf16_repack_b_tc_m8_cuda" => (4, &[2, 3]),
                     // Triton expert projections, for the hybrid backend's
                     // original-vs-repacked weight pointer checks.

@@ -44,6 +44,8 @@ from tools.small_gemm_cuda import (
     TC_M8_N16_TILE,
     TC_M8_N8_TILE,
     TC_M8_N_ALIGN,
+    TC_M8_SMALL_N_MAX_N,
+    TC_M8_SMALL_N_MAX_SPLIT_K,
     TC_M8_THREADS,
     verify_ptxas_stats,
 )
@@ -63,6 +65,14 @@ SILU_MUL_SHAPES_NKLDA = (
     (2560, 640, 1280),
     (2560, 640, 1800),
 )
+SMALL_N_SK_SHAPES_NKSK = (
+    (8, 64, 1),
+    (96, 2560, 8),
+    (96, 2560, 4),
+    (256, 2560, 4),
+    (256, 2560, 8),
+    (512, 2560, 2),
+)
 STRIDED_LDC_CASES = (
     (5, 1800, 2560, 1808),
     (7, 1800, 2560, 1816),
@@ -76,6 +86,11 @@ BENCH_SHAPES_NK = (
 BENCH_SILU_MUL_SHAPES_NKLDA = (
     (2560, 640, 1800),
     (2560, 640, 1280),
+)
+BENCH_SMALL_N_SK_SHAPES_NKSK = (
+    (96, 2560, 8),
+    (256, 2560, 4),
+    (512, 2560, 2),
 )
 BENCH_MS = (1, 5, 7, 8)
 BENCH_WARMUP = 20
@@ -173,9 +188,13 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
             "null_ptrs",
         ],
         "bench": bench,
+        "small_n_sk_shapes_nksk": [[n, k, sk] for n, k, sk in SMALL_N_SK_SHAPES_NKSK],
         "bench_shapes_nk": [[n, k] for n, k in BENCH_SHAPES_NK] if bench else [],
         "bench_silu_mul_shapes_nklda": (
             [[n, k, lda] for n, k, lda in BENCH_SILU_MUL_SHAPES_NKLDA] if bench else []
+        ),
+        "bench_small_n_sk_shapes_nksk": (
+            [[n, k, sk] for n, k, sk in BENCH_SMALL_N_SK_SHAPES_NKSK] if bench else []
         ),
         "bench_m_values": list(BENCH_MS) if bench else [],
         "bench_warmup": BENCH_WARMUP if bench else 0,
@@ -405,6 +424,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         ("bf16_silu_mul_gemm_tc_m8_n8_cuda", TC_M8_N8_TILE),
         ("bf16_silu_mul_gemm_tc_m8_n16_cuda", TC_M8_N16_TILE),
         ("bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda", TC_M8_N8_TILE),
+        ("bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda", TC_M8_N16_TILE),
     ):
         for a_arg, b_arg, c_arg, m, n, k, lda, ldc in bad_silu_cases:
             driver.launch(
@@ -415,6 +435,23 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 [a_arg, b_arg, c_arg, m, n, k, lda, ldc],
                 stream,
             )
+    guard_partials = torch.zeros((64 * 8 * 64,), dtype=torch.float32, device=device)
+    guard_locks = torch.zeros((64,), dtype=torch.int32, device=device)
+    for m, n, k, ldc, sk in (
+        (0, 96, 2560, 96, 8),
+        (9, 96, 2560, 96, 8),
+        (4, 520, 2560, 520, 4),
+        (4, 96, 2560, 96, 0),
+        (4, 96, 2560, 96, TC_M8_SMALL_N_MAX_SPLIT_K + 1),
+    ):
+        driver.launch(
+            functions["bf16_gemm_tc_m8_small_n_sk_cuda"],
+            (max(1, _cdiv(max(n, 8), TC_M8_N8_TILE)), max(1, min(sk, 8)), 1),
+            (TC_M8_THREADS, 1, 1),
+            0,
+            [guard_a, guard_b, guard_out, guard_partials, guard_locks, m, n, k, ldc, sk],
+            stream,
+        )
     # Repack aliasing guard: b_in == b_out must be a no-op.
     repack_guard = guard_b.clone()
     driver.launch(
@@ -525,10 +562,11 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 f"n8 vs prepacked mismatch at M={m} N={n} K={k}: pre_ulp={pre_ulp}"
             )
 
-    # 3. Fused silu_and_mul + shared_down parity (row-major N8, N16, and prepacked N8).
+    # 3. Fused silu_and_mul + shared_down parity (row-major N8, N16, and prepacked N8/N16).
     max_silu_ulp = 0
     max_silu_cross_ulp = 0
     max_silu_pre_ulp = 0
+    max_silu_n16_pre_ulp = 0
     silu_checked = 0
     for n, k, lda in SILU_MUL_SHAPES_NKLDA:
         b = torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen) * (k**-0.5)
@@ -558,6 +596,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             out_s8 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
             out_s16 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
             out_sp = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+            out_sp16 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
 
             driver.launch(
                 functions["bf16_gemm_tc_m8_n8_cuda"],
@@ -591,17 +630,82 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 [gate_up_ptr, b_prepacked, out_sp, m, n, k, lda, n],
                 stream,
             )
+            driver.launch(
+                functions["bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda"],
+                (_cdiv(n, TC_M8_N16_TILE), 1, 1),
+                (TC_M8_THREADS, 1, 1),
+                0,
+                [gate_up_ptr, b_prepacked, out_sp16, m, n, k, lda, n],
+                stream,
+            )
             torch.cuda.synchronize(device)
             ulp = _bf16_ulp_diff_torch(out_s8, ref_2stage)
             cross = _bf16_ulp_diff_torch(out_s8, out_s16)
             pre = _bf16_ulp_diff_torch(out_s8, out_sp)
+            pre16 = _bf16_ulp_diff_torch(out_s16, out_sp16)
             max_silu_ulp = max(max_silu_ulp, ulp)
             max_silu_cross_ulp = max(max_silu_cross_ulp, cross)
             max_silu_pre_ulp = max(max_silu_pre_ulp, pre)
+            max_silu_n16_pre_ulp = max(max_silu_n16_pre_ulp, pre16)
             silu_checked += 1
             assert ulp <= 1, f"silu_mul parity fail M={m} N={n} K={k} lda={lda}: ulp={ulp}"
             assert cross == 0, f"silu_mul n8 vs n16 mismatch: ulp={cross}"
             assert pre == 0, f"silu_mul n8 vs prepacked mismatch: ulp={pre}"
+            assert pre16 == 0, f"silu_mul n16 vs prepacked mismatch: ulp={pre16}"
+
+    # 3b. Wave V5B: Small-N Split-K parity, determinism, self-cleaning locks, and strided ldc.
+    max_small_n_sk_ulp = 0
+    small_n_sk_checked = 0
+    sk_partials = torch.empty(
+        (_cdiv(TC_M8_SMALL_N_MAX_N, TC_M8_N8_TILE) * TC_M8_SMALL_N_MAX_SPLIT_K * 64,),
+        dtype=torch.float32,
+        device=device,
+    )
+    sk_locks = torch.zeros(
+        (_cdiv(TC_M8_SMALL_N_MAX_N, TC_M8_N8_TILE),), dtype=torch.int32, device=device
+    )
+    for n, k, sk in SMALL_N_SK_SHAPES_NKSK:
+        b = torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen) * (k**-0.5)
+        for m in TEST_MS:
+            a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=gen)
+            ldc = n + (8 if m % 2 == 1 else 0)
+            sentinel_val = torch.tensor(-7.5, dtype=torch.bfloat16, device=device)
+            out1 = torch.full((m, ldc), -7.5, dtype=torch.bfloat16, device=device)
+            out2 = torch.full((m, ldc), -7.5, dtype=torch.bfloat16, device=device)
+            driver.launch(
+                functions["bf16_gemm_tc_m8_small_n_sk_cuda"],
+                (_cdiv(n, TC_M8_N8_TILE), sk, 1),
+                (TC_M8_THREADS, 1, 1),
+                0,
+                [a, b, out1, sk_partials, sk_locks, m, n, k, ldc, sk],
+                stream,
+            )
+            driver.launch(
+                functions["bf16_gemm_tc_m8_small_n_sk_cuda"],
+                (_cdiv(n, TC_M8_N8_TILE), sk, 1),
+                (TC_M8_THREADS, 1, 1),
+                0,
+                [a, b, out2, sk_partials, sk_locks, m, n, k, ldc, sk],
+                stream,
+            )
+            torch.cuda.synchronize(device)
+            assert int(sk_locks.abs().sum().item()) == 0, (
+                f"small_n_sk locks not self-cleaned at M={m} N={n} K={k} sk={sk}"
+            )
+            assert torch.equal(out1, out2), (
+                f"small_n_sk non-deterministic at M={m} N={n} K={k} sk={sk}"
+            )
+            if ldc > n:
+                assert torch.all(out1[:, n:] == sentinel_val), (
+                    f"small_n_sk clobbered padding columns at M={m} N={n} ldc={ldc}"
+                )
+            ref = (a.float() @ b.float().T).to(torch.bfloat16)
+            ulp = _bf16_ulp_diff_torch(out1[:, :n].contiguous(), ref)
+            max_small_n_sk_ulp = max(max_small_n_sk_ulp, ulp)
+            small_n_sk_checked += 1
+            assert torch.allclose(out1[:, :n].float(), ref.float(), atol=2e-2, rtol=1e-2), (
+                f"small_n_sk parity fail M={m} N={n} K={k} sk={sk}: ulp={ulp}"
+            )
 
     # 4. Strided `ldc` parity + padding-column guard.
     for m, n, k, ldc in STRIDED_LDC_CASES:
@@ -632,6 +736,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         "status": "PASS",
         "checked_cases": checked_cases,
         "silu_mul_checked_cases": silu_checked,
+        "small_n_sk_checked_cases": small_n_sk_checked,
         "strided_ldc_cases": len(STRIDED_LDC_CASES),
         "local_size_bytes": local_sizes,
         "max_abs_n8": max_abs_n8,
@@ -643,6 +748,8 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         "max_silu_mul_ulp": max_silu_ulp,
         "max_silu_mul_cross_ulp": max_silu_cross_ulp,
         "max_silu_mul_prepacked_ulp": max_silu_pre_ulp,
+        "max_silu_mul_n16_prepacked_ulp": max_silu_n16_pre_ulp,
+        "max_small_n_sk_ulp": max_small_n_sk_ulp,
     }
 
     if bench:
@@ -766,6 +873,14 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                     [gu_ptr, b, out, m, n, k, lda, n],
                     stream,
                 )
+                launch_s16p = driver.prepare_launch(
+                    functions["bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda"],
+                    (_cdiv(n, TC_M8_N16_TILE), 1, 1),
+                    (TC_M8_THREADS, 1, 1),
+                    0,
+                    [gu_ptr, b_pre, out, m, n, k, lda, n],
+                    stream,
+                )
                 g_view = gu[:, 512 : 512 + k] if lda == 1800 else gu[:, :k]
                 u_view = gu[:, 512 + k : 512 + 2 * k] if lda == 1800 else gu[:, k : 2 * k]
 
@@ -776,19 +891,56 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 t_s8 = _bench_cuda_fn(launch_s8)
                 t_sp = _bench_cuda_fn(launch_sp)
                 t_s16 = _bench_cuda_fn(launch_s16)
+                t_s16p = _bench_cuda_fn(launch_s16p)
                 t_2stage = _bench_cuda_fn(launch_2stage)
                 shape_entry[f"M={m}"] = {
                     "silu_n8_us": round(t_s8, 3),
                     "silu_n8_prepacked_us": round(t_sp, 3),
                     "silu_n16_us": round(t_s16, 3),
+                    "silu_n16_prepacked_us": round(t_s16p, 3),
                     "two_stage_cublaslt_us": round(t_2stage, 3),
                     "silu_n8_speedup": round(t_2stage / t_s8, 3),
                     "silu_n8_prepacked_speedup": round(t_2stage / t_sp, 3),
+                    "silu_n16_speedup": round(t_2stage / t_s16, 3),
+                    "silu_n16_prepacked_speedup": round(t_2stage / t_s16p, 3),
                 }
             silu_bench[f"N={n}_K={k}_lda={lda}"] = shape_entry
 
+        small_n_sk_bench: dict[str, dict[str, Any]] = {}
+        for n, k, sk in BENCH_SMALL_N_SK_SHAPES_NKSK:
+            b = torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen) * (k**-0.5)
+            bt = b.t()
+            shape_entry = {}
+            for m in BENCH_MS:
+                a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=gen)
+                out_sk = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+                out_cublas = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+                launch_sk = driver.prepare_launch(
+                    functions["bf16_gemm_tc_m8_small_n_sk_cuda"],
+                    (_cdiv(n, TC_M8_N8_TILE), sk, 1),
+                    (TC_M8_THREADS, 1, 1),
+                    0,
+                    [a, b, out_sk, sk_partials, sk_locks, m, n, k, n, sk],
+                    stream,
+                )
+
+                def launch_cublas_sk(a_t=a, bt_t=bt, out_t=out_cublas) -> None:
+                    torch.mm(a_t, bt_t, out=out_t)
+
+                t_sk = _bench_cuda_fn(launch_sk)
+                t_cublas = _bench_cuda_fn(launch_cublas_sk)
+                total_bytes = 2 * (m * k + n * k + m * n)
+                shape_entry[f"M={m}"] = {
+                    "small_n_sk_us": round(t_sk, 3),
+                    "cublaslt_us": round(t_cublas, 3),
+                    "small_n_sk_gbps": round((total_bytes / (t_sk * 1e-6)) / 1e9, 1),
+                    "speedup_vs_cublaslt": round(t_cublas / t_sk, 3),
+                }
+            small_n_sk_bench[f"N={n}_K={k}_sk={sk}"] = shape_entry
+
         result["bench"] = bench_results
         result["bench_silu_mul"] = silu_bench
+        result["bench_small_n_sk"] = small_n_sk_bench
 
     return result
 

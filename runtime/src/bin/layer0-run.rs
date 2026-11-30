@@ -332,12 +332,24 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.qwen_fused_shared_down = true;
             continue;
         }
+        if argument == "--qwen-fused-shared-down-n16" {
+            options.qwen_fused_shared_down_n16 = true;
+            continue;
+        }
+        if argument == "--qwen-small-bf16-tc" {
+            options.qwen_small_bf16_tc = true;
+            continue;
+        }
         if argument == "--small-gemm-prepack-b" {
             options.small_gemm_prepack_b = true;
             continue;
         }
         if argument == "--qwen-router-align-v2" {
             options.qwen_router_align_v2 = true;
+            continue;
+        }
+        if argument == "--qwen-router-align-v2-batch" {
+            options.qwen_router_align_v2_batch = true;
             continue;
         }
         if argument == "--qwen-moe-reduce-v2-all-m" {
@@ -434,6 +446,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if argument == "--gdn-delta-replay" {
             options.gdn_delta_replay = true;
+            continue;
+        }
+        if argument == "--gdn-delta-replay-v2" {
+            options.gdn_delta_replay_v2 = true;
             continue;
         }
         if argument == "--gdn-linear-conv-window-commit" {
@@ -793,6 +809,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             return Err("--qwen-router-align-v2 requires --moe-backend marlin".to_owned());
         }
     }
+    if options.qwen_router_align_v2_batch {
+        if !options.moe_zero_copy_overlap {
+            return Err("--qwen-router-align-v2-batch requires --moe-zero-copy-overlap".to_owned());
+        }
+        if !matches!(options.moe_backend, MoeBackend::Marlin) {
+            return Err("--qwen-router-align-v2-batch requires --moe-backend marlin".to_owned());
+        }
+    }
     if options.qwen_moe_reduce_v2_all_m && !options.moe_zero_copy_overlap {
         return Err("--qwen-moe-reduce-v2-all-m requires --moe-zero-copy-overlap".to_owned());
     }
@@ -865,10 +889,11 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if !options.qwen_fused_mlp_tc
         && !options.qwen_fused_shared_down
+        && !options.qwen_small_bf16_tc
         && options.small_gemm_cuda_kernels.is_some()
     {
         return Err(
-            "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc or --qwen-fused-shared-down"
+            "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc, --qwen-fused-shared-down, or --qwen-small-bf16-tc"
                 .to_owned(),
         );
     }
@@ -915,6 +940,12 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
                 "--qwen-fused-shared-down conflicts with --gemm-triton-ops shared".to_owned(),
             );
         }
+    }
+    if options.qwen_fused_shared_down_n16 && !options.qwen_fused_shared_down {
+        return Err("--qwen-fused-shared-down-n16 requires --qwen-fused-shared-down".to_owned());
+    }
+    if options.qwen_small_bf16_tc && !matches!(options.gemm, GemmBackend::Cublas { .. }) {
+        return Err("--qwen-small-bf16-tc requires --gemm cublas".to_owned());
     }
     if options.small_gemm_prepack_b && !options.qwen_fused_mlp_tc && !options.qwen_fused_shared_down
     {
@@ -1057,6 +1088,9 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     }
     if options.gdn_linear_conv_window_commit && !options.gdn_decode_fast {
         return Err("--gdn-linear-conv-window-commit requires --gdn-decode-fast".to_owned());
+    }
+    if options.gdn_delta_replay_v2 && !options.gdn_delta_replay {
+        return Err("--gdn-delta-replay-v2 requires --gdn-delta-replay".to_owned());
     }
     if options.gdn_delta_replay
         && !matches!(
@@ -2832,5 +2866,39 @@ mod tests {
         assert!(v2a.options.qwen_hc_down_n24_sk5);
         assert!(v2a.options.qwen_hc_combine_160);
         assert!(v2a.options.gdn_linear_conv_window_commit);
+
+        // Wave V5B flags: default off, validated, and accepted when prerequisites hold.
+        assert!(!defaults.options.gdn_delta_replay_v2);
+        assert!(!defaults.options.qwen_router_align_v2_batch);
+        assert!(!defaults.options.qwen_small_bf16_tc);
+        assert!(!defaults.options.qwen_fused_shared_down_n16);
+        assert!(parse(&["--perf-step", "--gdn-delta-replay-v2"]).is_err());
+        assert!(parse(&["--perf-step", "--qwen-router-align-v2-batch"]).is_err());
+        assert!(parse(&["--perf-step", "--qwen-small-bf16-tc"]).is_err());
+        assert!(parse(&["--perf-step", "--qwen-fused-shared-down-n16"]).is_err());
+        let v5b = parse(&[
+            "--perf-step",
+            "--gemm",
+            "cublas",
+            "--moe-backend",
+            "marlin",
+            "--moe-zero-copy-overlap",
+            "--qwen-router-align-v2-batch",
+            "--qwen-fused-shared-down",
+            "--qwen-fused-shared-down-n16",
+            "--qwen-small-bf16-tc",
+            "--small-gemm-cuda-kernels",
+            "small_gemm_cuda",
+            "--gdn-kernels",
+            "cuda-chunk",
+            "--gdn-delta-replay",
+            "--gdn-delta-replay-v2",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(v5b.options.gdn_delta_replay_v2);
+        assert!(v5b.options.qwen_router_align_v2_batch);
+        assert!(v5b.options.qwen_small_bf16_tc);
+        assert!(v5b.options.qwen_fused_shared_down_n16);
     }
 }
