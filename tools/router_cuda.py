@@ -18,11 +18,16 @@ ALIGN_FAST_KERNELS = {
     block_size: f"marlin_moe_align{block_size}_fast_e512_k10"
     for block_size in (8, 16, 32, 64)
 }
+ALIGN_FAST3072_32_KERNEL = "marlin_moe_align32_fast3072_e512_k10"
 FUSED_ROUTER_ALIGN8_KERNEL = "router_top10_align8_fused_e512_k10"
 FUSED_ROUTER_ALIGN8_M8_V2_KERNEL = "router_top10_align8_m8_v2_e512_k10"
 MOE_REDUCE_SHARED_GATE_V2_KERNEL = "moe_reduce_shared_gate_strided_bf16_v2"
 MOE_REDUCE_SHARED_GATE_V3_KERNEL = "moe_reduce_shared_gate_strided_bf16_v3"
 EMBED_BROADCAST_PLE_FP8_LUT_KERNEL = "embed_broadcast_ple_fp8_lut_cuda"
+PLE_SHORT_CONV_PREFILL_KERNEL = "ple_short_conv_prefill_cuda"
+BF16_PP_PACK_KERNEL = "bf16_pp_pack_cuda"
+BF16_PP_UNPACK_KERNEL = "bf16_pp_unpack_cuda"
+BF16_PP_BLOCK_ELEMS = 128
 ALIGN_ARGS = [
     ("topk_ids", "*i32"),
     ("sorted_token_ids", "*i32"),
@@ -194,6 +199,58 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         0,
         "(M, 5, 1)",
         {"H": 2560, "HC_STREAMS": 4, "PLE_EMBED": 2560},
+    ),
+    (
+        ALIGN_FAST3072_32_KERNEL,
+        ALIGN_ARGS,
+        32,
+        0,
+        "(1, 1, 1)",
+        {"EXPERTS": 512, "MAX_TOKENS": 3072, "MOE_BLOCK_SIZE": 32},
+    ),
+    (
+        PLE_SHORT_CONV_PREFILL_KERNEL,
+        [
+            ("x_ptr", "*bf16"),
+            ("state_ptr", "*bf16"),
+            ("w_ptr", "*bf16"),
+            ("residual_ptr", "*bf16"),
+            ("outer_residual_ptr", "*bf16"),
+            ("out_ptr", "*bf16"),
+            ("state_indices_ptr", "*i32"),
+            ("token_request_ptr", "*i32"),
+            ("query_start_ptr", "*i32"),
+            ("tokens", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(M, 8), 20, 1)",
+        {"C": 10240, "DILATION": 3, "KERNEL_SIZE": 4, "STATE_LEN": 9, "TILE_T": 8},
+    ),
+    (
+        BF16_PP_PACK_KERNEL,
+        [
+            ("src", "*bf16"),
+            ("packed_buf", "*u8"),
+            ("num_blocks", "i32"),
+            ("max_packed_bytes", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(M, 4), 1, 1)",
+        {"BLOCK_ELEMS": BF16_PP_BLOCK_ELEMS},
+    ),
+    (
+        BF16_PP_UNPACK_KERNEL,
+        [
+            ("packed_buf", "*u8"),
+            ("dst", "*bf16"),
+            ("num_blocks", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(M, 4), 1, 1)",
+        {"BLOCK_ELEMS": BF16_PP_BLOCK_ELEMS},
     ),
 ]
 

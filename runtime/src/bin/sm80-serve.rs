@@ -3272,4 +3272,75 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn wave_v3_cli_flags_default_off_and_validate() {
+        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
+        let base = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!base.engine.options.gdn_prefill_chunk_v5);
+        assert!(!base.engine.options.ple_prefill_cuda);
+        assert!(!base.engine.options.pp_prefill_lossless_pack);
+
+        let enabled = parse(&[
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels_root",
+            "--gdn-kernels",
+            "cuda-chunk",
+            "--gdn-prefill-conv-fused",
+            "--gdn-prefill-chunk-v5",
+            "--ple-prefill-cuda",
+            "--moe-zero-copy-overlap",
+            "--pp-peer",
+            "on",
+            "--pp-prefill-lossless-pack",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(enabled.engine.options.gdn_prefill_chunk_v5);
+        assert!(enabled.engine.options.ple_prefill_cuda);
+        assert!(enabled.engine.options.pp_prefill_lossless_pack);
+
+        // --pp-prefill-lossless-pack requires --moe-zero-copy-overlap (router_cuda pack)
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--pp-prefill-lossless-pack",
+            ])
+            .is_err()
+        );
+        // --pp-prefill-lossless-pack rejects --pp-peer off
+        assert!(
+            parse(&[
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+                "--moe-zero-copy-overlap",
+                "--pp-peer",
+                "off",
+                "--pp-prefill-lossless-pack",
+            ])
+            .is_err()
+        );
+    }
 }

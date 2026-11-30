@@ -247,7 +247,9 @@ impl OverlapRank1Worker<'_, '_> {
         self.rank1.context.make_current()?;
         let mut chunks = Vec::new();
         let mut drafts = Vec::new();
-        let async_dma = self.payload_mode == PpPayloadMode::Peer && self.rank1.has_peer_async_dma();
+        let async_dma = self.payload_mode == PpPayloadMode::Peer
+            && self.rank1.has_peer_async_dma()
+            && !self.rank1.has_peer_lossless_unpack();
         while let Ok(job) = self.jobs.recv() {
             let tokens = job.token_ids.len();
             let peer = self.payload_mode == PpPayloadMode::Peer;
@@ -1462,6 +1464,10 @@ pub struct PrefillStepInput<'a> {
 enum PrefillPayload {
     Host(Vec<Vec<u16>>),
     Peer(Vec<PeerPayloadHandle>),
+    PeerPacked {
+        handle: PeerPayloadHandle,
+        total_rows: usize,
+    },
 }
 
 /// One prefill step between its rank-0 half and its device-1 half
@@ -1601,12 +1607,13 @@ fn prefill_rank0_stage_with_hooks(
     mut post_launch: Option<&mut dyn FnMut(&Layer0Executor<'_>) -> Result<(), ExecutorError>>,
 ) -> Result<PendingPrefill, ExecutorError> {
     let double_buffer = peer && rank0.has_peer_staging();
+    let lossless_pack = peer && rank0.has_peer_lossless_pack();
+    let kind = if flattened {
+        super::StepKind::GenerationPrefill
+    } else {
+        super::StepKind::GenerationPrompt
+    };
     let (mut output0, _) = if double_buffer {
-        let kind = if flattened {
-            super::StepKind::GenerationPrefill
-        } else {
-            super::StepKind::GenerationPrompt
-        };
         let rows: Vec<(Request, usize)> = inputs
             .iter()
             .map(|input| (input.request.rank0, input.token_ids.len()))
@@ -1625,6 +1632,23 @@ fn prefill_rank0_stage_with_hooks(
                 }
                 Ok(())
             },
+            |exec| {
+                if let Some(hook) = post_launch.as_deref_mut() {
+                    hook(exec)?;
+                }
+                Ok(())
+            },
+        )?
+    } else if lossless_pack {
+        let rows: Vec<(Request, usize)> = inputs
+            .iter()
+            .map(|input| (input.request.rank0, input.token_ids.len()))
+            .collect();
+        rank0.step_generation_with_peer_pack_and_post_launch(
+            batch0,
+            kind,
+            prepared,
+            &rows,
             |exec| {
                 if let Some(hook) = post_launch.as_deref_mut() {
                     hook(exec)?;
@@ -1655,7 +1679,7 @@ fn prefill_rank0_stage_with_hooks(
         }
     };
     let payload = if peer {
-        if double_buffer {
+        let raw_handles = if double_buffer {
             let mut offset = 0usize;
             let mut handles = Vec::with_capacity(inputs.len());
             for input in inputs {
@@ -1663,16 +1687,26 @@ fn prefill_rank0_stage_with_hooks(
                 handles.push(rank0.peer_staging_handle(offset, tokens)?);
                 offset += tokens;
             }
-            PrefillPayload::Peer(handles)
+            handles
         } else {
-            PrefillPayload::Peer(
-                inputs
-                    .iter()
-                    .map(|input| {
-                        rank0.peer_payload_handle(input.request.rank0, input.token_ids.len())
-                    })
-                    .collect::<Result<_, _>>()?,
-            )
+            inputs
+                .iter()
+                .map(|input| rank0.peer_payload_handle(input.request.rank0, input.token_ids.len()))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if lossless_pack && !raw_handles.is_empty() {
+            let total_rows: usize = inputs.iter().map(|input| input.token_ids.len()).sum();
+            let packed = rank0.peer_packed_payload_handle(total_rows, raw_handles[0])?;
+            if packed.packed_bytes.is_some() {
+                PrefillPayload::PeerPacked {
+                    handle: packed,
+                    total_rows,
+                }
+            } else {
+                PrefillPayload::Peer(raw_handles)
+            }
+        } else {
+            PrefillPayload::Peer(raw_handles)
         }
     } else {
         let mut rows = Vec::with_capacity(inputs.len());
@@ -1726,8 +1760,12 @@ fn prefill_rank1_finish(
             let _ = rank1.resolve_failed_generation_step(request.rank1);
         }
     };
-    let peer = matches!(pending.payload, PrefillPayload::Peer(_));
-    let async_dma = peer && rank1.has_peer_async_dma();
+    let peer = matches!(
+        pending.payload,
+        PrefillPayload::Peer(_) | PrefillPayload::PeerPacked { .. }
+    );
+    let async_dma =
+        peer && rank1.has_peer_async_dma() && matches!(pending.payload, PrefillPayload::Peer(_));
     let mut active_slot = 0usize;
     let (mut payloads, copy) = match pending.payload {
         PrefillPayload::Host(rows) => (
@@ -1737,6 +1775,23 @@ fn prefill_rank1_finish(
                 ack: None,
             },
         ),
+        PrefillPayload::PeerPacked { handle, total_rows } => {
+            let copy =
+                rank1.copy_peer_payload_handle_into_inputs(handle, total_rows, job.phase_timing)?;
+            let mut copy = PeerCopyAck {
+                copy: Some(copy),
+                ack: None,
+            };
+            if let Some(done) = copy_done
+                && done.send(copy.raw_completion()).is_err()
+            {
+                return Err(ExecutorError::InvalidBatch(
+                    "rank 0 exited before receiving the prefill payload event".into(),
+                ));
+            }
+            copy.ack = copy_ack;
+            (Vec::new(), copy)
+        }
         PrefillPayload::Peer(handles) => {
             let rows: Vec<_> = handles
                 .into_iter()
@@ -2228,11 +2283,23 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         };
         let tokens = token_ids.len();
         let peer = self.payload_mode == PpPayloadMode::Peer;
+        let lossless_pack = prompt
+            && peer
+            && self.rank0.has_peer_lossless_pack()
+            && self.rank1.has_peer_lossless_unpack();
         let rank0_started = Instant::now();
         // Peer mode keeps the payload on rank 0's device and copies it
         // device-to-device below; the rank-0 generation step has already
         // synchronized, so the copy on rank 1's stream needs no extra wait.
-        let (mut output0, timing0) = if prompt {
+        let (mut output0, timing0) = if lossless_pack {
+            self.rank0.step_generation_with_peer_pack_and_post_launch(
+                &[input0],
+                super::StepKind::GenerationPrompt,
+                None,
+                &[(self.request0, tokens)],
+                |_| Ok(()),
+            )?
+        } else if prompt {
             self.rank0.step_generation_prompt(&[input0], !peer, true)?
         } else if peer {
             self.rank0.step_generation_timed_keep_payload(&[input0])?
@@ -2242,12 +2309,20 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         let rank0_wall_seconds = rank0_started.elapsed().as_secs_f64();
         let (payload, peer_events, peer_enqueue_seconds) = if peer {
             let enqueue_started = Instant::now();
-            let events = self.rank1.copy_peer_payload_into_inputs(
-                &self.rank0,
-                self.request0,
-                tokens,
-                self.phase_timing,
-            )?;
+            let events = if lossless_pack {
+                let raw = self.rank0.peer_payload_handle(self.request0, tokens)?;
+                let handle = self.rank0.peer_packed_payload_handle(tokens, raw)?;
+                self.rank1
+                    .copy_peer_payload_handle_into_inputs(handle, tokens, self.phase_timing)?
+                    .into_peer_copy_events()
+            } else {
+                self.rank1.copy_peer_payload_into_inputs(
+                    &self.rank0,
+                    self.request0,
+                    tokens,
+                    self.phase_timing,
+                )?
+            };
             (Vec::new(), events, enqueue_started.elapsed().as_secs_f64())
         } else {
             (
@@ -2425,7 +2500,10 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         let payload_mode = self.payload_mode;
         let phase_timing = self.phase_timing;
         let double_buffer = payload_mode == PpPayloadMode::Peer && rank0.has_peer_staging();
-        let async_dma = double_buffer && rank1.has_peer_async_dma();
+        let lossless_pack = payload_mode == PpPayloadMode::Peer
+            && rank0.has_peer_lossless_pack()
+            && rank1.has_peer_lossless_unpack();
+        let async_dma = double_buffer && rank1.has_peer_async_dma() && !lossless_pack;
         let (next_dma_tx, next_dma_rx) = if async_dma {
             let (tx, rx) = std::sync::mpsc::channel::<NextPeerDma>();
             (Some(tx), Some(rx))
@@ -2533,11 +2611,21 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                                 rank0.wait_for_peer_payload(event)?;
                                 let _ = ack_tx.send(());
                             }
-                            let stepped = rank0.step_generation_prompt(
-                                &[input0],
-                                payload_mode != PpPayloadMode::Peer,
-                                true,
-                            );
+                            let stepped = if lossless_pack {
+                                rank0.step_generation_with_peer_pack_and_post_launch(
+                                    &[input0],
+                                    super::StepKind::GenerationPrompt,
+                                    None,
+                                    &[(request0, tokens)],
+                                    |_| Ok(()),
+                                )
+                            } else {
+                                rank0.step_generation_prompt(
+                                    &[input0],
+                                    payload_mode != PpPayloadMode::Peer,
+                                    true,
+                                )
+                            };
                             match stepped {
                                 Ok(stepped) => stepped,
                                 Err(error) => {
@@ -2552,11 +2640,23 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
                                 &mut output0.requests[0].payload_bf16,
                             ))),
                             PpPayloadMode::Peer if double_buffer => {
-                                rank0.peer_staging_handle(0, tokens).map(Rank0Payload::Peer)
+                                let raw = rank0.peer_staging_handle(0, tokens);
+                                if lossless_pack {
+                                    raw.and_then(|h| rank0.peer_packed_payload_handle(tokens, h))
+                                        .map(Rank0Payload::Peer)
+                                } else {
+                                    raw.map(Rank0Payload::Peer)
+                                }
                             }
-                            PpPayloadMode::Peer => rank0
-                                .peer_payload_handle(request0, tokens)
-                                .map(Rank0Payload::Peer),
+                            PpPayloadMode::Peer => {
+                                let raw = rank0.peer_payload_handle(request0, tokens);
+                                if lossless_pack {
+                                    raw.and_then(|h| rank0.peer_packed_payload_handle(tokens, h))
+                                        .map(Rank0Payload::Peer)
+                                } else {
+                                    raw.map(Rank0Payload::Peer)
+                                }
+                            }
                         };
                         let commit_started = Instant::now();
                         let committed = rank0.commit(request0, tokens - 1);
@@ -3450,22 +3550,55 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
                 device_inputs: false,
             })
             .collect();
-        let (mut output0, _) = if peer {
+        let lossless_pack =
+            peer && self.rank0.has_peer_lossless_pack() && self.rank1.has_peer_lossless_unpack();
+        let rows: Vec<_> = chunks
+            .iter()
+            .map(|(request, ids)| (request.rank0, ids.len()))
+            .collect();
+        let total_rows: usize = rows.iter().map(|(_, n)| *n).sum();
+        let (mut output0, _) = if lossless_pack {
+            self.rank0.step_generation_with_peer_pack_and_post_launch(
+                &batch0,
+                super::StepKind::GenerationPrefill,
+                None,
+                &rows,
+                |_| Ok(()),
+            )?
+        } else if peer {
             self.rank0
                 .step_generation_prefill_timed_keep_payload(&batch0)?
         } else {
             self.rank0.step_generation_prefill_timed(&batch0)?
         };
         let (batch1, peer_events) = if peer {
-            let rows: Vec<_> = chunks
-                .iter()
-                .map(|(request, ids)| (request.rank0, ids.len()))
-                .collect();
-            let events = self.rank1.copy_peer_payload_into_inputs_batch(
-                &self.rank0,
-                &rows,
-                self.phase_timing,
-            )?;
+            let events = if lossless_pack {
+                let raw_fallback = self.rank0.peer_payload_handle(rows[0].0, rows[0].1)?;
+                let handle = self
+                    .rank0
+                    .peer_packed_payload_handle(total_rows, raw_fallback)?;
+                if handle.packed_bytes.is_some() {
+                    self.rank1
+                        .copy_peer_payload_handle_into_inputs(
+                            handle,
+                            total_rows,
+                            self.phase_timing,
+                        )?
+                        .into_peer_copy_events()
+                } else {
+                    self.rank1.copy_peer_payload_into_inputs_batch(
+                        &self.rank0,
+                        &rows,
+                        self.phase_timing,
+                    )?
+                }
+            } else {
+                self.rank1.copy_peer_payload_into_inputs_batch(
+                    &self.rank0,
+                    &rows,
+                    self.phase_timing,
+                )?
+            };
             let batch = chunks
                 .iter()
                 .map(|(request, ids)| DecodeRequest {
@@ -3611,7 +3744,9 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
             None
         };
         let double_buffer = peer && self.rank0.has_peer_staging();
-        let async_dma = double_buffer && self.rank1.has_peer_async_dma();
+        let lossless_pack =
+            peer && self.rank0.has_peer_lossless_pack() && self.rank1.has_peer_lossless_unpack();
+        let async_dma = double_buffer && self.rank1.has_peer_async_dma() && !lossless_pack;
         let Some(finish) = finish else {
             let batch0 = build_prefill_rank0_batch(inputs);
             let (prepared, hit) = if cached_lookahead.is_some() {

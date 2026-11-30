@@ -18677,6 +18677,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
+        gdn_chunk_v5: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: 256,
@@ -18688,6 +18689,8 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         int8_padded_rows: 0,
         peer_staging: false,
         peer_recv_staging: false,
+        peer_packed_send: false,
+        peer_packed_recv: false,
         mtp_embed_staging: false,
     }) - Scratch::device_bytes(ScratchConfig {
         layers: 1,
@@ -18696,6 +18699,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
+        gdn_chunk_v5: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: 80,
@@ -18707,6 +18711,8 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         int8_padded_rows: 0,
         peer_staging: false,
         peer_recv_staging: false,
+        peer_packed_send: false,
+        peer_packed_recv: false,
         mtp_embed_staging: false,
     })) + (marlin::MarlinBackend::device_bytes(74, 256, 8)
         - marlin::MarlinBackend::device_bytes(74, 80, 8));
@@ -22183,6 +22189,7 @@ fn qwen_wave_q15_chunk4096_vram_compat_and_mock_prefill() {
                 diagnostics: false,
                 fused_gdn: true,
                 gdn_chunk_cuda: true,
+                gdn_chunk_v5: false,
                 gdn_fused_norm: false,
                 small_gemm_fused: false,
                 flat: rows,
@@ -22195,6 +22202,8 @@ fn qwen_wave_q15_chunk4096_vram_compat_and_mock_prefill() {
                 int8_padded_rows: 0,
                 peer_staging: false,
                 peer_recv_staging: false,
+                peer_packed_send: false,
+                peer_packed_recv: false,
                 mtp_embed_staging: false,
             }) + marlin::MarlinBackend::device_bytes_for(74, rows, max_block, fused_swiglu)
                 + hc_cuda::HcCudaBackend::device_bytes();
@@ -24500,6 +24509,7 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         diagnostics: false,
         fused_gdn: true,
         gdn_chunk_cuda: false,
+        gdn_chunk_v5: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: MAX_LARGE_STEP_TOKENS,
@@ -24511,6 +24521,8 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         int8_padded_rows: 0,
         peer_staging: false,
         peer_recv_staging: false,
+        peer_packed_send: false,
+        peer_packed_recv: false,
         mtp_embed_staging: false,
     });
     let gdn_scratch_without = Scratch::device_bytes(ScratchConfig {
@@ -24520,6 +24532,7 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
+        gdn_chunk_v5: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: MAX_LARGE_STEP_TOKENS,
@@ -24531,6 +24544,8 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         int8_padded_rows: 0,
         peer_staging: false,
         peer_recv_staging: false,
+        peer_packed_send: false,
+        peer_packed_recv: false,
         mtp_embed_staging: false,
     });
     assert_eq!(
@@ -33752,6 +33767,503 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
     exec.commit(req1, 3).unwrap();
     exec.release(req0).unwrap();
     exec.release(req1).unwrap();
+}
+
+#[test]
+fn wave_v3_gdn_chunk_v5_and_ple_prefill_cuda_vram_and_dispatch() {
+    mock::reset();
+    let package = range_package(2, true);
+    let directory = kernels();
+    let ple_dir = ple_directory();
+    let gdn_dir = Directory::new();
+    super::gdn_cuda::write_mock_pack_with_fused_norm(&gdn_dir.0, false);
+    let gdn_chunk_v5_dir = Directory::new();
+    super::gdn_chunk_cuda::write_mock_pack(&gdn_chunk_v5_dir.0);
+    let gdn_chunk_v4_dir = Directory::new();
+    super::gdn_chunk_cuda::write_mock_pack(&gdn_chunk_v4_dir.0);
+    {
+        let path = gdn_chunk_v4_dir.0.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|k| !k["name"].as_str().unwrap_or("").contains("_v5_"));
+        std::fs::write(&path, manifest.to_string()).unwrap();
+    }
+    let router_v17_dir = Directory::new();
+    super::router_cuda::write_mock_pack_v17(&router_v17_dir.0);
+    let router_legacy_dir = Directory::new();
+    super::router_cuda::write_mock_pack(&router_legacy_dir.0);
+
+    let flat = 128usize;
+
+    // 1) Load-time validation:
+    //    - --gdn-prefill-chunk-v5 fails fast on v4 pack missing v5 symbols.
+    //    - --ple-prefill-cuda fails fast on legacy router_cuda pack missing ple_short_conv_prefill_cuda.
+    let ctx_err = context();
+    let err_v5 = load_range(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            gdn_kernels: GdnKernels::CudaChunk,
+            gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+            gdn_chunk_cuda_kernels: Some(gdn_chunk_v4_dir.0.clone()),
+            gdn_prefill_conv_fused: true,
+            gdn_prefill_chunk_v5: true,
+            max_step_tokens: Some(flat),
+            ..ple_options(&package, &ple_dir)
+        },
+    )
+    .err()
+    .expect("v5 must fail fast on v4 pack");
+    assert!(
+        err_v5
+            .to_string()
+            .contains(gdn_chunk_cuda::WY_PREP_V5_KERNEL),
+        "{err_v5}"
+    );
+    let err_ple = load_range(
+        &ctx_err,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            pipeline_payload: true,
+            moe_zero_copy_overlap: true,
+            router_cuda_kernels: Some(router_legacy_dir.0.clone()),
+            ple_prefill_cuda: true,
+            max_step_tokens: Some(flat),
+            ..ple_options(&package, &ple_dir)
+        },
+    )
+    .err()
+    .expect("--ple-prefill-cuda must fail fast on legacy router_cuda pack");
+    assert!(
+        err_ple
+            .to_string()
+            .contains(router_cuda::PLE_SHORT_CONV_PREFILL_KERNEL)
+            || err_ple.to_string().contains("--ple-prefill-cuda"),
+        "{err_ple}"
+    );
+
+    // 2) Baseline (both OFF) vs Wave V3 (v5 ON, ple_prefill_cuda ON):
+    //    - --ple-prefill-cuda alone has 0 B VRAM delta.
+    //    - --gdn-prefill-chunk-v5 adds exact flat * 48 * 64 * 2 bytes (6,144 B/row) for p_out.
+    let base_opts = ExecutorOptions {
+        pipeline_payload: true,
+        moe_zero_copy_overlap: true,
+        router_cuda_kernels: Some(router_v17_dir.0.clone()),
+        gdn_kernels: GdnKernels::CudaChunk,
+        gdn_cuda_kernels: Some(gdn_dir.0.clone()),
+        gdn_chunk_cuda_kernels: Some(gdn_chunk_v5_dir.0.clone()),
+        gdn_prefill_conv_fused: true,
+        max_step_tokens: Some(flat),
+        ..ple_options(&package, &ple_dir)
+    };
+    let ctx_base = Context::with_driver(mock::driver(), 0).unwrap();
+    let mut base_exec = load_range(&ctx_base, &package, &directory, &base_opts).unwrap();
+    let base_total = base_exec.footprint.allocated();
+
+    let ctx_ple = Context::with_driver(mock::driver(), 0).unwrap();
+    let ple_only_exec = load_range(
+        &ctx_ple,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            ple_prefill_cuda: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ple_only_exec.footprint.allocated(),
+        base_total,
+        "--ple-prefill-cuda must have 0 B VRAM delta"
+    );
+
+    let ctx_v5 = Context::with_driver(mock::driver(), 0).unwrap();
+    let mut v5_exec = load_range(
+        &ctx_v5,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gdn_prefill_chunk_v5: true,
+            ple_prefill_cuda: true,
+            ..base_opts
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        v5_exec.footprint.allocated() - base_total,
+        gdn_chunk_cuda::GdnChunkCudaBackend::v5_p_workspace_bytes(flat),
+        "--gdn-prefill-chunk-v5 VRAM delta must equal exact flat * 6,144 B"
+    );
+
+    // 3) Prefill M=64 (chunked GDN path):
+    //    - Dispatches ALL THREE paired v5 kernels:
+    //      conv_prepare_ba_prefill_v5 + wy_prep_v5 + state_scan_v5.
+    //    - Dispatches ple_short_conv_prefill_cuda instead of Triton ple_short_conv_prefill_kernel.
+    let v5_req = v5_exec.acquire().unwrap();
+    v5_exec.initialize_fresh(v5_req).unwrap();
+    mock::clear_launches();
+    let _ = v5_exec
+        .step_generation_prefill_timed(&[decode(v5_req, 64)])
+        .unwrap();
+    let v5_prefill_64 = mock::launches();
+    assert!(
+        v5_prefill_64
+            .iter()
+            .any(|l| l.name == gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL),
+        "M=64 prefill must launch gdn_conv_prepare_ba_prefill_v5_cuda"
+    );
+    assert!(
+        v5_prefill_64
+            .iter()
+            .any(|l| l.name == gdn_chunk_cuda::WY_PREP_V5_KERNEL),
+        "M=64 prefill must launch gdn_chunk64_wy_prep_v5_cuda"
+    );
+    assert!(
+        v5_prefill_64
+            .iter()
+            .any(|l| l.name == gdn_chunk_cuda::STATE_SCAN_V5_KERNEL),
+        "M=64 prefill must launch gdn_chunk64_state_scan_v5_cuda"
+    );
+    assert!(
+        v5_prefill_64
+            .iter()
+            .any(|l| l.name == router_cuda::PLE_SHORT_CONV_PREFILL_KERNEL),
+        "M=64 prefill must launch ple_short_conv_prefill_cuda"
+    );
+    assert!(
+        !v5_prefill_64
+            .iter()
+            .any(|l| l.name == "ple_short_conv_prefill_kernel"),
+        "Triton ple_short_conv_prefill_kernel must be replaced by CUDA entry"
+    );
+    v5_exec.commit(v5_req, 63).unwrap();
+
+    // 4) Short prefill M=32 (< 64, warp fallback path):
+    //    - Direct-g conv_prepare_ba_prefill_v5 MUST NOT be paired with gdn_prefill_warp!
+    //    - Falls back to standard conv/prepare + gdn_prefill_warp.
+    mock::clear_launches();
+    let _ = v5_exec
+        .step_generation_prefill_timed(&[decode(v5_req, 32)])
+        .unwrap();
+    let v5_prefill_32 = mock::launches();
+    assert!(
+        !v5_prefill_32
+            .iter()
+            .any(|l| l.name == gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL),
+        "M=32 (< 64) MUST NOT launch direct-g conv_prepare_ba_prefill_v5_cuda"
+    );
+    assert!(
+        !v5_prefill_32
+            .iter()
+            .any(|l| l.name == gdn_chunk_cuda::WY_PREP_V5_KERNEL),
+        "M=32 (< 64) MUST NOT launch wy_prep_v5"
+    );
+    assert!(
+        !v5_prefill_32
+            .iter()
+            .any(|l| l.name == gdn_chunk_cuda::STATE_SCAN_V5_KERNEL),
+        "M=32 (< 64) MUST NOT launch state_scan_v5"
+    );
+    assert!(
+        v5_prefill_32
+            .iter()
+            .any(|l| l.name == gdn_cuda::PREFILL_KERNEL),
+        "M=32 (< 64) must fall back to gdn_prefill_warp"
+    );
+    v5_exec.commit(v5_req, 31).unwrap();
+
+    // 5) Decode step (M=5): 100% invariant vs baseline!
+    let base_req = base_exec.acquire().unwrap();
+    base_exec.initialize_fresh(base_req).unwrap();
+    mock::clear_launches();
+    let _ = base_exec
+        .bench_step_generation(&[decode(base_req, 5)])
+        .unwrap();
+    let base_decode_names: Vec<String> = mock::launches().into_iter().map(|l| l.name).collect();
+    mock::clear_launches();
+    let _ = v5_exec.bench_step_generation(&[decode(v5_req, 5)]).unwrap();
+    let v5_decode_names: Vec<String> = mock::launches().into_iter().map(|l| l.name).collect();
+    assert_eq!(
+        v5_decode_names, base_decode_names,
+        "Wave V3 prefill flags must cause zero changes on decode"
+    );
+}
+
+#[test]
+fn wave_v3_pp_prefill_lossless_pack_vram_transfer_and_fallback() {
+    mock::reset();
+    let directory = kernels();
+    let qsa_dir = qsa_kernels();
+    let r0_pkg = hybrid_package_through(23, true);
+    let r1_pkg = rank1_package();
+    let embed_dir = embedding_directory();
+    let router_v17_dir = Directory::new();
+    super::router_cuda::write_mock_pack_v17(&router_v17_dir.0);
+    let router_legacy_dir = Directory::new();
+    super::router_cuda::write_mock_pack(&router_legacy_dir.0);
+
+    // 1) Fail-fast when router_cuda pack lacks bf16_pp_pack_cuda / bf16_pp_unpack_cuda.
+    {
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let err = load_range(
+            &ctx0,
+            &r0_pkg,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                moe_zero_copy_overlap: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                router_cuda_kernels: Some(router_legacy_dir.0.clone()),
+                pp_prefill_lossless_pack: true,
+                ..ple_options(&r0_pkg, &embed_dir)
+            },
+        )
+        .err()
+        .expect("pp_prefill_lossless_pack must fail fast on legacy router_cuda pack");
+        assert!(
+            err.to_string().contains(router_cuda::BF16_PP_PACK_KERNEL)
+                || err.to_string().contains("--pp-prefill-lossless-pack"),
+            "{err}"
+        );
+    }
+
+    // 2) VRAM accounting: 0 B delta when OFF; exact bf16_pp_max_packed_bytes(flat, HC_WIDTH)
+    //    on both Rank 0 (peer_packed_send) and Rank 1 (peer_packed_recv) when ON.
+    {
+        let flat = 128usize;
+        let expected_packed_bytes = router_cuda::bf16_pp_max_packed_bytes(flat, HC_WIDTH);
+        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
+        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let r0_off = load_range(
+            &ctx0,
+            &r0_pkg,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                moe_zero_copy_overlap: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                router_cuda_kernels: Some(router_v17_dir.0.clone()),
+                max_step_tokens: Some(flat),
+                pp_prefill_lossless_pack: false,
+                ..ple_options(&r0_pkg, &embed_dir)
+            },
+        )
+        .unwrap();
+        let mut r0_on = load_range(
+            &ctx0,
+            &r0_pkg,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                moe_zero_copy_overlap: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                router_cuda_kernels: Some(router_v17_dir.0.clone()),
+                max_step_tokens: Some(flat),
+                pp_prefill_lossless_pack: true,
+                ..ple_options(&r0_pkg, &embed_dir)
+            },
+        )
+        .unwrap();
+        assert!(!r0_off.has_peer_lossless_pack());
+        assert!(r0_on.has_peer_lossless_pack());
+        assert!(r0_off.peer_packed_send_raw_address().is_none());
+        assert!(r0_on.peer_packed_send_raw_address().is_some());
+        assert_eq!(
+            r0_on.footprint().total() - r0_off.footprint().total(),
+            expected_packed_bytes,
+            "Rank 0 peer_packed_send VRAM delta must be exact"
+        );
+
+        let r1_off = load_range(
+            &ctx1,
+            &r1_pkg,
+            &directory,
+            &ExecutorOptions {
+                final_head: true,
+                moe_zero_copy_overlap: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                router_cuda_kernels: Some(router_v17_dir.0.clone()),
+                max_step_tokens: Some(flat),
+                pp_prefill_lossless_pack: false,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        let mut r1_on = load_range(
+            &ctx1,
+            &r1_pkg,
+            &directory,
+            &ExecutorOptions {
+                final_head: true,
+                moe_zero_copy_overlap: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                router_cuda_kernels: Some(router_v17_dir.0.clone()),
+                max_step_tokens: Some(flat),
+                pp_prefill_lossless_pack: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!r1_off.has_peer_lossless_unpack());
+        assert!(r1_on.has_peer_lossless_unpack());
+        assert!(r1_off.peer_packed_recv_raw_address().is_none());
+        assert!(r1_on.peer_packed_recv_raw_address().is_some());
+        assert_eq!(
+            r1_on.footprint().total() - r1_off.footprint().total(),
+            expected_packed_bytes,
+            "Rank 1 peer_packed_recv VRAM delta must be exact"
+        );
+
+        // 2b) Incompressible fallback: if packed_bytes >= raw_bytes, peer_packed_payload_handle
+        //     must return packed_bytes = None pointing to the raw buffer, and Rank 1 must copy
+        //     raw bytes directly into scratch.inputs with ZERO bf16_pp_unpack_cuda launches.
+        let raw_rows = 4usize;
+        let raw_bytes = raw_rows * HC_WIDTH * 2;
+        r0_on
+            .peer_packed_meta_host
+            .as_ref()
+            .unwrap()
+            .borrow_mut()
+            .as_mut_slice()
+            .unwrap()[0..4]
+            .copy_from_slice(&(raw_bytes as u32).to_le_bytes());
+        let req0 = r0_on.acquire().unwrap();
+        r0_on.initialize_fresh(req0).unwrap();
+        let raw_fallback = r0_on.peer_payload_handle(req0, raw_rows).unwrap();
+        let raw_handle = r0_on
+            .peer_packed_payload_handle(raw_rows, raw_fallback)
+            .unwrap();
+        assert_eq!(raw_handle.packed_bytes, None);
+        assert_eq!(raw_handle.source, r0_on.streams_a_raw_address());
+        mock::clear_launches();
+        mock::clear_peer_copies();
+        let req1 = r1_on.acquire().unwrap();
+        r1_on.initialize_fresh(req1).unwrap();
+        let _copy = r1_on
+            .copy_peer_payload_handle_into_inputs(raw_handle, raw_rows, false)
+            .unwrap();
+        assert!(
+            !mock::launches()
+                .iter()
+                .any(|l| l.name == router_cuda::BF16_PP_UNPACK_KERNEL),
+            "incompressible raw fallback must NOT launch bf16_pp_unpack_cuda"
+        );
+        let fallback_copies = mock::peer_copies();
+        assert_eq!(fallback_copies.len(), 1);
+        assert_eq!(fallback_copies[0].bytes, raw_bytes);
+        assert_eq!(
+            fallback_copies[0].destination,
+            r1_on.scratch.inputs.raw_address()
+        );
+    }
+
+    // 3) Mock-driver PP=2 prefill transfer across:
+    //    - Serial BatchedGenerator::prefill_chunks
+    //    - Overlapped BatchedGenerator::prefill_overlapped (both double_buffer=false & true)
+    //    Verifies bf16_pp_pack_cuda on Rank 0, reduced-byte cuMemcpyPeerAsync from
+    //    peer_packed_send -> peer_packed_recv, and bf16_pp_unpack_cuda on Rank 1.
+    for (overlap, double_buffer) in [(false, false), (true, false), (true, true)] {
+        let ctx0: &'static Context =
+            Box::leak(Box::new(Context::with_driver(mock::driver(), 0).unwrap()));
+        let ctx1: &'static Context =
+            Box::leak(Box::new(Context::with_driver(mock::driver(), 1).unwrap()));
+        let r0 = load_range(
+            ctx0,
+            &r0_pkg,
+            &directory,
+            &ExecutorOptions {
+                pipeline_payload: true,
+                moe_zero_copy_overlap: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                router_cuda_kernels: Some(router_v17_dir.0.clone()),
+                fast_pipeline_stage: true,
+                pp_peer_double_buffer: double_buffer,
+                pp_prefill_lossless_pack: true,
+                ..ple_options(&r0_pkg, &embed_dir)
+            },
+        )
+        .unwrap();
+        let r1 = load_range(
+            ctx1,
+            &r1_pkg,
+            &directory,
+            &ExecutorOptions {
+                final_head: true,
+                moe_zero_copy_overlap: true,
+                qsa_kernels: Some(qsa_dir.0.clone()),
+                router_cuda_kernels: Some(router_v17_dir.0.clone()),
+                fast_pipeline_stage: true,
+                pp_peer_double_buffer: false,
+                pp_prefill_lossless_pack: true,
+                ..ExecutorOptions::default()
+            },
+        )
+        .unwrap();
+        let send_addr = r0.peer_packed_send_raw_address().unwrap();
+        let recv_addr = r1.peer_packed_recv_raw_address().unwrap();
+        let mut generator = generate::BatchedGenerator::new(r0, r1).unwrap();
+        let probe = generator.peer_access().unwrap();
+        generator
+            .configure_payload(generate::PpPeerRequest::On, Some(probe))
+            .unwrap();
+        generator.set_overlap_prefill(overlap).unwrap();
+
+        let req = generator.admit().unwrap();
+        let chunk = [1i64, 2, 3, 4];
+        let raw_bytes = chunk.len() * HC_WIDTH * 2;
+        let num_blocks = router_cuda::bf16_pp_num_blocks(chunk.len(), HC_WIDTH);
+        let data_base = router_cuda::bf16_pp_data_base_offset(num_blocks);
+        let simulated_packed_bytes = 54_000usize;
+        assert!(simulated_packed_bytes >= data_base && simulated_packed_bytes < raw_bytes);
+        let mut meta = [0u8; 16];
+        meta[0..4].copy_from_slice(&(simulated_packed_bytes as u32).to_le_bytes());
+        meta[4..8].copy_from_slice(&(num_blocks as u32).to_le_bytes());
+        meta[8..12].copy_from_slice(&(raw_bytes as u32).to_le_bytes());
+        meta[12..16].copy_from_slice(&(data_base as u32).to_le_bytes());
+        mock::queue_download_contents(send_addr, meta.to_vec());
+
+        mock::clear_launches();
+        mock::clear_peer_copies();
+        if overlap {
+            let input = [generate::PrefillStepInput {
+                request: req,
+                token_ids: &chunk,
+                absorb: None,
+                skip_lm_head: false,
+            }];
+            let _ = generator.prefill_overlapped(None, &input, true, 0).unwrap();
+            let _ = generator.prefill_drain(None, 0).unwrap();
+        } else {
+            let _ = generator.prefill_chunks(&[(req, &chunk)]).unwrap();
+        }
+        let launches = mock::launches();
+        let peer_copies = mock::peer_copies();
+        assert!(
+            launches
+                .iter()
+                .any(|l| l.name == router_cuda::BF16_PP_PACK_KERNEL),
+            "overlap={overlap} db={double_buffer}: Rank 0 must launch bf16_pp_pack_cuda"
+        );
+        assert!(
+            launches
+                .iter()
+                .any(|l| l.name == router_cuda::BF16_PP_UNPACK_KERNEL),
+            "overlap={overlap} db={double_buffer}: Rank 1 must launch bf16_pp_unpack_cuda"
+        );
+        assert_eq!(peer_copies.len(), 1);
+        assert_eq!(peer_copies[0].source, send_addr);
+        assert_eq!(peer_copies[0].destination, recv_addr);
+        assert_eq!(
+            peer_copies[0].bytes, simulated_packed_bytes,
+            "packed peer transfer must copy exact packed byte count (< raw {raw_bytes})"
+        );
+    }
 }
 mod parallel_qsa;
 mod sampling;

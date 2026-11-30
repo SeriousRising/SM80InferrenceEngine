@@ -336,6 +336,9 @@ class MarlinMoeFastPackTest(unittest.TestCase):
 #include "shim.hpp"
 #include "inkling.inc"
 #include <random>
+#ifndef __CUDA_ARCH__
+#define __expf(x) std::exp(x)
+#endif
 
 struct TestType {
   int id;

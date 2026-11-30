@@ -27,12 +27,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.router_cuda import (
+    ALIGN_FAST3072_32_KERNEL,
     ALIGN_FAST_KERNELS,
+    BF16_PP_BLOCK_ELEMS,
+    BF16_PP_PACK_KERNEL,
+    BF16_PP_UNPACK_KERNEL,
     CUBIN_NAME,
     FUSED_ROUTER_ALIGN8_KERNEL,
     FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
     KERNEL_CONFIGS,
     MOE_REDUCE_SHARED_GATE_V2_KERNEL,
+    PLE_SHORT_CONV_PREFILL_KERNEL,
     SOURCE_FILE,
 )
 
@@ -167,6 +172,8 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
         ],
         "ptxas_spill_check": True,
         "weight_tolerance": WEIGHT_TOL,
+        "bf16_pp_exhaustive_patterns": 65536,
+        "ple_short_conv_prefill_cases": ["single_t17_with_state", "multiseq_t37_in_place_alias"],
     }
 
 
@@ -225,17 +232,25 @@ def check_ptxas_zero_spills(nvcc: str | None = None) -> dict[str, dict[str, int]
         m_reg = reg_re.search(line)
         if m_reg:
             stats[current_fn]["registers"] = int(m_reg.group(1))
-    for target in (FUSED_ROUTER_ALIGN8_M8_V2_KERNEL, MOE_REDUCE_SHARED_GATE_V2_KERNEL):
+    targets = (
+        FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
+        MOE_REDUCE_SHARED_GATE_V2_KERNEL,
+        ALIGN_FAST3072_32_KERNEL,
+        PLE_SHORT_CONV_PREFILL_KERNEL,
+        BF16_PP_PACK_KERNEL,
+        BF16_PP_UNPACK_KERNEL,
+    )
+    for target in targets:
         assert target in stats, f"ptxas -v output missing {target}"
         info = stats[target]
         assert info["stack_bytes"] == 0 and info["spill_stores"] == 0 and info["spill_loads"] == 0, (
             f"{target} has non-zero stack/spills: {info}"
         )
-    return {
-        k: stats[k]
-        for k in (FUSED_ROUTER_ALIGN8_M8_V2_KERNEL, MOE_REDUCE_SHARED_GATE_V2_KERNEL)
-        if k in stats
-    }
+        if target == ALIGN_FAST3072_32_KERNEL:
+            assert 0 < info["registers"] <= 64, (
+                f"{target} must use <= 64 registers at 1024 threads, got {info['registers']}"
+            )
+    return {k: stats[k] for k in targets if k in stats}
 
 
 class Driver:
@@ -1092,6 +1107,171 @@ def execute_device_checks(
                 )
             bench_results[f"M={m}"] = entry_b
 
+    # 5. Wave V3: marlin_moe_align32_fast3072_e512_k10 single-pass parity up to M=3072.
+    align32_3072_cases = 0
+    if ALIGN_FAST3072_32_KERNEL in functions:
+        a3072_spec, _ = functions[ALIGN_FAST3072_32_KERNEL]
+        for m in (0, 1, 5, 256, 2048, 2049, 3071, 3072):
+            for pattern, ids in align_fast_inputs(m).items():
+                topk_ids = torch.tensor(ids, dtype=torch.int32, device=device)
+                ref_sorted, ref_experts, ref_total = reference_marlin_align_python(ids, 32)
+                max_padded = max(ref_total, len(ids) + EXPERTS * 31)
+                max_blocks = max(len(ref_experts), max_padded // 32 + 1)
+                sorted_buf = torch.full((max_padded + 1,), guard, dtype=torch.int32, device=device)
+                expert_ids = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
+                total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
+                driver.launch(
+                    functions[ALIGN_FAST3072_32_KERNEL],
+                    (1, 1, 1),
+                    (a3072_spec["num_warps"] * 32, 1, 1),
+                    0,
+                    [topk_ids, sorted_buf, expert_ids, total_buf, m, max_padded, max_blocks],
+                    stream,
+                )
+                torch.cuda.synchronize(device)
+                assert total_buf.item() == ref_total, f"{ALIGN_FAST3072_32_KERNEL} M={m} {pattern} total mismatch"
+                assert sorted_buf[:ref_total].cpu().tolist() == ref_sorted
+                assert expert_ids[: len(ref_experts)].cpu().tolist() == ref_experts
+                align32_3072_cases += 1
+
+    # 6. Wave V3: ple_short_conv_prefill_cuda parity vs exact BF16 reference (including alias).
+    ple_conv_cases = 0
+    if PLE_SHORT_CONV_PREFILL_KERNEL in functions:
+        ple_spec, _ = functions[PLE_SHORT_CONV_PREFILL_KERNEL]
+        for seq_lens in ([17], [1, 9, 10, 17]):
+            total_t = sum(seq_lens)
+            batch_n = len(seq_lens)
+            cu = [0]
+            tok_req = []
+            for r_idx, sl in enumerate(seq_lens):
+                cu.append(cu[-1] + sl)
+                tok_req.extend([r_idx] * sl)
+            query_starts = torch.tensor(cu, dtype=torch.int32, device=device)
+            token_request = torch.tensor(tok_req, dtype=torch.int32, device=device)
+            state_indices = torch.arange(1, batch_n + 1, dtype=torch.int32, device=device)
+            x_in = torch.randn((total_t, 10240), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+            state = torch.randn((batch_n + 1, 10240, 9), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+            w = torch.randn((10240, 4), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+            res = torch.randn((total_t, 10240), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+            outer = torch.randn((total_t, 10240), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+
+            # Exact reference matching kernels/layer0/ple.py:136-185
+            ref_out = torch.empty_like(outer)
+            for t_i in range(total_t):
+                r_i = tok_req[t_i]
+                qs = cu[r_i]
+                j = t_i - qs
+                sid = int(state_indices[r_i].item())
+                acc = torch.zeros((10240,), dtype=torch.float32, device=device)
+                for k_i in range(4):
+                    h = j + 3 * k_i
+                    tap = state[sid, :, h].float() if h <= 8 else x_in[qs + h - 9].float()
+                    acc = acc + w[:, k_i].float() * tap
+                conv = acc.to(torch.bfloat16).float()
+                conv_out = (conv * torch.sigmoid(conv)).to(torch.bfloat16)
+                ple_out = (res[t_i].float() + conv_out.float()).to(torch.bfloat16)
+                ref_out[t_i] = (outer[t_i].float() + ple_out.float()).to(torch.bfloat16)
+
+            got_out = outer.clone()
+            driver.launch(
+                functions[PLE_SHORT_CONV_PREFILL_KERNEL],
+                ((total_t + 7) // 8, 20, 1),
+                (ple_spec["num_warps"] * 32, 1, 1),
+                0,
+                [x_in, state, w, res, got_out, got_out, state_indices, token_request, query_starts, total_t],
+                stream,
+            )
+            torch.cuda.synchronize(device)
+            diff_u16 = (got_out.view(torch.uint16).int() - ref_out.view(torch.uint16).int()).abs()
+            max_ulp = int(diff_u16.max().item())
+            assert max_ulp <= 1, f"{PLE_SHORT_CONV_PREFILL_KERNEL} seq_lens={seq_lens} max_ulp={max_ulp}"
+            ple_conv_cases += 1
+
+    # 7. Wave V3 (Astra A13): Exhaustive 65,536-BF16-pattern round-trip parity + M=3072 ratio/speed.
+    bf16_pp_stats: dict[str, Any] = {}
+    if BF16_PP_PACK_KERNEL in functions and BF16_PP_UNPACK_KERNEL in functions:
+        pack_spec, _ = functions[BF16_PP_PACK_KERNEL]
+        unpack_spec, _ = functions[BF16_PP_UNPACK_KERNEL]
+
+        def run_pp_roundtrip(src_u16: torch.Tensor) -> tuple[torch.Tensor, int, int]:
+            n_elems = src_u16.numel()
+            assert n_elems % BF16_PP_BLOCK_ELEMS == 0
+            num_blocks = n_elems // BF16_PP_BLOCK_ELEMS
+            raw_bytes = num_blocks * 256
+            data_base = 16 + ((num_blocks * 4 + 7) & ~7)
+            max_packed = data_base + num_blocks * 264
+            packed_buf = torch.empty((max_packed,), dtype=torch.uint8, device=device)
+            meta = torch.tensor([data_base, num_blocks, raw_bytes, data_base], dtype=torch.int32, device=device)
+            packed_buf[:16].copy_(meta.view(torch.uint8))
+            driver.launch(
+                functions[BF16_PP_PACK_KERNEL],
+                ((num_blocks + 3) // 4, 1, 1),
+                (pack_spec["num_warps"] * 32, 1, 1),
+                0,
+                [src_u16, packed_buf, num_blocks, max_packed],
+                stream,
+            )
+            dst_u16 = torch.empty_like(src_u16)
+            driver.launch(
+                functions[BF16_PP_UNPACK_KERNEL],
+                ((num_blocks + 3) // 4, 1, 1),
+                (unpack_spec["num_warps"] * 32, 1, 1),
+                0,
+                [packed_buf, dst_u16, num_blocks],
+                stream,
+            )
+            torch.cuda.synchronize(device)
+            packed_bytes = int(packed_buf[:4].view(torch.int32).item())
+            return dst_u16, packed_bytes, raw_bytes
+
+        # 7a. Exhaustive all 65,536 BF16 bit patterns (0x0000..=0xFFFF) in sequential + shuffled order.
+        all_65536 = torch.arange(65536, dtype=torch.int32, device=device).to(torch.uint16)
+        rt_seq, packed_seq, raw_seq = run_pp_roundtrip(all_65536)
+        assert torch.equal(rt_seq, all_65536), "bf16_pp sequential 65536 pattern mismatch"
+        perm = torch.randperm(65536, device=device, generator=gen)
+        shuffled_65536 = all_65536[perm].contiguous()
+        rt_shuf, packed_shuf, raw_shuf = run_pp_roundtrip(shuffled_65536)
+        assert torch.equal(rt_shuf, shuffled_65536), "bf16_pp shuffled 65536 pattern mismatch"
+
+        # 7b. Realistic LLM BF16 hidden-state distribution (M=3072 x 10240).
+        llm_act = (torch.randn((3072, 10240), dtype=torch.bfloat16, device=device, generator=gen) * 0.5).view(torch.uint16)
+        rt_llm, packed_llm, raw_llm = run_pp_roundtrip(llm_act)
+        assert torch.equal(rt_llm, llm_act), "bf16_pp M=3072 LLM activation mismatch"
+        bf16_pp_stats = {
+            "exhaustive_65536_seq_exact": True,
+            "exhaustive_65536_shuf_exact": True,
+            "m3072_raw_bytes": raw_llm,
+            "m3072_packed_bytes": packed_llm,
+            "m3072_ratio": round(packed_llm / raw_llm, 4),
+        }
+        if bench:
+            num_blocks = llm_act.numel() // BF16_PP_BLOCK_ELEMS
+            data_base = 16 + ((num_blocks * 4 + 7) & ~7)
+            max_packed = data_base + num_blocks * 264
+            packed_buf = torch.empty((max_packed,), dtype=torch.uint8, device=device)
+            meta = torch.tensor([data_base, num_blocks, num_blocks * 256, data_base], dtype=torch.int32, device=device)
+            dst_u16 = torch.empty_like(llm_act)
+            warmup_p, iters_p = 10, 50
+            for _ in range(warmup_p):
+                packed_buf[:16].copy_(meta.view(torch.uint8))
+                driver.launch(functions[BF16_PP_PACK_KERNEL], ((num_blocks + 3) // 4, 1, 1), (128, 1, 1), 0, [llm_act, packed_buf, num_blocks, max_packed], stream)
+                driver.launch(functions[BF16_PP_UNPACK_KERNEL], ((num_blocks + 3) // 4, 1, 1), (128, 1, 1), 0, [packed_buf, dst_u16, num_blocks], stream)
+            torch.cuda.synchronize(device)
+            s_ev, e_ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            s_ev.record()
+            for _ in range(iters_p):
+                packed_buf[:16].copy_(meta.view(torch.uint8))
+                driver.launch(functions[BF16_PP_PACK_KERNEL], ((num_blocks + 3) // 4, 1, 1), (128, 1, 1), 0, [llm_act, packed_buf, num_blocks, max_packed], stream)
+            e_ev.record()
+            torch.cuda.synchronize(device)
+            bf16_pp_stats["m3072_pack_ms"] = round(s_ev.elapsed_time(e_ev) / iters_p, 3)
+            s_ev.record()
+            for _ in range(iters_p):
+                driver.launch(functions[BF16_PP_UNPACK_KERNEL], ((num_blocks + 3) // 4, 1, 1), (128, 1, 1), 0, [packed_buf, dst_u16, num_blocks], stream)
+            e_ev.record()
+            torch.cuda.synchronize(device)
+            bf16_pp_stats["m3072_unpack_ms"] = round(s_ev.elapsed_time(e_ev) / iters_p, 3)
+
     ptxas_stats = check_ptxas_zero_spills() if check_spills else {}
 
     return {
@@ -1102,6 +1282,9 @@ def execute_device_checks(
         "align_fast_m_values": sorted(align_fast_tested_ms),
         "align_fast_block_sizes": sorted(fast_present),
         "align_fast_cases": align_fast_cases,
+        "align32_fast3072_cases": align32_3072_cases,
+        "ple_short_conv_prefill_cases": ple_conv_cases,
+        "bf16_pp_stats": bf16_pp_stats,
         "fused_router_align8_m_values": list(FUSED_ROUTER_ALIGN8_TEST_MS) if fused_present else [],
         "fused_router_align8_cases": fused_cases,
         "router_align_v2_m_values": list(ROUTER_ALIGN_V2_TEST_MS) if v2_present else [],
