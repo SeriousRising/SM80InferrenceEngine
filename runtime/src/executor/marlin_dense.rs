@@ -171,6 +171,17 @@ pub(crate) const DEQUANT_CUBLAS_MIN_M: u32 = 512;
 /// covering `in_proj_qkvz`, `qsa_qkv_idx`, `gdn_out`, `qsa_out`, `ple`, `shared`, and `mtp.fc_*`
 /// and a bounded column panel for a replaced W4A16 target head.
 pub(crate) const DEQUANT_CUBLAS_MAX_ELEMS: usize = 16_384 * 2_560;
+/// Wave V4A (`--prefill-w8a8-int8-tc`): Minimum `M` for opt-in lossy W8A8 INT8 Tensor Core prefill.
+pub(crate) const PREFILL_W8A8_MIN_M: u32 = 512;
+/// Wave V4A: M-tile height for W8A8 INT8 TC prefill (`M = 3072` -> 6 clean `512 x N x K` tiles).
+pub(crate) const PREFILL_W8A8_M_TILE: usize = 512;
+/// Wave V4A: Max `K` covered by a full 512-row `Xq` tile (`512 * 6144 = 3 MiB`).
+pub(crate) const PREFILL_W8A8_MAX_K: usize = 6_144;
+/// Wave V4A: Max `N` covered by `acc_i32` (`512 * 16384 * 4 = 32 MiB`) and `sw` (`16384 * 4 = 64 KiB`).
+pub(crate) const PREFILL_W8A8_MAX_N: usize = 16_384;
+/// Wave V4A: Max weight elements unpacked into `wq_s8` (`16384 * 2560 = 40 MiB`), excluding
+/// `lm_head` and `draft_head`.
+pub(crate) const PREFILL_W8A8_MAX_WEIGHT_ELEMS: usize = 16_384 * 2_560;
 /// Dedicated secondary FP32 reduce buffer (`96 * 1024` floats = `384 KiB`) allocated ONLY when
 /// `--mtp-fc-overlap` is active on the MTP drafter so concurrent `mtp.fc_embedding` (`self.stream`)
 /// and `mtp.fc_hidden` (`aux.stream`) never race on `c_tmp`/`locks`.
@@ -286,6 +297,8 @@ const PREPROCESS_NAMES: [&str; 4] = [
 ];
 pub(super) const QUANTIZE_BF16_ROWS: &str = "marlin_dense_quantize_bf16_rows";
 pub(super) const DEQUANT_BF16: &str = "marlin_dense_dequant_bf16_cuda";
+pub(super) const UNPACK_S8: &str = "marlin_dense_unpack_s8_cuda";
+pub(super) const RESCALE_S32_TO_BF16: &str = "marlin_dense_rescale_s32_to_bf16_cuda";
 
 /// Validates `--marlin-dense-decode-config <auto|NAME>`.
 pub fn validate_decode_config(text: &str) -> Result<(), String> {
@@ -369,6 +382,48 @@ pub(crate) fn repacked_bytes(size_n: usize, size_k: usize) -> usize {
     DenseFormat::W8a16.resident_bytes(size_n, size_k)
 }
 
+/// Wave V4A (`--prefill-w8a8-int8-tc`): reusable M-tiled scratch buffers
+/// (`M_tile = 512`: `xq` 3 MiB, `sx` 2 KiB, `acc_i32` 32 MiB, `wq_s8` 40 MiB, `sw` 64 KiB
+/// = `78,710,784` bytes / `~75.1 MiB` total). Allocated ONLY when `prefill_w8a8_int8_tc == true`
+/// (`0 B` when OFF; shareable across sequential Rank 1 + GPU-1 MTP drafter).
+pub(crate) struct PrefillW8a8Scratch<'ctx> {
+    pub xq: DeviceBuffer<'ctx, i8>,
+    pub sx: DeviceBuffer<'ctx, f32>,
+    pub acc_i32: DeviceBuffer<'ctx, i32>,
+    pub wq_s8: DeviceBuffer<'ctx, i8>,
+    pub sw: DeviceBuffer<'ctx, f32>,
+}
+
+impl<'ctx> PrefillW8a8Scratch<'ctx> {
+    pub const fn device_bytes() -> usize {
+        PREFILL_W8A8_M_TILE * PREFILL_W8A8_MAX_K * std::mem::size_of::<i8>()
+            + PREFILL_W8A8_M_TILE * std::mem::size_of::<f32>()
+            + PREFILL_W8A8_M_TILE * PREFILL_W8A8_MAX_N * std::mem::size_of::<i32>()
+            + PREFILL_W8A8_MAX_WEIGHT_ELEMS * std::mem::size_of::<i8>()
+            + PREFILL_W8A8_MAX_N * std::mem::size_of::<f32>()
+    }
+
+    pub fn allocate(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+        Ok(Self {
+            xq: ctx.allocate::<i8>(PREFILL_W8A8_M_TILE * PREFILL_W8A8_MAX_K)?,
+            sx: ctx.allocate::<f32>(PREFILL_W8A8_M_TILE)?,
+            acc_i32: ctx.allocate::<i32>(PREFILL_W8A8_M_TILE * PREFILL_W8A8_MAX_N)?,
+            wq_s8: ctx.allocate::<i8>(PREFILL_W8A8_MAX_WEIGHT_ELEMS)?,
+            sw: ctx.allocate::<f32>(PREFILL_W8A8_MAX_N)?,
+        })
+    }
+
+    pub fn share(&self) -> Self {
+        Self {
+            xq: self.xq.share(),
+            sx: self.sx.share(),
+            acc_i32: self.acc_i32.share(),
+            wq_s8: self.wq_s8.share(),
+            sw: self.sw.share(),
+        }
+    }
+}
+
 pub(crate) struct MarlinDenseBackend<'ctx> {
     context: &'ctx Context,
     gemms: Vec<KernelSpec>,
@@ -393,6 +448,7 @@ pub(crate) struct MarlinDenseBackend<'ctx> {
     aux_locks: Option<DeviceBuffer<'ctx, i32>>,
     aux_c_tmp: Option<DeviceBuffer<'ctx, f32>>,
     dequant_bf16: Option<DeviceBuffer<'ctx, u16>>,
+    prefill_w8a8: Option<PrefillW8a8Scratch<'ctx>>,
 }
 
 pub(crate) struct MarlinDenseLaunch<'a, 'ctx> {
@@ -445,8 +501,18 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         }
     }
 
+    /// Wave V4A reusable M-tiled W8A8 INT8 TC scratch bytes (`0 B` when `prefill_w8a8_int8_tc` is false).
+    pub fn prefill_w8a8_bytes(prefill_w8a8_int8_tc: bool) -> usize {
+        if prefill_w8a8_int8_tc {
+            PrefillW8a8Scratch::device_bytes()
+        } else {
+            0
+        }
+    }
+
     /// Total device scratch bytes including optional `--mtp-fc-overlap` aux workspace and
     /// Wave P1a `--marlin-dense-dequant-cublas` BF16 scratch (`0 B` when off or shared).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn device_bytes_with_p1(
         sms: i32,
         tiles: MarlinDenseTiles,
@@ -455,6 +521,28 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         dequant_cublas: bool,
         dequant_scratch_elems: usize,
     ) -> usize {
+        Self::device_bytes_with_v4a(
+            sms,
+            tiles,
+            fast_decode,
+            aux_workspace,
+            dequant_cublas,
+            dequant_scratch_elems,
+            false,
+        )
+    }
+
+    /// Total device scratch bytes including optional `--mtp-fc-overlap` aux workspace, Wave P1a
+    /// BF16 dequant scratch, and Wave V4A `--prefill-w8a8-int8-tc` scratch (`0 B` when off or shared).
+    pub fn device_bytes_with_v4a(
+        sms: i32,
+        tiles: MarlinDenseTiles,
+        fast_decode: bool,
+        aux_workspace: bool,
+        dequant_cublas: bool,
+        dequant_scratch_elems: usize,
+        allocate_prefill_w8a8: bool,
+    ) -> usize {
         Self::device_bytes_for(sms, tiles, fast_decode)
             + if aux_workspace {
                 Self::aux_workspace_bytes(sms)
@@ -462,6 +550,7 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
                 0
             }
             + Self::dequant_bf16_bytes(dequant_cublas, dequant_scratch_elems)
+            + Self::prefill_w8a8_bytes(allocate_prefill_w8a8)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -550,6 +639,7 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_with_p1_options(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
@@ -565,6 +655,45 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         dequant_scratch_elems: usize,
         shared_dequant_bf16: Option<DeviceBuffer<'ctx, u16>>,
         w4a16: bool,
+    ) -> Result<Self, ExecutorError> {
+        Self::load_with_v4a_options(
+            ctx,
+            stream,
+            directory,
+            tiles,
+            fast_decode,
+            decode_config,
+            n32_decode,
+            sk4_decode,
+            allocate_aux_workspace,
+            batch_decode,
+            dequant_cublas,
+            dequant_scratch_elems,
+            shared_dequant_bf16,
+            w4a16,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_v4a_options(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        directory: &Path,
+        tiles: MarlinDenseTiles,
+        fast_decode: bool,
+        decode_config: Option<&str>,
+        n32_decode: bool,
+        sk4_decode: bool,
+        allocate_aux_workspace: bool,
+        batch_decode: bool,
+        dequant_cublas: bool,
+        dequant_scratch_elems: usize,
+        shared_dequant_bf16: Option<DeviceBuffer<'ctx, u16>>,
+        w4a16: bool,
+        prefill_w8a8_int8_tc: bool,
+        shared_prefill_w8a8: Option<PrefillW8a8Scratch<'ctx>>,
     ) -> Result<Self, ExecutorError> {
         if !fast_decode && decode_config.is_some() {
             return Err(ExecutorError::Manifest(
@@ -674,16 +803,37 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         }
         let optional = usize::from(specs.contains_key(QUANTIZE_BF16_ROWS));
         let dequant_present = usize::from(specs.contains_key(DEQUANT_BF16));
+        let unpack_s8_present = usize::from(specs.contains_key(UNPACK_S8));
+        let rescale_s32_present = usize::from(specs.contains_key(RESCALE_S32_TO_BF16));
         if dequant_cublas && dequant_present == 0 {
             return Err(ExecutorError::Manifest(format!(
                 "Marlin dense kernel set is missing {DEQUANT_BF16}; rebuild marlin_dense for --marlin-dense-dequant-cublas"
             )));
+        }
+        if prefill_w8a8_int8_tc {
+            if optional == 0 {
+                return Err(ExecutorError::Manifest(format!(
+                    "Marlin dense kernel set is missing {QUANTIZE_BF16_ROWS}; rebuild marlin_dense for --prefill-w8a8-int8-tc"
+                )));
+            }
+            if unpack_s8_present == 0 {
+                return Err(ExecutorError::Manifest(format!(
+                    "Marlin dense kernel set is missing {UNPACK_S8}; rebuild marlin_dense for --prefill-w8a8-int8-tc"
+                )));
+            }
+            if rescale_s32_present == 0 {
+                return Err(ExecutorError::Manifest(format!(
+                    "Marlin dense kernel set is missing {RESCALE_S32_TO_BF16}; rebuild marlin_dense for --prefill-w8a8-int8-tc"
+                )));
+            }
         }
         if specs.len()
             != GEMM_NAMES.len()
                 + PREPROCESS_NAMES.len()
                 + optional
                 + dequant_present
+                + unpack_s8_present
+                + rescale_s32_present
                 + fast_present
                 + n32_present
                 + sk4_present
@@ -860,6 +1010,8 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
                     || (w4a16 && U4_PREPROCESS.contains(&name.as_str()))
                     || name == QUANTIZE_BF16_ROWS
                     || name == DEQUANT_BF16
+                    || name == UNPACK_S8
+                    || name == RESCALE_S32_TO_BF16
             })
             .collect();
         let (aux_locks, aux_c_tmp) = if allocate_aux_workspace {
@@ -874,6 +1026,14 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             match shared_dequant_bf16 {
                 Some(buf) if buf.len() >= dequant_scratch_elems => Some(buf),
                 _ => Some(ctx.allocate::<u16>(dequant_scratch_elems)?),
+            }
+        } else {
+            None
+        };
+        let prefill_w8a8 = if prefill_w8a8_int8_tc {
+            match shared_prefill_w8a8 {
+                Some(shared) => Some(shared),
+                None => Some(PrefillW8a8Scratch::allocate(ctx)?),
             }
         } else {
             None
@@ -902,6 +1062,7 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             aux_locks,
             aux_c_tmp,
             dequant_bf16,
+            prefill_w8a8,
         };
         backend.launch_zero(stream, &backend.locks)?;
         if let Some(aux_locks) = &backend.aux_locks {
@@ -932,13 +1093,30 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         self.dequant_cublas
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn prefill_w8a8_int8_tc_enabled(&self) -> bool {
+        self.prefill_w8a8.is_some()
+    }
+
     #[cfg(test)]
     pub fn has_dequant_bf16(&self) -> bool {
         self.preprocess_specs.contains_key(DEQUANT_BF16)
     }
 
+    pub fn has_unpack_s8(&self) -> bool {
+        self.preprocess_specs.contains_key(UNPACK_S8)
+    }
+
+    pub fn has_rescale_s32_to_bf16(&self) -> bool {
+        self.preprocess_specs.contains_key(RESCALE_S32_TO_BF16)
+    }
+
     pub fn dequant_bf16_buffer(&self) -> Option<&DeviceBuffer<'ctx, u16>> {
         self.dequant_bf16.as_ref()
+    }
+
+    pub fn prefill_w8a8_scratch(&self) -> Option<&PrefillW8a8Scratch<'ctx>> {
+        self.prefill_w8a8.as_ref()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1339,6 +1517,230 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         )?;
         stream.synchronize()?;
         Ok((out, scales))
+    }
+
+    /// Wave V4A: Quantizes `[size_m, size_k]` BF16 activation rows starting at `input_offset`
+    /// into persistent reusable `output_q` (`[size_m, size_k]` `i8`) and `output_scales`
+    /// (`[size_m]` `f32`), zero allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_quantize_bf16_rows_into(
+        &self,
+        stream: &Stream<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        input_offset: usize,
+        output_q: &DeviceBuffer<'ctx, i8>,
+        output_scales: &DeviceBuffer<'ctx, f32>,
+        size_m: u32,
+        size_k: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_quantize_bf16_rows() {
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {QUANTIZE_BF16_ROWS}; rebuild marlin_dense"
+            )));
+        }
+        if size_m == 0 || size_k == 0 {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "invalid Marlin dense BF16 quantization shape [{size_m}, {size_k}]"
+            )));
+        }
+        let needed = (size_m as usize)
+            .checked_mul(size_k as usize)
+            .ok_or_else(|| {
+                ExecutorError::InvalidPackage("Marlin dense quantization size overflow".to_owned())
+            })?;
+        let input_end = input_offset.checked_add(needed).ok_or_else(|| {
+            ExecutorError::InvalidPackage(
+                "Marlin dense quantization input offset overflow".to_owned(),
+            )
+        })?;
+        if input_end > input.len() {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense quantization input too small: need {input_end} elems, have {}",
+                input.len()
+            )));
+        }
+        if output_q.len() < needed {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense quantization output_q scratch too small: need {needed}, have {}",
+                output_q.len()
+            )));
+        }
+        if output_scales.len() < size_m as usize {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense quantization output_scales scratch too small: need {size_m}, have {}",
+                output_scales.len()
+            )));
+        }
+        self.launch_preprocess(
+            stream,
+            QUANTIZE_BF16_ROWS,
+            LaunchConfig::one_dimensional(size_m, 128),
+            &[
+                input.as_arg_at(input_offset)?,
+                output_q.as_arg(),
+                output_scales.as_arg(),
+                (size_m as i32).into(),
+                (size_k as i32).into(),
+            ],
+        )
+    }
+
+    /// Wave V4A: Unpacks a `.marlin`-repacked W8A16 weight + permuted BF16 scales into row-major
+    /// signed `[size_n, size_k]` `i8` + `[size_n]` `f32` (`f32(bf16_scale)`) in reusable scratch.
+    /// Writes only logical rows `0..size_n` (never padded tail `size_n..size_n_padded`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_unpack_s8(
+        &self,
+        stream: &Stream<'ctx>,
+        weight: &TensorBuffer<'ctx>,
+        scales: &TensorBuffer<'ctx>,
+        output_q: &DeviceBuffer<'ctx, i8>,
+        output_scales: &DeviceBuffer<'ctx, f32>,
+        size_n: u32,
+        size_k: u32,
+        size_n_padded: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_unpack_s8() {
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {UNPACK_S8}; rebuild marlin_dense"
+            )));
+        }
+        if size_n == 0
+            || size_k == 0
+            || !size_k.is_multiple_of(16)
+            || size_n_padded < size_n
+            || !size_n_padded.is_multiple_of(64)
+        {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "invalid Marlin dense s8 unpack shape [{size_n}, {size_k}] (padded {size_n_padded})"
+            )));
+        }
+        let needed_out = (size_n as usize)
+            .checked_mul(size_k as usize)
+            .ok_or_else(|| {
+                ExecutorError::InvalidPackage("Marlin dense unpack_s8 output overflow".to_owned())
+            })?;
+        let needed_weight = (size_n_padded as usize)
+            .checked_mul(size_k as usize)
+            .ok_or_else(|| {
+                ExecutorError::InvalidPackage("Marlin dense unpack_s8 weight overflow".to_owned())
+            })?;
+        if output_q.len() < needed_out {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense unpack_s8 output_q scratch too small: need {needed_out}, have {}",
+                output_q.len()
+            )));
+        }
+        if output_scales.len() < size_n as usize {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense unpack_s8 output_scales scratch too small: need {size_n}, have {}",
+                output_scales.len()
+            )));
+        }
+        match weight {
+            TensorBuffer::U8(buf) if buf.len() >= needed_weight => {}
+            _ => {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "Marlin dense unpack_s8 expects U8 weight of at least {needed_weight} bytes"
+                )));
+            }
+        }
+        match scales {
+            TensorBuffer::Bf16(buf) if buf.len() >= size_n_padded as usize => {}
+            _ => {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "Marlin dense unpack_s8 expects BF16 scales of at least {size_n_padded} elements"
+                )));
+            }
+        }
+        let n_tiles = size_n_padded / 64;
+        let k_chunks = size_k.div_ceil(128);
+        self.launch_preprocess(
+            stream,
+            UNPACK_S8,
+            LaunchConfig::new([n_tiles, k_chunks, 1], [128, 1, 1], 0),
+            &[
+                weight.as_arg(),
+                scales.as_arg(),
+                output_q.as_arg(),
+                output_scales.as_arg(),
+                (size_n as i32).into(),
+                (size_k as i32).into(),
+                (size_n_padded as i32).into(),
+            ],
+        )
+    }
+
+    /// Wave V4A: Vectorized coalesced SM80 INT32 -> BF16 epilogue computing
+    /// `output[output_offset + m*size_n + n] = BF16_RN((float(acc[m,n]) * sx[m]) * sw[n])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_rescale_s32_to_bf16(
+        &self,
+        stream: &Stream<'ctx>,
+        acc: &DeviceBuffer<'ctx, i32>,
+        sx: &DeviceBuffer<'ctx, f32>,
+        sw: &DeviceBuffer<'ctx, f32>,
+        output: &DeviceBuffer<'ctx, u16>,
+        output_offset: usize,
+        size_m: u32,
+        size_n: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_rescale_s32_to_bf16() {
+            return Err(ExecutorError::Manifest(format!(
+                "Marlin dense kernel set is missing {RESCALE_S32_TO_BF16}; rebuild marlin_dense"
+            )));
+        }
+        if size_m == 0 || size_n == 0 {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "invalid Marlin dense s32 rescale shape [{size_m}, {size_n}]"
+            )));
+        }
+        let elems = (size_m as usize)
+            .checked_mul(size_n as usize)
+            .ok_or_else(|| {
+                ExecutorError::InvalidPackage("Marlin dense rescale size overflow".to_owned())
+            })?;
+        let out_end = output_offset.checked_add(elems).ok_or_else(|| {
+            ExecutorError::InvalidPackage("Marlin dense rescale output offset overflow".to_owned())
+        })?;
+        if acc.len() < elems {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense rescale acc scratch too small: need {elems}, have {}",
+                acc.len()
+            )));
+        }
+        if sx.len() < size_m as usize {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense rescale sx scratch too small: need {size_m}, have {}",
+                sx.len()
+            )));
+        }
+        if sw.len() < size_n as usize {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense rescale sw scratch too small: need {size_n}, have {}",
+                sw.len()
+            )));
+        }
+        if out_end > output.len() {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "Marlin dense rescale output too small: need {out_end}, have {}",
+                output.len()
+            )));
+        }
+        let grid_x = size_n.div_ceil(1024);
+        self.launch_preprocess(
+            stream,
+            RESCALE_S32_TO_BF16,
+            LaunchConfig::new([grid_x, size_m, 1], [256, 1, 1], 0),
+            &[
+                acc.as_arg(),
+                sx.as_arg(),
+                sw.as_arg(),
+                output.as_arg_at(output_offset)?,
+                (size_m as i32).into(),
+                (size_n as i32).into(),
+            ],
+        )
     }
 
     /// Quantizes a device-resident BF16 `[size_n, size_k]` weight into row-major
@@ -2279,6 +2681,45 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("size_n", "i32"),
                     ("size_k", "i32"),
                     ("size_n_padded", "i32"),
+                ]
+            }
+            UNPACK_S8 => {
+                if spec.entry_symbol != spec.name
+                    || spec.num_warps != 4
+                    || spec.shared_memory_bytes != 0
+                    || spec.grid != Grid::parse("(1, 1, 1)")?
+                {
+                    return Err(ExecutorError::Manifest(format!(
+                        "invalid launch config for {UNPACK_S8}"
+                    )));
+                }
+                &[
+                    ("b_q_weight", "*u8"),
+                    ("scales", "*bf16"),
+                    ("output_q", "*i8"),
+                    ("output_scales", "*fp32"),
+                    ("size_n", "i32"),
+                    ("size_k", "i32"),
+                    ("size_n_padded", "i32"),
+                ]
+            }
+            RESCALE_S32_TO_BF16 => {
+                if spec.entry_symbol != spec.name
+                    || spec.num_warps != 8
+                    || spec.shared_memory_bytes != 0
+                    || spec.grid != Grid::parse("(1, 1, 1)")?
+                {
+                    return Err(ExecutorError::Manifest(format!(
+                        "invalid launch config for {RESCALE_S32_TO_BF16}"
+                    )));
+                }
+                &[
+                    ("acc", "*i32"),
+                    ("sx", "*fp32"),
+                    ("sw", "*fp32"),
+                    ("output", "*bf16"),
+                    ("size_m", "i32"),
+                    ("size_n", "i32"),
                 ]
             }
             _ => {

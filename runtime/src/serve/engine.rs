@@ -441,6 +441,7 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-dense-n32-decode    Wave D5 opt-in zero-lock 3-stage SM80 N=32 narrow-N dense Marlin decode/absorb tiles for M<=32 (requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-sk4-decode    Wave D8 opt-in coalesced N=64 parallel self-cleaning Split-K=4 3-stage SM80 m8 decode tile (160 CTAs for N=2560; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-dequant-cublas  Wave P1a opt-in prefill (M>=512) lossless .marlin->BF16 dequant + cuBLASLt Tensor-Core GEMM (+80 MiB/GPU reusable scratch; large replaced W4A16 target heads use N panels; requires --w8a16-backend marlin --gemm cublas; default off)\n\
+ --prefill-w8a8-int8-tc       Wave V4A opt-in LOSSY prefill (M>=512) SM80 W8A8 INT8 Tensor Core GEMMs (M_tile=512; decode remains 100% lossless; ~75 MiB/GPU reusable scratch when on, 0 B when off; requires --w8a16-backend marlin --gemm cublas; default off)\n\
  --marlin-dense-batch-decode  Wave P1b opt-in M=9..64 multi-CTA occupancy + coalesced Split-K=4 3-stage SM80 batch-decode tiles with exact shared memory (leaves M<=8 and M>64 untouched; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
@@ -625,6 +626,7 @@ impl EngineConfig {
             "--marlin-dense-n32-decode" => self.options.marlin_dense_n32_decode = true,
             "--marlin-dense-sk4-decode" => self.options.marlin_dense_sk4_decode = true,
             "--marlin-dense-dequant-cublas" => self.options.marlin_dense_dequant_cublas = true,
+            "--prefill-w8a8-int8-tc" => self.options.prefill_w8a8_int8_tc = true,
             "--marlin-dense-batch-decode" => self.options.marlin_dense_batch_decode = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--fast-argmax-cuda" => self.options.fast_argmax_cuda = true,
@@ -1958,6 +1960,14 @@ impl EngineConfig {
                 return Err("--marlin-dense-dequant-cublas requires --gemm cublas".to_owned());
             }
         }
+        if self.options.prefill_w8a8_int8_tc {
+            if !matches!(self.options.w8a16_backend, W8a16Backend::Marlin) {
+                return Err("--prefill-w8a8-int8-tc requires --w8a16-backend marlin".to_owned());
+            }
+            if matches!(self.options.gemm, GemmBackend::Triton) {
+                return Err("--prefill-w8a8-int8-tc requires --gemm cublas".to_owned());
+            }
+        }
         if !self.options.int8_projections.is_empty()
             && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
         {
@@ -3236,11 +3246,12 @@ fn load_engine_with(
                         None
                     };
                     let shared_qsa_bytes = shared_qsa_step.as_ref().map(|s| s.byte_len());
-                    let shared_marlin_dequant = if options.marlin_dense_dequant_cublas {
-                        rank1.shared_marlin_dense_dequant_scratch()
-                    } else {
-                        None
-                    };
+                    let shared_marlin_dequant =
+                        if options.marlin_dense_dequant_cublas || options.prefill_w8a8_int8_tc {
+                            rank1.shared_marlin_dense_dequant_scratch()
+                        } else {
+                            None
+                        };
                     let (mut executor, _) = Layer0Executor::load_validated_with_shared_scratch(
                         context1,
                         validated_mtp,
@@ -11889,6 +11900,40 @@ mod tests {
         let p1_drafter = mtp_drafter_options(&p1, None, None, true);
         assert!(p1_drafter.marlin_dense_dequant_cublas);
         assert!(p1_drafter.marlin_dense_batch_decode);
+
+        // Wave V4A: --prefill-w8a8-int8-tc (opt-in lossy INT8 TC prefill; default off,
+        // validated, clearly documented in ENGINE_USAGE, propagated to drafter).
+        assert!(!EngineConfig::default().options.prefill_w8a8_int8_tc);
+        assert!(
+            ENGINE_USAGE.lines().any(|line| {
+                line.trim_start().starts_with("--prefill-w8a8-int8-tc")
+                    && line.to_ascii_lowercase().contains("lossy")
+                    && line.contains("default off")
+            }),
+            "--prefill-w8a8-int8-tc missing or not marked lossy/default off in ENGINE_USAGE"
+        );
+        assert!(apply_all(&["--prefill-w8a8-int8-tc"]).is_err());
+        assert!(
+            apply_all(&[
+                "--w8a16-backend",
+                "marlin",
+                "--gemm",
+                "triton",
+                "--prefill-w8a8-int8-tc",
+            ])
+            .is_err()
+        );
+        let v4a = apply_all(&[
+            "--w8a16-backend",
+            "marlin",
+            "--gemm",
+            "cublas",
+            "--prefill-w8a8-int8-tc",
+        ])
+        .unwrap();
+        assert!(v4a.options.prefill_w8a8_int8_tc);
+        let v4a_drafter = mtp_drafter_options(&v4a, None, None, true);
+        assert!(v4a_drafter.prefill_w8a8_int8_tc);
 
         // Unit P14: default off, opt-in flag + optional qsa-prefill-cuda-kernels dir.
         assert!(!EngineConfig::default().options.qsa_prefill_fast);

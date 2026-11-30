@@ -2161,6 +2161,8 @@ pub(crate) mod mock {
                     "marlin_dense_dequant_bf16_cuda" | "marlin_dense_dequant_u4_g128_bf16_cuda" => {
                         (6, &[3, 4, 5])
                     }
+                    "marlin_dense_unpack_s8_cuda" => (7, &[4, 5, 6]),
+                    "marlin_dense_rescale_s32_to_bf16_cuda" => (6, &[4, 5]),
                     "marlin_repack_nvfp4" | "marlin_repack_nvfp4_interleaved" => (6, &[2, 3, 4, 5]),
                     "marlin_zero_i32" => (2, &[1]),
                     "marlin_nvfp4_scale_reduce" => (3, &[2]),

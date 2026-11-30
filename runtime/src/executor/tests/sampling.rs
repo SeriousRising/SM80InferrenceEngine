@@ -7006,3 +7006,454 @@ fn wave_p4a_mtp_batch_fast_gather_last_rows_uneven_graphs_and_batch_chain() {
         drafter.release(s).unwrap();
     }
 }
+
+#[test]
+fn wave_v4a_prefill_w8a8_int8_tc_vram_dispatch_tiling_and_fallbacks() {
+    use crate::cuda::cublaslt::mock as blas_mock;
+
+    mock::reset();
+    blas_mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let package = package_with(|spec| {
+        (spec.dtype == DType::Bf16
+            && spec.shape.len() == 2
+            && spec.name != "linear_attn.in_proj_qkvz.weight")
+            || matches!(
+                spec.name,
+                "linear_attn.in_proj_qkvz.sm80_w8a16_q"
+                    | "linear_attn.in_proj_qkvz.sm80_w8a16_scale"
+            )
+    });
+    let directory = kernels();
+    let dense_p1 = marlin_dense_kernels_with_p1();
+    let dense_v4a = marlin_dense_kernels_with_v4a();
+
+    // 0. Strictly opt-in (`default = false`).
+    assert!(!ExecutorOptions::default().prefill_w8a8_int8_tc);
+
+    let base_opts = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_v4a.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        int8_projections: vec![Int8ProjectionFamily::GdnOut],
+        int8_projections_replace: true,
+        max_step_tokens: Some(3072),
+        ..ExecutorOptions::default()
+    };
+
+    // 1. Prerequisite validation: requires Marlin W8A16, cuBLASLt, and 37-entry V4A kernel pack.
+    assert!(matches!(
+        load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                w8a16_backend: W8a16Backend::Triton,
+                int8_projections: Vec::new(),
+                int8_projections_replace: false,
+                prefill_w8a8_int8_tc: true,
+                ..base_opts.clone()
+            }
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--prefill-w8a8-int8-tc")
+    ));
+    assert!(matches!(
+        load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                gemm: GemmBackend::Triton,
+                prefill_w8a8_int8_tc: true,
+                ..base_opts.clone()
+            }
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains("--prefill-w8a8-int8-tc")
+    ));
+    assert!(matches!(
+        load_with(
+            &ctx,
+            &package,
+            &directory,
+            &ExecutorOptions {
+                marlin_dense_kernels: Some(dense_p1.0.clone()),
+                prefill_w8a8_int8_tc: true,
+                ..base_opts.clone()
+            }
+        ),
+        Err(ExecutorError::Manifest(msg)) if msg.contains(marlin_dense::UNPACK_S8)
+    ));
+
+    // 2. VRAM accounting: 0 B delta when OFF; exact ~75.06 MiB (78,710,784 B) when ON;
+    //    0 B duplicate when shared with co-resident GPU-1 MTP drafter.
+    let off_p1_pack = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            marlin_dense_kernels: Some(dense_p1.0.clone()),
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    let mut off_exec = load_with(&ctx, &package, &directory, &base_opts).unwrap();
+    assert_eq!(
+        off_exec.footprint().step_scratch,
+        off_p1_pack.footprint().step_scratch,
+        "V4A pack with --prefill-w8a8-int8-tc OFF must add 0 B VRAM"
+    );
+    assert!(
+        !off_exec
+            .marlin_dense
+            .as_ref()
+            .unwrap()
+            .prefill_w8a8_int8_tc_enabled()
+    );
+    assert!(
+        off_exec
+            .marlin_dense
+            .as_ref()
+            .unwrap()
+            .prefill_w8a8_scratch()
+            .is_none()
+    );
+
+    let mut v4a_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            prefill_w8a8_int8_tc: true,
+            marlin_dense_dequant_cublas: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    let p1_only_exec = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            marlin_dense_dequant_cublas: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    let expected_w8a8_bytes = marlin_dense::PrefillW8a8Scratch::device_bytes();
+    assert_eq!(expected_w8a8_bytes, 78_710_784);
+    assert_eq!(
+        v4a_exec.footprint().step_scratch - p1_only_exec.footprint().step_scratch,
+        expected_w8a8_bytes,
+        "--prefill-w8a8-int8-tc must add exact pre-accounted M-tiled scratch bytes"
+    );
+
+    // Co-resident GPU-1 MTP drafter shares Rank 1's V4A scratch with 0 B duplicate VRAM.
+    let (glue_dir, records) = mtp_glue_directory_with(true);
+    let mtp_package = mtp_package_with_fc_weights(&records);
+    let qsa = qsa_kernels();
+    let mtp_base = ExecutorOptions {
+        gemm: GemmBackend::MockCublas,
+        qsa_kernels: Some(qsa.0.clone()),
+        mtp_head: true,
+        external_lm_head: true,
+        mtp_fc_w8a16: true,
+        w8a16_backend: W8a16Backend::Marlin,
+        marlin_dense_kernels: Some(dense_v4a.0.clone()),
+        marlin_dense_tiles: MarlinDenseTiles::Wide,
+        ..ple_options(&mtp_package, &glue_dir)
+    };
+    let mtp_off = load_range(&ctx, &mtp_package, &directory, &mtp_base).unwrap();
+    let shared_scratch = v4a_exec
+        .shared_marlin_dense_dequant_scratch()
+        .expect("Rank 1 exposes shared P1a+V4A scratch");
+    let (mtp_shared, _) = Layer0Executor::load_validated_impl(
+        &ctx,
+        ExecutionPackage::parse(&mtp_package)
+            .unwrap()
+            .validate()
+            .unwrap(),
+        &directory.0,
+        false,
+        &ExecutorOptions {
+            prefill_w8a8_int8_tc: true,
+            marlin_dense_dequant_cublas: true,
+            ..mtp_base
+        },
+        0.0,
+        None,
+        Some(shared_scratch),
+    )
+    .unwrap();
+    assert_eq!(
+        mtp_shared.footprint().step_scratch,
+        mtp_off.footprint().step_scratch,
+        "shared GPU-1 MTP drafter must add 0 B duplicate V4A/P1a scratch VRAM"
+    );
+
+    // 3. Prefill M=3072 dispatch: tiles into 6 clean 512xNxK INT8 TC GEMMs + rescales.
+    //    - GDN `in_proj_qkvz` (`16384x2560`) uses resident raw i8 + f32 scale -> 0 unpack launches!
+    //    - Replaced `gdn_out` (`2560x6144`) unpacks `.marlin` ONCE -> 1 unpack launch!
+    //    - Total: 1 unpack, 12 quantize (6 + 6), 12 MatmulInt8 (6 + 6), 12 rescale (6 + 6),
+    //      0 dequant_bf16, 0 marlin_dense_u8_*!
+    let req = v4a_exec.acquire().unwrap();
+    v4a_exec.initialize_fresh(req).unwrap();
+    mock::clear_launches();
+    blas_mock::clear_calls();
+    let _ = v4a_exec.bench_step_prefill(&[decode(req, 3072)]).unwrap();
+    let launches_3072 = mock::launches();
+    let blas_3072 = blas_mock::calls();
+
+    let unpacks: Vec<_> = launches_3072
+        .iter()
+        .filter(|l| l.name == marlin_dense::UNPACK_S8)
+        .collect();
+    assert_eq!(
+        unpacks.len(),
+        1,
+        "M=3072 GDN layer must unpack only gdn_out (in_proj_qkvz reuses resident s8): {unpacks:?}"
+    );
+    assert_eq!(unpacks[0].grid, [2_560 / 64, 6_144 / 128, 1]);
+    assert_eq!(unpacks[0].block, [128, 1, 1]);
+    assert_eq!(&unpacks[0].arguments[4..], &[2_560, 6_144, 2_560]);
+
+    let quants: Vec<_> = launches_3072
+        .iter()
+        .filter(|l| l.name == marlin_dense::QUANTIZE_BF16_ROWS)
+        .collect();
+    assert_eq!(
+        quants.len(),
+        12,
+        "6 tiles x 2 projections = 12 quantize launches"
+    );
+    for q in &quants[..6] {
+        assert_eq!(q.grid, [512, 1, 1]);
+        assert_eq!(&q.arguments[3..], &[512, 2_560]);
+    }
+    for q in &quants[6..] {
+        assert_eq!(q.grid, [512, 1, 1]);
+        assert_eq!(&q.arguments[3..], &[512, 6_144]);
+    }
+
+    let rescales: Vec<_> = launches_3072
+        .iter()
+        .filter(|l| l.name == marlin_dense::RESCALE_S32_TO_BF16)
+        .collect();
+    assert_eq!(
+        rescales.len(),
+        12,
+        "6 tiles x 2 projections = 12 rescale launches"
+    );
+    for r in &rescales[..6] {
+        assert_eq!(r.grid, [16_384_u32.div_ceil(1024), 512, 1]);
+        assert_eq!(r.block, [256, 1, 1]);
+        assert_eq!(&r.arguments[4..], &[512, 16_384]);
+    }
+    for r in &rescales[6..] {
+        assert_eq!(r.grid, [2_560_u32.div_ceil(1024), 512, 1]);
+        assert_eq!(r.block, [256, 1, 1]);
+        assert_eq!(&r.arguments[4..], &[512, 2_560]);
+    }
+
+    let int8_gemms: Vec<_> = blas_3072
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                blas_mock::Call::MatmulInt8 {
+                    alpha: 1,
+                    beta: 0,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        int8_gemms.len(),
+        12,
+        "6 tiles x 2 projections = 12 INT8 TC GEMMs"
+    );
+    // Verify the first 6 MatmulInt8 calls feed resident `in_proj_qkvz.sm80_w8a16_q` directly.
+    let resident_qkvz_ptr = match v4a_exec
+        .tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q")
+        .unwrap()
+    {
+        TensorBuffer::I8(buf) => buf.raw_address(),
+        _ => panic!("expected resident I8 qkvz"),
+    };
+    for call in &int8_gemms[..6] {
+        assert!(matches!(
+            call,
+            blas_mock::Call::MatmulInt8 { a, .. } if *a == resident_qkvz_ptr
+        ));
+    }
+    assert!(
+        launches_3072.iter().all(
+            |l| l.name != marlin_dense::DEQUANT_BF16 && !l.name.starts_with("marlin_dense_u8_")
+        ),
+        "M=3072 with V4A enabled must route eligible W8 projections via INT8 TC, not P1a/Marlin"
+    );
+
+    // 4. Prefill M=511 (< 512) falls through cleanly (0 INT8 TC launches).
+    v4a_exec.commit(req, 3071).unwrap();
+    mock::clear_launches();
+    blas_mock::clear_calls();
+    let _ = v4a_exec.bench_step_prefill(&[decode(req, 511)]).unwrap();
+    v4a_exec.commit(req, 510).unwrap();
+    let launches_511 = mock::launches();
+    let blas_511 = blas_mock::calls();
+    assert!(
+        launches_511
+            .iter()
+            .all(|l| l.name != marlin_dense::UNPACK_S8
+                && l.name != marlin_dense::QUANTIZE_BF16_ROWS
+                && l.name != marlin_dense::RESCALE_S32_TO_BF16),
+        "M=511 prefill must fall through without INT8 TC launches"
+    );
+    assert!(
+        !blas_511
+            .iter()
+            .any(|c| matches!(c, blas_mock::Call::MatmulInt8 { .. })),
+        "M=511 prefill must not call INT8 TC matmul"
+    );
+    assert!(
+        launches_511
+            .iter()
+            .any(|l| l.name.starts_with("marlin_dense_u8_")),
+        "M=511 prefill must fall back to Marlin dense"
+    );
+
+    // 5. Decode steps (M=1, M=5, and decode StepKind even at M=512) remain 100% lossless (0 INT8 TC).
+    for decode_m in [1_usize, 5] {
+        mock::clear_launches();
+        blas_mock::clear_calls();
+        let _ = v4a_exec.bench_step(&[decode(req, decode_m)]).unwrap();
+        v4a_exec.commit(req, decode_m - 1).unwrap();
+        assert!(
+            !blas_mock::calls()
+                .iter()
+                .any(|c| matches!(c, blas_mock::Call::MatmulInt8 { .. })),
+            "decode M={decode_m} must never dispatch lossy INT8 TC"
+        );
+    }
+
+    // 6. Aux stream guard: secondary stream MUST fall back even when `use_aux_workspace == false`!
+    let aux_stream = ctx.stream().unwrap();
+    assert_ne!(aux_stream.raw_handle(), v4a_exec.stream.raw_handle());
+    let dense = v4a_exec.marlin_dense.as_ref().unwrap();
+    let prev_kind = v4a_exec.step_kind.replace(StepKind::GenerationPrefill);
+    mock::clear_launches();
+    blas_mock::clear_calls();
+    let aux_handled = v4a_exec
+        .try_launch_prefill_w8a8_int8_tc(
+            &aux_stream,
+            None,
+            dense,
+            &v4a_exec.scratch.attn_input,
+            0,
+            v4a_exec
+                .tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q.marlin")
+                .unwrap(),
+            v4a_exec
+                .tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale.marlin")
+                .unwrap(),
+            None,
+            &v4a_exec.scratch.qkvz,
+            512,
+            QKVZ_WIDTH as u32,
+            2560,
+            false, // NOT proof of primary stream!
+        )
+        .unwrap();
+    assert!(
+        !aux_handled,
+        "secondary stream must fall back even when use_aux_workspace == false"
+    );
+    assert!(mock::launches().is_empty());
+    assert!(blas_mock::calls().is_empty());
+
+    // 7. Decode StepKind guard at M=512: even on primary stream with M=512, GenerationDecode must fall back!
+    v4a_exec.step_kind.set(StepKind::GenerationDecode);
+    let decode_512_handled = v4a_exec
+        .try_launch_prefill_w8a8_int8_tc(
+            &v4a_exec.stream,
+            None,
+            dense,
+            &v4a_exec.scratch.attn_input,
+            0,
+            v4a_exec
+                .tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q.marlin")
+                .unwrap(),
+            v4a_exec
+                .tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_scale.marlin")
+                .unwrap(),
+            None,
+            &v4a_exec.scratch.qkvz,
+            512,
+            QKVZ_WIDTH as u32,
+            2560,
+            false,
+        )
+        .unwrap();
+    assert!(
+        !decode_512_handled,
+        "GenerationDecode must never dispatch lossy W8A8 INT8 TC even at M=512"
+    );
+
+    // 8. Non-128-multiple logical N (336-row HC padded to 384): unpacks logical 336 rows, never 384!
+    v4a_exec.step_kind.set(StepKind::GenerationPrefill);
+    let hc_w = TensorBuffer::U8(ctx.allocate::<u8>(384 * 2560).unwrap());
+    let hc_s = TensorBuffer::Bf16(ctx.allocate::<u16>(384).unwrap());
+    let hc_out = ctx.allocate::<u16>(512 * 336).unwrap();
+    mock::clear_launches();
+    blas_mock::clear_calls();
+    let hc_handled = v4a_exec
+        .try_launch_prefill_w8a8_int8_tc(
+            &v4a_exec.stream,
+            None,
+            dense,
+            &v4a_exec.scratch.attn_input,
+            0,
+            &hc_w,
+            &hc_s,
+            None,
+            &hc_out,
+            512,
+            336,
+            2560,
+            false,
+        )
+        .unwrap();
+    v4a_exec.step_kind.set(prev_kind);
+    assert!(hc_handled);
+    let hc_launches = mock::launches();
+    let hc_unpack = hc_launches
+        .iter()
+        .find(|l| l.name == marlin_dense::UNPACK_S8)
+        .expect("336-row HC unpacks logical rows");
+    assert_eq!(
+        &hc_unpack.arguments[4..],
+        &[336, 2560, 384],
+        "336-row HC must pass logical size_n=336 and size_n_padded=384"
+    );
+    let hc_rescale = hc_launches
+        .iter()
+        .find(|l| l.name == marlin_dense::RESCALE_S32_TO_BF16)
+        .expect("336-row HC rescales logical rows");
+    assert_eq!(&hc_rescale.arguments[4..], &[512, 336]);
+
+    // 9. OFF path: M=512 prefill never runs INT8 TC.
+    let req_off = off_exec.acquire().unwrap();
+    off_exec.initialize_fresh(req_off).unwrap();
+    mock::clear_launches();
+    blas_mock::clear_calls();
+    let _ = off_exec
+        .bench_step_prefill(&[decode(req_off, 512)])
+        .unwrap();
+    assert!(
+        !blas_mock::calls()
+            .iter()
+            .any(|c| matches!(c, blas_mock::Call::MatmulInt8 { .. })),
+        "OFF path must never run INT8 TC"
+    );
+}

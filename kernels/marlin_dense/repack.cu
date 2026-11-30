@@ -516,6 +516,200 @@ extern "C" __global__ __launch_bounds__(128, 4) void marlin_dense_dequant_bf16_c
   }
 }
 
+// Wave V4A: Vectorized SM80 Marlin W8A16 -> row-major [size_n, size_k] signed
+// int8 + [size_n] FP32 scale unpacker for opt-in W8A8 INT8 Tensor Core prefill.
+//
+// W8A8 scale convention:
+//   - Unpacked weights recover the bit-exact original signed int8 values in
+//     [-127, 127] (u8b128 ^ 0x80) and the Marlin per-row BF16 scales widened
+//     to FP32 (`f32(bf16_scale)`), matching `marlin_dense` W8A16's exact scale
+//     representation.
+//   - Only logical rows `0 <= n < size_n` are written (padded rows
+//     `size_n .. size_n_padded` are never written), handling non-128-multiple
+//     logical N (e.g. 336-row HC padded to 384) safely.
+//
+// Grid: (size_n_padded / 64, div_ceil(size_k, 128), 1), Block: (128, 1, 1).
+// Each CTA processes one 64-row N-tile x up to eight 16-col K-tiles (128 K).
+// Each of the 4 warps processes up to 2 K-tiles via coalesced 512-byte loads,
+// 4 butterfly __shfl_xor_sync instructions, XOR 0x80808080 (u8b128 -> s8), and
+// 4 __byte_perm instructions, staging into bank-conflict-free 8 KiB smem and
+// writing coalesced 128-byte rows to [size_n, size_k]. `blockIdx.y == 0` also
+// writes the inverse-permuted FP32 scales once per logical row.
+extern "C" __global__ __launch_bounds__(128, 4) void marlin_dense_unpack_s8_cuda(
+    const uint32_t* __restrict__ b_q_weight,
+    const uint16_t* __restrict__ scales,
+    int8_t* __restrict__ output_q,
+    float* __restrict__ output_scales,
+    int size_n,
+    int size_k,
+    int size_n_padded) {
+  if (size_n <= 0 || size_k <= 0 || size_n_padded < size_n ||
+      (size_k % 16) != 0 || (size_n_padded % 64) != 0) {
+    return;
+  }
+  const int n_tiles = size_n_padded / 64;
+  const int k_tiles = size_k / 16;
+  const int n_tile = static_cast<int>(blockIdx.x);
+  const int k_chunk = static_cast<int>(blockIdx.y);
+  const int k_tile_base = k_chunk * 8;
+  if (n_tile >= n_tiles || k_tile_base >= k_tiles) {
+    return;
+  }
+  const int valid_k_tiles =
+      (k_tiles - k_tile_base) < 8 ? (k_tiles - k_tile_base) : 8;
+  const int n_base = n_tile * 64;
+  const int tid = static_cast<int>(threadIdx.x);
+
+  if (k_chunk == 0 && tid < 64) {
+    const int n = n_base + tid;
+    if (n < size_n) {
+      // Exact involution inverse of scale_perm_single within each 32-col block.
+      const int perm_local =
+          (tid & 32) | ((tid & 6) << 2) | ((tid & 24) >> 2) | (tid & 1);
+      output_scales[n] = __uint_as_float(
+          static_cast<uint32_t>(scales[n_base + perm_local]) << 16);
+    }
+  }
+
+  __shared__ uint4 sh_out[64][8];
+
+  const int warp_id = tid / 32;
+  const int lane = tid % 32;
+  const int r = (lane >> 1) & 3;
+  const int b0 = r & 1;
+  const int b1 = (r >> 1) & 1;
+  const int sg = lane & 1;
+  const int lane_tc_base = lane >> 3;
+  const uint4* b_i4 = reinterpret_cast<const uint4*>(b_q_weight);
+
+#pragma unroll
+  for (int sub = 0; sub < 2; ++sub) {
+    const int k_local = warp_id * 2 + sub;
+    if (k_local < valid_k_tiles) {
+      const int kt = k_tile_base + k_local;
+      const size_t tile_i4_base =
+          (static_cast<size_t>(kt) * static_cast<size_t>(n_tiles) +
+           static_cast<size_t>(n_tile)) *
+          64;
+#pragma unroll
+      for (int half_pass = 0; half_pass < 2; ++half_pass) {
+        const uint4 v = b_i4[tile_i4_base + half_pass * 32 + lane];
+        // Pass 1 (XOR 2): transpose bit 0 of (c, r).
+        const uint32_t s0 = b0 ? v.x : v.y;
+        const uint32_t s1 = b0 ? v.z : v.w;
+        const uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2);
+        const uint32_t r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
+        const uint32_t p0 = b0 ? r0 : v.x;
+        const uint32_t p1 = b0 ? v.y : r0;
+        const uint32_t p2 = b0 ? r1 : v.z;
+        const uint32_t p3 = b0 ? v.w : r1;
+
+        // Pass 2 (XOR 4): transpose bit 1 of (c, r).
+        const uint32_t u0 = b1 ? p0 : p2;
+        const uint32_t u1 = b1 ? p1 : p3;
+        const uint32_t q0 = __shfl_xor_sync(0xffffffffu, u0, 4);
+        const uint32_t q1 = __shfl_xor_sync(0xffffffffu, u1, 4);
+        // Convert u8b128 -> two's-complement int8 via exact bit-flip (b - 128 == b ^ 0x80).
+        const uint32_t k0 = (b1 ? q0 : p0) ^ 0x80808080u;
+        const uint32_t k1 = (b1 ? q1 : p1) ^ 0x80808080u;
+        const uint32_t k2 = (b1 ? p2 : q0) ^ 0x80808080u;
+        const uint32_t k3 = (b1 ? p3 : q1) ^ 0x80808080u;
+
+        // Restore byte order from pack_idx = {0, 2, 1, 3}, tc_offsets = {0, 1, 8, 9}:
+        //   w0 = k[0..3], w1 = k[4..7], w2 = k[8..11], w3 = k[12..15].
+        const uint32_t w0 = __byte_perm(k0, k1, 0x6420u);
+        const uint32_t w1 = __byte_perm(k2, k3, 0x6420u);
+        const uint32_t w2 = __byte_perm(k0, k1, 0x7531u);
+        const uint32_t w3 = __byte_perm(k2, k3, 0x7531u);
+
+        const int tc_col = lane_tc_base + half_pass * 4;
+        const int n_local = sg * 32 + r * 8 + tc_col;
+        const int swz = (n_local >> 3) & 7;
+        sh_out[n_local][k_local ^ swz] = make_uint4(w0, w1, w2, w3);
+      }
+    }
+  }
+  __syncthreads();
+
+  const int row_base_in_tile = tid / 8;
+  const int col_i4 = tid % 8;
+  if (col_i4 < valid_k_tiles) {
+    const size_t k_i4_stride = static_cast<size_t>(size_k / 16);
+    const size_t k_i4_col =
+        static_cast<size_t>(k_chunk) * 8 + static_cast<size_t>(col_i4);
+    uint4* out_i4 = reinterpret_cast<uint4*>(output_q);
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int n_local = step * 16 + row_base_in_tile;
+      const int n = n_base + n_local;
+      if (n < size_n) {
+        out_i4[static_cast<size_t>(n) * k_i4_stride + k_i4_col] =
+            sh_out[n_local][col_i4 ^ ((n_local >> 3) & 7)];
+      }
+    }
+  }
+}
+
+// Wave V4A: Vectorized coalesced SM80 INT32 accumulator -> BF16 epilogue for
+// opt-in W8A8 INT8 Tensor Core prefill:
+//   Y[m, n] = BF16_RN((float(acc[m, n]) * sx[m]) * sw[n]).
+//
+// Grid: (div_ceil(size_n, 1024), size_m, 1), Block: (256, 1, 1), 0 B smem,
+// 0 B stack / 0 B local spills.
+extern "C" __global__ __launch_bounds__(256, 4) void marlin_dense_rescale_s32_to_bf16_cuda(
+    const int32_t* __restrict__ acc,
+    const float* __restrict__ sx,
+    const float* __restrict__ sw,
+    uint16_t* __restrict__ output,
+    int size_m,
+    int size_n) {
+  if (size_m <= 0 || size_n <= 0) {
+    return;
+  }
+  const int m = static_cast<int>(blockIdx.y);
+  if (m >= size_m) {
+    return;
+  }
+  const int n_base = (static_cast<int>(blockIdx.x) * 256 +
+                      static_cast<int>(threadIdx.x)) *
+                     4;
+  if (n_base >= size_n) {
+    return;
+  }
+  const float scale_x = sx[m];
+  const size_t row_base = static_cast<size_t>(m) * static_cast<size_t>(size_n);
+  const int32_t* acc_ptr = acc + row_base + n_base;
+  const float* sw_ptr = sw + n_base;
+  uint16_t* out_ptr = output + row_base + n_base;
+
+  if (n_base + 4 <= size_n &&
+      (reinterpret_cast<uintptr_t>(acc_ptr) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(sw_ptr) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(out_ptr) & 7u) == 0) {
+    const int4 a4 = *reinterpret_cast<const int4*>(acc_ptr);
+    const float4 sw4 = *reinterpret_cast<const float4*>(sw_ptr);
+    const float f0 = __fmul_rn(__fmul_rn(static_cast<float>(a4.x), scale_x), sw4.x);
+    const float f1 = __fmul_rn(__fmul_rn(static_cast<float>(a4.y), scale_x), sw4.y);
+    const float f2 = __fmul_rn(__fmul_rn(static_cast<float>(a4.z), scale_x), sw4.z);
+    const float f3 = __fmul_rn(__fmul_rn(static_cast<float>(a4.w), scale_x), sw4.w);
+    const nv_bfloat162 p0 = __floats2bfloat162_rn(f0, f1);
+    const nv_bfloat162 p1 = __floats2bfloat162_rn(f2, f3);
+    uint2 out2;
+    out2.x = *reinterpret_cast<const uint32_t*>(&p0);
+    out2.y = *reinterpret_cast<const uint32_t*>(&p1);
+    *reinterpret_cast<uint2*>(out_ptr) = out2;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (n_base + i < size_n) {
+        const float v =
+            __fmul_rn(__fmul_rn(static_cast<float>(acc_ptr[i]), scale_x), sw_ptr[i]);
+        out_ptr[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+      }
+    }
+  }
+}
+
 #else
 namespace {
 __device__ __forceinline__ int grouped_scale_col(int n) {
