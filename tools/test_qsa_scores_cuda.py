@@ -45,6 +45,7 @@ from tools.qsa_scores_cuda import (
     INDEX_DIM,
     INDEX_HEADS,
     KERNEL_CONFIGS,
+    VARIANT_CONFIGS,
     PAGE,
     SOURCE_FILE,
     build_qsa_scores_cuda,
@@ -282,7 +283,8 @@ def dry_run_plan(
         "cubin": CUBIN_NAME,
         "kernels_dir": str(kernels_dir) if kernels_dir is not None else None,
         "triton_pack": str(triton_pack) if triton_pack is not None else None,
-        "kernels": [name for name, _, _ in KERNEL_CONFIGS],
+        "kernels": [name for name, _, _ in KERNEL_CONFIGS + VARIANT_CONFIGS],
+        "v2b_matrix": [{"m": m, "context": ctx} for m in V2B_ROWS for ctx in V2B_CONTEXTS],
         "geometry": {
             "INDEX_HEADS": INDEX_HEADS,
             "INDEX_DIM": INDEX_DIM,
@@ -483,6 +485,113 @@ def _torch_reference_scores(
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
     return out
+
+
+
+V2B_ROWS = (1, 5, 8, 40, 3072)
+V2B_CONTEXTS = (120000, 170000, 262144)
+
+
+def check_score_variants(driver, scorers, selectors, device, sm_count, warmup, iters):
+    """Compare the complete split pipeline, including hist reuse, across coarse buckets."""
+    import torch
+    from tools.qsa_cuda import CAND_CAP, HIST12_BINS, MAX_SPLIT_ROWS, SEL_STRIDE, SPLIT_META_STRIDE
+
+    stream = torch.cuda.current_stream(device).cuda_stream
+    gen = torch.Generator(device=device).manual_seed(20261130)
+    # The guard row catches writes beyond the 40-row split scratch allocation.
+    hist = torch.zeros((MAX_SPLIT_ROWS + 1, HIST12_BINS), dtype=torch.int32, device=device)
+    meta = torch.empty((MAX_SPLIT_ROWS, SPLIT_META_STRIDE), dtype=torch.int32, device=device)
+    keys = torch.empty((MAX_SPLIT_ROWS, CAND_CAP), dtype=torch.int32, device=device)
+    indices = torch.empty_like(keys)
+    results = []
+    for m in (*V2B_ROWS, MAX_SPLIT_ROWS + 1):
+        tile = 1 if m == 1 else 8 if m <= 8 else 16
+        grid_x = _cdiv(m, tile)
+        for ctx in V2B_CONTEXTS if m != MAX_SPLIT_ROWS + 1 else (120000,):
+            pages = _cdiv(ctx, PAGE)
+            stride = pages * CPAGE + 16
+            requests = 1 if m == 1 else 2
+            q = torch.randn((m, INDEX_HEADS, INDEX_DIM), dtype=torch.bfloat16, device=device, generator=gen)
+            k = torch.randn((requests * pages * CPAGE, INDEX_DIM), dtype=torch.bfloat16, device=device, generator=gen)
+            page_table = torch.arange(requests * pages, dtype=torch.int32, device=device).reshape(requests, pages)
+            direct = ctx != 170000
+            if not direct:
+                page_table = page_table.flip((1,))
+            req = (torch.arange(m, device=device) >= max(1, m // 2 - 1)).int()
+            pos = torch.arange(ctx - m, ctx, dtype=torch.int32, device=device)
+            if m >= 5:
+                pos[:3] = torch.tensor([0, 4 * 512 - 1, 4 * 513 - 1], device=device)
+            control = torch.full((m, stride), SENTINEL, device=device)
+            output = torch.full_like(control, SENTINEL)
+            splits = max(4, min(32, 64 // m))
+            split = m <= MAX_SPLIT_ROWS
+            hist_probe = m == MAX_SPLIT_ROWS + 1
+            live_rows = min(m, MAX_SPLIT_ROWS)
+            selected = torch.empty((live_rows, SEL_STRIDE), dtype=torch.int32, device=device)
+            expected_selection = torch.empty_like(selected)
+            tiles = _cdiv((262144 if m <= MAX_SPLIT_ROWS else ctx) // COMPRESS_RATIO, BLOCK_N)
+
+            def score(suffix, dst, hist_ptr=hist):
+                args = [q, k, page_table, pages, pos, req, dst, stride, m, int(direct)]
+                if "hist" in suffix:
+                    args.append(hist_ptr)
+                grid_y = min(tiles, max(1, 3 * sm_count // grid_x)) if "persist" in suffix else tiles
+                entry = scorers[f"qsa_index_scores_m{tile}{suffix}_cuda"]
+                driver.launch(entry, (grid_x, grid_y, 1), (128, 1, 1), 0, args, stream)
+
+            def select(stage, y, args):
+                driver.launch(selectors[f"qsa_select_{stage}_cuda"], (live_rows, y, 1),
+                              (512, 1, 1), 0, args, stream)
+
+            def make_hist(dst):
+                select("split_hist", splits, [dst, stride, pos, hist])
+
+            def finish(dst):
+                select("split_thresh", 1, [pos, hist, meta])
+                select("split_compact", splits, [dst, stride, pos, meta, keys, indices])
+                select("split_finalize", 1, [dst, stride, pos, meta, keys, indices, selected])
+
+            score("", control)
+            if split or hist_probe:
+                select("hist", 1, [control, stride, pos, expected_selection])
+                make_hist(control)
+                expected_bins = hist.clone()
+                finish(control)
+
+            variants = ("", "_persist", "_hist", "_persist_hist") if split or hist_probe else ("", "_persist")
+            for suffix in variants:
+                output.fill_(SENTINEL)
+                score(suffix, output)
+                if not torch.equal(control.view(torch.int32), output.view(torch.int32)):
+                    raise AssertionError(f"M={m} ctx={ctx} {suffix}: score bits or masked tail differ")
+                if split or hist_probe:
+                    if "hist" not in suffix:
+                        make_hist(output)
+                    if not torch.equal(hist, expected_bins):
+                        raise AssertionError(f"M={m} ctx={ctx} {suffix}: histogram differs from split_hist")
+                    finish(output)
+                    if not torch.equal(selected, expected_selection) or hist.count_nonzero().item():
+                        raise AssertionError(f"M={m} ctx={ctx} {suffix}: selection or self-zeroing differs")
+
+                def pipeline():
+                    score(suffix, output)
+                    if split:
+                        if "hist" not in suffix:
+                            make_hist(output)
+                        finish(output)
+
+                if not hist_probe:
+                    us = _median_us(pipeline, warmup=warmup, iters=iters)
+                    results.append({"m": m, "context": ctx, "variant": suffix.strip("_") or "legacy",
+                                    "split_select": split, "median_us": round(us, 2)})
+            if hist_probe:
+                # A null histogram argument must still write every score.
+                output.fill_(SENTINEL)
+                score("_persist_hist", output, 0)
+                if not torch.equal(control.view(torch.int32), output.view(torch.int32)):
+                    raise AssertionError("null histogram pointer changed scores")
+    return results
 
 
 def execute_device_checks(
@@ -979,6 +1088,13 @@ def execute_device_checks(
                     }
                 )
 
+        from tools.qsa_cuda import build_qsa_cuda
+
+        with tempfile.TemporaryDirectory(prefix="qsa-select-control-") as tmp:
+            build_qsa_cuda(Path(tmp), nvcc=nvcc)
+            selectors = driver.load_pack(Path(tmp))
+            wave_v2b = check_score_variants(driver, cuda_fns, selectors, device, sm_count, warmup, iters)
+
         return {
             "mode": "run",
             "status": "PASS",
@@ -989,6 +1105,7 @@ def execute_device_checks(
             "parity_count": len(parity_results),
             "parity": parity_results,
             "benchmarks": bench_results,
+            "v2b_matrix": wave_v2b,
         }
     finally:
         if tmp_ctx is not None:

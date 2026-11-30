@@ -330,6 +330,29 @@ pub fn select_scratch_stride(max_context: usize) -> usize {
     SELECT_CANDIDATES + (max_context / COMPRESS_RATIO).div_ceil(SELECT_GROUP)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub(super) enum RingMode {
+    Skip = 0,
+    Direct = 1,
+    Snapshot = 2,
+    Prefill = 3,
+}
+
+impl RingMode {
+    pub(super) fn for_step(prefill: bool, extended: bool, skip: bool) -> Self {
+        if skip {
+            Self::Skip
+        } else if prefill {
+            Self::Prefill
+        } else if extended {
+            Self::Snapshot
+        } else {
+            Self::Direct
+        }
+    }
+}
+
 /// The exact selector launch shape. A tree bucket covers every staged row.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Selector {

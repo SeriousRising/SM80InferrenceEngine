@@ -15,6 +15,8 @@
 
 #include <stdint.h>
 
+#include "qsa_histogram.cuh"
+
 namespace {
 
 constexpr int BLOCK_THREADS = 512;
@@ -26,7 +28,6 @@ constexpr int WIDTH = SEL_STRIDE - 1;                   // 2051
 constexpr int HIST12_BINS = 4096;
 constexpr int HIST10_BINS = 1024;
 constexpr int CAND_CAP = 3840;
-constexpr int MAX_SPLIT_ROWS = 16;
 constexpr int SPLIT_META_STRIDE = 4;
 constexpr int TIE_SORT_CAP = 4096;
 
@@ -67,16 +68,6 @@ __device__ __forceinline__ void bitonic_sort_u32(uint32_t* arr, int n, int tid) 
             __syncthreads();
         }
     }
-}
-
-__device__ __forceinline__ uint32_t ordered_key(float score) {
-    // Matches kernels/qsa/qsa.py:_ordered_key bit-for-bit across all 2^32 f32 values.
-    if (score == 0.0f) {
-        score = 0.0f;
-    }
-    uint32_t bits = __float_as_uint(score);
-    uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
-    return bits ^ mask;
 }
 
 // Block-wide exclusive prefix sum of a boolean predicate `pred` across 512 threads.
@@ -660,10 +651,9 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void qsa_select_hist_c
 }
 
 // =============================================================================
-// Wave Q31 (`--qsa-cuda-select-split`): 4-kernel multi-CTA split-block selector
-// for M <= 16 && scores_tokens >= 8192. Saturates all SMs across S splits per
-// row while remaining 100% bit-exact with `qsa_select_hist_cuda` and self-zeroing
-// `global_hist` inside Kernel 2 (zero `cuMemset` inside CUDA graphs).
+// The executor uses the split selector for deep decode through MAX_SPLIT_ROWS.
+// Linear scoring can populate the 12-bit bins directly. The threshold kernel
+// clears each participating row's histogram for the next layer or graph replay.
 // =============================================================================
 
 extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void qsa_select_split_hist_cuda(

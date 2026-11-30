@@ -1225,8 +1225,17 @@ def main() -> None:
         action="store_true",
         help="add Unit P4a direct-page / packed-5 decode QSA kernels to a copy of --qsa-base",
     )
+    parser.add_argument("--qsa-prefill-fast-exp2", action="store_true",
+                        help="use the native SM80 base-2 exponential for normal softmax weights")
     args = parser.parse_args()
-    if args.qsa_base is not None or args.full80 is not None or args.decode_fast:
+    if args.qsa_prefill_fast_exp2:
+        if args.set != "qsa_prefill_cuda" or args.qsa_base or args.full80 or args.decode_fast:
+            parser.error("--qsa-prefill-fast-exp2 requires --set qsa_prefill_cuda")
+        from tools.qsa_prefill_cuda import build_qsa_prefill_cuda
+
+        args.out = args.out or Path("build/kernels/qsa_prefill_cuda_fast_exp2")
+        manifest = build_qsa_prefill_cuda(args.out, fast_exp2=True)
+    elif args.qsa_base is not None or args.full80 is not None or args.decode_fast:
         if args.full80 is not None and args.decode_fast:
             parser.error("--full80 and --decode-fast are mutually exclusive")
         if args.qsa_base is None or args.out is None or args.set is not None or (

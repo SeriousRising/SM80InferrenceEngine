@@ -1433,13 +1433,19 @@ pub struct ExecutorOptions {
     /// main stream) with `qsa_index_prep` (`WRITE_RING = False` prefill spec on `moe_aux`
     /// stream) before joining prior to `qsa_index_ring_write`. Zero extra VRAM; default off.
     pub qsa_prep_overlap_prefill: bool,
+    /// Fuse Q/K cache, index prep and linear ring updates into one SM80 launch.
+    pub qsa_prep_fused_cuda: bool,
+    /// Reuse the query across visible score tiles in a bounded grid of CTAs.
+    pub qsa_visible_tile_loop: bool,
+    /// Populate the split selector's histogram while writing linear decode scores.
+    pub qsa_scores_fused_hist: bool,
     /// Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector
     /// (`--qsa-cuda-select`), replacing both prefill `qsa_select` and decode
     /// `parallel_selector` with a single bit-exact kernel launch.
     pub qsa_cuda_select: bool,
     /// Wave Q31 opt-in 4-kernel multi-CTA split-block QSA histogram selector
     /// (`--qsa-cuda-select-split`, requires `--qsa-cuda-select`): activates on
-    /// decode when `M <= 16 && scores_tokens >= 20480` (~0.72 MiB scratch when
+    /// decode when `M <= 40 && scores_tokens >= 20480` (~1.80 MiB scratch when
     /// enabled, 0 B when off).
     pub qsa_cuda_select_split: bool,
     /// `tools/build_kernels.py --set qsa_cuda` output. Defaults to the sibling
@@ -1772,6 +1778,9 @@ impl Default for ExecutorOptions {
             qsa_decode_fast: false,
             qsa_prep_overlap: false,
             qsa_prep_overlap_prefill: false,
+            qsa_prep_fused_cuda: false,
+            qsa_visible_tile_loop: false,
+            qsa_scores_fused_hist: false,
             qsa_cuda_select: false,
             qsa_cuda_select_split: false,
             qsa_cuda_kernels: None,
@@ -1840,6 +1849,18 @@ impl Default for ExecutorOptions {
 }
 
 impl ExecutorOptions {
+    pub fn validate_qsa_score_options(&self) -> Result<(), String> {
+        if self.qsa_scores_fused_hist
+            && !(self.qsa_scores_cuda_decode && self.qsa_cuda_select_split)
+        {
+            return Err("--qsa-scores-fused-hist requires --qsa-scores-cuda-decode and --qsa-cuda-select-split".to_owned());
+        }
+        if self.qsa_visible_tile_loop && !self.qsa_scores_cuda {
+            return Err("--qsa-visible-tile-loop requires --qsa-scores-cuda".to_owned());
+        }
+        Ok(())
+    }
+
     /// Effective decode/MTP token capacity per request (`5..=8`), defaulting to [`MAX_TOKENS`] = 5.
     pub fn effective_max_decode_tokens(&self) -> Result<usize, ExecutorError> {
         let limit = self.max_decode_tokens.unwrap_or(MAX_TOKENS);
@@ -4176,7 +4197,8 @@ pub struct Layer0Executor<'ctx> {
     qsa_decode_fast: bool,
     qsa_prep_overlap: bool,
     qsa_prep_overlap_prefill: bool,
-    qsa_cuda_select_split: bool,
+    qsa_prep_fused_cuda: bool,
+    qsa_scores_fused_hist: bool,
     qsa_prefill_fast: bool,
     qsa_decode_cuda: bool,
     qsa_decode_cuda_splits: QsaDecodeCudaSplits,
@@ -5579,6 +5601,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             (raw_weights_bytes + int8_projection_resident_bytes(&int8_plan) + mtp_fc_resident)
                 .saturating_sub(mtp_fc_replaced_bf16)
         };
+        options
+            .validate_qsa_score_options()
+            .map_err(ExecutorError::Manifest)?;
         if options.qsa_cuda_select_split && !options.qsa_cuda_select {
             return Err(ExecutorError::Manifest(
                 "--qsa-cuda-select-split requires --qsa-cuda-select".to_owned(),
@@ -6115,14 +6140,26 @@ impl<'ctx> Layer0Executor<'ctx> {
                 scratch.report_parallel.set(enabled);
             }
         }
-        let qsa_cuda = if options.qsa_cuda_select && qsa.is_some() {
+        let qsa_cuda = if (options.qsa_cuda_select || options.qsa_prep_fused_cuda) && qsa.is_some()
+        {
             let directory = options.qsa_cuda_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
                     .parent()
                     .unwrap_or_else(|| Path::new("."))
                     .join("qsa_cuda")
             });
-            let loaded = qsa_cuda::QsaCudaBackend::load(ctx, &directory)?;
+            let loaded = qsa_cuda::QsaCudaBackend::load_for(
+                ctx,
+                &directory,
+                options.qsa_cuda_select,
+                options.qsa_prep_fused_cuda,
+            )?;
+            if options.qsa_scores_fused_hist && !loaded.has_split() {
+                return Err(ExecutorError::Manifest(
+                    "--qsa-scores-fused-hist requires the split selector entries in qsa_cuda"
+                        .to_owned(),
+                ));
+            }
             if options.mtp_tree_implicit_short_selection && !loaded.has_tree_short_selection() {
                 return Err(ExecutorError::Manifest(format!(
                     "--mtp-tree-implicit-short-selection requires `{}` in qsa_cuda (rebuild qsa_cuda)",
@@ -6181,8 +6218,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("qsa_scores_cuda")
             });
-            Some(qsa_scores_cuda::QsaScoresCudaBackend::load(
-                ctx, &directory,
+            Some(qsa_scores_cuda::QsaScoresCudaBackend::load_for(
+                ctx,
+                &directory,
+                options.qsa_visible_tile_loop,
+                options.qsa_scores_fused_hist,
             )?)
         } else {
             None
@@ -7462,7 +7502,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa_decode_fast: options.qsa_decode_fast,
                 qsa_prep_overlap: options.qsa_prep_overlap,
                 qsa_prep_overlap_prefill: options.qsa_prep_overlap_prefill,
-                qsa_cuda_select_split: options.qsa_cuda_select_split,
+                qsa_prep_fused_cuda: options.qsa_prep_fused_cuda,
+                qsa_scores_fused_hist: options.qsa_scores_fused_hist,
                 qsa_prefill_fast: options.qsa_prefill_fast,
                 qsa_decode_cuda: options.qsa_decode_cuda,
                 qsa_decode_cuda_splits: options.qsa_decode_cuda_splits.unwrap_or_default(),
@@ -11422,7 +11463,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 };
                 let scores_tokens =
                     self.qsa_decode_scores_tokens(max_visible, qsa.max_context as u32, true);
-                let selector = if self.qsa_cuda.is_some() {
+                let selector = if self.qsa_cuda.as_ref().is_some_and(|pack| pack.has_select()) {
                     qsa::Selector::Single
                 } else {
                     qsa.selector(self.step_kind.get())
@@ -11688,7 +11729,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 };
                 let scores_tokens =
                     self.qsa_decode_scores_tokens(max_visible, qsa.max_context as u32, true);
-                let selector = if self.qsa_cuda.is_some() {
+                let selector = if self.qsa_cuda.as_ref().is_some_and(|pack| pack.has_select()) {
                     qsa::Selector::Single
                 } else {
                     qsa::Selector::for_visible(!qsa.select_runs.is_empty(), max_visible)
@@ -16812,7 +16853,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             prefill: self.step_kind.get().is_prefill(),
             cuda_graph: self.cuda_graph,
         };
-        let selector = if self.qsa_cuda.is_some() {
+        let selector = if self.qsa_cuda.as_ref().is_some_and(|pack| pack.has_select()) {
             qsa::Selector::Single
         } else {
             scratch.selector(self.step_kind.get())
@@ -16825,6 +16866,22 @@ impl<'ctx> Layer0Executor<'ctx> {
         )?
         .into_iter()
         .peekable();
+        let tree_mode = staged.tree_mode && !step.prefill;
+        let visible = qsa::visible_blocks(step.max_position);
+        let score_bucket =
+            self.qsa_decode_scores_tokens(visible, step.max_context, step.cuda_graph);
+        let deep = if self.qsa_coarse_graph_buckets {
+            score_bucket > qsa_cuda::SPLIT_MIN_SCORES_TOKENS
+        } else {
+            score_bucket >= qsa_cuda::SPLIT_MIN_SCORES_TOKENS
+        };
+        let split_scratch = scratch.select_split.as_ref().filter(|_| {
+            !step.prefill
+                && tokens <= qsa_cuda::MAX_SPLIT_ROWS as u32
+                && deep
+                && self.qsa_cuda.as_ref().is_some_and(|pack| pack.has_split())
+        });
+        let mut hist_ready = false;
         while let Some(op) = ops.next() {
             let qsa::Op::Launch {
                 kernel,
@@ -16836,7 +16893,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             else {
                 unreachable!("the attention section has no copies");
             };
-            let tree_mode = staged.tree_mode && !step.prefill;
             if tree_mode
                 && let (Some(qsa_cuda), Some(tree_scratch)) =
                     (self.qsa_cuda.as_ref(), self.tree_scratch.as_ref())
@@ -16959,6 +17015,64 @@ impl<'ctx> Layer0Executor<'ctx> {
                     continue;
                 }
             }
+            if !tree_mode && self.qsa_prep_fused_cuda {
+                match kernel {
+                    "qsa_qk_norm_rope_cache" => {
+                        let pack = self.qsa_cuda.as_ref().expect("fused QSA prep pack");
+                        let caches = self.states[position].qsa().expect("a QSA layer");
+                        let ring_mode = qsa::RingMode::for_step(
+                            step.prefill,
+                            staged.qsa_extended_ring,
+                            staged.qsa_skip_ring_write,
+                        );
+                        let norm = |name: &str| {
+                            self.tensor(&format!("layers.{layer}.self_attn.{name}.weight"))
+                        };
+                        let snapshots = if ring_mode == qsa::RingMode::Snapshot {
+                            caches
+                                .ring_snapshots
+                                .as_ref()
+                                .expect("k8 QSA ring snapshots")
+                                .as_arg()
+                        } else {
+                            0u64.into()
+                        };
+                        let prep_args = [
+                            scratch.qkv.as_arg(),
+                            norm("q_norm")?.as_arg(),
+                            norm("k_norm")?.as_arg(),
+                            norm("indexer.q_layernorm")?.as_arg(),
+                            norm("indexer.k_layernorm")?.as_arg(),
+                            scratch.cos_sin.as_arg(),
+                            scratch.positions.as_arg(),
+                            self.scratch.token_request.as_arg(),
+                            self.scratch.query_starts.as_arg(),
+                            scratch.request_slot.as_arg(),
+                            scratch.page_table.as_arg(),
+                            ((scratch.max_context / PAGE) as i32).into(),
+                            scratch.query.as_arg(),
+                            caches.key.as_arg(),
+                            caches.value.as_arg(),
+                            scratch.index_query.as_arg(),
+                            caches.ring.as_arg(),
+                            caches.compressed.as_arg(),
+                            snapshots,
+                            RMS_EPS.into(),
+                            (ring_mode as i32).into(),
+                        ];
+                        self.timed(
+                            || qsa_cuda::PREP_KERNEL.to_owned(),
+                            || pack.launch_prep(&self.stream, m, &prep_args),
+                        )?;
+                        if cache_only {
+                            break;
+                        }
+                        continue;
+                    }
+                    "qsa_index_prep" | "qsa_index_ring_write" => continue,
+                    _ => {}
+                }
+            }
             // Wave Q23b + D4 (`--qsa-prep-overlap`, extended under `--fast-commit`) +
             // Wave P3 (`--qsa-prep-overlap-prefill`): without per-kernel timing, overlap
             // `qsa_qk_norm_rope_cache` (writes Query/KeyCache/ValueCache) on `self.stream`
@@ -17014,7 +17128,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 continue;
             }
             if kernel == "qsa_select"
-                && let Some(qsa_cuda) = &self.qsa_cuda
+                && let Some(qsa_cuda) = self.qsa_cuda.as_ref().filter(|p| p.has_select())
             {
                 let caches = self.states[position].qsa().expect("a QSA layer");
                 let visible_blocks = qsa::visible_blocks(step.max_position);
@@ -17037,26 +17151,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     continue;
                 }
                 let score_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
-                let decode_scores_tokens = self.qsa_decode_scores_tokens(
-                    visible_blocks,
-                    step.max_context,
-                    step.cuda_graph,
-                );
-                let split_select_active = if self.qsa_coarse_graph_buckets {
-                    decode_scores_tokens > qsa_cuda::SPLIT_MIN_SCORES_TOKENS
-                } else {
-                    decode_scores_tokens >= qsa_cuda::SPLIT_MIN_SCORES_TOKENS
-                };
-                if !step.prefill
-                    && self.qsa_cuda_select_split
-                    && qsa_cuda.has_split()
-                    && m <= qsa_cuda::MAX_SPLIT_ROWS as u32
-                    && split_select_active
-                {
-                    let split_scratch = scratch
-                        .select_split
-                        .as_ref()
-                        .expect("QsaCudaSplitScratch allocated when qsa_cuda_select_split is on");
+                if let Some(split_scratch) = split_scratch {
                     let splits = qsa_cuda::split_count(m);
                     let hist_args = [
                         caches.scores.as_arg(),
@@ -17086,10 +17181,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                         split_scratch.cand_idx.as_arg(),
                         caches.selection.as_arg(),
                     ];
-                    self.timed(
-                        || qsa_cuda::SELECT_SPLIT_HIST_KERNEL.to_owned(),
-                        || qsa_cuda.launch_split_hist(&self.stream, m, splits, &hist_args),
-                    )?;
+                    if !hist_ready {
+                        self.timed(
+                            || qsa_cuda::SELECT_SPLIT_HIST_KERNEL.to_owned(),
+                            || qsa_cuda.launch_split_hist(&self.stream, m, splits, &hist_args),
+                        )?;
+                    }
                     self.timed(
                         || qsa_cuda::SELECT_SPLIT_THRESH_KERNEL.to_owned(),
                         || qsa_cuda.launch_split_thresh(&self.stream, m, &thresh_args),
@@ -17146,6 +17243,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let page_stride = (scratch.max_context / PAGE) as i32;
                 let scores_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
                 let direct_pages = i32::from(staged.qsa_contiguous_pages);
+                let hist = split_scratch.filter(|_| self.qsa_scores_fused_hist && !tree_mode);
                 let cuda_args = [
                     scratch.index_query.as_arg(),
                     caches.compressed.as_arg(),
@@ -17157,6 +17255,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     scores_stride.into(),
                     (m as i32).into(),
                     direct_pages.into(),
+                    hist.map_or_else(|| 0u64.into(), |s| s.global_hist.as_arg()),
                 ];
                 if step.prefill {
                     let max_visible = qsa::visible_blocks(step.max_position);
@@ -17170,16 +17269,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 m,
                                 max_visible,
                                 self.qsa_scores_prefill_m32,
-                                &cuda_args,
+                                &cuda_args[..10],
                             )
                         },
                     )?;
                 } else {
-                    let kernel_name = scores_cuda.decode_kernel_name(m);
+                    let name = scores_cuda.decode_name(m, hist.is_some());
+                    let args = if hist.is_some() {
+                        &cuda_args[..]
+                    } else {
+                        &cuda_args[..10]
+                    };
                     self.timed(
-                        || kernel_name.to_owned(),
-                        || scores_cuda.launch_scores_decode(&self.stream, m, n, &cuda_args),
+                        || name.to_owned(),
+                        || scores_cuda.launch(&self.stream, name, m, n, args),
                     )?;
+                    hist_ready = hist.is_some();
                 }
                 continue;
             }
@@ -21716,7 +21821,7 @@ struct QsaScratch<'ctx> {
     select_scratch: DeviceBuffer<'ctx, f32>,
     // Layers enqueue on one stream. The next layer reuses both run buffers.
     select_runs: Vec<DeviceBuffer<'ctx, i64>>,
-    /// Wave Q31 `--qsa-cuda-select-split` scratch (~0.72 MiB when enabled, None/0 B when off).
+    /// Wave Q31 `--qsa-cuda-select-split` scratch (~1.80 MiB when enabled, None/0 B when off).
     select_split: Option<qsa_cuda::QsaCudaSplitScratch<'ctx>>,
     report_parallel: Cell<bool>,
     report_full80_score: Cell<bool>,

@@ -2332,6 +2332,13 @@ pub(crate) mod mock {
                     | "lm_topk20_penalized_merge_cuda" => (9, &[6, 7, 8]),
                     "lm_argmax_merge_cuda" => (7, &[4, 5, 6]),
                     // The select scratch pointer and its stride.
+                    "qsa_prep_fused_cuda" => (21, &[11, 19, 20]),
+                    n if n.starts_with("qsa_index_scores_m") && n.ends_with("_hist_cuda") => {
+                        (11, &[3, 7, 8, 9])
+                    }
+                    n if n.starts_with("qsa_index_scores_m") && n.ends_with("_persist_cuda") => {
+                        (10, &[3, 7, 8, 9])
+                    }
                     "qsa_select_kernel" => (6, &[1, 5]),
                     "qsa_select_hist_cuda" => (4, &[1]),
                     "qsa_select_split_hist_cuda" => (4, &[1]),

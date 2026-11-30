@@ -35,6 +35,18 @@ ptxas info    : Used 104 registers, used 1 barriers, 25360 bytes smem, 392 bytes
 """
 
 
+VARIANTS = [
+    f"qsa_index_scores_m{rows}_{kind}_cuda"
+    for rows in (1, 8, 16) for kind in ("hist", "persist", "persist_hist")
+]
+SAMPLE_PTXAS_CLEAN += "".join(
+    f"ptxas info : Compiling entry function '{name}' for 'sm_80'\n"
+    "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+    "ptxas info : Used 64 registers, 256 bytes smem\n"
+    for name in VARIANTS
+)
+
+
 def _simulate_tiled_cuda_kernel(
     index_q,
     compressed_k,
@@ -196,7 +208,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / qsa_scores_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 4)
+            self.assertEqual(len(manifest["kernels"]), 13)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
@@ -204,10 +216,11 @@ class QsaScoresCudaPackTest(unittest.TestCase):
                     "qsa_index_scores_m8_cuda",
                     "qsa_index_scores_m16_cuda",
                     "qsa_index_scores_m32_cuda",
+                    *VARIANTS,
                 ],
             )
             for kernel, expected_bm, expected_regs, expected_smem in zip(
-                manifest["kernels"],
+                manifest["kernels"][:4],
                 (1, 8, 16, 32),
                 (52, 48, 64, 104),
                 (256, 12880, 17040, 25360),
@@ -232,6 +245,13 @@ class QsaScoresCudaPackTest(unittest.TestCase):
                 self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
                 self.assertEqual(kernel["ptxas"]["spill_loads_bytes"], 0)
 
+            for entry in manifest["kernels"][4:]:
+                hist = entry["name"].endswith("_hist_cuda")
+                args = [(a["name"], a["type"]) for a in entry["arguments"]]
+                self.assertEqual(args, qsa_scores_cuda.SCORES_ARGUMENTS + ([("global_hist_ptr", "*u32")] if hist else []))
+                self.assertEqual(entry["cubin"], qsa_scores_cuda.VARIANT_CUBIN)
+                self.assertEqual(entry["grid"].endswith(", N, 1)"), "_persist" in entry["name"])
+
             # Verify tools/build_kernels.py --set qsa_scores_cuda dispatches cleanly.
             self.assertIn("qsa_scores_cuda", build_kernels.KERNEL_SETS)
             out_dir2 = tmp_path / "via_build_kernels"
@@ -251,7 +271,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 4 kernels", proc.stdout)
+            self.assertIn("wrote 13 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -315,12 +335,15 @@ class QsaScoresCudaPackTest(unittest.TestCase):
                     "qsa_index_scores_m8_cuda",
                     "qsa_index_scores_m16_cuda",
                     "qsa_index_scores_m32_cuda",
+                    *VARIANTS,
                 ],
             )
             self.assertEqual(payload["parity_m_values"], [1, 2, 5, 6, 7, 8, 16, 17, 80, 160, 256])
             self.assertEqual(payload["bench_m_values"], [1, 5, 7, 80, 160, 256])
             self.assertEqual([d["name"] for d in payload["depths"]], ["8k", "96k", "185k"])
             self.assertEqual(len(payload["benchmark_matrix"]), 18)
+            self.assertEqual({(v["m"], v["context"]) for v in payload["v2b_matrix"]},
+                             {(m, c) for m in (1, 5, 8, 40, 3072) for c in (120000, 170000, 262144)})
             self.assertEqual(payload["geometry"]["PAGE"], 64)
             self.assertEqual(payload["geometry"]["CPAGE"], 16)
             self.assertEqual(list(Path(tmp).iterdir()), [])
@@ -332,9 +355,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
         self.assertIn("qsa_index_scores_m8_cuda", src)
         self.assertIn("qsa_index_scores_m16_cuda", src)
         self.assertIn("qsa_index_scores_m32_cuda", src)
-        self.assertIn('extern "C" __global__ void __launch_bounds__(128, 8) qsa_index_scores_m1_cuda', src)
-        self.assertIn('extern "C" __global__ void __launch_bounds__(128, 6) qsa_index_scores_m8_cuda', src)
-        self.assertIn('extern "C" __global__ void __launch_bounds__', src)
+        self.assertTrue(all(name in src for name in VARIANTS))
         # All __shared__ declarations carry alignas(16).
         shared_lines = [line.strip() for line in src.splitlines() if "__shared__" in line]
         self.assertGreaterEqual(len(shared_lines), 5)
@@ -357,10 +378,10 @@ class QsaScoresCudaPackTest(unittest.TestCase):
         self.assertRegex(src, r"constexpr int CPAGE = PAGE / RATIO;")
         # No non-POD __nv_bfloat16 inside union (uses uint16_t).
         self.assertIn("uint16_t k[2][BLOCK_N][BK];", src)
-        self.assertIn("uint16_t q[2][Q_ROWS][BK];", src)
+        self.assertIn("uint16_t saved_q[K_SLICES][Q_ROWS][BK];", src)
         # No warp-divergent __syncthreads inside `if (warp == 0)` or `if (tid < ...)` blocks.
         self.assertNotIn("if (warp == 0) {\n        __syncthreads", src)
-        self.assertEqual(len(re.findall(r"__syncthreads\(\);", src)), 8)
+        self.assertIn("__match_any_sync", src)
 
     def test_xor_swizzle_and_transpose_zero_bank_conflicts(self):
         # 1. Verify cp.async.cg 8-lane groups (4 chunks/row x 2 rows = 32 banks) have 0 conflicts.

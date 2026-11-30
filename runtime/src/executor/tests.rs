@@ -33757,3 +33757,307 @@ mod parallel_qsa;
 mod sampling;
 mod slots;
 mod tree_spec_e2e;
+
+#[test]
+fn qsa_v2b_split_histogram_dispatch_and_fused_prep_ring_modes() {
+    let ctx = context();
+    let package = hybrid_package_through(3, true);
+    let layer0 = kernels_with_k8();
+    let triton = qsa_kernels();
+    let embed = embedding_directory();
+    let scores = Directory::new();
+    let selector = Directory::new();
+    let gdn = Directory::new();
+    qsa_scores_cuda::write_mock_pack(&scores.0);
+    qsa_cuda::write_mock_pack_with_tree(&selector.0);
+    gdn_cuda::write_mock_pack_with_tree(&gdn.0);
+    let baseline = ExecutorOptions {
+        pipeline_payload: true,
+        cuda_graph: true,
+        slots: Some(8),
+        max_decode_tokens: Some(8),
+        max_context: Some(262144),
+        c1_shared_recurrent_k8: true,
+        gdn_kernels: GdnKernels::CudaWarp,
+        gdn_decode_fast: true,
+        gdn_cuda_kernels: Some(gdn.0.clone()),
+        mtp_tree: tree_spec::MtpTreeConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        qsa_kernels: Some(triton.0.clone()),
+        qsa_cuda_select: true,
+        qsa_cuda_select_split: true,
+        qsa_cuda_kernels: Some(selector.0.clone()),
+        qsa_scores_cuda: true,
+        qsa_scores_cuda_decode: true,
+        qsa_scores_cuda_kernels: Some(scores.0.clone()),
+        qsa_coarse_graph_buckets: true,
+        ..ple_options(&package, &embed)
+    };
+    let bytes = load_range(&ctx, &package, &layer0, &baseline)
+        .unwrap()
+        .footprint()
+        .total();
+    let opts = ExecutorOptions {
+        qsa_scores_fused_hist: true,
+        qsa_visible_tile_loop: true,
+        qsa_prep_fused_cuda: true,
+        ..baseline
+    };
+    let mut exec = load_range(&ctx, &package, &layer0, &opts).unwrap();
+    assert_eq!(exec.footprint().total(), bytes);
+    exec.step_kind.set(StepKind::GenerationDecode);
+    let layer = exec.layers.iter().position(|&l| l == 3).unwrap();
+    let staged = StagedStep {
+        tokens: 5,
+        qsa_contiguous_full80: false,
+        qsa_contiguous_pages: false,
+        qsa_uniform_five: false,
+        qsa_extended_ring: false,
+        qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
+        tree_mode: false,
+    };
+    for (rows, batch, pos, symbol) in [
+        (1, 1, 120000, "qsa_index_scores_m1_persist_hist_cuda"),
+        (5, 1, 170000, "qsa_index_scores_m8_persist_hist_cuda"),
+        (8, 1, 262143, "qsa_index_scores_m8_persist_hist_cuda"),
+        (20, 4, 170000, "qsa_index_scores_m16_persist_hist_cuda"),
+        (40, 8, 262143, "qsa_index_scores_m16_persist_hist_cuda"),
+    ] {
+        exec.qsa.as_mut().unwrap().max_position = pos;
+        mock::clear_launches();
+        exec.launch_qsa(
+            layer,
+            3,
+            StagedStep {
+                tokens: rows,
+                qsa_extended_ring: rows == 8,
+                ..staged
+            },
+            batch,
+        )
+        .unwrap();
+        let calls = mock::launches();
+        let prep = calls
+            .iter()
+            .find(|l| l.name == qsa_cuda::PREP_KERNEL)
+            .unwrap();
+        assert_eq!(prep.grid, [rows, 33, 1]);
+        assert_eq!(prep.arguments[20], if rows == 8 { 2 } else { 1 });
+        assert_eq!(prep.arguments[18] != 0, rows == 8);
+        let idx = calls.iter().position(|l| l.name == symbol).unwrap();
+        let grid_x = if rows > 8 { rows.div_ceil(16) } else { 1 };
+        let wave = ctx.multi_processor_count().unwrap() as u32 * 3;
+        assert_eq!(calls[idx].grid, [grid_x, wave / grid_x, 1]);
+        assert_eq!(calls[idx + 1].name, qsa_cuda::SELECT_SPLIT_THRESH_KERNEL);
+        assert_eq!(calls[idx + 2].name, qsa_cuda::SELECT_SPLIT_COMPACT_KERNEL);
+        assert_eq!(calls[idx + 3].name, qsa_cuda::SELECT_SPLIT_FINALIZE_KERNEL);
+        assert_eq!(calls[idx].arguments[10], calls[idx + 1].arguments[1]);
+        assert!(
+            calls
+                .iter()
+                .all(|l| l.name != qsa_cuda::SELECT_SPLIT_HIST_KERNEL)
+        );
+    }
+
+    mock::clear_launches();
+    exec.launch_qsa(
+        layer,
+        3,
+        StagedStep {
+            tree_mode: true,
+            ..staged
+        },
+        1,
+    )
+    .unwrap();
+    let calls = mock::launches();
+    let i = calls
+        .iter()
+        .position(|l| l.name == "qsa_index_scores_m8_persist_cuda")
+        .unwrap();
+    assert_eq!(calls[i + 1].name, qsa_cuda::TREE_BLOCK_SCORES_KERNEL);
+    assert_eq!(calls[i + 2].name, qsa_cuda::SELECT_SPLIT_HIST_KERNEL);
+    assert!(calls.iter().all(|l| l.name != qsa_cuda::PREP_KERNEL));
+
+    mock::clear_launches();
+    exec.launch_qsa(
+        layer,
+        3,
+        StagedStep {
+            qsa_skip_ring_write: true,
+            qsa_reuse_selection: true,
+            ..staged
+        },
+        1,
+    )
+    .unwrap();
+    let calls = mock::launches();
+    let prep = calls
+        .iter()
+        .find(|l| l.name == qsa_cuda::PREP_KERNEL)
+        .unwrap();
+    assert_eq!(prep.arguments[20], 0);
+    assert!(
+        calls
+            .iter()
+            .all(|l| !l.name.starts_with("qsa_select") && !l.name.starts_with("qsa_index_scores"))
+    );
+
+    exec.qsa.as_mut().unwrap().max_position = 8191;
+    mock::clear_launches();
+    exec.launch_qsa(layer, 3, staged, 1).unwrap();
+    let calls = mock::launches();
+    assert!(
+        calls
+            .iter()
+            .any(|l| l.name == "qsa_index_scores_m8_persist_cuda")
+    );
+    assert!(calls.iter().any(|l| l.name == qsa_cuda::SELECT_KERNEL));
+
+    exec.step_kind.set(StepKind::GenerationPrefill);
+    mock::clear_launches();
+    exec.launch_qsa_with_cache_only(
+        layer,
+        3,
+        StagedStep {
+            tokens: 40,
+            ..staged
+        },
+        1,
+        true,
+    )
+    .unwrap();
+    let calls = mock::launches();
+    let last = calls.last().unwrap();
+    assert_eq!(last.name, qsa_cuda::PREP_KERNEL);
+    assert_eq!(last.arguments[20], 3);
+    assert!(calls.iter().all(|l| !matches!(
+        l.name.as_str(),
+        "qsa_index_prep_kernel" | "qsa_index_ring_write_kernel"
+    )));
+}
+
+#[test]
+fn qsa_v2b_score_flags_are_independent_on_decode_and_large_prefill() {
+    let ctx = context();
+    let pack = Directory::new();
+    qsa_scores_cuda::write_mock_pack(&pack.0);
+    let stream = ctx.stream().unwrap();
+    let buf = ctx.allocate::<u32>(1).unwrap();
+    let wave_ctas = ctx.multi_processor_count().unwrap() as u32 * 3;
+    for (persistent, hist, decode) in [
+        (false, false, "qsa_index_scores_m8_cuda"),
+        (false, true, "qsa_index_scores_m8_hist_cuda"),
+        (true, false, "qsa_index_scores_m8_persist_cuda"),
+        (true, true, "qsa_index_scores_m8_persist_hist_cuda"),
+    ] {
+        let backend =
+            qsa_scores_cuda::QsaScoresCudaBackend::load_for(&ctx, &pack.0, persistent, hist)
+                .unwrap();
+        let args = |rows: i32| {
+            [
+                buf.as_arg(),
+                buf.as_arg(),
+                buf.as_arg(),
+                4096i32.into(),
+                buf.as_arg(),
+                buf.as_arg(),
+                buf.as_arg(),
+                65536i32.into(),
+                rows.into(),
+                1i32.into(),
+                buf.as_arg(),
+            ]
+        };
+        let decode_args = args(5);
+        mock::clear_launches();
+        assert_eq!(backend.decode_name(5, hist), decode);
+        backend
+            .launch(
+                &stream,
+                decode,
+                5,
+                65536,
+                &decode_args[..10 + usize::from(hist)],
+            )
+            .unwrap();
+        backend
+            .launch_scores_prefill(&stream, 3072, 65536, false, &args(3072)[..10])
+            .unwrap();
+        let calls = mock::launches();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].grid,
+            [1, if persistent { wave_ctas } else { 1024 }, 1]
+        );
+        let (prefill, y) = if persistent {
+            (
+                "qsa_index_scores_m16_persist_cuda",
+                (wave_ctas / 192).max(1),
+            )
+        } else {
+            ("qsa_index_scores_m16_cuda", 1024)
+        };
+        assert_eq!(calls[1].name, prefill);
+        assert_eq!(calls[1].grid, [192, y, 1]);
+    }
+}
+
+#[test]
+fn qsa_v2b_prep_alone_preserves_selector_and_requires_new_pack() {
+    let ctx = context();
+    let (directory, table, triton) = (kernels(), ple_directory(), qsa_kernels());
+    let package = hybrid_package();
+    let pack = Directory::new();
+    qsa_cuda::write_mock_pack(&pack.0);
+    let base = ExecutorOptions {
+        pipeline_payload: true,
+        ..hybrid_options(&package, &table, &triton)
+    };
+    let baseline = load_range(&ctx, &package, &directory, &base)
+        .unwrap()
+        .footprint()
+        .total();
+    let opts = ExecutorOptions {
+        qsa_prep_fused_cuda: true,
+        qsa_cuda_kernels: Some(pack.0.clone()),
+        ..base
+    };
+    let mut exec = load_range(&ctx, &package, &directory, &opts).unwrap();
+    assert!(!exec.qsa_cuda.as_ref().unwrap().has_select());
+    assert_eq!(exec.footprint().total(), baseline);
+    let req = exec.acquire().unwrap();
+    exec.initialize_fresh(req).unwrap();
+    mock::clear_launches();
+    exec.step_generation_prefill_timed(&[decode(req, 7)])
+        .unwrap();
+    let calls = mock::launches();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.name == qsa_cuda::PREP_KERNEL && c.arguments[20] == 3)
+    );
+    assert!(calls.iter().any(|c| c.name == "qsa_select_kernel"));
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.name == "qsa_index_ring_write_kernel")
+    );
+    let legacy = Directory::new();
+    qsa_cuda::write_mock_pack_legacy(&legacy.0);
+    let err = load_range(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            qsa_cuda_kernels: Some(legacy.0.clone()),
+            ..opts
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains(qsa_cuda::PREP_KERNEL));
+}

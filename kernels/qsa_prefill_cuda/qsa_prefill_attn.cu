@@ -52,6 +52,20 @@ constexpr float LOG2E = 1.4426950408889634f;
 constexpr float NEG_INF_SCORE = -1.0e20f;
 constexpr float NORM_FLOOR = 1.0e-20f;
 
+// NVCC exposes the base-2 SFU operation through PTX. Keep exp2f's gradual
+// underflow for the narrow range where a softmax weight can be subnormal.
+__device__ __forceinline__ float softmax_exp2(float x) {
+#ifdef QSA_PREFILL_FAST_EXP2
+    if (x >= -126.0f) {
+        float y;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    }
+    if (x < -150.0f) return 0.0f;
+#endif
+    return exp2f(x);
+}
+
 __device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
@@ -366,8 +380,8 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
                 const float score = valid_col ? (dot * score_scale) : NEG_INF_SCORE;
                 const float tile_max = warp_reduce_max(score);
                 const float next_max = fmaxf(row_max[r_idx], tile_max);
-                const float alpha = exp2f(row_max[r_idx] - next_max);
-                const float prob = valid_col ? exp2f(score - next_max) : 0.0f;
+                const float alpha = softmax_exp2(row_max[r_idx] - next_max);
+                const float prob = valid_col ? softmax_exp2(score - next_max) : 0.0f;
                 const float tile_sum = warp_reduce_sum(prob);
                 row_norm[r_idx] = row_norm[r_idx] * alpha + tile_sum;
                 row_max[r_idx] = next_max;

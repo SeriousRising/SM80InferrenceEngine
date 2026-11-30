@@ -63,6 +63,12 @@ ptxas info    : Used 24 registers, 0 bytes smem, 368 bytes cmem[0]
 """
 
 
+SAMPLE_PTXAS_CLEAN += """ptxas info : Compiling entry function 'qsa_prep_fused_cuda' for 'sm_80'
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info : Used 48 registers
+"""
+
+
 def _ordered_key(score: float) -> int:
     if score == 0.0:
         score = 0.0
@@ -383,6 +389,7 @@ class QsaCudaPackTest(unittest.TestCase):
                     "qsa_tree_remap_selection_cuda",
                     "qsa_tree_commit_compact_cuda",
                     "qsa_tree_short_selection_cuda",
+                    "qsa_prep_fused_cuda",
                 ],
             )
             for k in manifest["kernels"][:5]:
@@ -393,11 +400,16 @@ class QsaCudaPackTest(unittest.TestCase):
                 self.assertEqual(k["ptxas"]["stack_frame_bytes"], 0)
                 self.assertEqual(k["ptxas"]["spill_stores_bytes"], 0)
                 self.assertEqual(k["ptxas"]["spill_loads_bytes"], 0)
-            for k in manifest["kernels"][5:]:
+            for k in manifest["kernels"][5:-1]:
                 self.assertEqual(k["sha256"], expected_tree_sha)
                 self.assertEqual(k["cubin"], qsa_cuda.TREE_CUBIN_NAME)
                 self.assertEqual(k["shared_memory_bytes"], 0)
 
+            prep = manifest["kernels"][-1]
+            self.assertEqual(prep["cubin"], qsa_cuda.PREP_CUBIN)
+            self.assertEqual(prep["grid"], "(M, 33, 1)")
+            self.assertEqual(prep["num_warps"], 1)
+            self.assertEqual([(a["name"], a["type"]) for a in prep["arguments"]], list(qsa_cuda.PREP_ARGUMENTS))
             out_dir2 = tmp_path / "via_build_kernels"
             env = {**os.environ, "NVCC": str(fake_nvcc)}
             proc = subprocess.run(
@@ -415,7 +427,7 @@ class QsaCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 11 kernels", proc.stdout)
+            self.assertIn("wrote 12 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -431,7 +443,10 @@ class QsaCudaPackTest(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
             self.assertGreaterEqual(len(payload["cases"]), 9)
-            self.assertGreaterEqual(len(payload["split_cases"]), 16)
+            self.assertEqual(qsa_cuda.MAX_SPLIT_ROWS, 40)
+            self.assertIn(40, [c["m"] for c in payload["split_cases"]])
+            self.assertEqual({mode for mode, _ in payload["prep_lengths"]}, {0, 1, 2, 3})
+            self.assertEqual(payload["prep_contexts"], [120000, 170000, 262144])
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_qsa_cuda_source_invariants(self):
@@ -462,6 +477,7 @@ class QsaCudaPackTest(unittest.TestCase):
         cases = [
             # (label, m, visible, splits, kind)
             ("vis10_m1_s32", 1, 10, 32, "normal"),
+            ("boundary_m40_s4", 40, 513, 4, "mixed_budget"),
             ("vis512_m7_s9", 7, 512, 9, "normal"),
             ("vis513_m1_s32", 1, 513, 32, "normal"),
             ("vis513_m7_s8", 7, 513, 8, "normal"),

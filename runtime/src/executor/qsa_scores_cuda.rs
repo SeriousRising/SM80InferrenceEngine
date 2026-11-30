@@ -60,13 +60,77 @@ const SCORES_ARGS: &[(&str, &str)] = &[
     ("direct_pages", "i32"),
 ];
 
+#[derive(Clone, Copy)]
+struct ScoreTile {
+    rows: u32,
+    plain: &'static str,
+    hist: &'static str,
+    persistent: &'static str,
+    persistent_hist: &'static str,
+    grid: &'static str,
+    persistent_grid: &'static str,
+}
+
+impl ScoreTile {
+    fn name(self, persistent: bool, hist: bool) -> &'static str {
+        match (persistent, hist) {
+            (false, false) => self.plain,
+            (false, true) => self.hist,
+            (true, false) => self.persistent,
+            (true, true) => self.persistent_hist,
+        }
+    }
+}
+
+const DECODE_TILES: [ScoreTile; 3] = [
+    ScoreTile {
+        rows: BLOCK_M1,
+        plain: SCORES_M1_KERNEL,
+        hist: "qsa_index_scores_m1_hist_cuda",
+        persistent: "qsa_index_scores_m1_persist_cuda",
+        persistent_hist: "qsa_index_scores_m1_persist_hist_cuda",
+        grid: "(M, cdiv(N, 64), 1)",
+        persistent_grid: "(M, N, 1)",
+    },
+    ScoreTile {
+        rows: BLOCK_M8,
+        plain: SCORES_M8_KERNEL,
+        hist: "qsa_index_scores_m8_hist_cuda",
+        persistent: "qsa_index_scores_m8_persist_cuda",
+        persistent_hist: "qsa_index_scores_m8_persist_hist_cuda",
+        grid: "(cdiv(M, 8), cdiv(N, 64), 1)",
+        persistent_grid: "(cdiv(M, 8), N, 1)",
+    },
+    ScoreTile {
+        rows: BLOCK_M16,
+        plain: SCORES_M16_KERNEL,
+        hist: "qsa_index_scores_m16_hist_cuda",
+        persistent: "qsa_index_scores_m16_persist_cuda",
+        persistent_hist: "qsa_index_scores_m16_persist_hist_cuda",
+        grid: "(cdiv(M, 16), cdiv(N, 64), 1)",
+        persistent_grid: "(cdiv(M, 16), N, 1)",
+    },
+];
+
 pub(crate) struct QsaScoresCudaBackend<'ctx> {
+    persistent: bool,
+    wave_ctas: u32,
     specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
 }
 
 impl<'ctx> QsaScoresCudaBackend<'ctx> {
+    #[cfg(test)]
     pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
+        Self::load_for(ctx, directory, false, false)
+    }
+
+    pub fn load_for(
+        ctx: &'ctx Context,
+        directory: &Path,
+        persistent: bool,
+        hist: bool,
+    ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
             path: path.clone(),
@@ -90,6 +154,21 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
             )));
         }
 
+        for tile in DECODE_TILES {
+            for kernel in [
+                persistent.then_some(tile.persistent),
+                hist.then_some(tile.name(persistent, true)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !specs.contains_key(kernel) {
+                    return Err(ExecutorError::Manifest(format!(
+                        "rebuild qsa_scores_cuda: missing {kernel}"
+                    )));
+                }
+            }
+        }
         let mut images = HashMap::new();
         for spec in specs.values() {
             if !images.contains_key(&spec.cubin) {
@@ -108,6 +187,12 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         let mut modules = HashMap::new();
         let mut functions = HashMap::new();
         for spec in specs.values() {
+            if spec.name.contains("_persist") && !persistent
+                || spec.name.ends_with("_hist_cuda")
+                    && (!hist || spec.name.contains("_persist") != persistent)
+            {
+                continue;
+            }
             if !modules.contains_key(&spec.cubin) {
                 modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin])?);
             }
@@ -115,7 +200,17 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
             functions.insert(spec.name.clone(), function);
         }
 
-        Ok(Self { specs, functions })
+        let wave_ctas = if persistent {
+            ctx.multi_processor_count()?.max(1) as u32 * 3
+        } else {
+            0
+        };
+        Ok(Self {
+            persistent,
+            wave_ctas,
+            specs,
+            functions,
+        })
     }
 
     pub fn has_m32(&self) -> bool {
@@ -126,7 +221,7 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         if prefer_m32 && tokens >= BLOCK_M32 && self.has_m32() {
             SCORES_M32_KERNEL
         } else {
-            SCORES_M16_KERNEL
+            DECODE_TILES[2].name(self.persistent, false)
         }
     }
 
@@ -157,13 +252,15 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
     }
 
     pub fn decode_kernel_name(&self, tokens: u32) -> &'static str {
-        if tokens == BLOCK_M1 && self.functions.contains_key(SCORES_M1_KERNEL) {
-            SCORES_M1_KERNEL
-        } else if tokens <= BLOCK_M8 && self.functions.contains_key(SCORES_M8_KERNEL) {
-            SCORES_M8_KERNEL
-        } else {
-            SCORES_M16_KERNEL
-        }
+        self.decode_name(tokens, false)
+    }
+
+    pub fn decode_name(&self, tokens: u32, hist: bool) -> &'static str {
+        let tile = DECODE_TILES
+            .iter()
+            .find(|tile| tokens <= tile.rows && self.functions.contains_key(tile.plain))
+            .unwrap_or(&DECODE_TILES[2]);
+        tile.name(self.persistent, hist)
     }
 
     pub fn launch_scores_decode(
@@ -180,7 +277,7 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         self.launch(stream, name, tokens, grid_visible, arguments)
     }
 
-    fn launch(
+    pub fn launch(
         &self,
         stream: &Stream<'ctx>,
         name: &str,
@@ -192,10 +289,21 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         if arguments.len() != spec.arguments.len() {
             return Err(ExecutorError::KernelArgumentMismatch(name.to_owned()));
         }
+        if tokens == 0 || max_visible == 0 {
+            return Ok(());
+        }
+        let n = if name.contains("_persist") {
+            let grid_x = tokens.div_ceil(spec.constexprs["BLOCK_M"]);
+            max_visible
+                .div_ceil(BLOCK_N)
+                .min((self.wave_ctas / grid_x).max(1))
+        } else {
+            max_visible
+        };
         let grid = spec.grid.evaluate(GridVariables {
             m: tokens,
             b: tokens,
-            n: max_visible,
+            n,
         })?;
         stream.launch(
             &self.functions[name],
@@ -223,17 +331,26 @@ fn expected_constexprs(block_m: u32) -> BTreeMap<String, u32> {
 }
 
 fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
-    let (block_m, expected_grid_str) = match spec.name.as_str() {
-        SCORES_M1_KERNEL => (BLOCK_M1, "(M, cdiv(N, 64), 1)"),
-        SCORES_M8_KERNEL => (BLOCK_M8, "(cdiv(M, 8), cdiv(N, 64), 1)"),
-        SCORES_M16_KERNEL => (BLOCK_M16, "(cdiv(M, 16), cdiv(N, 64), 1)"),
-        SCORES_M32_KERNEL => (BLOCK_M32, "(cdiv(M, 32), cdiv(N, 64), 1)"),
-        _ => {
-            return Err(ExecutorError::Manifest(format!(
-                "unknown qsa_scores_cuda kernel {}",
-                spec.name
-            )));
-        }
+    let name = spec.name.as_str();
+    let hist = name.ends_with("_hist_cuda");
+    let persistent = name.contains("_persist");
+    let (block_m, expected_grid_str) = if name == SCORES_M32_KERNEL {
+        (BLOCK_M32, "(cdiv(M, 32), cdiv(N, 64), 1)")
+    } else {
+        let tile = DECODE_TILES
+            .iter()
+            .find(|tile| tile.name(persistent, hist) == name)
+            .ok_or_else(|| {
+                ExecutorError::Manifest(format!("unknown qsa_scores_cuda kernel {name}"))
+            })?;
+        (
+            tile.rows,
+            if persistent {
+                tile.persistent_grid
+            } else {
+                tile.grid
+            },
+        )
     };
     if spec.entry_symbol != spec.name {
         return Err(ExecutorError::Manifest(format!(
@@ -246,7 +363,11 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         .iter()
         .map(|arg| (arg.name.as_str(), arg.argument_type.as_str()))
         .collect();
-    if actual != SCORES_ARGS {
+    let expected = SCORES_ARGS
+        .iter()
+        .copied()
+        .chain(hist.then_some(("global_hist_ptr", "*u32")));
+    if !actual.into_iter().eq(expected) {
         return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
     }
     if spec.num_warps != 4 || spec.shared_memory_bytes != 0 {
@@ -313,6 +434,15 @@ fn write_mock_pack_entries(
         BLOCK_M16,
         "(cdiv(M, 16), cdiv(N, 64), 1)",
     ));
+    if include_m1 && include_m8 {
+        for tile in DECODE_TILES {
+            entries.extend([
+                (tile.hist, tile.rows, tile.grid),
+                (tile.persistent, tile.rows, tile.persistent_grid),
+                (tile.persistent_hist, tile.rows, tile.persistent_grid),
+            ]);
+        }
+    }
     if include_m32 {
         entries.push((
             SCORES_M32_KERNEL,
@@ -329,7 +459,15 @@ fn write_mock_pack_entries(
             json.push_str(",\n");
         }
         let mut args_json = String::new();
-        for (a_idx, (a_name, a_ty)) in SCORES_ARGS.iter().enumerate() {
+        for (a_idx, (a_name, a_ty)) in SCORES_ARGS
+            .iter()
+            .copied()
+            .chain(
+                name.ends_with("_hist_cuda")
+                    .then_some(("global_hist_ptr", "*u32")),
+            )
+            .enumerate()
+        {
             if a_idx > 0 {
                 args_json.push_str(", ");
             }

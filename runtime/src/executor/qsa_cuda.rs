@@ -31,7 +31,8 @@ pub(crate) const TREE_REMAP_SELECTION_KERNEL: &str = "qsa_tree_remap_selection_c
 pub(crate) const TREE_COMMIT_COMPACT_KERNEL: &str = "qsa_tree_commit_compact_cuda";
 pub(crate) const TREE_SHORT_SELECTION_KERNEL: &str = "qsa_tree_short_selection_cuda";
 
-pub(crate) const MAX_SPLIT_ROWS: usize = 16;
+pub(crate) const MAX_SPLIT_ROWS: usize = 40;
+pub(crate) const PREP_KERNEL: &str = "qsa_prep_fused_cuda";
 pub(crate) const HIST12_BINS: usize = 4096;
 pub(crate) const CAND_CAP: usize = 3840;
 pub(crate) const SPLIT_META_STRIDE: usize = 4;
@@ -40,6 +41,30 @@ pub(crate) const SPLIT_MIN_SCORES_TOKENS: u32 = 20480;
 pub(crate) fn split_count(tokens: u32) -> u32 {
     (64 / tokens.max(1)).clamp(4, 32)
 }
+
+const PREP_ARGS: &[(&str, &str)] = &[
+    ("qkv_ptr", "*bf16"),
+    ("q_norm_ptr", "*bf16"),
+    ("k_norm_ptr", "*bf16"),
+    ("index_q_norm_ptr", "*bf16"),
+    ("index_k_norm_ptr", "*bf16"),
+    ("cos_sin_ptr", "*bf16"),
+    ("positions_ptr", "*i32"),
+    ("token_request_ptr", "*i32"),
+    ("query_start_ptr", "*i32"),
+    ("request_slot_ptr", "*i32"),
+    ("page_table_ptr", "*i32"),
+    ("page_table_stride", "i32"),
+    ("q_out_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("index_q_ptr", "*bf16"),
+    ("ring_ptr", "*bf16"),
+    ("compressed_ptr", "*bf16"),
+    ("ring_snapshots_ptr", "*bf16"),
+    ("eps", "fp32"),
+    ("ring_mode", "i32"),
+];
 
 const SELECT_ARGS: &[(&str, &str)] = &[
     ("scores_ptr", "*fp32"),
@@ -157,7 +182,7 @@ const TREE_COMMIT_COMPACT_ARGS: &[(&str, &str)] = &[
     ("compact_streams", "i32"),
 ];
 
-/// Scratch buffers for Wave Q31 `--qsa-cuda-select-split` (~0.72 MiB total).
+/// Scratch buffers for Wave Q31 `--qsa-cuda-select-split`.
 /// Allocated ONLY when `options.qsa_cuda_select_split` is enabled (0 B when off).
 /// `global_hist` is zeroed once at initialization and self-zeroed by Kernel 2 on every run.
 pub(crate) struct QsaCudaSplitScratch<'ctx> {
@@ -221,14 +246,24 @@ struct QsaCudaTreeKernels<'ctx> {
 }
 
 pub(crate) struct QsaCudaBackend<'ctx> {
-    spec: KernelSpec,
-    function: Function<'ctx>,
+    select: Option<(KernelSpec, Function<'ctx>)>,
     split: Option<QsaCudaSplitKernels<'ctx>>,
     tree: Option<QsaCudaTreeKernels<'ctx>>,
+    prep: Option<(KernelSpec, Function<'ctx>)>,
 }
 
 impl<'ctx> QsaCudaBackend<'ctx> {
+    #[cfg(test)]
     pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
+        Self::load_for(ctx, directory, true, false)
+    }
+
+    pub fn load_for(
+        ctx: &'ctx Context,
+        directory: &Path,
+        select: bool,
+        prep: bool,
+    ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
             path: path.clone(),
@@ -245,7 +280,14 @@ impl<'ctx> QsaCudaBackend<'ctx> {
             validate_spec(&spec)?;
             specs.insert(spec.name.clone(), spec);
         }
-        if !specs.contains_key(SELECT_KERNEL) {
+        if prep && !specs.contains_key(PREP_KERNEL) {
+            return Err(ExecutorError::Manifest(format!(
+                "--qsa-prep-fused-cuda requires {PREP_KERNEL} in qsa_cuda"
+            )));
+        }
+        // Separate cubins let prep alone leave the existing selector and its memory footprint intact.
+        specs.retain(|name, _| if name == PREP_KERNEL { prep } else { select });
+        if select && !specs.contains_key(SELECT_KERNEL) {
             return Err(ExecutorError::Manifest(format!(
                 "qsa_cuda kernel set is missing {SELECT_KERNEL}"
             )));
@@ -311,8 +353,10 @@ impl<'ctx> QsaCudaBackend<'ctx> {
             functions.insert(spec.name.clone(), function);
         }
 
-        let spec = specs.remove(SELECT_KERNEL).expect("checked present");
-        let function = functions.remove(SELECT_KERNEL).expect("loaded");
+        let select = specs
+            .remove(SELECT_KERNEL)
+            .zip(functions.remove(SELECT_KERNEL));
+        let prep = specs.remove(PREP_KERNEL).zip(functions.remove(PREP_KERNEL));
         let split = if split_present == split_names.len() {
             Some(QsaCudaSplitKernels {
                 hist_spec: specs.remove(SELECT_SPLIT_HIST_KERNEL).expect("present"),
@@ -361,23 +405,41 @@ impl<'ctx> QsaCudaBackend<'ctx> {
             None
         };
         Ok(Self {
-            spec,
-            function,
+            select,
+            prep,
             split,
             tree,
         })
     }
 
     pub fn function(&self) -> &Function<'ctx> {
-        &self.function
+        &self.select.as_ref().expect("selector loaded").1
     }
 
     pub fn config(&self, tokens: u32) -> LaunchConfig {
         LaunchConfig::new(
             [tokens, 1, 1],
-            [self.spec.num_warps * 32, 1, 1],
-            self.spec.shared_memory_bytes,
+            [
+                self.select.as_ref().expect("selector loaded").0.num_warps * 32,
+                1,
+                1,
+            ],
+            0,
         )
+    }
+
+    pub fn has_select(&self) -> bool {
+        self.select.is_some()
+    }
+
+    pub fn launch_prep(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        let (spec, function) = self.prep.as_ref().expect("fused prep loaded");
+        launch_checked(stream, spec, function, tokens, 1, arguments)
     }
 
     pub fn has_split(&self) -> bool {
@@ -627,6 +689,12 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         BTreeMap<String, u32>,
         u32,
     ) = match spec.name.as_str() {
+        PREP_KERNEL => (
+            PREP_ARGS,
+            "(M, 33, 1)",
+            expected_constexprs(&[("RATIO", ratio), ("RING", qsa::RING as u32)]),
+            1,
+        ),
         SELECT_KERNEL => (
             SELECT_ARGS,
             "(M, 1, 1)",
@@ -844,6 +912,13 @@ fn write_mock_pack_entries(directory: &Path, include_split: bool, include_tree: 
     )];
     if include_split {
         entries.push((
+            PREP_KERNEL,
+            PREP_ARGS,
+            vec![("RATIO", ratio), ("RING", qsa::RING as u32)],
+            "(M, 33, 1)",
+            1,
+        ));
+        entries.push((
             SELECT_SPLIT_HIST_KERNEL,
             SPLIT_HIST_ARGS,
             vec![
@@ -1044,8 +1119,8 @@ mod tests {
         write_mock_pack(&full.0);
         let backend = QsaCudaBackend::load(&ctx, &full.0).unwrap();
         assert!(backend.has_split());
-        assert_eq!(QsaCudaSplitScratch::device_bytes(), 753_920);
-        assert!(QsaCudaSplitScratch::device_bytes() < 768 * 1024);
+        assert_eq!(QsaCudaSplitScratch::device_bytes(), 1_884_800);
+        assert_eq!(MAX_SPLIT_ROWS, 40);
 
         let split_scratch = QsaCudaSplitScratch::new(&ctx, &stream).unwrap();
         let scores = ctx.allocate::<f32>(16 * 8192).unwrap();

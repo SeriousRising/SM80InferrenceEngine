@@ -2416,6 +2416,11 @@ mod tests {
         let default = parse(&["--mock-engine"]).unwrap().unwrap();
         assert!(!default.engine.options.qsa_scores_cuda);
         assert!(!default.engine.options.qsa_scores_cuda_decode);
+        assert!(!default.engine.options.qsa_prep_fused_cuda);
+        assert!(!default.engine.options.qsa_visible_tile_loop);
+        assert!(!default.engine.options.qsa_scores_fused_hist);
+        assert!(parse(&["--mock-engine", "--qsa-scores-fused-hist"]).is_err());
+        assert!(parse(&["--mock-engine", "--qsa-visible-tile-loop"]).is_err());
         assert!(!default.engine.options.qsa_cuda_select_split);
         assert!(default.engine.options.qsa_scores_cuda_kernels.is_none());
 
@@ -2446,12 +2451,18 @@ mod tests {
             "qsa_scores_cuda",
             "--qsa-cuda-select",
             "--qsa-cuda-select-split",
+            "--qsa-prep-fused-cuda",
+            "--qsa-visible-tile-loop",
+            "--qsa-scores-fused-hist",
         ])
         .unwrap()
         .unwrap();
         assert!(enabled.engine.options.qsa_scores_cuda);
         assert!(enabled.engine.options.qsa_scores_cuda_decode);
         assert!(enabled.engine.options.qsa_cuda_select);
+        assert!(enabled.engine.options.qsa_prep_fused_cuda);
+        assert!(enabled.engine.options.qsa_visible_tile_loop);
+        assert!(enabled.engine.options.qsa_scores_fused_hist);
         assert!(enabled.engine.options.qsa_cuda_select_split);
         assert_eq!(
             enabled.engine.options.qsa_scores_cuda_kernels,

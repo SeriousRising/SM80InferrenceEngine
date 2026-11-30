@@ -46,6 +46,9 @@ CASES = (
 )
 
 SPLIT_CASES = (
+    {"name": "split_vis30000_m20_s4", "m": 20, "visible": 30000, "splits": 4, "kind": "normal"},
+    {"name": "split_vis42500_m40_s4", "m": 40, "visible": 42500, "splits": 4, "kind": "mixed_budget"},
+    {"name": "split_vis65536_m40_s4", "m": 40, "visible": 65536, "splits": 4, "kind": "normal"},
     {"name": "split_vis10_m1_s32", "m": 1, "visible": 10, "splits": 32, "kind": "normal"},
     {"name": "split_vis512_m7_s9", "m": 7, "visible": 512, "splits": 9, "kind": "normal"},
     {"name": "split_vis513_m1_s32", "m": 1, "visible": 513, "splits": 32, "kind": "normal"},
@@ -135,6 +138,109 @@ def _time_us(fn, warmup: int = 10, iters: int = 40) -> float:
     end.record()
     torch.cuda.synchronize()
     return start.elapsed_time(end) * 1000.0 / iters
+
+
+PREP_LENGTHS = (
+    # (ring mode, per-request lengths). The short unaligned prefill may end
+    # before it closes a group and still has to update its raw-key tail.
+    (0, (1,)), (0, (5,)), (1, (1,)), (1, (5,)), (1, (3, 5)),
+    (2, (8,)), (2, (8, 7, 6, 5, 8, 6)),
+    (3, (1,)), (3, (2, 3)), (3, (8,)), (3, (1, 2, 3, 4, 7, 8, 15)),
+    (3, (1025, 2047)),
+)
+PREP_CONTEXTS = (120000, 170000, 262144)
+
+
+def check_fused_prep(pack_dir, device):
+    import math
+    import tempfile
+    from dataclasses import replace
+    from itertools import accumulate
+
+    import torch
+    from tools import build_kernels
+    from tools.test_qsa_scores_cuda import Driver
+
+    driver = Driver()
+    prep = driver.load_pack(pack_dir)["qsa_prep_fused_cuda"]
+    # Compile the actual AOT specs. JIT pointer-alignment specialization can
+    # choose a different reduction layout from the shipped Triton pack.
+    qk, index, ring = build_kernels.qsa_kernel_specs()[:3]
+    no_ring = replace(index, name="index_no_ring", constants={**index.constants, "WRITE_RING": False})
+    snapshot = next(s for s in build_kernels.kernel_specs() if s.name == "qsa_ring_snapshot_k8")
+    with tempfile.TemporaryDirectory(prefix="qsa-prep-control-") as tmp:
+        entries = [build_kernels.compile_kernel(s, Path(tmp)) for s in (qk, index, no_ring, ring, snapshot)]
+        (Path(tmp) / "manifest.json").write_text(json.dumps({"format": "sm80-triton-kernels/v1", "kernels": entries}))
+        stock = driver.load_pack(Path(tmp), expected_format="sm80-triton-kernels/v1")
+
+    stream = torch.cuda.current_stream(device).cuda_stream
+    gen = torch.Generator(device=device).manual_seed(20261130)
+
+    def bf(shape):
+        return torch.randn(shape, device=device, dtype=torch.bfloat16, generator=gen)
+
+    def i32(values):
+        return torch.tensor(values, device=device, dtype=torch.int32)
+
+    def launch(entry, m, y, args):
+        spec, _ = entry
+        driver.launch(entry, (m, y, 1), (spec["num_warps"] * 32, 1, 1),
+                      spec["shared_memory_bytes"], args, stream)
+
+    results = []
+    for case, (mode, lengths) in enumerate(PREP_LENGTHS):
+        m, n = sum(lengths), len(lengths)
+        starts = list(accumulate(lengths, initial=0))
+        request, slots = i32([r for r, length in enumerate(lengths) for _ in range(length)]), i32(list(reversed(range(n))))
+        qkv = bf((m, 13952))
+        q_norm, k_norm, iq_norm, ik_norm = (bf((d,)) for d in (256, 256, 128, 128))
+        for j, ctx in enumerate(PREP_CONTEXTS):
+            # Vary all first-position residues independently of compact starts.
+            first = [((ctx - max(lengths) - 4) & ~3) + (case + r + j) % 4 for r in range(n)]
+            positions = i32([p for r in range(n) for p in range(first[r], first[r] + lengths[r])])
+            query_starts = i32(starts)
+            stride = math.ceil(ctx / 64)
+            pages = torch.zeros((n, stride), dtype=torch.int32, device=device)
+            used = 1  # leave a guard page on either side of the written span
+            for r, (pos, length) in enumerate(zip(first, lengths)):
+                a, b = pos // 64, (pos + length - 1) // 64 + 1
+                pages[r, a:b] = torch.arange(used + b - a - 1, used - 1, -1, device=device)
+                used += b - a
+            angles = bf((ctx, 64))
+            cache_rows = (used + 1) * 64
+            shape = [(m, 24, 256), (cache_rows, 2, 256), (cache_rows, 2, 256), (m, 4, 128),
+                     (n, 8, 128), (cache_rows // 4, 128), (n, 8, 128)]
+            reference = [bf(dims) for dims in shape]
+            candidate = [buf.clone() for buf in reference]
+
+            def baseline():
+                q, k, v, iq, raw, comp, snap = reference
+                launch(stock[qk.name], m, 28, [qkv, q_norm, k_norm, angles, positions,
+                       request, pages, stride, q, k, v, 1e-6])
+                launch(stock[index.name if mode == 1 else no_ring.name], m, 5,
+                       [qkv, iq_norm, ik_norm, angles, positions, request, query_starts, slots,
+                        pages, stride, iq, raw, comp, 1e-6])
+                if mode == 2:
+                    launch(stock[snapshot.name], m, 1, [qkv, request, query_starts, slots, snap])
+                elif mode == 3:
+                    launch(stock[ring.name], m, 1, [qkv, positions, request, slots, raw])
+
+            def fused():
+                q, k, v, iq, raw, comp, snap = candidate
+                launch(prep, m, 33, [qkv, q_norm, k_norm, iq_norm, ik_norm, angles, positions,
+                       request, query_starts, slots, pages, stride, q, k, v, iq, raw, comp,
+                       snap if mode == 2 else 0, 1e-6, mode])
+
+            for _ in range(2):
+                baseline()
+                fused()
+                for name, before, after in zip(("Q", "K", "V", "index_Q", "ring", "compressed", "snapshot"),
+                                               reference, candidate):
+                    if not torch.equal(before.view(torch.int16), after.view(torch.int16)):
+                        raise AssertionError(f"prep mode={mode} lengths={lengths} first={first}: {name} differs")
+            results.append({"mode": mode, "m": m, "lengths": lengths, "context": ctx,
+                            "triton_us": round(_time_us(baseline), 2), "fused_us": round(_time_us(fused), 2)})
+    return results
 
 
 def run_gpu(device: int, cubin_path: Path) -> dict:
@@ -421,6 +527,7 @@ def run_gpu(device: int, cubin_path: Path) -> dict:
         "device": device,
         "cases": results,
         "split_cases": split_results,
+        "fused_prep": check_fused_prep(cubin_path.parent, dev),
     }
 
 
@@ -438,7 +545,8 @@ def main() -> None:
     if not args.execute:
         print(
             json.dumps(
-                {"mode": "dry-run", "cases": CASES, "split_cases": SPLIT_CASES},
+                {"mode": "dry-run", "cases": CASES, "split_cases": SPLIT_CASES,
+                 "prep_lengths": PREP_LENGTHS, "prep_contexts": PREP_CONTEXTS},
                 indent=2,
             )
         )

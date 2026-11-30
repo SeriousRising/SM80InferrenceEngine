@@ -6,9 +6,10 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
+
+from tools.qsa_scores_cuda import compile_cubin as compile_sm80_cubin, verify_ptxas_stats
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "qsa_prefill_cuda"
@@ -107,21 +108,15 @@ def _arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
-    subprocess.run(
-        [
-            nvcc,
-            "-std=c++17",
-            "-O3",
-            "-arch=sm_80",
-            "--cubin",
-            "-o",
-            str(output),
-            str(source),
-        ],
-        cwd=ROOT,
-        check=True,
-    )
+def compile_cubin(nvcc: str, source: Path, output: Path, *, fast_exp2: bool = False) -> dict:
+    flags = ["-DQSA_PREFILL_FAST_EXP2"] if fast_exp2 else []
+    _, stats = compile_sm80_cubin(nvcc, source, output.resolve(), *flags)
+    if fast_exp2:
+        missing = {entry[0] for entry in KERNEL_CONFIGS} - stats.keys()
+        if missing:
+            raise RuntimeError(f"missing ptxas -v stats for {sorted(missing)}")
+        verify_ptxas_stats(stats)
+    return stats
 
 
 def manifest_for_digest(sha256_hex: str) -> dict[str, Any]:
@@ -148,7 +143,7 @@ def manifest_for_digest(sha256_hex: str) -> dict[str, Any]:
     }
 
 
-def build_qsa_prefill_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
+def build_qsa_prefill_cuda(out: Path, nvcc: str | None = None, *, fast_exp2: bool = False) -> dict[str, Any]:
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -156,9 +151,12 @@ def build_qsa_prefill_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    compile_cubin(nvcc, SOURCE_FILE, cubin)
+    stats = compile_cubin(nvcc, SOURCE_FILE, cubin, fast_exp2=fast_exp2)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
     manifest = manifest_for_digest(digest)
+    if fast_exp2:
+        manifest["qsa_prefill_fast_exp2"] = True
+        manifest["ptxas"] = stats
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",

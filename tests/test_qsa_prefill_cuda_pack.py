@@ -83,6 +83,45 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
+    def test_fast_exp2_build_is_isolated_and_checks_spills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nvcc = root / "nvcc"
+            names = [entry[0] for entry in qsa_prefill_cuda.KERNEL_CONFIGS]
+            nvcc.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\nfrom pathlib import Path\n"
+                "fast = '-DQSA_PREFILL_FAST_EXP2' in sys.argv\n"
+                "Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'fast' if fast else b'stock')\n"
+                f"for name in {names!r}:\n"
+                "    print(f'Function properties for {name}')\n"
+                "    print('0 bytes stack frame,', os.getenv('TEST_SPILL', '0'), "
+                "'bytes spill stores, 0 bytes spill loads')\n"
+            )
+            nvcc.chmod(0o755)
+            env = {**os.environ, "NVCC": str(nvcc)}
+            script = [sys.executable, str(ROOT / "tools/build_kernels.py")]
+            build = [*script, "--set", "qsa_prefill_cuda"]
+            subprocess.run(build, cwd=root, env=env, capture_output=True, check=True)
+            subprocess.run([*build, "--qsa-prefill-fast-exp2"], cwd=root, env=env, capture_output=True, check=True)
+            packs = root / "build/kernels"
+            stock = json.loads((packs / "qsa_prefill_cuda/manifest.json").read_text())
+            fast = json.loads((packs / "qsa_prefill_cuda_fast_exp2/manifest.json").read_text())
+            self.assertNotIn("qsa_prefill_fast_exp2", stock)
+            self.assertIs(fast["qsa_prefill_fast_exp2"], True)
+            self.assertEqual(set(fast["ptxas"]), set(names))
+            self.assertNotEqual(fast["kernels"][0]["sha256"], stock["kernels"][0]["sha256"])
+            for legacy, native in zip(stock["kernels"], fast["kernels"], strict=True):
+                self.assertEqual({k: v for k, v in legacy.items() if k != "sha256"},
+                                 {k: v for k, v in native.items() if k != "sha256"})
+            failed = subprocess.run([*build, "--qsa-prefill-fast-exp2"], cwd=root,
+                                    env={**env, "TEST_SPILL": "8"}, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("non-zero register spills", failed.stderr)
+            invalid = subprocess.run([*script, "--qsa-prefill-fast-exp2"], cwd=root,
+                                     env=env, capture_output=True, text=True)
+            self.assertIn("requires --set qsa_prefill_cuda", invalid.stderr)
+
     def test_test_qsa_prefill_cuda_default_dry_run_writes_no_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             proc = subprocess.run(

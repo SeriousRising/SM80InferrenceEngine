@@ -19,6 +19,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +58,7 @@ EDGE_CASES: tuple[dict[str, Any], ...] = (
     {"name": "multi_request_prefill_b4", "m": 80, "counts": None, "direct_pages": True, "requests": 4},
     {"name": "non_contiguous_page_table", "m": 16, "counts": None, "direct_pages": False, "requests": 2},
     {"name": "sentinel_minus_one_inside_prefix", "m": 4, "counts": (40, 40, 40, 40), "direct_pages": True, "requests": 1, "inject_sentinel": True},
+    {"name": "softmax_underflow", "m": 4, "counts": (33, 64, 511, 1025), "direct_pages": False, "requests": 2},
 )
 
 
@@ -331,13 +333,20 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
 
     driver = Driver()
     functions = driver.load_pack(kernels_dir)
+    control = None
+    if json.loads((kernels_dir / "manifest.json").read_text()).get("qsa_prefill_fast_exp2"):
+        from tools.qsa_prefill_cuda import build_qsa_prefill_cuda
+
+        with tempfile.TemporaryDirectory(prefix="qsa-exp2-control-") as tmp:
+            build_qsa_prefill_cuda(Path(tmp))
+            control = driver.load_pack(Path(tmp))
     scale = 1.0 / math.sqrt(HEAD_DIM)
     gen = torch.Generator(device=device)
     gen.manual_seed(20261119)
 
     def run_cuda(
         q, qkv, k_cache, v_cache, selection, page_table, page_stride, token_req,
-        out, partial_out, partial_lse, splits: int, direct_pages: bool,
+        out, partial_out, partial_lse, splits: int, direct_pages: bool, pack=functions,
     ) -> None:
         m = q.shape[0]
         args = [
@@ -346,7 +355,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         ]
         if splits == 1:
             driver.launch(
-                functions["qsa_prefill_attn_direct_cuda"],
+                pack["qsa_prefill_attn_direct_cuda"],
                 (m, KV_HEADS, 1),
                 (128, 1, 1),
                 0,
@@ -355,7 +364,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             )
         else:
             driver.launch(
-                functions["qsa_prefill_attn_split_cuda"],
+                pack["qsa_prefill_attn_split_cuda"],
                 (m, splits, KV_HEADS),
                 (128, 1, 1),
                 0,
@@ -363,7 +372,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 stream,
             )
             driver.launch(
-                functions["qsa_prefill_attn_merge_cuda"],
+                pack["qsa_prefill_attn_merge_cuda"],
                 (m, HEADS // 4, 1),
                 (128, 1, 1),
                 0,
@@ -406,17 +415,38 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
                 selection[row, :cnt] = chosen
             selection[row, SEL_STRIDE - 1] = cnt
 
-        ref_pt = _reference_pytorch(q, qkv, k_edge, v_edge, selection, page_table, token_req, scale)
+        keys = k_edge
+        if case["name"] == "softmax_underflow":
+            # With q[0] * scale = 1, these gaps bracket ex2's -126 and -150
+            # cutoffs after conversion from natural logits to base 2.
+            q.zero_()
+            q[:, :, 0] = 16
+            keys = torch.zeros_like(k_edge)
+            gaps = torch.tensor([0, -87, -87.5, -88, -100, -103.5, -104, -105], device=device)
+            keys[:, :, 0] = gaps[torch.arange(keys.shape[0], device=device) % len(gaps), None]
+        ref_pt = _reference_pytorch(q, qkv, keys, v_edge, selection, page_table, token_req, scale)
         p_out = torch.zeros((m, MAX_SPLITS, HEADS, HEAD_DIM), dtype=torch.float32, device=device)
         p_lse = torch.zeros((m, MAX_SPLITS, HEADS), dtype=torch.float32, device=device)
 
         max_err = 0.0
         for splits in (1, 4, 16, 32):
             out_cuda = torch.full((m, HEADS, HEAD_DIM), -7.0, dtype=torch.bfloat16, device=device)
+            if control is not None:
+                ref_out, ref_lse = p_out.clone(), p_lse.clone()
             run_cuda(
-                q, qkv, k_edge, v_edge, selection, page_table, pages_edge, token_req,
+                q, qkv, keys, v_edge, selection, page_table, pages_edge, token_req,
                 out_cuda, p_out, p_lse, splits, direct_pages,
             )
+            if control is not None:
+                expected = torch.full_like(out_cuda, 17)
+                run_cuda(q, qkv, keys, v_edge, selection, page_table, pages_edge, token_req,
+                         expected, ref_out, ref_lse, splits, direct_pages, control)
+                if not torch.equal(out_cuda.view(torch.int16), expected.view(torch.int16)):
+                    raise AssertionError(f"{case['name']} splits={splits}: softmax BF16 output differs from exp2f")
+                if not torch.equal(p_out.view(torch.int32), ref_out.view(torch.int32)) or not torch.equal(
+                    p_lse.view(torch.int32), ref_lse.view(torch.int32)
+                ):
+                    raise AssertionError(f"{case['name']} splits={splits}: softmax FP32 partials differ from exp2f")
             torch.cuda.synchronize(device)
             err = float((out_cuda.float() - ref_pt.float()).abs().max().item())
             max_err = max(max_err, err)
@@ -599,6 +629,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         "edges": edge_results,
         "matrix": matrix_results,
         "decode_sweep": decode_sweep_results,
+        "fast_exp2_bit_exact": True if control is not None else None,
     }
 
 

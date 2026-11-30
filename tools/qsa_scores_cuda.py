@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "qsa_scores_cuda"
 SOURCE_FILE = SOURCE_DIR / "qsa_index_scores_cuda.cu"
 CUBIN_NAME = "qsa_index_scores_cuda.cubin"
+VARIANT_CUBIN = "qsa_index_scores_variants.cubin"
 
 INDEX_HEADS = 4
 INDEX_DIM = 128
@@ -46,6 +47,13 @@ KERNEL_CONFIGS: list[tuple[str, int, str]] = [
     ("qsa_index_scores_m8_cuda", 8, "(cdiv(M, 8), cdiv(N, 64), 1)"),
     ("qsa_index_scores_m16_cuda", 16, "(cdiv(M, 16), cdiv(N, 64), 1)"),
     ("qsa_index_scores_m32_cuda", 32, "(cdiv(M, 32), cdiv(N, 64), 1)"),
+]
+
+VARIANT_CONFIGS = [
+    (f"qsa_index_scores_m{rows}_{suffix}_cuda", rows,
+     grid.replace("cdiv(N, 64)", "N") if "persist" in suffix else grid)
+    for _, rows, grid in KERNEL_CONFIGS if rows != 32
+    for suffix in ("hist", "persist", "persist_hist")
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
@@ -127,7 +135,7 @@ def verify_ptxas_stats(
     require_all_kernels: bool = False,
 ) -> None:
     """Assert 0 stack frame / 0 register spills and bounded static smem."""
-    expected_names = [name for name, _, _ in KERNEL_CONFIGS]
+    expected_names = [name for name, _, _ in KERNEL_CONFIGS + VARIANT_CONFIGS]
     if require_all_kernels:
         missing = [name for name in expected_names if name not in ptxas_stats]
         if missing:
@@ -148,7 +156,7 @@ def verify_ptxas_stats(
             )
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path) -> tuple[str, dict[str, dict[str, int]]]:
+def compile_cubin(nvcc: str, source: Path, output: Path, *flags: str) -> tuple[str, dict[str, dict[str, int]]]:
     proc = subprocess.run(
         [
             nvcc,
@@ -157,6 +165,7 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> tuple[str, dict[str,
             "-arch=sm_80",
             "--cubin",
             "-Xptxas=-v",
+            *flags,
             "-o",
             str(output),
             str(source),
@@ -174,13 +183,17 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> tuple[str, dict[str,
 def manifest_for_digest(
     sha256_hex: str,
     ptxas_stats: dict[str, dict[str, int]] | None = None,
+    *,
+    variant_digest: str | None = None,
 ) -> dict[str, Any]:
     kernels = []
-    for name, block_m, grid in KERNEL_CONFIGS:
+    for name, block_m, grid in KERNEL_CONFIGS + (VARIANT_CONFIGS if variant_digest else []):
+        variant = (name, block_m, grid) in VARIANT_CONFIGS
+        args = SCORES_ARGUMENTS + ([("global_hist_ptr", "*u32")] if name.endswith("_hist_cuda") else [])
         entry: dict[str, Any] = {
             "name": name,
             "entry_symbol": name,
-            "arguments": _arguments(SCORES_ARGUMENTS),
+            "arguments": _arguments(args),
             "hidden_arguments": [],
             "constexprs": {
                 "INDEX_HEADS": INDEX_HEADS,
@@ -196,8 +209,8 @@ def manifest_for_digest(
             "num_stages": NUM_STAGES,
             "shared_memory_bytes": 0,
             "grid": grid,
-            "cubin": CUBIN_NAME,
-            "sha256": sha256_hex,
+            "cubin": VARIANT_CUBIN if variant else CUBIN_NAME,
+            "sha256": variant_digest if variant else sha256_hex,
         }
         if ptxas_stats and name in ptxas_stats:
             entry["ptxas"] = dict(ptxas_stats[name])
@@ -226,12 +239,15 @@ def build_qsa_scores_cuda(
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
     _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
+    variants = out / VARIANT_CUBIN
+    _, variant_stats = compile_cubin(nvcc, SOURCE_FILE, variants, "-DQSA_SCORE_VARIANTS_ONLY")
+    ptxas_stats.update(variant_stats)
     if check_spills:
         if not ptxas_stats:
             raise RuntimeError("ptxas -v produced no resource stats; cannot verify 0 B spills")
         verify_ptxas_stats(ptxas_stats, require_all_kernels=True)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats or None)
+    manifest = manifest_for_digest(digest, ptxas_stats or None, variant_digest=hashlib.sha256(variants.read_bytes()).hexdigest())
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",

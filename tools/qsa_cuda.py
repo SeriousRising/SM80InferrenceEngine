@@ -18,12 +18,16 @@ CUBIN_NAME = "qsa_select_hist.cubin"
 TREE_SOURCE_FILE = SOURCE_DIR / "qsa_tree.cu"
 TREE_CUBIN_NAME = "qsa_tree.cubin"
 
+PREP_KERNEL = "qsa_prep_fused_cuda"
+PREP_CUBIN = "qsa_prep_fused.cubin"
+PREP_SOURCE = SOURCE_DIR / "qsa_prep_fused.cu"
+
 BLOCK_TOPK = 512
 RATIO = 4
 SEL_STRIDE = BLOCK_TOPK * RATIO + RATIO
 HIST12_BINS = 4096
 CAND_CAP = 3840
-MAX_SPLIT_ROWS = 16
+MAX_SPLIT_ROWS = 40
 SPLIT_META_STRIDE = 4
 MAX_STATIC_SMEM_BYTES = 48 * 1024
 QSA_HEADS = 24
@@ -112,6 +116,30 @@ KERNEL_CONFIGS: tuple[tuple[str, tuple[tuple[str, str], ...], dict[str, int], st
         },
         "(M, 1, 1)",
     ),
+)
+
+PREP_ARGUMENTS = (
+    ("qkv_ptr", "*bf16"),
+    ("q_norm_ptr", "*bf16"),
+    ("k_norm_ptr", "*bf16"),
+    ("index_q_norm_ptr", "*bf16"),
+    ("index_k_norm_ptr", "*bf16"),
+    ("cos_sin_ptr", "*bf16"),
+    ("positions_ptr", "*i32"),
+    ("token_request_ptr", "*i32"),
+    ("query_start_ptr", "*i32"),
+    ("request_slot_ptr", "*i32"),
+    ("page_table_ptr", "*i32"),
+    ("page_table_stride", "i32"),
+    ("q_out_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("index_q_ptr", "*bf16"),
+    ("ring_ptr", "*bf16"),
+    ("compressed_ptr", "*bf16"),
+    ("ring_snapshots_ptr", "*bf16"),
+    ("eps", "fp32"),
+    ("ring_mode", "i32"),
 )
 
 TREE_QK_NORM_ROPE_CACHE_ARGUMENTS = (
@@ -402,6 +430,7 @@ def manifest_for_digest(
     ptxas_stats: dict[str, dict[str, int]] | None = None,
     *,
     tree_sha256_hex: str | None = None,
+    prep_sha256_hex: str | None = None,
 ) -> dict[str, Any]:
     kernels = []
     for name, args, constexprs, grid in KERNEL_CONFIGS:
@@ -439,6 +468,16 @@ def manifest_for_digest(
             if ptxas_stats and name in ptxas_stats:
                 entry["ptxas"] = dict(ptxas_stats[name])
             kernels.append(entry)
+    if prep_sha256_hex is not None:
+        entry = {
+            "name": PREP_KERNEL, "entry_symbol": PREP_KERNEL, "arguments": _arguments(PREP_ARGUMENTS),
+            "hidden_arguments": [], "constexprs": {"RATIO": RATIO, "RING": QSA_RING},
+            "num_warps": 1, "num_stages": 1, "shared_memory_bytes": 0, "grid": "(M, 33, 1)",
+            "cubin": PREP_CUBIN, "sha256": prep_sha256_hex,
+        }
+        if ptxas_stats and PREP_KERNEL in ptxas_stats:
+            entry["ptxas"] = dict(ptxas_stats[PREP_KERNEL])
+        kernels.append(entry)
     manifest: dict[str, Any] = {
         "format": "sm80-cuda-kernels/v1",
         "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
@@ -465,11 +504,16 @@ def build_qsa_cuda(
     _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
     tree_cubin = out / TREE_CUBIN_NAME
     _, tree_ptxas_stats = compile_cubin(nvcc, TREE_SOURCE_FILE, tree_cubin)
+    prep_cubin = out / PREP_CUBIN
+    _, prep_stats = compile_cubin(nvcc, PREP_SOURCE, prep_cubin)
     combined_ptxas = dict(ptxas_stats)
+    combined_ptxas.update(prep_stats)
     combined_ptxas.update(tree_ptxas_stats)
     if check_spills:
         if not combined_ptxas:
             raise RuntimeError("ptxas -v produced no resource stats; cannot verify 0 B spills")
+        if PREP_KERNEL not in prep_stats:
+            raise RuntimeError(f"missing ptxas -v stats for {PREP_KERNEL}")
         verify_ptxas_stats(combined_ptxas, require_all_kernels=True, include_tree=True)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
     tree_digest = hashlib.sha256(tree_cubin.read_bytes()).hexdigest()
@@ -477,6 +521,7 @@ def build_qsa_cuda(
         digest,
         combined_ptxas or None,
         tree_sha256_hex=tree_digest,
+        prep_sha256_hex=hashlib.sha256(prep_cubin.read_bytes()).hexdigest(),
     )
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
