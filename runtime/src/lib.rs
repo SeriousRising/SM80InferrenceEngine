@@ -1,6 +1,7 @@
 pub mod bend_policy;
 pub mod contract;
 pub mod cuda;
+pub mod dflash2;
 pub mod execution_package;
 pub mod executor;
 pub mod fake_worker;
