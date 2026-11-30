@@ -38,10 +38,13 @@ GDN_BA_STRIDE = 2 * GDN_HV
 MAX_STATIC_SMEM_BYTES = 32 * 1024
 
 WY_PREP_KERNEL = "gdn_chunk64_wy_prep_cuda"
+WY_PREP_V5_KERNEL = "gdn_chunk64_wy_prep_v5_cuda"
 STATE_SCAN_KERNEL = "gdn_chunk64_state_scan_cuda"
 STATE_SCAN_V4_KERNEL = "gdn_chunk64_state_scan_v4_cuda"
+STATE_SCAN_V5_KERNEL = "gdn_chunk64_state_scan_v5_cuda"
 CONV_PREPARE_BA_PREFILL_KERNEL = "gdn_conv_prepare_ba_prefill_cuda"
 CONV_PREPARE_BA_PREFILL_V4_KERNEL = "gdn_conv_prepare_ba_prefill_v4_cuda"
+CONV_PREPARE_BA_PREFILL_V5_KERNEL = "gdn_conv_prepare_ba_prefill_v5_cuda"
 
 WY_PREP_ARGUMENTS: list[tuple[str, str]] = [
     ("decay", "*fp32"),
@@ -51,6 +54,23 @@ WY_PREP_ARGUMENTS: list[tuple[str, str]] = [
     ("w_out", "*bf16"),
     ("u_out", "*bf16"),
     ("g_cum_out", "*fp32"),
+    ("cu_seqlens", "*i32"),
+    ("ssm_state_indices", "*i32"),
+    ("num_accepted_tokens", "*i32"),
+    ("N", "i64"),
+    ("T", "i64"),
+]
+
+WY_PREP_V5_ARGUMENTS: list[tuple[str, str]] = [
+    ("decay", "*fp32"),
+    ("beta", "*fp32"),
+    ("q", "*bf16"),
+    ("k", "*fp32"),
+    ("v", "*bf16"),
+    ("w_out", "*bf16"),
+    ("u_out", "*bf16"),
+    ("g_cum_out", "*fp32"),
+    ("p_out", "*bf16"),
     ("cu_seqlens", "*i32"),
     ("ssm_state_indices", "*i32"),
     ("num_accepted_tokens", "*i32"),
@@ -77,6 +97,23 @@ STATE_SCAN_ARGUMENTS: list[tuple[str, str]] = [
 STATE_SCAN_V4_ARGUMENTS: list[tuple[str, str]] = [
     ("q", "*bf16"),
     *STATE_SCAN_ARGUMENTS[1:],
+]
+
+STATE_SCAN_V5_ARGUMENTS: list[tuple[str, str]] = [
+    ("q", "*bf16"),
+    ("k", "*fp32"),
+    ("w", "*bf16"),
+    ("u", "*bf16"),
+    ("g_cum", "*fp32"),
+    ("p_in", "*bf16"),
+    ("o", "*bf16"),
+    ("h0", "*fp32"),
+    ("ht", "*fp32"),
+    ("cu_seqlens", "*i32"),
+    ("ssm_state_indices", "*i32"),
+    ("num_accepted_tokens", "*i32"),
+    ("N", "i64"),
+    ("T", "i64"),
 ]
 
 WY_PREP_CONSTEXPRS: dict[str, int] = {
@@ -129,6 +166,10 @@ CONV_PREPARE_BA_PREFILL_V4_ARGUMENTS: list[tuple[str, str]] = [
     for name, kind in CONV_PREPARE_BA_PREFILL_ARGUMENTS
 ]
 
+CONV_PREPARE_BA_PREFILL_V5_ARGUMENTS: list[tuple[str, str]] = list(
+    CONV_PREPARE_BA_PREFILL_V4_ARGUMENTS
+)
+
 CONV_PREPARE_BA_PREFILL_CONSTEXPRS: dict[str, int] = {
     "H": GDN_H,
     "HV": GDN_HV,
@@ -179,6 +220,30 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     (
         CONV_PREPARE_BA_PREFILL_V4_KERNEL,
         CONV_PREPARE_BA_PREFILL_V4_ARGUMENTS,
+        GDN_NUM_WARPS,
+        0,
+        f"(cdiv(M, 64), B * {GDN_CONV_CHUNKS}, 1)",
+        CONV_PREPARE_BA_PREFILL_CONSTEXPRS,
+    ),
+    (
+        WY_PREP_V5_KERNEL,
+        WY_PREP_V5_ARGUMENTS,
+        GDN_NUM_WARPS,
+        0,
+        "(cdiv(M, 64), B * 48, 1)",
+        WY_PREP_CONSTEXPRS,
+    ),
+    (
+        STATE_SCAN_V5_KERNEL,
+        STATE_SCAN_V5_ARGUMENTS,
+        GDN_NUM_WARPS,
+        0,
+        f"({GDN_V_TILES}, B * 48, 1)",
+        STATE_SCAN_CONSTEXPRS,
+    ),
+    (
+        CONV_PREPARE_BA_PREFILL_V5_KERNEL,
+        CONV_PREPARE_BA_PREFILL_V5_ARGUMENTS,
         GDN_NUM_WARPS,
         0,
         f"(cdiv(M, 64), B * {GDN_CONV_CHUNKS}, 1)",

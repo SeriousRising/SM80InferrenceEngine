@@ -36,8 +36,7 @@ use crate::executor::{
     HcKernels, Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_DRAFTS, MAX_LARGE_STEP_TOKENS,
     MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits,
     QwenHcCudaMode, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm, VOCAB_SIZE, W8a16Backend,
-    open_host_tensors_from_manifest_cached, pp_layer_ranges,
-    validate_marlin_dense_decode_config,
+    open_host_tensors_from_manifest_cached, pp_layer_ranges, validate_marlin_dense_decode_config,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -109,6 +108,7 @@ pub struct EngineConfig {
     pub pp_overlap_prefill: bool,
     pub pp_peer_double_buffer: bool,
     pub pp_prefill_async_dma: bool,
+    pub pp_prefill_lossless_pack: bool,
     pub kernels: Option<PathBuf>,
     pub parallel_rank_load: bool,
     pub device0: i32,
@@ -269,6 +269,7 @@ impl Default for EngineConfig {
             pp_overlap_prefill: false,
             pp_peer_double_buffer: false,
             pp_prefill_async_dma: false,
+            pp_prefill_lossless_pack: false,
             kernels: None,
             parallel_rank_load: false,
             device0: 0,
@@ -483,12 +484,14 @@ pub const ENGINE_USAGE: &str = "\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --pp-peer-double-buffer       double-buffer rank 0 overlapped prefill peer payload into dedicated peer_staging VRAM to hide PCIe P2P wait (requires --pp-overlap-prefill and --pp-peer auto|on; default off)\n\
  --pp-prefill-async-dma        Wave P2 opt-in dedicated GPU-1 async P2P DMA stream + 2-slot receive ring and async MTP embed H2D overlap during overlapped prefill (requires --pp-overlap-prefill, --pp-peer-double-buffer, and --pp-peer auto|on; ~75 MiB GPU 1 / 0 B GPU 0 when on, 0 B when off; default off)\n\
+ --pp-prefill-lossless-pack    Wave V3 (Astra A13) opt-in lossless bit-exact BF16 exponent-delta block compression on PP=2 prefill P2P transfers with incompressible raw fallback (requires --moe-zero-copy-overlap and --pp-peer auto|on; 0 B VRAM when off; default off)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-prep-overlap           Wave Q23b opt-in secondary-stream overlap of decode qsa_qk_norm_rope_cache and qsa_index_prep (0 B extra VRAM; default off)\n\
  --fast-commit                Wave D4 opt-in single-launch batched multi-layer commit restore, zero-copy c1_shared_recurrent, async rank-0 commit overlap behind GPU-1 draft, and qsa_extended_ring prep overlap (default off)\n\
  --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --gdn-fused-norm             Wave D10c (Q50) opt-in fused GDN decode gated RMSNorm epilogue in gdn_recurrent_warp_k8_fused_norm (requires --gdn-decode-fast; default off)\n\
  --gdn-prefill-conv-fused     Wave P5a opt-in fused SM80 CUDA prefill conv1d+SiLU+final_state+q/k/v+ba (gdn_conv_prepare_ba_prefill_cuda; requires --gdn-kernels cuda-chunk; 0 B extra VRAM; default off)\n\
+ --gdn-prefill-chunk-v5       Wave V3 opt-in direct-g + hoisted-P + 100%-warp-inv + coalesced w_out/u_out GDN chunk prefill v5 (requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused; flat*6144 B when on, 0 B when off; default off)\n\
  --gdn-prefill-norm-cuda      Wave P5c opt-in SM80 CUDA gdn_gated_rms_norm_cuda during prefill (requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=40 in deep score buckets (requires --qsa-cuda-select; ~1.80 MiB scratch when on, 0 B when off)\n\
@@ -601,6 +604,10 @@ impl EngineConfig {
                 self.pp_prefill_async_dma = true;
                 self.options.pp_prefill_async_dma = true;
             }
+            "--pp-prefill-lossless-pack" => {
+                self.pp_prefill_lossless_pack = true;
+                self.options.pp_prefill_lossless_pack = true;
+            }
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
             "--qsa-prep-overlap-prefill" => self.options.qsa_prep_overlap_prefill = true,
@@ -666,11 +673,13 @@ impl EngineConfig {
             "--qwen-moe-reduce-v2-all-m" => self.options.qwen_moe_reduce_v2_all_m = true,
             "--qwen-moe-reduce-v3" => self.options.qwen_moe_reduce_v3 = true,
             "--fast-gpu-embed-ple-upload" => self.options.fast_gpu_embed_ple_upload = true,
+            "--ple-prefill-cuda" => self.options.ple_prefill_cuda = true,
             "--mtp-tree-implicit-short-selection" => {
                 self.options.mtp_tree_implicit_short_selection = true
             }
             "--qsa-merge-one-head-cta" => self.options.qsa_merge_one_head_cta = true,
             "--gdn-prefill-chunk-v4" => self.options.gdn_prefill_chunk_v4 = true,
+            "--gdn-prefill-chunk-v5" => self.options.gdn_prefill_chunk_v5 = true,
             "--qwen-hc-up-bf16-fused-large-m" => self.options.qwen_hc_up_bf16_fused_large_m = true,
             "--qwen-moe-dp-v2" => self.options.qwen_moe_dp_v2 = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
@@ -1813,6 +1822,9 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
+        if self.options.ple_prefill_cuda && !self.options.moe_zero_copy_overlap {
+            return Err("--ple-prefill-cuda requires --moe-zero-copy-overlap".to_owned());
+        }
         if self.options.mtp_tree_implicit_short_selection
             && (!(self.mtp_tree || self.options.mtp_tree.enabled) || !self.options.qsa_cuda_select)
         {
@@ -1835,6 +1847,15 @@ impl EngineConfig {
         {
             return Err(
                 "--gdn-prefill-chunk-v4 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
+                    .to_owned(),
+            );
+        }
+        if self.options.gdn_prefill_chunk_v5
+            && (self.options.gdn_kernels != GdnKernels::CudaChunk
+                || !self.options.gdn_prefill_conv_fused)
+        {
+            return Err(
+                "--gdn-prefill-chunk-v5 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
                     .to_owned(),
             );
         }
@@ -2439,6 +2460,23 @@ impl EngineConfig {
         }
         self.pp_prefill_async_dma = pp_prefill_async_dma;
         self.options.pp_prefill_async_dma = pp_prefill_async_dma;
+        let pp_prefill_lossless_pack =
+            self.pp_prefill_lossless_pack || self.options.pp_prefill_lossless_pack;
+        if pp_prefill_lossless_pack {
+            if !self.options.moe_zero_copy_overlap {
+                return Err(
+                    "--pp-prefill-lossless-pack requires --moe-zero-copy-overlap".to_owned(),
+                );
+            }
+            if self.pp_peer == PpPeerRequest::Off {
+                return Err(
+                    "--pp-prefill-lossless-pack requires --pp-peer auto or on (incompatible with --pp-peer off)"
+                        .to_owned(),
+                );
+            }
+        }
+        self.pp_prefill_lossless_pack = pp_prefill_lossless_pack;
+        self.options.pp_prefill_lossless_pack = pp_prefill_lossless_pack;
         let fast_ple_stage = self.fast_ple_stage || self.options.fast_ple_stage;
         self.fast_ple_stage = fast_ple_stage;
         self.options.fast_ple_stage = fast_ple_stage;
@@ -3045,6 +3083,7 @@ fn mtp_drafter_options(
         fast_batch_topk: false,
         pp_peer_double_buffer: false,
         pp_prefill_async_dma: config.pp_prefill_async_dma || config.options.pp_prefill_async_dma,
+        pp_prefill_lossless_pack: false,
         qwen_hc_cuda: config.options.qwen_hc_cuda,
         qwen_hc_cuda_kernels: config.options.qwen_hc_cuda_kernels.clone(),
         qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
@@ -3251,6 +3290,8 @@ fn load_engine_with<'ctx>(
         fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
         pp_peer_double_buffer: config.pp_peer_double_buffer || config.options.pp_peer_double_buffer,
         pp_prefill_async_dma: false,
+        pp_prefill_lossless_pack: config.pp_prefill_lossless_pack
+            || config.options.pp_prefill_lossless_pack,
         fast_batch_topk: false,
         mtp_fc_w8a16: false,
         mtp_fc_overlap: false,
@@ -3323,6 +3364,8 @@ fn load_engine_with<'ctx>(
                         pp_peer_double_buffer: false,
                         pp_prefill_async_dma: config.pp_prefill_async_dma
                             || config.options.pp_prefill_async_dma,
+                        pp_prefill_lossless_pack: config.pp_prefill_lossless_pack
+                            || config.options.pp_prefill_lossless_pack,
                         mtp_fc_w8a16: false,
                         mtp_fc_overlap: false,
                         mtp_single_graph: false,

@@ -352,6 +352,10 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
             options.fast_gpu_embed_ple_upload = true;
             continue;
         }
+        if argument == "--ple-prefill-cuda" {
+            options.ple_prefill_cuda = true;
+            continue;
+        }
         if argument == "--mtp-tree-implicit-short-selection" {
             options.mtp_tree_implicit_short_selection = true;
             continue;
@@ -362,6 +366,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
         }
         if argument == "--gdn-prefill-chunk-v4" {
             options.gdn_prefill_chunk_v4 = true;
+            continue;
+        }
+        if argument == "--gdn-prefill-chunk-v5" {
+            options.gdn_prefill_chunk_v5 = true;
+            continue;
+        }
+        if argument == "--pp-prefill-lossless-pack" {
+            options.pp_prefill_lossless_pack = true;
             continue;
         }
         if argument == "--qwen-hc-up-bf16-fused-large-m" {
@@ -795,6 +807,12 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
                 .to_owned(),
         );
     }
+    if options.ple_prefill_cuda && !options.moe_zero_copy_overlap {
+        return Err("--ple-prefill-cuda requires --moe-zero-copy-overlap".to_owned());
+    }
+    if options.pp_prefill_lossless_pack && !options.moe_zero_copy_overlap {
+        return Err("--pp-prefill-lossless-pack requires --moe-zero-copy-overlap".to_owned());
+    }
     if options.mtp_tree_implicit_short_selection
         && (!options.mtp_tree.enabled || !options.qsa_cuda_select)
     {
@@ -813,6 +831,14 @@ fn parse_arguments(mut args: impl Iterator<Item = String>) -> Result<Option<Argu
     {
         return Err(
             "--gdn-prefill-chunk-v4 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
+                .to_owned(),
+        );
+    }
+    if options.gdn_prefill_chunk_v5
+        && (options.gdn_kernels != GdnKernels::CudaChunk || !options.gdn_prefill_conv_fused)
+    {
+        return Err(
+            "--gdn-prefill-chunk-v5 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
                 .to_owned(),
         );
     }

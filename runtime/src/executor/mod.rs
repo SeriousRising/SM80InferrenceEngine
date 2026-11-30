@@ -1652,6 +1652,11 @@ pub struct ExecutorOptions {
     /// and expand on GPU via `embed_broadcast_ple_fp8_lut_cuda` (`0 ULP` bit-exact; requires
     /// `--moe-zero-copy-overlap` + `--fast-ple-stage`; default off).
     pub fast_gpu_embed_ple_upload: bool,
+    /// Wave V3 (`--ple-prefill-cuda`): replace Triton `ple_short_conv_prefill` with raw SM80 CUDA
+    /// `ple_short_conv_prefill_cuda` (`router_cuda`, 0 B smem, 0 B spills, 0 B extra VRAM; also
+    /// auto-enabled when `--fast-gpu-embed-ple-upload` is on and the kernel is present; requires
+    /// `--moe-zero-copy-overlap`; default off).
+    pub ple_prefill_cuda: bool,
     /// Wave v16 (Astra A2): collapse `qsa_select*` + `qsa_tree_remap_selection` into a single
     /// zero-smem `qsa_tree_short_selection_cuda` launch when `visible_blocks <= 512` (`scores_tokens == 0`).
     /// Requires `--mtp-tree-spec` + `--qsa-cuda-select`; `0 B` extra VRAM; default off.
@@ -1665,6 +1670,12 @@ pub struct ExecutorOptions {
     /// stores in `gdn_chunk64_state_scan_v4_cuda` (`0 ULP` bit-exact; requires
     /// `--gdn-kernels cuda-chunk` + `--gdn-prefill-conv-fused`; `0 B` extra VRAM; default off).
     pub gdn_prefill_chunk_v4: bool,
+    /// Wave V3 (`--gdn-prefill-chunk-v5`): direct-`g` conv+prepare (`gdn_conv_prepare_ba_prefill_v5_cuda`),
+    /// Stage-1 hoisted causal `P` + 100%-warp triangular inversion + coalesced `uint4` `w_out`/`u_out`
+    /// (`gdn_chunk64_wy_prep_v5_cuda`), and register-reduced Stage-2 `gdn_chunk64_state_scan_v5_cuda`.
+    /// Requires `--gdn-kernels cuda-chunk` + `--gdn-prefill-conv-fused`; allocates `flat * 6,144 B`
+    /// BF16 `P` scratch ONLY when on (`0 B` when off); default off.
+    pub gdn_prefill_chunk_v5: bool,
     /// Wave v16 (Neon A4 / Astra A14): fuse BF16 `hc_up` GEMM + `hc_gated_mix_chunks` into
     /// `hc_up_gated_mix_bf16_large_m_cuda` for `M > qwen_hc_cuda_max_m`, eliminating
     /// `scratch.gates` HBM traffic (`-12.08 GB/chunk` at `M=3072`). Requires `--qwen-hc-cuda`;
@@ -1773,6 +1784,12 @@ pub struct ExecutorOptions {
     /// behind GPU-1 compute during overlapped prefill. Default off (0 B VRAM delta
     /// when off or on rank 0).
     pub pp_prefill_async_dma: bool,
+    /// Wave V3 (Astra A13, `--pp-prefill-lossless-pack`): lossless bit-exact BF16 exponent-delta
+    /// block compression on Rank-0 -> Rank-1 PP=2 prefill P2P transfers (`bf16_pp_pack_cuda` /
+    /// `bf16_pp_unpack_cuda` in `router_cuda`), piggybacking packed byte length on Rank-0's
+    /// end-of-step sync and falling back to raw bytes if incompressible. Requires
+    /// `--moe-zero-copy-overlap`; `0 B` VRAM when off; default off.
+    pub pp_prefill_lossless_pack: bool,
     /// Wave Q24 (`--mtp-fc-w8a16`): quantize `mtp.fc_embedding.weight` and
     /// `mtp.fc_hidden.weight` to Marlin dense W8A16 at drafter load and drop their BF16
     /// originals (~13 MiB VRAM saved). Applied only when `mtp_head` is true; default off.
@@ -1928,9 +1945,11 @@ impl Default for ExecutorOptions {
             qwen_moe_reduce_v2_all_m: false,
             qwen_moe_reduce_v3: false,
             fast_gpu_embed_ple_upload: false,
+            ple_prefill_cuda: false,
             mtp_tree_implicit_short_selection: false,
             qsa_merge_one_head_cta: false,
             gdn_prefill_chunk_v4: false,
+            gdn_prefill_chunk_v5: false,
             qwen_hc_up_bf16_fused_large_m: false,
             qwen_moe_dp_v2: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
@@ -1957,6 +1976,7 @@ impl Default for ExecutorOptions {
             defer_replaced_lm_head_drop: false,
             pp_peer_double_buffer: false,
             pp_prefill_async_dma: false,
+            pp_prefill_lossless_pack: false,
             mtp_fc_w8a16: false,
             mtp_fc_overlap: false,
             mtp_single_graph: false,
@@ -3019,11 +3039,25 @@ impl PeerCopyEvents<'_> {
 pub(crate) struct PeerPayloadHandle {
     pub source: u64,
     pub source_context: usize,
+    /// When `Some(packed_bytes)` (`--pp-prefill-lossless-pack`), `source` holds a lossless
+    /// exponent-delta packed BF16 stream of `packed_bytes` bytes (< raw bytes) for rank 1 to
+    /// copy into `peer_packed_recv` and decode with `bf16_pp_unpack_cuda`. When `None`, `source`
+    /// points to raw BF16 rows.
+    pub packed_bytes: Option<usize>,
 }
 
 pub(crate) struct OverlapPeerCopy<'ctx> {
     start: Option<Event<'ctx>>,
     end: Event<'ctx>,
+}
+
+impl<'ctx> OverlapPeerCopy<'ctx> {
+    pub(crate) fn into_peer_copy_events(self) -> Option<PeerCopyEvents<'ctx>> {
+        self.start.map(|start| PeerCopyEvents {
+            start,
+            end: self.end,
+        })
+    }
 }
 
 impl OverlapPeerCopy<'_> {
@@ -4337,6 +4371,8 @@ pub struct Layer0Executor<'ctx> {
     moe_aux: Option<MoeAuxStream<'ctx>>,
     /// Dedicated GPU-1 P2P DMA stream for `--pp-prefill-async-dma` (Wave P2, Rank 1 only).
     /// Declared before `graphs` and `scratch` so it synchronizes before buffers drop.
+    peer_packed_init_host: Option<RefCell<PinnedBuffer<'ctx, u8>>>,
+    peer_packed_meta_host: Option<RefCell<PinnedBuffer<'ctx, u8>>>,
     peer_dma: Option<PeerAsyncDma<'ctx>>,
     /// Dedicated GPU-1 MTP embed H2D stream + pinned staging for `--pp-prefill-async-dma`
     /// (Wave P2, Drafter only). Declared before `graphs` and `scratch`.
@@ -4425,9 +4461,11 @@ pub struct Layer0Executor<'ctx> {
     qwen_moe_reduce_v2_all_m: bool,
     qwen_moe_reduce_v3: bool,
     fast_gpu_embed_ple_upload: bool,
+    ple_prefill_cuda: bool,
     mtp_tree_implicit_short_selection: bool,
     qsa_merge_one_head_cta: bool,
     gdn_prefill_chunk_v4: bool,
+    gdn_prefill_chunk_v5: bool,
     qwen_hc_up_bf16_fused_large_m: bool,
     qwen_prefill_last_logits: bool,
     qwen_skip_prefill_final_hc: bool,
@@ -5149,6 +5187,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .to_owned(),
             ));
         }
+        if options.ple_prefill_cuda && !options.moe_zero_copy_overlap {
+            return Err(ExecutorError::Manifest(
+                "--ple-prefill-cuda requires --moe-zero-copy-overlap".to_owned(),
+            ));
+        }
+        if options.pp_prefill_lossless_pack && !options.moe_zero_copy_overlap {
+            return Err(ExecutorError::Manifest(
+                "--pp-prefill-lossless-pack requires --moe-zero-copy-overlap".to_owned(),
+            ));
+        }
         if options.mtp_tree_implicit_short_selection
             && (!options.mtp_tree.enabled || !options.qsa_cuda_select)
         {
@@ -5169,6 +5217,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return Err(ExecutorError::Manifest(
                 "--gdn-prefill-chunk-v4 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
+                    .to_owned(),
+            ));
+        }
+        if options.gdn_prefill_chunk_v5
+            && (options.gdn_kernels != GdnKernels::CudaChunk || !options.gdn_prefill_conv_fused)
+        {
+            return Err(ExecutorError::Manifest(
+                "--gdn-prefill-chunk-v5 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
                     .to_owned(),
             ));
         }
@@ -5822,6 +5878,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                         | GdnKernels::CudaChunk
                 ),
             gdn_chunk_cuda: has_gdn && options.gdn_kernels == GdnKernels::CudaChunk,
+            gdn_chunk_v5: has_gdn
+                && options.gdn_kernels == GdnKernels::CudaChunk
+                && options.gdn_prefill_chunk_v5,
             gdn_fused_norm: has_gdn && options.gdn_fused_norm,
             small_gemm_fused,
             flat,
@@ -5835,6 +5894,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             int8_padded_rows,
             peer_staging: options.pp_peer_double_buffer && options.pipeline_payload,
             peer_recv_staging: options.pp_prefill_async_dma
+                && options.final_head
+                && !options.mtp_head,
+            peer_packed_send: options.pp_prefill_lossless_pack && options.pipeline_payload,
+            peer_packed_recv: options.pp_prefill_lossless_pack
                 && options.final_head
                 && !options.mtp_head,
             mtp_embed_staging: options.pp_prefill_async_dma && options.mtp_head,
@@ -6718,6 +6781,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     gdn_chunk_cuda::STATE_SCAN_V4_KERNEL
                 )));
             }
+            if options.gdn_prefill_chunk_v5 && !loaded.has_v5() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--gdn-prefill-chunk-v5 requires `{}`, `{}`, and `{}` in gdn_chunk_cuda (rebuild gdn_chunk_cuda)",
+                    gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL,
+                    gdn_chunk_cuda::WY_PREP_V5_KERNEL,
+                    gdn_chunk_cuda::STATE_SCAN_V5_KERNEL
+                )));
+            }
             Some(loaded)
         } else {
             None
@@ -7470,6 +7541,27 @@ impl<'ctx> Layer0Executor<'ctx> {
                 router_cuda::EMBED_BROADCAST_PLE_FP8_LUT_KERNEL
             )));
         }
+        if options.ple_prefill_cuda
+            && !router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_ple_short_conv_prefill)
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "--ple-prefill-cuda requires `{}` in router_cuda (rebuild router_cuda)",
+                router_cuda::PLE_SHORT_CONV_PREFILL_KERNEL
+            )));
+        }
+        if options.pp_prefill_lossless_pack
+            && !router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_bf16_pp_pack)
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "--pp-prefill-lossless-pack requires `{}` and `{}` in router_cuda (rebuild router_cuda)",
+                router_cuda::BF16_PP_PACK_KERNEL,
+                router_cuda::BF16_PP_UNPACK_KERNEL
+            )));
+        }
         let mut ple = ple;
         if options.fast_gpu_embed_ple_upload
             && let Some(ple_state) = &mut ple
@@ -7933,6 +8025,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             (None, None)
         };
+        let (peer_packed_init_host, peer_packed_meta_host) = if scratch_cfg.peer_packed_send {
+            (
+                Some(RefCell::new(ctx.allocate_pinned::<u8>(16)?)),
+                Some(RefCell::new(ctx.allocate_pinned::<u8>(16)?)),
+            )
+        } else {
+            (None, None)
+        };
         let peer_dma = if scratch_cfg.peer_recv_staging {
             Some(PeerAsyncDma {
                 stream: ctx.stream()?,
@@ -7956,6 +8056,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 context: ctx,
                 stream,
                 moe_aux,
+                peer_packed_init_host,
+                peer_packed_meta_host,
                 peer_dma,
                 mtp_embed_dma,
                 graphs: HashMap::new(),
@@ -8046,9 +8148,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_moe_reduce_v2_all_m: options.qwen_moe_reduce_v2_all_m,
                 qwen_moe_reduce_v3: options.qwen_moe_reduce_v3,
                 fast_gpu_embed_ple_upload: options.fast_gpu_embed_ple_upload,
+                ple_prefill_cuda: options.ple_prefill_cuda,
                 mtp_tree_implicit_short_selection: options.mtp_tree_implicit_short_selection,
                 qsa_merge_one_head_cta: options.qsa_merge_one_head_cta,
                 gdn_prefill_chunk_v4: options.gdn_prefill_chunk_v4,
+                gdn_prefill_chunk_v5: options.gdn_prefill_chunk_v5,
                 qwen_hc_up_bf16_fused_large_m: options.qwen_hc_up_bf16_fused_large_m,
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
                 qwen_skip_prefill_final_hc: options.qwen_skip_prefill_final_hc,
@@ -10051,7 +10155,47 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut hook = |exec: &Self| {
             wait_prev_copy(exec)?;
             exec.copy_streams_a_to_peer_staging(rows)?;
+            if exec.has_peer_lossless_pack() {
+                let total_rows: usize = rows.iter().map(|(_, tokens)| *tokens).sum();
+                exec.enqueue_pack_peer_payload_from_staging(total_rows)?;
+            }
             after_copy(exec)
+        };
+        self.step_generation_inner_with_post_launch(
+            batch,
+            false,
+            true,
+            kind,
+            prepared,
+            true,
+            Some(&mut hook),
+        )
+    }
+
+    /// Wave V3 (`--pp-prefill-lossless-pack`): runs Rank 0's prefill step and enqueues
+    /// `bf16_pp_pack_cuda` + 16-byte async D2H `meta` readback on `self.stream` BEFORE
+    /// `self.stream.synchronize()`, so packed byte length is available on host with zero extra sync.
+    pub(crate) fn step_generation_with_peer_pack_and_post_launch<F>(
+        &mut self,
+        batch: &[DecodeRequest],
+        kind: StepKind,
+        prepared: Option<PreparedHostStaging>,
+        rows: &[(Request, usize)],
+        mut after_pack: F,
+    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError>
+    where
+        F: FnMut(&Self) -> Result<(), ExecutorError>,
+    {
+        if !self.has_peer_lossless_pack() {
+            self.skip_prefill_lm_head.set(false);
+            self.qsa_skip_ring_write.set(false);
+            return Err(ExecutorError::InvalidBatch(
+                "peer_packed_send buffer is not allocated".into(),
+            ));
+        }
+        let mut hook = |exec: &Self| {
+            exec.enqueue_pack_peer_payload_from_streams_a(rows)?;
+            after_pack(exec)
         };
         self.step_generation_inner_with_post_launch(
             batch,
@@ -10677,11 +10821,204 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(PeerPayloadHandle {
             source,
             source_context: self.context.raw_handle(),
+            packed_bytes: None,
         })
     }
 
     pub(crate) fn has_peer_staging(&self) -> bool {
         self.scratch.peer_staging.is_some()
+    }
+
+    pub(crate) fn has_peer_lossless_pack(&self) -> bool {
+        self.scratch.peer_packed_send.is_some()
+            && self.peer_packed_init_host.is_some()
+            && self.peer_packed_meta_host.is_some()
+            && self
+                .router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_bf16_pp_pack)
+    }
+
+    pub(crate) fn has_peer_lossless_unpack(&self) -> bool {
+        self.scratch.peer_packed_recv.is_some()
+            && self
+                .router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_bf16_pp_pack)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_packed_send_raw_address(&self) -> Option<u64> {
+        self.scratch
+            .peer_packed_send
+            .as_ref()
+            .map(DeviceBuffer::raw_address)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_packed_recv_raw_address(&self) -> Option<u64> {
+        self.scratch
+            .peer_packed_recv
+            .as_ref()
+            .map(DeviceBuffer::raw_address)
+    }
+
+    fn enqueue_pack_peer_payload_arg(
+        &self,
+        src_arg: KernelArg<'ctx, '_>,
+        total_rows: usize,
+    ) -> Result<(), ExecutorError> {
+        let Some(packed_send) = &self.scratch.peer_packed_send else {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_packed_send buffer is not allocated".into(),
+            ));
+        };
+        let Some(init_host_cell) = &self.peer_packed_init_host else {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_packed_init_host buffer is not allocated".into(),
+            ));
+        };
+        let Some(meta_host_cell) = &self.peer_packed_meta_host else {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_packed_meta_host buffer is not allocated".into(),
+            ));
+        };
+        let rc = self.router_cuda.as_ref().ok_or_else(|| {
+            ExecutorError::Manifest(
+                "--pp-prefill-lossless-pack requires router_cuda backend".to_owned(),
+            )
+        })?;
+        let num_blocks = router_cuda::bf16_pp_num_blocks(total_rows, HC_WIDTH);
+        let raw_bytes = total_rows * HC_WIDTH * 2;
+        let data_base = router_cuda::bf16_pp_data_base_offset(num_blocks);
+        let required = router_cuda::bf16_pp_max_packed_bytes(total_rows, HC_WIDTH);
+        if required > packed_send.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_packed_send destination exceeds allocated packed buffer".into(),
+            ));
+        }
+        {
+            let mut init_host = init_host_cell.borrow_mut();
+            let dst = init_host.as_mut_slice()?;
+            dst[0..4].copy_from_slice(&(data_base as u32).to_le_bytes());
+            dst[4..8].copy_from_slice(&(num_blocks as u32).to_le_bytes());
+            dst[8..12].copy_from_slice(&(raw_bytes as u32).to_le_bytes());
+            dst[12..16].copy_from_slice(&(data_base as u32).to_le_bytes());
+            self.stream
+                .copy_from_host_prefix_async(&init_host, packed_send, 16)?;
+        }
+        self.timed(
+            || router_cuda::BF16_PP_PACK_KERNEL.to_owned(),
+            || {
+                rc.launch_bf16_pp_pack(
+                    &self.stream,
+                    src_arg,
+                    packed_send,
+                    num_blocks as u32,
+                    packed_send.len() as u32,
+                )
+            },
+        )?;
+        let meta_host = meta_host_cell.borrow();
+        self.stream
+            .copy_to_host_range_len_async(packed_send, 0, &meta_host, 16)?;
+        Ok(())
+    }
+
+    pub(crate) fn enqueue_pack_peer_payload_from_staging(
+        &self,
+        total_rows: usize,
+    ) -> Result<(), ExecutorError> {
+        let Some(peer_staging) = &self.scratch.peer_staging else {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_staging buffer is not allocated".into(),
+            ));
+        };
+        if total_rows == 0 || total_rows * HC_WIDTH > peer_staging.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "peer_staging lossless pack range exceeds staging buffer".into(),
+            ));
+        }
+        self.enqueue_pack_peer_payload_arg(peer_staging.as_arg(), total_rows)
+    }
+
+    pub(crate) fn enqueue_pack_peer_payload_from_streams_a(
+        &self,
+        rows: &[(Request, usize)],
+    ) -> Result<(), ExecutorError> {
+        if rows.is_empty() {
+            return Err(ExecutorError::InvalidBatch(
+                "peer lossless pack requires nonempty rows".into(),
+            ));
+        }
+        let mut first_row = None;
+        let mut expected_next = 0usize;
+        let mut total_rows = 0usize;
+        let mut contiguous = true;
+        for &(request, tokens) in rows {
+            let slot = self.validate_request(request)?;
+            let start = self.scratch.output_compact[slot][0];
+            match first_row {
+                None => {
+                    first_row = Some(start);
+                    expected_next = start + tokens;
+                }
+                Some(_) => {
+                    if start != expected_next {
+                        contiguous = false;
+                    }
+                    expected_next = start + tokens;
+                }
+            }
+            total_rows += tokens;
+        }
+        if !contiguous {
+            // Non-contiguous multi-request layout without double-buffer staging: mark incompressible
+            // so `peer_packed_payload_handle` falls back cleanly to per-request raw copies.
+            if let Some(meta_host_cell) = &self.peer_packed_meta_host {
+                let mut meta_host = meta_host_cell.borrow_mut();
+                let raw_bytes = (total_rows * HC_WIDTH * 2) as u32;
+                meta_host.as_mut_slice()?[0..4].copy_from_slice(&raw_bytes.to_le_bytes());
+            }
+            return Ok(());
+        }
+        let first = first_row.unwrap_or(0);
+        let src_arg = self.scratch.streams_a.as_arg_at(first * HC_WIDTH)?;
+        self.enqueue_pack_peer_payload_arg(src_arg, total_rows)
+    }
+
+    /// Reads the piggybacked 16-byte packed header after Rank 0's end-of-step `synchronize()`
+    /// (zero extra sync!) and returns a packed `PeerPayloadHandle` if strictly smaller than raw,
+    /// or `raw_fallback` when incompressible.
+    pub(crate) fn peer_packed_payload_handle(
+        &self,
+        total_rows: usize,
+        raw_fallback: PeerPayloadHandle,
+    ) -> Result<PeerPayloadHandle, ExecutorError> {
+        let Some(packed_send) = &self.scratch.peer_packed_send else {
+            return Ok(raw_fallback);
+        };
+        let Some(meta_host_cell) = &self.peer_packed_meta_host else {
+            return Ok(raw_fallback);
+        };
+        let meta_host = meta_host_cell.borrow();
+        let bytes = meta_host.as_slice()?;
+        let packed_bytes = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let num_blocks = router_cuda::bf16_pp_num_blocks(total_rows, HC_WIDTH);
+        let raw_bytes = total_rows * HC_WIDTH * 2;
+        let data_base = router_cuda::bf16_pp_data_base_offset(num_blocks);
+        if packed_bytes >= data_base
+            && packed_bytes < raw_bytes
+            && packed_bytes <= packed_send.len()
+        {
+            Ok(PeerPayloadHandle {
+                source: packed_send.raw_address(),
+                source_context: self.context.raw_handle(),
+                packed_bytes: Some(packed_bytes),
+            })
+        } else {
+            Ok(raw_fallback)
+        }
     }
 
     #[cfg(test)]
@@ -10794,6 +11131,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(PeerPayloadHandle {
             source,
             source_context: self.context.raw_handle(),
+            packed_bytes: None,
         })
     }
 
@@ -10809,13 +11147,43 @@ impl<'ctx> Layer0Executor<'ctx> {
         timed: bool,
     ) -> Result<OverlapPeerCopy<'ctx>, ExecutorError> {
         let start = timed.then(|| self.stream.record_event()).transpose()?;
-        self.stream.copy_peer_raw(
-            payload.source,
-            payload.source_context,
-            &self.scratch.inputs,
-            0,
-            tokens * HC_WIDTH,
-        )?;
+        if let Some(packed_bytes) = payload.packed_bytes {
+            let packed_recv = self.scratch.peer_packed_recv.as_ref().ok_or_else(|| {
+                ExecutorError::InvalidBatch("peer_packed_recv buffer is not allocated".into())
+            })?;
+            let rc = self.router_cuda.as_ref().ok_or_else(|| {
+                ExecutorError::Manifest(
+                    "--pp-prefill-lossless-pack requires router_cuda backend".to_owned(),
+                )
+            })?;
+            self.stream.copy_peer_raw(
+                payload.source,
+                payload.source_context,
+                packed_recv,
+                0,
+                packed_bytes,
+            )?;
+            let num_blocks = router_cuda::bf16_pp_num_blocks(tokens, HC_WIDTH);
+            self.timed(
+                || router_cuda::BF16_PP_UNPACK_KERNEL.to_owned(),
+                || {
+                    rc.launch_bf16_pp_unpack(
+                        &self.stream,
+                        packed_recv,
+                        self.scratch.inputs.as_arg(),
+                        num_blocks as u32,
+                    )
+                },
+            )?;
+        } else {
+            self.stream.copy_peer_raw(
+                payload.source,
+                payload.source_context,
+                &self.scratch.inputs,
+                0,
+                tokens * HC_WIDTH,
+            )?;
+        }
         Ok(OverlapPeerCopy {
             start,
             end: self.stream.record_event()?,
@@ -16029,32 +16397,64 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
             return Ok(());
         }
-        let (ple_conv_name, build) = if self.step_kind.get().is_prefill() {
-            ("ple_short_conv", self.prefill_spec("ple_short_conv")?)
-        } else if is_k8 {
-            ("ple_short_conv_k8", &self.kernels["ple_short_conv_k8"])
+        let use_ple_prefill_cuda = self.step_kind.get().is_prefill()
+            && (self.ple_prefill_cuda || self.fast_gpu_embed_ple_upload)
+            && self
+                .router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_ple_short_conv_prefill);
+        if use_ple_prefill_cuda {
+            let rc = self
+                .router_cuda
+                .as_ref()
+                .expect("validated router_cuda backend");
+            let conv_w = self.tensor(&(prefix + "conv1d.weight"))?;
+            self.timed(
+                || router_cuda::PLE_SHORT_CONV_PREFILL_KERNEL.to_owned(),
+                || {
+                    rc.launch_ple_short_conv_prefill(
+                        &self.stream,
+                        ple.normed.as_arg(),
+                        ple.state.as_arg(),
+                        conv_w.as_arg(),
+                        ple.gated.as_arg(),
+                        self.scratch.streams_a.as_arg(),
+                        self.scratch.streams_a.as_arg(),
+                        self.scratch.conv_indices.as_arg(),
+                        self.scratch.token_request.as_arg(),
+                        self.scratch.query_starts.as_arg(),
+                        tokens,
+                    )
+                },
+            )?;
         } else {
-            ("ple_short_conv", &self.kernels["ple_short_conv"])
-        };
-        self.launch_spec(
-            ple_conv_name,
-            build,
-            tokens,
-            batch,
-            1,
-            &[
-                ple.normed.as_arg(),
-                ple.state.as_arg(),
-                self.tensor(&(prefix + "conv1d.weight"))?.as_arg(),
-                ple.gated.as_arg(),
-                self.scratch.streams_a.as_arg(),
-                self.scratch.streams_a.as_arg(),
-                ple.snapshots.as_arg(),
-                self.scratch.conv_indices.as_arg(),
-                self.scratch.token_request.as_arg(),
-                self.scratch.query_starts.as_arg(),
-            ],
-        )?;
+            let (ple_conv_name, build) = if self.step_kind.get().is_prefill() {
+                ("ple_short_conv", self.prefill_spec("ple_short_conv")?)
+            } else if is_k8 {
+                ("ple_short_conv_k8", &self.kernels["ple_short_conv_k8"])
+            } else {
+                ("ple_short_conv", &self.kernels["ple_short_conv"])
+            };
+            self.launch_spec(
+                ple_conv_name,
+                build,
+                tokens,
+                batch,
+                1,
+                &[
+                    ple.normed.as_arg(),
+                    ple.state.as_arg(),
+                    self.tensor(&(prefix + "conv1d.weight"))?.as_arg(),
+                    ple.gated.as_arg(),
+                    self.scratch.streams_a.as_arg(),
+                    self.scratch.streams_a.as_arg(),
+                    ple.snapshots.as_arg(),
+                    self.scratch.conv_indices.as_arg(),
+                    self.scratch.token_request.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                ],
+            )?;
+        }
         if self.step_kind.get().is_prefill() {
             let final_history = if is_k8 {
                 "ple_final_history_k8"
@@ -17271,7 +17671,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.gdn_kernels,
                     GdnKernels::CudaWarp | GdnKernels::CudaChunk
                 );
-            let use_gdn_chunk_v4 = use_gdn_prefill_conv_fused
+            let use_gdn_chunk_v5 = use_gdn_prefill_conv_fused
+                && self.gdn_prefill_chunk_v5
+                && self.gdn_kernels == GdnKernels::CudaChunk
+                && tokens >= gdn_chunk_cuda::GDN_CHUNK_SIZE
+                && self
+                    .gdn_chunk_cuda
+                    .as_ref()
+                    .is_some_and(gdn_chunk_cuda::GdnChunkCudaBackend::has_v5);
+            let use_gdn_chunk_v4 = !use_gdn_chunk_v5
+                && use_gdn_prefill_conv_fused
                 && self.gdn_prefill_chunk_v4
                 && self.gdn_kernels == GdnKernels::CudaChunk
                 && tokens >= gdn_chunk_cuda::GDN_CHUNK_SIZE
@@ -17313,7 +17722,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (QKVZ_WIDTH as i64).into(),
                     (CONV_DIM as i64).into(),
                 ];
-                if use_gdn_chunk_v4 {
+                if use_gdn_chunk_v5 {
+                    self.timed(
+                        || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL.to_owned(),
+                        || {
+                            chunk_cuda.launch_conv_prepare_ba_prefill_v5(
+                                &self.stream,
+                                batch,
+                                tokens,
+                                &fused_conv_args,
+                            )
+                        },
+                    )?;
+                } else if use_gdn_chunk_v4 {
                     self.timed(
                         || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V4_KERNEL.to_owned(),
                         || {
@@ -17437,37 +17858,45 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .gdn_chunk_g_cum
                         .as_ref()
                         .expect("gdn_chunk_g_cum allocated");
-                    self.timed(
-                        || gdn_chunk_cuda::WY_PREP_KERNEL.to_owned(),
-                        || {
-                            chunk_cuda.launch_wy_prep(
-                                &self.stream,
-                                self.scratch.decay.as_arg(),
-                                self.scratch.beta.as_arg(),
-                                self.scratch.prepared_k.as_arg(),
-                                self.scratch.v.as_arg(),
-                                w_buf.as_arg(),
-                                u_buf.as_arg(),
-                                g_cum_buf.as_arg(),
-                                self.scratch.query_starts.as_arg(),
-                                self.scratch.recurrent_indices.as_arg(),
-                                self.scratch.recurrent_accepted.as_arg(),
-                                batch,
-                                tokens,
-                            )
-                        },
-                    )?;
-                    if use_gdn_chunk_v4 {
+                    if use_gdn_chunk_v5 {
+                        let p_buf = self
+                            .scratch
+                            .gdn_chunk_p
+                            .as_ref()
+                            .expect("gdn_chunk_p allocated");
                         self.timed(
-                            || gdn_chunk_cuda::STATE_SCAN_V4_KERNEL.to_owned(),
+                            || gdn_chunk_cuda::WY_PREP_V5_KERNEL.to_owned(),
                             || {
-                                chunk_cuda.launch_state_scan_v4(
+                                chunk_cuda.launch_wy_prep_v5(
+                                    &self.stream,
+                                    self.scratch.decay.as_arg(),
+                                    self.scratch.beta.as_arg(),
+                                    self.scratch.prepared_q.as_arg(),
+                                    self.scratch.prepared_k.as_arg(),
+                                    self.scratch.v.as_arg(),
+                                    w_buf.as_arg(),
+                                    u_buf.as_arg(),
+                                    g_cum_buf.as_arg(),
+                                    p_buf.as_arg(),
+                                    self.scratch.query_starts.as_arg(),
+                                    self.scratch.recurrent_indices.as_arg(),
+                                    self.scratch.recurrent_accepted.as_arg(),
+                                    batch,
+                                    tokens,
+                                )
+                            },
+                        )?;
+                        self.timed(
+                            || gdn_chunk_cuda::STATE_SCAN_V5_KERNEL.to_owned(),
+                            || {
+                                chunk_cuda.launch_state_scan_v5(
                                     &self.stream,
                                     self.scratch.prepared_q.as_arg(),
                                     self.scratch.prepared_k.as_arg(),
                                     w_buf.as_arg(),
                                     u_buf.as_arg(),
                                     g_cum_buf.as_arg(),
+                                    p_buf.as_arg(),
                                     self.scratch.core.as_arg(),
                                     states.recurrent.as_arg(),
                                     states.recurrent.as_arg(),
@@ -17481,18 +17910,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                         )?;
                     } else {
                         self.timed(
-                            || gdn_chunk_cuda::STATE_SCAN_KERNEL.to_owned(),
+                            || gdn_chunk_cuda::WY_PREP_KERNEL.to_owned(),
                             || {
-                                chunk_cuda.launch_state_scan(
+                                chunk_cuda.launch_wy_prep(
                                     &self.stream,
-                                    self.scratch.prepared_q.as_arg(),
+                                    self.scratch.decay.as_arg(),
+                                    self.scratch.beta.as_arg(),
                                     self.scratch.prepared_k.as_arg(),
+                                    self.scratch.v.as_arg(),
                                     w_buf.as_arg(),
                                     u_buf.as_arg(),
                                     g_cum_buf.as_arg(),
-                                    self.scratch.core.as_arg(),
-                                    states.recurrent.as_arg(),
-                                    states.recurrent.as_arg(),
                                     self.scratch.query_starts.as_arg(),
                                     self.scratch.recurrent_indices.as_arg(),
                                     self.scratch.recurrent_accepted.as_arg(),
@@ -17501,6 +17929,51 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 )
                             },
                         )?;
+                        if use_gdn_chunk_v4 {
+                            self.timed(
+                                || gdn_chunk_cuda::STATE_SCAN_V4_KERNEL.to_owned(),
+                                || {
+                                    chunk_cuda.launch_state_scan_v4(
+                                        &self.stream,
+                                        self.scratch.prepared_q.as_arg(),
+                                        self.scratch.prepared_k.as_arg(),
+                                        w_buf.as_arg(),
+                                        u_buf.as_arg(),
+                                        g_cum_buf.as_arg(),
+                                        self.scratch.core.as_arg(),
+                                        states.recurrent.as_arg(),
+                                        states.recurrent.as_arg(),
+                                        self.scratch.query_starts.as_arg(),
+                                        self.scratch.recurrent_indices.as_arg(),
+                                        self.scratch.recurrent_accepted.as_arg(),
+                                        batch,
+                                        tokens,
+                                    )
+                                },
+                            )?;
+                        } else {
+                            self.timed(
+                                || gdn_chunk_cuda::STATE_SCAN_KERNEL.to_owned(),
+                                || {
+                                    chunk_cuda.launch_state_scan(
+                                        &self.stream,
+                                        self.scratch.prepared_q.as_arg(),
+                                        self.scratch.prepared_k.as_arg(),
+                                        w_buf.as_arg(),
+                                        u_buf.as_arg(),
+                                        g_cum_buf.as_arg(),
+                                        self.scratch.core.as_arg(),
+                                        states.recurrent.as_arg(),
+                                        states.recurrent.as_arg(),
+                                        self.scratch.query_starts.as_arg(),
+                                        self.scratch.recurrent_indices.as_arg(),
+                                        self.scratch.recurrent_accepted.as_arg(),
+                                        batch,
+                                        tokens,
+                                    )
+                                },
+                            )?;
+                        }
                     }
                 } else {
                     let prefill_args = [
@@ -19281,22 +19754,46 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let max_blocks =
                     marlin::max_m_blocks_for_block(self.max_flat_rows, block_size as usize)
                         .min(self.scratch.expert_block_ids.len());
-                let kname = router_cuda::RouterCudaBackend::fast_align_kernel_name(block_size)?;
+                let use_align32_fast3072 = block_size == 32
+                    && batch > 2048
+                    && batch <= 3072
+                    && self
+                        .router_cuda
+                        .as_ref()
+                        .is_some_and(router_cuda::RouterCudaBackend::has_fast_align32_3072);
+                let kname = if use_align32_fast3072 {
+                    router_cuda::ALIGN_FAST3072_32_KERNEL
+                } else {
+                    router_cuda::RouterCudaBackend::fast_align_kernel_name(block_size)?
+                };
                 self.timed(
                     || kname.to_owned(),
                     || {
                         if let Some(rc) = &self.router_cuda {
-                            rc.launch_fast_align(
-                                &self.stream,
-                                block_size,
-                                &self.scratch.router_ids,
-                                &self.scratch.sorted_expert_pairs,
-                                &self.scratch.expert_block_ids,
-                                &self.scratch.expert_block_count,
-                                batch,
-                                max_padded as u32,
-                                max_blocks as u32,
-                            )
+                            if use_align32_fast3072 {
+                                rc.launch_fast_align32_3072(
+                                    &self.stream,
+                                    &self.scratch.router_ids,
+                                    &self.scratch.sorted_expert_pairs,
+                                    &self.scratch.expert_block_ids,
+                                    &self.scratch.expert_block_count,
+                                    batch,
+                                    max_padded as u32,
+                                    max_blocks as u32,
+                                )
+                            } else {
+                                rc.launch_fast_align(
+                                    &self.stream,
+                                    block_size,
+                                    &self.scratch.router_ids,
+                                    &self.scratch.sorted_expert_pairs,
+                                    &self.scratch.expert_block_ids,
+                                    &self.scratch.expert_block_count,
+                                    batch,
+                                    max_padded as u32,
+                                    max_blocks as u32,
+                                )
+                            }
                         } else {
                             Err(ExecutorError::Manifest(format!(
                                 "batch={batch} block_size={block_size} requires `{kname}` in router_cuda"
@@ -20080,20 +20577,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                 // with `allow_w8a8 = false` when ineligible.
                 if p.format == DenseFormat::W8a16
                     && self.try_launch_prefill_w8a8_int8_tc(
-                    stream,
-                    blas_workspace,
-                    dense,
-                    input,
-                    input_offset,
-                    self.tensor(&repacked_q)?,
-                    self.tensor(&repacked_scale)?,
-                    None,
-                    output,
-                    m,
-                    n,
-                    k,
-                    use_aux_workspace,
-                )? {
+                        stream,
+                        blas_workspace,
+                        dense,
+                        input,
+                        input_offset,
+                        self.tensor(&repacked_q)?,
+                        self.tensor(&repacked_scale)?,
+                        None,
+                        output,
+                        m,
+                        n,
+                        k,
+                        use_aux_workspace,
+                    )?
+                {
                     return Ok(true);
                 }
                 let padded_buf = self
@@ -23395,6 +23893,10 @@ struct Scratch<'ctx> {
     /// Dedicated GPU-1 second peer receive slot (`[flat, HC_WIDTH]`), allocated only when
     /// `options.pp_prefill_async_dma && final_head && !mtp_head` (Wave P2; 0 B otherwise).
     peer_recv_staging: Option<DeviceBuffer<'ctx, u16>>,
+    /// Wave V3 (`--pp-prefill-lossless-pack`): Rank-0 packed BF16 send buffer (`0 B` when off).
+    peer_packed_send: Option<DeviceBuffer<'ctx, u8>>,
+    /// Wave V3 (`--pp-prefill-lossless-pack`): Rank-1 packed BF16 receive buffer (`0 B` when off).
+    peer_packed_recv: Option<DeviceBuffer<'ctx, u8>>,
     /// Dedicated GPU-1 pre-uploaded MTP normed-embed buffer (`[flat, HIDDEN_SIZE]`), allocated
     /// only when `options.pp_prefill_async_dma && mtp_head` (Wave P2; 0 B otherwise).
     mtp_embed_device: Option<DeviceBuffer<'ctx, u16>>,
@@ -23423,6 +23925,9 @@ struct Scratch<'ctx> {
     gdn_chunk_w: Option<DeviceBuffer<'ctx, u16>>,
     gdn_chunk_u: Option<DeviceBuffer<'ctx, u16>>,
     gdn_chunk_g_cum: Option<DeviceBuffer<'ctx, f32>>,
+    /// Wave V3 (`--gdn-prefill-chunk-v5`): BF16 hoisted causal `P[flat, 48, 64]` workspace
+    /// (`flat * 6,144 B` when on; `0 B` when off).
+    gdn_chunk_p: Option<DeviceBuffer<'ctx, u16>>,
     core: DeviceBuffer<'ctx, u16>,
     gated: DeviceBuffer<'ctx, u16>,
     gdn_output: DeviceBuffer<'ctx, u16>,
@@ -23523,6 +24028,7 @@ struct ScratchConfig {
     diagnostics: bool,
     fused_gdn: bool,
     gdn_chunk_cuda: bool,
+    gdn_chunk_v5: bool,
     gdn_fused_norm: bool,
     small_gemm_fused: bool,
     flat: usize,
@@ -23534,6 +24040,8 @@ struct ScratchConfig {
     int8_padded_rows: usize,
     peer_staging: bool,
     peer_recv_staging: bool,
+    peer_packed_send: bool,
+    peer_packed_recv: bool,
     mtp_embed_staging: bool,
 }
 
@@ -23639,7 +24147,7 @@ impl<'ctx> Scratch<'ctx> {
             4
         };
         let gdn_chunk_bytes = if cfg.gdn_chunk_cuda {
-            gdn_chunk_cuda::GdnChunkCudaBackend::workspace_bytes(flat)
+            gdn_chunk_cuda::GdnChunkCudaBackend::workspace_bytes_with_v5(flat, cfg.gdn_chunk_v5)
         } else {
             0
         };
@@ -23658,7 +24166,16 @@ impl<'ctx> Scratch<'ctx> {
             + (outputs * 10).max(1)
             + (outputs * 10).max(1)
             + prepared;
-        2 * bf16 + 4 * four_byte + gdn_chunk_bytes + gdn_fused_norm_bytes
+        let peer_packed_bytes = if cfg.peer_packed_send {
+            router_cuda::bf16_pp_max_packed_bytes(flat, HC_WIDTH)
+        } else {
+            0
+        } + if cfg.peer_packed_recv {
+            router_cuda::bf16_pp_max_packed_bytes(flat, HC_WIDTH)
+        } else {
+            0
+        };
+        2 * bf16 + 4 * four_byte + gdn_chunk_bytes + gdn_fused_norm_bytes + peer_packed_bytes
     }
 
     /// Step-output snapshots are kept for every executed layer (or omitted as 1-element
@@ -23681,6 +24198,14 @@ impl<'ctx> Scratch<'ctx> {
             peer_recv_staging: cfg
                 .peer_recv_staging
                 .then(|| ctx.allocate(flat * HC_WIDTH))
+                .transpose()?,
+            peer_packed_send: cfg
+                .peer_packed_send
+                .then(|| ctx.allocate(router_cuda::bf16_pp_max_packed_bytes(flat, HC_WIDTH)))
+                .transpose()?,
+            peer_packed_recv: cfg
+                .peer_packed_recv
+                .then(|| ctx.allocate(router_cuda::bf16_pp_max_packed_bytes(flat, HC_WIDTH)))
                 .transpose()?,
             mtp_embed_device: cfg
                 .mtp_embed_staging
@@ -23717,6 +24242,10 @@ impl<'ctx> Scratch<'ctx> {
             gdn_chunk_g_cum: cfg
                 .gdn_chunk_cuda
                 .then(|| ctx.allocate(flat * 48))
+                .transpose()?,
+            gdn_chunk_p: cfg
+                .gdn_chunk_v5
+                .then(|| ctx.allocate(flat * 48 * 64))
                 .transpose()?,
             core: ctx.allocate(flat * 6144)?,
             gated: ctx.allocate(flat * 6144)?,

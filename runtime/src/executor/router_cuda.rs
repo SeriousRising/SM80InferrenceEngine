@@ -28,6 +28,7 @@ pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
 pub(super) const ALIGN_FAST_8_KERNEL: &str = "marlin_moe_align8_fast_e512_k10";
 pub(super) const ALIGN_FAST_16_KERNEL: &str = "marlin_moe_align16_fast_e512_k10";
 pub(super) const ALIGN_FAST_32_KERNEL: &str = "marlin_moe_align32_fast_e512_k10";
+pub(super) const ALIGN_FAST3072_32_KERNEL: &str = "marlin_moe_align32_fast3072_e512_k10";
 pub(super) const ALIGN_FAST_64_KERNEL: &str = "marlin_moe_align64_fast_e512_k10";
 pub(super) const FUSED_ROUTER_ALIGN8_KERNEL: &str = "router_top10_align8_fused_e512_k10";
 pub(super) const FUSED_ROUTER_ALIGN8_MAX_TOKENS: u32 = 16;
@@ -36,6 +37,23 @@ pub(super) const FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS: u32 = 8;
 pub(super) const MOE_REDUCE_SHARED_GATE_V2_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16_v2";
 pub(super) const MOE_REDUCE_SHARED_GATE_V3_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16_v3";
 pub(super) const EMBED_BROADCAST_PLE_FP8_LUT_KERNEL: &str = "embed_broadcast_ple_fp8_lut_cuda";
+pub(super) const PLE_SHORT_CONV_PREFILL_KERNEL: &str = "ple_short_conv_prefill_cuda";
+pub(super) const BF16_PP_PACK_KERNEL: &str = "bf16_pp_pack_cuda";
+pub(super) const BF16_PP_UNPACK_KERNEL: &str = "bf16_pp_unpack_cuda";
+pub(crate) const BF16_PP_BLOCK_ELEMS: usize = 128;
+
+pub(crate) const fn bf16_pp_num_blocks(rows: usize, width: usize) -> usize {
+    (rows * width) / BF16_PP_BLOCK_ELEMS
+}
+
+pub(crate) const fn bf16_pp_data_base_offset(num_blocks: usize) -> usize {
+    16 + ((num_blocks * 4 + 7) & !7)
+}
+
+pub(crate) const fn bf16_pp_max_packed_bytes(rows: usize, width: usize) -> usize {
+    let num_blocks = bf16_pp_num_blocks(rows, width);
+    bf16_pp_data_base_offset(num_blocks) + num_blocks * 264
+}
 const ALIGN_ARGS: &[(&str, &str)] = &[
     ("topk_ids", "*i32"),
     ("sorted_token_ids", "*i32"),
@@ -279,6 +297,142 @@ impl<'ctx> RouterCudaBackend<'ctx> {
 
     pub fn has_embed_broadcast_ple_fp8_lut(&self) -> bool {
         self.specs.contains_key(EMBED_BROADCAST_PLE_FP8_LUT_KERNEL)
+    }
+
+    pub fn has_fast_align32_3072(&self) -> bool {
+        self.specs.contains_key(ALIGN_FAST3072_32_KERNEL)
+    }
+
+    pub fn has_ple_short_conv_prefill(&self) -> bool {
+        self.specs.contains_key(PLE_SHORT_CONV_PREFILL_KERNEL)
+    }
+
+    pub fn has_bf16_pp_pack(&self) -> bool {
+        self.specs.contains_key(BF16_PP_PACK_KERNEL)
+            && self.specs.contains_key(BF16_PP_UNPACK_KERNEL)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_fast_align32_3072(
+        &self,
+        stream: &Stream<'ctx>,
+        topk_ids: &DeviceBuffer<'ctx, i32>,
+        sorted_token_ids: &DeviceBuffer<'ctx, i32>,
+        expert_ids: &DeviceBuffer<'ctx, i32>,
+        total_tokens_post_pad: &DeviceBuffer<'ctx, i32>,
+        tokens: u32,
+        max_num_tokens_padded: u32,
+        max_num_m_blocks: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_fast_align32_3072() {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {ALIGN_FAST3072_32_KERNEL}; rebuild router_cuda for Wave V3 1-pass align32@3072"
+            )));
+        }
+        if tokens > 3072 {
+            return Err(ExecutorError::Manifest(format!(
+                "{ALIGN_FAST3072_32_KERNEL} supports at most 3072 tokens, got {tokens}"
+            )));
+        }
+        self.launch(
+            stream,
+            ALIGN_FAST3072_32_KERNEL,
+            1,
+            &[
+                topk_ids.as_arg(),
+                sorted_token_ids.as_arg(),
+                expert_ids.as_arg(),
+                total_tokens_post_pad.as_arg(),
+                (tokens as i32).into(),
+                (max_num_tokens_padded as i32).into(),
+                (max_num_m_blocks as i32).into(),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_ple_short_conv_prefill(
+        &self,
+        stream: &Stream<'ctx>,
+        x: KernelArg<'ctx, '_>,
+        state: KernelArg<'ctx, '_>,
+        w: KernelArg<'ctx, '_>,
+        residual: KernelArg<'ctx, '_>,
+        outer_residual: KernelArg<'ctx, '_>,
+        out: KernelArg<'ctx, '_>,
+        state_indices: KernelArg<'ctx, '_>,
+        token_request: KernelArg<'ctx, '_>,
+        query_start: KernelArg<'ctx, '_>,
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_ple_short_conv_prefill() {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {PLE_SHORT_CONV_PREFILL_KERNEL}; rebuild router_cuda for Wave V3 PLE prefill CUDA"
+            )));
+        }
+        self.launch(
+            stream,
+            PLE_SHORT_CONV_PREFILL_KERNEL,
+            tokens,
+            &[
+                x,
+                state,
+                w,
+                residual,
+                outer_residual,
+                out,
+                state_indices,
+                token_request,
+                query_start,
+                (tokens as i32).into(),
+            ],
+        )
+    }
+
+    pub fn launch_bf16_pp_pack(
+        &self,
+        stream: &Stream<'ctx>,
+        src: KernelArg<'ctx, '_>,
+        packed_buf: &DeviceBuffer<'ctx, u8>,
+        num_blocks: u32,
+        max_packed_bytes: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_bf16_pp_pack() {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {BF16_PP_PACK_KERNEL}/{BF16_PP_UNPACK_KERNEL}; rebuild router_cuda for --pp-prefill-lossless-pack"
+            )));
+        }
+        self.launch(
+            stream,
+            BF16_PP_PACK_KERNEL,
+            num_blocks,
+            &[
+                src,
+                packed_buf.as_arg(),
+                (num_blocks as i32).into(),
+                (max_packed_bytes as i32).into(),
+            ],
+        )
+    }
+
+    pub fn launch_bf16_pp_unpack(
+        &self,
+        stream: &Stream<'ctx>,
+        packed_buf: &DeviceBuffer<'ctx, u8>,
+        dst: KernelArg<'ctx, '_>,
+        num_blocks: u32,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_bf16_pp_pack() {
+            return Err(ExecutorError::Manifest(format!(
+                "router_cuda kernel set is missing {BF16_PP_PACK_KERNEL}/{BF16_PP_UNPACK_KERNEL}; rebuild router_cuda for --pp-prefill-lossless-pack"
+            )));
+        }
+        self.launch(
+            stream,
+            BF16_PP_UNPACK_KERNEL,
+            num_blocks,
+            &[packed_buf.as_arg(), dst, (num_blocks as i32).into()],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -726,6 +880,60 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             &[("H", 2560), ("HC_STREAMS", 4), ("PLE_EMBED", 2560)],
             2,
         ),
+        ALIGN_FAST3072_32_KERNEL => (
+            ALIGN_ARGS,
+            "(1, 1, 1)",
+            &[
+                ("EXPERTS", 512),
+                ("MAX_TOKENS", 3072),
+                ("MOE_BLOCK_SIZE", 32),
+            ],
+            32,
+        ),
+        PLE_SHORT_CONV_PREFILL_KERNEL => (
+            &[
+                ("x_ptr", "*bf16"),
+                ("state_ptr", "*bf16"),
+                ("w_ptr", "*bf16"),
+                ("residual_ptr", "*bf16"),
+                ("outer_residual_ptr", "*bf16"),
+                ("out_ptr", "*bf16"),
+                ("state_indices_ptr", "*i32"),
+                ("token_request_ptr", "*i32"),
+                ("query_start_ptr", "*i32"),
+                ("tokens", "i32"),
+            ],
+            "(cdiv(M, 8), 20, 1)",
+            &[
+                ("C", 10240),
+                ("DILATION", 3),
+                ("KERNEL_SIZE", 4),
+                ("STATE_LEN", 9),
+                ("TILE_T", 8),
+            ],
+            4,
+        ),
+        BF16_PP_PACK_KERNEL => (
+            &[
+                ("src", "*bf16"),
+                ("packed_buf", "*u8"),
+                ("num_blocks", "i32"),
+                ("max_packed_bytes", "i32"),
+            ],
+            "(cdiv(M, 4), 1, 1)",
+            &[("BLOCK_ELEMS", BF16_PP_BLOCK_ELEMS as u32)],
+            4,
+        ),
+        BF16_PP_UNPACK_KERNEL => (
+            &[
+                ("packed_buf", "*u8"),
+                ("dst", "*bf16"),
+                ("num_blocks", "i32"),
+            ],
+            "(cdiv(M, 4), 1, 1)",
+            &[("BLOCK_ELEMS", BF16_PP_BLOCK_ELEMS as u32)],
+            4,
+        ),
         _ => {
             return Err(ExecutorError::Manifest(format!(
                 "unknown router_cuda kernel {}",
@@ -908,6 +1116,120 @@ pub(crate) fn write_mock_pack_with_align(directory: &Path, include_align_chunk25
     }
     json.push_str("\n  ]\n}\n");
     std::fs::write(directory.join("manifest.json"), json).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn write_mock_pack_v17(directory: &Path) {
+    write_mock_pack(directory);
+    let path = directory.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let digest = manifest["kernels"][0]["sha256"].clone();
+    let chunk256 = manifest["kernels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == ALIGN_CHUNK256_KERNEL)
+        .unwrap()
+        .clone();
+    let kernels = manifest["kernels"].as_array_mut().unwrap();
+    for (name, block_size) in [
+        (ALIGN_FAST_8_KERNEL, 8u32),
+        (ALIGN_FAST_16_KERNEL, 16),
+        (ALIGN_FAST_32_KERNEL, 32),
+        (ALIGN_FAST_64_KERNEL, 64),
+    ] {
+        let mut entry = chunk256.clone();
+        entry["name"] = name.into();
+        entry["entry_symbol"] = name.into();
+        entry["num_warps"] = 32.into();
+        entry["constexprs"]["MAX_TOKENS"] = 4096.into();
+        entry["constexprs"]["MOE_BLOCK_SIZE"] = block_size.into();
+        kernels.push(entry);
+    }
+    let mut align3072 = chunk256;
+    align3072["name"] = ALIGN_FAST3072_32_KERNEL.into();
+    align3072["entry_symbol"] = ALIGN_FAST3072_32_KERNEL.into();
+    align3072["num_warps"] = 32.into();
+    align3072["constexprs"]["MAX_TOKENS"] = 3072.into();
+    align3072["constexprs"]["MOE_BLOCK_SIZE"] = 32.into();
+    kernels.push(align3072);
+
+    let make_args = |args: &[(&str, &str)]| -> Vec<serde_json::Value> {
+        args.iter()
+            .map(|(n, t)| serde_json::json!({"name": n, "type": t}))
+            .collect()
+    };
+    kernels.push(serde_json::json!({
+        "name": PLE_SHORT_CONV_PREFILL_KERNEL,
+        "entry_symbol": PLE_SHORT_CONV_PREFILL_KERNEL,
+        "arguments": make_args(&[
+            ("x_ptr", "*bf16"),
+            ("state_ptr", "*bf16"),
+            ("w_ptr", "*bf16"),
+            ("residual_ptr", "*bf16"),
+            ("outer_residual_ptr", "*bf16"),
+            ("out_ptr", "*bf16"),
+            ("state_indices_ptr", "*i32"),
+            ("token_request_ptr", "*i32"),
+            ("query_start_ptr", "*i32"),
+            ("tokens", "i32"),
+        ]),
+        "hidden_arguments": [],
+        "constexprs": {
+            "C": 10240,
+            "DILATION": 3,
+            "KERNEL_SIZE": 4,
+            "STATE_LEN": 9,
+            "TILE_T": 8
+        },
+        "num_warps": 4,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(cdiv(M, 8), 20, 1)",
+        "cubin": "router_top10.cubin",
+        "sha256": digest
+    }));
+    kernels.push(serde_json::json!({
+        "name": BF16_PP_PACK_KERNEL,
+        "entry_symbol": BF16_PP_PACK_KERNEL,
+        "arguments": make_args(&[
+            ("src", "*bf16"),
+            ("packed_buf", "*u8"),
+            ("num_blocks", "i32"),
+            ("max_packed_bytes", "i32"),
+        ]),
+        "hidden_arguments": [],
+        "constexprs": {
+            "BLOCK_ELEMS": BF16_PP_BLOCK_ELEMS
+        },
+        "num_warps": 4,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(cdiv(M, 4), 1, 1)",
+        "cubin": "router_top10.cubin",
+        "sha256": digest
+    }));
+    kernels.push(serde_json::json!({
+        "name": BF16_PP_UNPACK_KERNEL,
+        "entry_symbol": BF16_PP_UNPACK_KERNEL,
+        "arguments": make_args(&[
+            ("packed_buf", "*u8"),
+            ("dst", "*bf16"),
+            ("num_blocks", "i32"),
+        ]),
+        "hidden_arguments": [],
+        "constexprs": {
+            "BLOCK_ELEMS": BF16_PP_BLOCK_ELEMS
+        },
+        "num_warps": 4,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(cdiv(M, 4), 1, 1)",
+        "cubin": "router_top10.cubin",
+        "sha256": digest
+    }));
+    std::fs::write(&path, manifest.to_string()).unwrap();
 }
 
 #[cfg(test)]
@@ -1665,5 +1987,96 @@ mod tests {
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(MOE_REDUCE_SHARED_GATE_V2_KERNEL) && msg.contains("launch config")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn wave_v3_router_cuda_v17_pack_validates_and_launches() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+
+        // Legacy 6-entry pack reports no Wave V3 kernels.
+        let legacy_dir = TempDir::new("v3_legacy");
+        write_mock_pack(&legacy_dir.0);
+        let legacy = RouterCudaBackend::load(&ctx, &legacy_dir.0).unwrap();
+        assert!(!legacy.has_fast_align32_3072());
+        assert!(!legacy.has_ple_short_conv_prefill());
+        assert!(!legacy.has_bf16_pp_pack());
+
+        // Wave V3 v17 pack loads cleanly and exposes all 4 new kernels.
+        let v17_dir = TempDir::new("v3_v17");
+        write_mock_pack_v17(&v17_dir.0);
+        let v17 = RouterCudaBackend::load(&ctx, &v17_dir.0).unwrap();
+        assert!(v17.has_fast_align32_3072());
+        assert!(v17.has_ple_short_conv_prefill());
+        assert!(v17.has_bf16_pp_pack());
+
+        // Sizing helpers match the exact BF16 exponent-delta stream layout.
+        assert_eq!(bf16_pp_num_blocks(0, 10_240), 0);
+        assert_eq!(bf16_pp_num_blocks(1, 128), 1);
+        assert_eq!(bf16_pp_num_blocks(1, 10_240), 80);
+        assert_eq!(bf16_pp_data_base_offset(80), 16 + 80 * 4);
+        assert_eq!(bf16_pp_data_base_offset(81), 16 + 82 * 4); // 8B aligned
+        assert_eq!(bf16_pp_max_packed_bytes(1, 10_240), 16 + 80 * 4 + 80 * 264);
+
+        // 1) 1-pass align32_fast3072: dispatches up to M=3072, rejects M=3073.
+        let ids = ctx.allocate::<i32>(3072 * 10).unwrap();
+        let sorted = ctx.allocate::<i32>(50_000).unwrap();
+        let blocks = ctx.allocate::<i32>(1_600).unwrap();
+        let total = ctx.allocate::<i32>(1).unwrap();
+        mock::clear_launches();
+        v17.launch_fast_align32_3072(&stream, &ids, &sorted, &blocks, &total, 3072, 46_592, 1_456)
+            .unwrap();
+        let err = v17
+            .launch_fast_align32_3072(&stream, &ids, &sorted, &blocks, &total, 3073, 46_592, 1_456)
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 3072 tokens"), "{err}");
+
+        // 2) ple_short_conv_prefill_cuda: grid (cdiv(M, 8), 20, 1), block (128, 1, 1).
+        let x = ctx.allocate::<u16>(64 * 10_240).unwrap();
+        let w = ctx.allocate::<u16>(10_240 * 4).unwrap();
+        let state = ctx.allocate::<u16>(9 * 10_240).unwrap();
+        let resid = ctx.allocate::<u16>(64 * 10_240).unwrap();
+        let state_indices = ctx.allocate::<i32>(5).unwrap();
+        let token_request = ctx.allocate::<i32>(64).unwrap();
+        let query_start = ctx.allocate::<i32>(2).unwrap();
+        v17.launch_ple_short_conv_prefill(
+            &stream,
+            x.as_arg(),
+            state.as_arg(),
+            w.as_arg(),
+            resid.as_arg(),
+            resid.as_arg(),
+            resid.as_arg(), // in-place aliasing allowed
+            state_indices.as_arg(),
+            token_request.as_arg(),
+            query_start.as_arg(),
+            64,
+        )
+        .unwrap();
+
+        // 3) bf16_pp_pack_cuda + bf16_pp_unpack_cuda: grid (cdiv(num_blocks, 4), 1, 1), block (128, 1, 1).
+        let num_blocks = bf16_pp_num_blocks(16, 10_240) as u32;
+        let max_bytes = bf16_pp_max_packed_bytes(16, 10_240);
+        let packed = ctx.allocate::<u8>(max_bytes).unwrap();
+        v17.launch_bf16_pp_pack(&stream, x.as_arg(), &packed, num_blocks, max_bytes as u32)
+            .unwrap();
+        v17.launch_bf16_pp_unpack(&stream, &packed, resid.as_arg(), num_blocks)
+            .unwrap();
+
+        let launches = mock::launches();
+        assert_eq!(launches.len(), 4);
+        assert_eq!(launches[0].name, ALIGN_FAST3072_32_KERNEL);
+        assert_eq!(launches[0].grid, [1, 1, 1]);
+        assert_eq!(launches[0].block, [1024, 1, 1]);
+        assert_eq!(launches[1].name, PLE_SHORT_CONV_PREFILL_KERNEL);
+        assert_eq!(launches[1].grid, [8, 20, 1]);
+        assert_eq!(launches[1].block, [128, 1, 1]);
+        assert_eq!(launches[2].name, BF16_PP_PACK_KERNEL);
+        assert_eq!(launches[2].grid, [320, 1, 1]);
+        assert_eq!(launches[2].block, [128, 1, 1]);
+        assert_eq!(launches[3].name, BF16_PP_UNPACK_KERNEL);
+        assert_eq!(launches[3].grid, [320, 1, 1]);
+        assert_eq!(launches[3].block, [128, 1, 1]);
     }
 }

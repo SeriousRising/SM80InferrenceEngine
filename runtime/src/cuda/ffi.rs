@@ -2182,7 +2182,11 @@ pub(crate) mod mock {
                     | "marlin_moe_align8_fast_e512_k10"
                     | "marlin_moe_align16_fast_e512_k10"
                     | "marlin_moe_align32_fast_e512_k10"
+                    | "marlin_moe_align32_fast3072_e512_k10"
                     | "marlin_moe_align64_fast_e512_k10" => (7, &[4, 5, 6]),
+                    "ple_short_conv_prefill_cuda" => (10, &[9]),
+                    "bf16_pp_pack_cuda" => (4, &[2, 3]),
+                    "bf16_pp_unpack_cuda" => (3, &[2]),
                     "router_top10_align8_fused_e512_k10" | "router_top10_align8_m8_v2_e512_k10" => {
                         (10, &[6, 7, 8, 9])
                     }
@@ -2325,8 +2329,12 @@ pub(crate) mod mock {
                     "gdn_gated_rms_norm_cuda" => (7, &[4, 5, 6]),
                     "gdn_batch_commit_restore_cuda" => (15, &[10, 11, 12, 13, 14]),
                     "gdn_chunk64_wy_prep_cuda" => (12, &[]),
-                    "gdn_chunk64_state_scan_cuda" => (13, &[]),
-                    "gdn_conv_prepare_ba_prefill_cuda" => (22, &[15, 16, 17, 18, 19]),
+                    "gdn_chunk64_wy_prep_v5_cuda" => (14, &[]),
+                    "gdn_chunk64_state_scan_cuda" | "gdn_chunk64_state_scan_v4_cuda" => (13, &[]),
+                    "gdn_chunk64_state_scan_v5_cuda" => (14, &[]),
+                    "gdn_conv_prepare_ba_prefill_cuda"
+                    | "gdn_conv_prepare_ba_prefill_v4_cuda"
+                    | "gdn_conv_prepare_ba_prefill_v5_cuda" => (22, &[15, 16, 17, 18, 19]),
                     "gdn_restore_conv_kernel" => (4, &[]),
                     "qsa_ring_snapshot_kernel" => (5, &[]),
                     "mtp_hidden_norm_kernel" => (8, &[7]),

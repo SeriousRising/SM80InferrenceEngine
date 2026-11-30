@@ -72,6 +72,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "marlin_moe_align8_fast_e512_k10"
         | "marlin_moe_align16_fast_e512_k10"
         | "marlin_moe_align32_fast_e512_k10"
+        | "marlin_moe_align32_fast3072_e512_k10"
         | "marlin_moe_align64_fast_e512_k10"
         | "marlin_nvfp4_m8_k128_n128_t256"
         | "marlin_nvfp4_m8_k64_n128_t128"
@@ -114,8 +115,13 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::gdn_cuda::GATED_RMS_NORM_KERNEL
         | super::gdn_cuda::BATCH_COMMIT_RESTORE_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
+        | super::gdn_chunk_cuda::WY_PREP_V5_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_KERNEL
+        | super::gdn_chunk_cuda::STATE_SCAN_V4_KERNEL
+        | super::gdn_chunk_cuda::STATE_SCAN_V5_KERNEL
         | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL
+        | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V4_KERNEL
+        | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
         "w8a16_gemm" | "split_ba_bf16" => "gdn_projection",
         name if name.starts_with("marlin_dense_u8_") => "gdn_projection",
@@ -181,6 +187,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         "ple_gate"
         | "ple_short_conv"
         | "ple_short_conv_k8"
+        | "ple_short_conv_prefill_cuda"
         | super::gdn_cuda::PLE_SHORT_CONV_TREE_K8_KERNEL => "ple",
         "lm_argmax"
         | "lm_topk"

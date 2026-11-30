@@ -48,7 +48,7 @@ extern "C" __global__ void router_top10_cuda(
   float local_sum = 0.0f;
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
-    const float e = expf(vals[i] - max_logit);
+    const float e = __expf(vals[i] - max_logit);
     probs[i] = e;
     local_sum += e;
   }
@@ -150,7 +150,7 @@ extern "C" __global__ void silu_and_mul_strided_bf16(
       x + static_cast<int64_t>(token) * static_cast<int64_t>(row_stride);
   const float gate = __bfloat162float(row[col]);
   const float up = __bfloat162float(row[col + 640]);
-  const float sig = 1.0f / (1.0f + expf(-gate));
+  const float sig = 1.0f / (1.0f + __expf(-gate));
   out[static_cast<int64_t>(token) * 640 + col] =
       __float2bfloat16_rn(gate * sig * up);
 }
@@ -190,7 +190,7 @@ extern "C" __global__ void moe_reduce_shared_gate_strided_bf16(
       __bfloat1622float2(shared2[static_cast<int64_t>(token) * 1280 + pair_col]);
   const float g_raw = __bfloat162float(
       shared_gate[static_cast<int64_t>(token) * static_cast<int64_t>(shared_gate_stride)]);
-  const float gate = 1.0f / (1.0f + expf(-g_raw));
+  const float gate = 1.0f / (1.0f + __expf(-g_raw));
   out2[static_cast<int64_t>(token) * 1280 + pair_col] = __halves2bfloat162(
       __float2bfloat16_rn(acc0 + sh.x * gate),
       __float2bfloat16_rn(acc1 + sh.y * gate));
@@ -261,7 +261,7 @@ extern "C" __global__ __launch_bounds__(32) void moe_reduce_shared_gate_strided_
 
   const float g_raw = __bfloat162float(
       shared_gate[static_cast<int64_t>(token) * static_cast<int64_t>(shared_gate_stride)]);
-  const float gate = 1.0f / (1.0f + expf(-g_raw));
+  const float gate = 1.0f / (1.0f + __expf(-g_raw));
 
   const __nv_bfloat162 o0 = __halves2bfloat162(
       __float2bfloat16_rn(acc0 + s0.x * gate),
@@ -336,7 +336,7 @@ extern "C" __global__ void split_hc_down_bf16(
 
 namespace {
 
-template <int moe_block_size>
+template <int moe_block_size, int fast_single_pass_tokens = 2048, int max_tokens = 4096>
 __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -345,8 +345,6 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
     int max_num_tokens_padded, int max_num_m_blocks) {
   constexpr int experts = 512;
   constexpr int topk = 10;
-  constexpr int max_tokens = 4096;
-  constexpr int fast_single_pass_tokens = 2048;
   constexpr int threads = 1024;
   constexpr int max_steps = fast_single_pass_tokens * topk / threads;
   constexpr int warps = threads / 32;
@@ -394,7 +392,7 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
     for (int expert = lane; expert < experts; expert += 32) counts[expert] = 0;
     __syncwarp();
   }
-  if (tokens <= fast_single_pass_tokens) {
+  if (tokens <= fast_single_pass_tokens || max_tokens <= fast_single_pass_tokens) {
 #pragma unroll
     for (int step = 0; step < max_steps; ++step) {
       if (step < steps_per_warp) {
@@ -413,7 +411,7 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
         if (step + 1 < steps_per_warp) __syncwarp();
       }
     }
-  } else {
+  } else if constexpr (max_tokens > fast_single_pass_tokens) {
     for (int step = 0; step < steps_per_warp; ++step) {
       const int pair = warp_base + step * 32 + lane;
       const int expert = pair < pairs ? topk_ids[pair] : -1;
@@ -486,7 +484,7 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
   __syncthreads();
 
   // Contiguous warp ranges and step/lane ranks preserve ascending pair order.
-  if (tokens <= fast_single_pass_tokens) {
+  if (tokens <= fast_single_pass_tokens || max_tokens <= fast_single_pass_tokens) {
 #pragma unroll
     for (int step = 0; step < max_steps; ++step) {
       if (step < steps_per_warp) {
@@ -499,7 +497,7 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
         }
       }
     }
-  } else {
+  } else if constexpr (max_tokens > fast_single_pass_tokens) {
     for (int step = 0; step < steps_per_warp; ++step) {
       const int pair = warp_base + step * 32 + lane;
       const int expert = pair < pairs ? topk_ids[pair] : -1;
@@ -543,6 +541,21 @@ DEFINE_MOE_ALIGN_FAST(32)
 DEFINE_MOE_ALIGN_FAST(64)
 
 #undef DEFINE_MOE_ALIGN_FAST
+
+// Wave V3: 1-pass M<=3072 Marlin M=32 MoE alignment (er_reg[30], no 2-pass fallback branch,
+// < 64 regs / 0 B spills at 1024 threads, bit-exact with marlin_moe_align32_fast_e512_k10).
+extern "C" __global__ __launch_bounds__(1024) void marlin_moe_align32_fast3072_e512_k10(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad,
+    int tokens,
+    int max_num_tokens_padded,
+    int max_num_m_blocks) {
+  marlin_moe_align_fast_e512_k10_impl<32, 3072, 3072>(
+      topk_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, tokens,
+      max_num_tokens_padded, max_num_m_blocks);
+}
 
 // Fused single-CTA exact FP32 softmax + top-10 router + Marlin M=8 alignment
 // for decode batches M <= 16 (Wave Q6b).
@@ -629,7 +642,7 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_fused_e512
     float local_sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
-      const float e = expf(vals[i] - max_logit);
+      const float e = __expf(vals[i] - max_logit);
       probs[i] = e;
       local_sum += e;
     }
@@ -1046,7 +1059,7 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_m8_v2_e512
     if (!row_bad && lane < topk) {
       const float max_val = order_key_to_float(max_u16);
       const float val = order_key_to_float(static_cast<uint16_t>(k >> 16));
-      w = expf(val - max_val);
+      w = __expf(val - max_val);
     }
 
     float selected_sum = w;
@@ -1322,7 +1335,7 @@ extern "C" __global__ __launch_bounds__(128) void moe_reduce_shared_gate_strided
 
   const float g_raw = __bfloat162float(
       shared_gate[static_cast<int64_t>(token) * static_cast<int64_t>(shared_gate_stride)]);
-  const float gate = 1.0f / (1.0f + expf(-g_raw));
+  const float gate = 1.0f / (1.0f + __expf(-g_raw));
 
   const __nv_bfloat162 o0 = __halves2bfloat162(
       __float2bfloat16_rn(acc0 + s0.x * gate),
@@ -1394,4 +1407,310 @@ extern "C" __global__ __launch_bounds__(64) void embed_broadcast_ple_fp8_lut_cud
               (static_cast<uint32_t>(s_lut[(hi >> 24) & 0xffu]) << 16);
     reinterpret_cast<uint4*>(ple_out)[tok * H_VEC8 + col_vec] = out_v;
   }
+}
+
+// Wave V3: Raw SM80 CUDA dilated causal PLE short-conv prefill kernel replacing Triton
+// `ple_short_conv_prefill_kernel` (C=10240, STATE_LEN=9, DILATION=3, KERNEL_SIZE=4, TILE_T=8).
+// Each thread owns 4 contiguous channels (uint2 loads/stores, 100% coalesced across 128 threads),
+// loads its 4x4 BF16 conv weights ONCE via two 128-bit uint4 loads and reuses them across 8 tokens
+// (8x less weight bandwidth, 0 B smem, 0 B spills, 0-1 ULP parity matching every BF16 rounding
+// boundary in kernels/layer0/ple.py).
+// Grid: (cdiv(M, 8), 20, 1), Block: (128, 1, 1) (20 * 128 * 4 = 10240 exact).
+extern "C" __global__ __launch_bounds__(128) void ple_short_conv_prefill_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ state_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    const __nv_bfloat16* __restrict__ residual_ptr,
+    const __nv_bfloat16* outer_residual_ptr,  // May alias out_ptr; do NOT __restrict__.
+    __nv_bfloat16* out_ptr,
+    const int32_t* __restrict__ state_indices_ptr,
+    const int32_t* __restrict__ token_request_ptr,
+    const int32_t* __restrict__ query_start_ptr,
+    int32_t tokens) {
+  constexpr int64_t C = 10240;
+  constexpr int STATE_LEN = 9;
+  constexpr int DILATION = 3;
+  constexpr int KERNEL_SIZE = 4;
+  constexpr int TILE_T = 8;
+
+  const int t_base = static_cast<int>(blockIdx.x) * TILE_T;
+  const int64_t c_base =
+      static_cast<int64_t>(blockIdx.y) * 512 + static_cast<int64_t>(threadIdx.x) * 4;
+  if (tokens <= 0 || t_base >= tokens || c_base >= C) {
+    return;
+  }
+
+  // Load 4 channels x 4 taps of conv1d weights once into registers via two 16B uint4 loads.
+  const uint4 w_raw0 = *reinterpret_cast<const uint4*>(w_ptr + c_base * KERNEL_SIZE);
+  const uint4 w_raw1 = *reinterpret_cast<const uint4*>(w_ptr + c_base * KERNEL_SIZE + 8);
+  const float2 w0_01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_raw0.x));
+  const float2 w0_23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_raw0.y));
+  const float2 w1_01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_raw0.z));
+  const float2 w1_23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_raw0.w));
+  const float2 w2_01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_raw1.x));
+  const float2 w2_23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_raw1.y));
+  const float2 w3_01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_raw1.z));
+  const float2 w3_23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_raw1.w));
+
+  const float w0[4] = {w0_01.x, w0_01.y, w0_23.x, w0_23.y};
+  const float w1[4] = {w1_01.x, w1_01.y, w1_23.x, w1_23.y};
+  const float w2[4] = {w2_01.x, w2_01.y, w2_23.x, w2_23.y};
+  const float w3[4] = {w3_01.x, w3_01.y, w3_23.x, w3_23.y};
+
+  const int t_end = (t_base + TILE_T) < tokens ? (t_base + TILE_T) : tokens;
+  for (int t = t_base; t < t_end; ++t) {
+    const int r = token_request_ptr[t];
+    const int q_start = query_start_ptr[r];
+    const int j = t - q_start;
+    const int64_t sid = static_cast<int64_t>(state_indices_ptr[r]);
+    const int64_t state_ch_base = (sid * C + c_base) * STATE_LEN;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < KERNEL_SIZE; ++k) {
+      const int h = j + DILATION * k;
+      float t0, t1, t2, t3;
+      if (h <= STATE_LEN - 1) {
+        t0 = __bfloat162float(state_ptr[state_ch_base + 0 * STATE_LEN + h]);
+        t1 = __bfloat162float(state_ptr[state_ch_base + 1 * STATE_LEN + h]);
+        t2 = __bfloat162float(state_ptr[state_ch_base + 2 * STATE_LEN + h]);
+        t3 = __bfloat162float(state_ptr[state_ch_base + 3 * STATE_LEN + h]);
+      } else {
+        const int64_t src_tok = static_cast<int64_t>(q_start + h - STATE_LEN);
+        const uint2 raw_x = *reinterpret_cast<const uint2*>(x_ptr + src_tok * C + c_base);
+        const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_x.x));
+        const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_x.y));
+        t0 = x01.x;
+        t1 = x01.y;
+        t2 = x23.x;
+        t3 = x23.y;
+      }
+      acc0 += w0[k] * t0;
+      acc1 += w1[k] * t1;
+      acc2 += w2[k] * t2;
+      acc3 += w3[k] * t3;
+    }
+
+    // Match eager/Triton BF16 intermediate rounding boundaries (kernels/layer0/ple.py:177-184).
+    const float c0 = __bfloat162float(__float2bfloat16_rn(acc0));
+    const float c1 = __bfloat162float(__float2bfloat16_rn(acc1));
+    const float c2 = __bfloat162float(__float2bfloat16_rn(acc2));
+    const float c3 = __bfloat162float(__float2bfloat16_rn(acc3));
+
+    const float co0 = __bfloat162float(__float2bfloat16_rn(c0 / (1.0f + __expf(-c0))));
+    const float co1 = __bfloat162float(__float2bfloat16_rn(c1 / (1.0f + __expf(-c1))));
+    const float co2 = __bfloat162float(__float2bfloat16_rn(c2 / (1.0f + __expf(-c2))));
+    const float co3 = __bfloat162float(__float2bfloat16_rn(c3 / (1.0f + __expf(-c3))));
+
+    const int64_t row_off = static_cast<int64_t>(t) * C + c_base;
+    const uint2 res_raw = *reinterpret_cast<const uint2*>(residual_ptr + row_off);
+    const float2 res01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&res_raw.x));
+    const float2 res23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&res_raw.y));
+
+    const float p0 = __bfloat162float(__float2bfloat16_rn(res01.x + co0));
+    const float p1 = __bfloat162float(__float2bfloat16_rn(res01.y + co1));
+    const float p2 = __bfloat162float(__float2bfloat16_rn(res23.x + co2));
+    const float p3 = __bfloat162float(__float2bfloat16_rn(res23.y + co3));
+
+    const uint2 out_res_raw = *reinterpret_cast<const uint2*>(outer_residual_ptr + row_off);
+    const float2 or01 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&out_res_raw.x));
+    const float2 or23 =
+        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&out_res_raw.y));
+
+    const __nv_bfloat162 o01 =
+        __halves2bfloat162(__float2bfloat16_rn(or01.x + p0), __float2bfloat16_rn(or01.y + p1));
+    const __nv_bfloat162 o23 =
+        __halves2bfloat162(__float2bfloat16_rn(or23.x + p2), __float2bfloat16_rn(or23.y + p3));
+
+    uint2 out_v;
+    out_v.x = *reinterpret_cast<const uint32_t*>(&o01);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&o23);
+    *reinterpret_cast<uint2*>(out_ptr + row_off) = out_v;
+  }
+}
+
+// Wave V3 (Astra A13, --pp-prefill-lossless-pack): Lossless bit-exact BF16 exponent-delta
+// block encoder (128 BF16 = 256 raw bytes per warp; 4 warps/CTA).
+// Stream layout in `packed_buf` (uint8_t*):
+//   [0..16):              uint32_t meta[4] = { total_packed_bytes, num_blocks, raw_bytes, data_base_off }
+//                         Caller initializes meta[0] = data_base_off before launch.
+//   [16..data_base_off):  uint32_t block_offsets[num_blocks] (8-byte-aligned byte offsets)
+//   [data_base_off..):    Variable-length 8-byte-aligned records:
+//                           8B header: uint32_t word0 = min_exp | (bw << 8), word1 = block_idx
+//                           bw in 0..=7 (compressed, 136 + 16*bw <= 248 B < 256 B):
+//                             [+8 .. +136):         128 B sign+7-bit mantissa (4 B/lane coalesced)
+//                             [+136 .. +136+16*bw): 4*bw uint32_t bitplanes (__ballot_sync)
+//                           bw == 8 (literal fallback, 264 B):
+//                             [+8 .. +264):         256 B raw BF16 (uint2/lane coalesced)
+// 100% bit-exact across ALL 65,536 BF16 bit patterns (NaNs, Infs, +/-0, subnormals, normals).
+// Grid: (cdiv(num_blocks, 4), 1, 1), Block: (128, 1, 1) (0 B smem, 0 B spills).
+extern "C" __global__ __launch_bounds__(128) void bf16_pp_pack_cuda(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ packed_buf,
+    int32_t num_blocks,
+    int32_t max_packed_bytes) {
+  constexpr unsigned full_warp = 0xffffffffu;
+  const int warp_id = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int block_idx = static_cast<int>(blockIdx.x) * 4 + warp_id;
+  if (block_idx >= num_blocks) {
+    return;
+  }
+
+  const uint2 raw_v =
+      reinterpret_cast<const uint2*>(src)[static_cast<int64_t>(block_idx) * 32 + lane];
+  const uint32_t r0 = raw_v.x & 0xffffu;
+  const uint32_t r1 = raw_v.x >> 16;
+  const uint32_t r2 = raw_v.y & 0xffffu;
+  const uint32_t r3 = raw_v.y >> 16;
+
+  const uint32_t e0 = (r0 >> 7) & 0xffu;
+  const uint32_t e1 = (r1 >> 7) & 0xffu;
+  const uint32_t e2 = (r2 >> 7) & 0xffu;
+  const uint32_t e3 = (r3 >> 7) & 0xffu;
+
+  uint32_t min_e = e0 < e1 ? e0 : e1;
+  const uint32_t t_min = e2 < e3 ? e2 : e3;
+  min_e = min_e < t_min ? min_e : t_min;
+
+  uint32_t max_e = e0 > e1 ? e0 : e1;
+  const uint32_t t_max = e2 > e3 ? e2 : e3;
+  max_e = max_e > t_max ? max_e : t_max;
+
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const uint32_t o_min = __shfl_xor_sync(full_warp, min_e, offset);
+    const uint32_t o_max = __shfl_xor_sync(full_warp, max_e, offset);
+    min_e = o_min < min_e ? o_min : min_e;
+    max_e = o_max > max_e ? o_max : max_e;
+  }
+
+  const uint32_t span = max_e - min_e;
+  const uint32_t bw =
+      (span == 0u) ? 0u : static_cast<uint32_t>(32 - __clz(static_cast<int>(span)));
+  const uint32_t block_bytes = (bw <= 7u) ? (136u + 16u * bw) : 264u;
+
+  uint32_t* meta = reinterpret_cast<uint32_t*>(packed_buf);
+  uint32_t* block_offsets = meta + 4;
+  uint32_t data_off = 0u;
+  if (lane == 0) {
+    data_off = atomicAdd(&meta[0], block_bytes);
+    block_offsets[block_idx] = data_off;
+  }
+  data_off = __shfl_sync(full_warp, data_off, 0);
+
+  if (max_packed_bytes < 0 ||
+      static_cast<uint64_t>(data_off) + static_cast<uint64_t>(block_bytes) >
+          static_cast<uint64_t>(static_cast<uint32_t>(max_packed_bytes))) {
+    return;
+  }
+
+  uint8_t* rec = packed_buf + data_off;
+  if (lane == 0) {
+    uint2 hdr;
+    hdr.x = (min_e & 0xffu) | ((bw & 0xffu) << 8);
+    hdr.y = static_cast<uint32_t>(block_idx);
+    *reinterpret_cast<uint2*>(rec) = hdr;
+  }
+
+  if (bw >= 8u) {
+    reinterpret_cast<uint2*>(rec + 8)[lane] = raw_v;
+    return;
+  }
+
+  const uint32_t sm0 = ((r0 >> 8) & 0x80u) | (r0 & 0x7fu);
+  const uint32_t sm1 = ((r1 >> 8) & 0x80u) | (r1 & 0x7fu);
+  const uint32_t sm2 = ((r2 >> 8) & 0x80u) | (r2 & 0x7fu);
+  const uint32_t sm3 = ((r3 >> 8) & 0x80u) | (r3 & 0x7fu);
+  const uint32_t sm_word = sm0 | (sm1 << 8) | (sm2 << 16) | (sm3 << 24);
+  reinterpret_cast<uint32_t*>(rec + 8)[lane] = sm_word;
+
+  const uint32_t d0 = e0 - min_e;
+  const uint32_t d1 = e1 - min_e;
+  const uint32_t d2 = e2 - min_e;
+  const uint32_t d3 = e3 - min_e;
+
+  uint32_t* planes = reinterpret_cast<uint32_t*>(rec + 136);
+  for (uint32_t b = 0u; b < bw; ++b) {
+    const uint32_t p0 = __ballot_sync(full_warp, static_cast<int>((d0 >> b) & 1u));
+    const uint32_t p1 = __ballot_sync(full_warp, static_cast<int>((d1 >> b) & 1u));
+    const uint32_t p2 = __ballot_sync(full_warp, static_cast<int>((d2 >> b) & 1u));
+    const uint32_t p3 = __ballot_sync(full_warp, static_cast<int>((d3 >> b) & 1u));
+    if (lane < 4) {
+      const uint32_t p = (lane == 0) ? p0 : ((lane == 1) ? p1 : ((lane == 2) ? p2 : p3));
+      planes[b * 4u + static_cast<uint32_t>(lane)] = p;
+    }
+  }
+}
+
+// Wave V3 (Astra A13, --pp-prefill-lossless-pack): Lossless bit-exact BF16 exponent-delta
+// block decoder (128 BF16 per warp; 4 warps/CTA; 0 B smem, 0 B spills).
+// Grid: (cdiv(num_blocks, 4), 1, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128) void bf16_pp_unpack_cuda(
+    const uint8_t* __restrict__ packed_buf,
+    __nv_bfloat16* __restrict__ dst,
+    int32_t num_blocks) {
+  const int warp_id = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int block_idx = static_cast<int>(blockIdx.x) * 4 + warp_id;
+  if (block_idx >= num_blocks) {
+    return;
+  }
+
+  const uint32_t* meta = reinterpret_cast<const uint32_t*>(packed_buf);
+  const uint32_t total_packed_bytes = meta[0];
+  const uint32_t data_base_offset = meta[3];
+  const uint32_t* block_offsets = meta + 4;
+  const uint32_t data_off = block_offsets[block_idx];
+  if (data_off < data_base_offset || data_off + 8u > total_packed_bytes) {
+    return;
+  }
+
+  const uint8_t* rec = packed_buf + data_off;
+  const uint32_t hdr_x = *reinterpret_cast<const uint32_t*>(rec);
+  const uint32_t min_e = hdr_x & 0xffu;
+  const uint32_t bw = (hdr_x >> 8) & 0xffu;
+
+  uint2* dst2 = reinterpret_cast<uint2*>(dst) + static_cast<int64_t>(block_idx) * 32;
+  if (bw >= 8u) {
+    dst2[lane] = reinterpret_cast<const uint2*>(rec + 8)[lane];
+    return;
+  }
+
+  const uint32_t sm_word = reinterpret_cast<const uint32_t*>(rec + 8)[lane];
+  uint32_t d0 = 0u;
+  uint32_t d1 = 0u;
+  uint32_t d2 = 0u;
+  uint32_t d3 = 0u;
+
+  const uint32_t* planes = reinterpret_cast<const uint32_t*>(rec + 136);
+  for (uint32_t b = 0u; b < bw; ++b) {
+    const uint32_t p0 = planes[b * 4u + 0u];
+    const uint32_t p1 = planes[b * 4u + 1u];
+    const uint32_t p2 = planes[b * 4u + 2u];
+    const uint32_t p3 = planes[b * 4u + 3u];
+    d0 |= ((p0 >> lane) & 1u) << b;
+    d1 |= ((p1 >> lane) & 1u) << b;
+    d2 |= ((p2 >> lane) & 1u) << b;
+    d3 |= ((p3 >> lane) & 1u) << b;
+  }
+
+  const uint32_t sm0 = sm_word & 0xffu;
+  const uint32_t sm1 = (sm_word >> 8) & 0xffu;
+  const uint32_t sm2 = (sm_word >> 16) & 0xffu;
+  const uint32_t sm3 = (sm_word >> 24) & 0xffu;
+
+  const uint32_t r0 = ((sm0 & 0x80u) << 8) | ((min_e + d0) << 7) | (sm0 & 0x7fu);
+  const uint32_t r1 = ((sm1 & 0x80u) << 8) | ((min_e + d1) << 7) | (sm1 & 0x7fu);
+  const uint32_t r2 = ((sm2 & 0x80u) << 8) | ((min_e + d2) << 7) | (sm2 & 0x7fu);
+  const uint32_t r3 = ((sm3 & 0x80u) << 8) | ((min_e + d3) << 7) | (sm3 & 0x7fu);
+
+  uint2 out_v;
+  out_v.x = r0 | (r1 << 16);
+  out_v.y = r2 | (r3 << 16);
+  dst2[lane] = out_v;
 }

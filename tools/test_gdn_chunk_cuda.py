@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 
 from tools.gdn_chunk_cuda import (
     CONV_PREPARE_BA_PREFILL_KERNEL,
+    CONV_PREPARE_BA_PREFILL_V5_KERNEL,
     CUBIN_NAME,
     GDN_BA_STRIDE,
     GDN_CHUNK,
@@ -45,7 +46,9 @@ from tools.gdn_chunk_cuda import (
     KERNEL_CONFIGS,
     SOURCE_FILE,
     STATE_SCAN_KERNEL,
+    STATE_SCAN_V5_KERNEL,
     WY_PREP_KERNEL,
+    WY_PREP_V5_KERNEL,
 )
 
 Q_SCALE = 1.0 / math.sqrt(GDN_K)
@@ -56,6 +59,8 @@ MAX_ABS_HT_TOL = 1.5e-2
 MIN_COS_SIM_O = 0.9995
 MIN_COS_SIM_HT = 0.9998
 MIN_COS_SIM = MIN_COS_SIM_HT
+V5_VS_V1_MAX_ABS_O_TOL = 2.5e-4
+V5_VS_V1_MIN_COS_SIM_HT = 0.999999
 NUM_GDN_LAYERS_RANK0 = 20
 
 SINGLE_SEQ_LENGTHS = (1, 17, 63, 64, 65, 128, 257, 1024, 2048)
@@ -157,7 +162,7 @@ PARITY_CASES: tuple[dict[str, Any], ...] = (
     },
 )
 
-BENCH_LENGTHS = (1024, 2048)
+BENCH_LENGTHS = (1024, 2048, 3072)
 
 CONV_PREPARE_PARITY_CASES: tuple[dict[str, Any], ...] = (
     {
@@ -303,6 +308,8 @@ def dry_run_plan(
             "min_cos_sim_ht": MIN_COS_SIM_HT,
             "min_cos_sim": MIN_COS_SIM,
             "conv_prepare_max_abs": CONV_PREPARE_MAX_ABS_TOL,
+            "v5_vs_v1_max_abs_o": V5_VS_V1_MAX_ABS_O_TOL,
+            "v5_vs_v1_min_cos_sim_ht": V5_VS_V1_MIN_COS_SIM_HT,
         },
         "projected_layers": NUM_GDN_LAYERS_RANK0,
     }
@@ -393,6 +400,9 @@ def make_prepared_inputs(
         "w_buf": torch.empty((rows, GDN_HV, GDN_K), dtype=torch.bfloat16, device=device),
         "u_buf": torch.empty((rows, GDN_HV, GDN_V), dtype=torch.bfloat16, device=device),
         "g_cum_buf": torch.empty((rows, GDN_HV), dtype=torch.float32, device=device),
+        "p_buf": torch.empty((rows, GDN_HV, GDN_CHUNK), dtype=torch.bfloat16, device=device),
+        "q_bf16": q.to(torch.bfloat16),
+        "g_direct": torch.minimum(torch.log(torch.clamp(decay, min=1e-38)), torch.zeros_like(decay)),
     }
 
 
@@ -497,6 +507,63 @@ def run_chunk64(
     return o, h_out
 
 
+def run_chunk64_v5(
+    driver: GdnChunkCudaDriver,
+    chunk_fns: dict[str, Any],
+    data: dict[str, Any],
+    *,
+    alias_h: bool,
+    stream_ptr: int,
+):
+    h_in = data["h0"].clone()
+    h_out = h_in if alias_h else data["h0"].clone()
+    o = data["o_init"].clone()
+    chunks = max_chunks_for(data["seq_lens"])
+    driver.launch(
+        chunk_fns[WY_PREP_V5_KERNEL],
+        (chunks, data["N"] * GDN_HV, 1),
+        [
+            data["g_direct"],
+            data["beta"],
+            data["q_bf16"],
+            data["k"],
+            data["v"],
+            data["w_buf"],
+            data["u_buf"],
+            data["g_cum_buf"],
+            data["p_buf"],
+            data["cu_seqlens"],
+            data["ssm_state_indices"],
+            data["num_accepted"],
+            data["N"],
+            data["T"],
+        ],
+        stream_ptr,
+    )
+    driver.launch(
+        chunk_fns[STATE_SCAN_V5_KERNEL],
+        (GDN_V_TILES, data["N"] * GDN_HV, 1),
+        [
+            data["q_bf16"],
+            data["k"],
+            data["w_buf"],
+            data["u_buf"],
+            data["g_cum_buf"],
+            data["p_buf"],
+            o,
+            h_in,
+            h_out,
+            data["cu_seqlens"],
+            data["ssm_state_indices"],
+            data["num_accepted"],
+            data["N"],
+            data["T"],
+        ],
+        stream_ptr,
+    )
+    return o, h_out
+
+
 def check_parity(
     driver: GdnChunkCudaDriver,
     chunk_fns: dict[str, Any],
@@ -557,6 +624,33 @@ def check_parity(
                 f"o_max={o_max:.3e} (<= {MAX_ABS_O_TOL}), ht_max={h_max:.3e} (<= {MAX_ABS_HT_TOL}), "
                 f"o_cos={o_cos:.6f} (>= {MIN_COS_SIM_O}), ht_cos={h_cos:.6f} (>= {MIN_COS_SIM_HT})"
             )
+
+        if WY_PREP_V5_KERNEL in chunk_fns and STATE_SCAN_V5_KERNEL in chunk_fns:
+            v5_o, v5_h = run_chunk64_v5(
+                driver, chunk_fns, data, alias_h=alias_h, stream_ptr=stream_ptr
+            )
+            torch.cuda.synchronize()
+            v5_o_max = float((v5_o.float() - got_o.float()).abs().max().item())
+            v5_h_max = float((v5_h - got_h).abs().max().item())
+            v5_h_cos = _cosine_similarity(v5_h, got_h)
+            v5_non_finite = bool(
+                (not torch.isfinite(v5_o.float()).all().item())
+                or (not torch.isfinite(v5_h).all().item())
+            )
+            print(
+                f"  {case['name'] + ' [v5 vs v1]':40s} o_max={v5_o_max:.3e}  "
+                f"ht_max={v5_h_max:.3e} ht_cos={v5_h_cos:.7f}"
+            )
+            if (
+                v5_non_finite
+                or v5_o_max > V5_VS_V1_MAX_ABS_O_TOL
+                or v5_h_cos < V5_VS_V1_MIN_COS_SIM_HT
+            ):
+                raise AssertionError(
+                    f"{case['name']} v5 failed parity vs v1: non_finite={v5_non_finite} "
+                    f"o_max={v5_o_max:.3e} (<= {V5_VS_V1_MAX_ABS_O_TOL}), "
+                    f"ht_cos={v5_h_cos:.7f} (>= {V5_VS_V1_MIN_COS_SIM_HT})"
+                )
     return results
 
 
@@ -658,23 +752,65 @@ def run_benchmark(
             iters=iters,
         )
         speedup = warp_ms / total_chunk_ms if total_chunk_ms > 0.0 else 0.0
+        row: dict[str, Any] = {
+            "T": t,
+            "warp_ms": warp_ms,
+            "warp_20l_ms": warp_ms * NUM_GDN_LAYERS_RANK0,
+            "wy_prep_ms": wy_ms,
+            "state_scan_ms": scan_ms,
+            "chunk64_ms": total_chunk_ms,
+            "chunk64_20l_ms": total_chunk_ms * NUM_GDN_LAYERS_RANK0,
+            "speedup": speedup,
+        }
+        v5_suffix = ""
+        if WY_PREP_V5_KERNEL in chunk_fns and STATE_SCAN_V5_KERNEL in chunk_fns:
+            wy_v5_entry = chunk_fns[WY_PREP_V5_KERNEL]
+            scan_v5_entry = chunk_fns[STATE_SCAN_V5_KERNEL]
+            wy_v5_args = [
+                data["g_direct"], data["beta"], data["q_bf16"], data["k"], data["v"],
+                data["w_buf"], data["u_buf"], data["g_cum_buf"], data["p_buf"],
+                data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
+                data["N"], data["T"],
+            ]
+            scan_v5_args = [
+                data["q_bf16"], data["k"], data["w_buf"], data["u_buf"], data["g_cum_buf"],
+                data["p_buf"], o_chunk, h_chunk, h_chunk,
+                data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
+                data["N"], data["T"],
+            ]
+            wy_v5_ms = _time_batched_ms(
+                lambda: driver.launch(wy_v5_entry, (chunks, GDN_HV, 1), wy_v5_args, stream_ptr),
+                warmup=warmup,
+                iters=iters,
+            )
+            scan_v5_ms = _time_batched_ms(
+                lambda: driver.launch(scan_v5_entry, (GDN_V_TILES, GDN_HV, 1), scan_v5_args, stream_ptr),
+                warmup=warmup,
+                iters=iters,
+            )
+            total_v5_ms = _time_batched_ms(
+                lambda: (
+                    driver.launch(wy_v5_entry, (chunks, GDN_HV, 1), wy_v5_args, stream_ptr),
+                    driver.launch(scan_v5_entry, (GDN_V_TILES, GDN_HV, 1), scan_v5_args, stream_ptr),
+                ),
+                warmup=warmup,
+                iters=iters,
+            )
+            row["wy_prep_v5_ms"] = wy_v5_ms
+            row["state_scan_v5_ms"] = scan_v5_ms
+            row["chunk64_v5_ms"] = total_v5_ms
+            row["chunk64_v5_20l_ms"] = total_v5_ms * NUM_GDN_LAYERS_RANK0
+            row["v5_vs_v1_speedup"] = total_chunk_ms / total_v5_ms if total_v5_ms > 0.0 else 0.0
+            v5_suffix = (
+                f"  v5={total_v5_ms:.3f} ms [wy5={wy_v5_ms:.3f} + scan5={scan_v5_ms:.3f}] "
+                f"(x20L={total_v5_ms * NUM_GDN_LAYERS_RANK0:5.2f} ms)"
+            )
         print(
             f"  T={t:4d}: warp={warp_ms:.3f} ms (x20L={warp_ms * NUM_GDN_LAYERS_RANK0:6.2f} ms)  "
             f"chunk64={total_chunk_ms:.3f} ms [wy={wy_ms:.3f} + scan={scan_ms:.3f}] "
-            f"(x20L={total_chunk_ms * NUM_GDN_LAYERS_RANK0:5.2f} ms)  speedup={speedup:5.2f}x"
+            f"(x20L={total_chunk_ms * NUM_GDN_LAYERS_RANK0:5.2f} ms)  speedup={speedup:5.2f}x{v5_suffix}"
         )
-        rows.append(
-            {
-                "T": t,
-                "warp_ms": warp_ms,
-                "warp_20l_ms": warp_ms * NUM_GDN_LAYERS_RANK0,
-                "wy_prep_ms": wy_ms,
-                "state_scan_ms": scan_ms,
-                "chunk64_ms": total_chunk_ms,
-                "chunk64_20l_ms": total_chunk_ms * NUM_GDN_LAYERS_RANK0,
-                "speedup": speedup,
-            }
-        )
+        rows.append(row)
     return rows
 
 
@@ -995,6 +1131,87 @@ def check_conv_prepare_parity(
                 existing_state=final_state,
             )
             _run_one(f"{case['name']}_step2", next_data, False)
+
+    if CONV_PREPARE_BA_PREFILL_V5_KERNEL in chunk_fns:
+        v5_entry = chunk_fns[CONV_PREPARE_BA_PREFILL_V5_KERNEL]
+        print(f"=== Parity: {CONV_PREPARE_BA_PREFILL_V5_KERNEL} (direct g + BF16 q) ===")
+        for case in CONV_PREPARE_PARITY_CASES:
+            data = _make_conv_prepare_inputs(
+                list(case["seq_lens"]),
+                has_initial_state=bool(case["has_initial_state"]),
+                include_null=bool(case["include_null"]),
+                seed=int(case["seed"]),
+                device=device,
+            )
+            ref = reference_conv_prepare_ba_prefill_torch(
+                data["x_qkvz"],
+                data["conv_w"],
+                data["conv_state"],
+                data["conv_state_indices"],
+                data["num_accepted"],
+                data["query_starts"],
+                data["A_log"],
+                data["ba"],
+                data["dt_bias"],
+            )
+            got_state = data["conv_state"].clone()
+            rows = max(data["total"], 1)
+            got_q = torch.full((rows, GDN_H, GDN_K), -5.0, dtype=torch.bfloat16, device=device)
+            got_k = torch.full((rows, GDN_H, GDN_K), -5.0, dtype=torch.float32, device=device)
+            got_v = torch.full((rows, GDN_HV, GDN_V), -5.0, dtype=torch.bfloat16, device=device)
+            got_g = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
+            got_beta = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
+            max_tiles = max(1, (data["total"] + GDN_CHUNK - 1) // GDN_CHUNK)
+            driver.launch(
+                v5_entry,
+                (max_tiles, data["batch"] * GDN_CONV_CHUNKS, 1),
+                [
+                    data["x_qkvz"],
+                    data["conv_w"],
+                    got_state,
+                    data["conv_state_indices"],
+                    data["num_accepted"],
+                    data["query_starts"],
+                    0,
+                    got_q,
+                    got_k,
+                    got_v,
+                    data["A_log"],
+                    data["ba"],
+                    data["dt_bias"],
+                    got_g,
+                    got_beta,
+                    Q_SCALE,
+                    1.0,
+                    20.0,
+                    data["batch"],
+                    data["num_cache_lines"],
+                    GDN_QKVZ_WIDTH,
+                    GDN_CONV_DIM,
+                ],
+                stream_ptr,
+            )
+            torch.cuda.synchronize()
+            ref_q_bf16 = ref["q"].to(torch.bfloat16)
+            ref_g = torch.where(
+                ref["decay"] > -4.0,
+                torch.minimum(torch.log(torch.clamp(ref["decay"], min=1e-38)), torch.zeros_like(ref["decay"])),
+                ref["decay"],
+            )
+            state_max = float((got_state.float() - ref["conv_state"].float()).abs().max().item())
+            q_max = float((got_q.float() - ref_q_bf16.float()).abs().max().item())
+            k_max = float((got_k - ref["k"]).abs().max().item())
+            v_max = float((got_v.float() - ref["v"].float()).abs().max().item())
+            g_max = float((got_g - ref_g).abs().max().item())
+            bet_max = float((got_beta - ref["beta"]).abs().max().item())
+            if (
+                state_max != 0.0
+                or max(q_max, k_max, v_max, g_max, bet_max) > CONV_PREPARE_MAX_ABS_TOL
+            ):
+                raise AssertionError(
+                    f"{case['name']} failed conv_prepare_ba_prefill_v5 parity: "
+                    f"state={state_max}, q={q_max}, k={k_max}, v={v_max}, g={g_max}, bet={bet_max}"
+                )
     return results
 
 
