@@ -7376,11 +7376,12 @@ fn wave_v4a_prefill_w8a8_int8_tc_vram_dispatch_tiling_and_fallbacks() {
         "shared GPU-1 MTP drafter must add 0 B duplicate V4A/P1a scratch VRAM"
     );
 
-    // 3. Prefill M=3072 dispatch: tiles into 6 clean 512xNxK INT8 TC GEMMs + rescales.
-    //    - GDN `in_proj_qkvz` (`16384x2560`) uses resident raw i8 + f32 scale -> 0 unpack launches!
-    //    - Replaced `gdn_out` (`2560x6144`) unpacks `.marlin` ONCE -> 1 unpack launch!
-    //    - Total: 1 unpack, 12 quantize (6 + 6), 12 MatmulInt8 (6 + 6), 12 rescale (6 + 6),
-    //      0 dequant_bf16, 0 marlin_dense_u8_*!
+    // 3. Prefill M=3072 dispatch: tiles into 6 clean 512xNxK INT8 TC GEMMs + rescales for
+    //    wide-N projections (`N >= PREFILL_W8A8_MIN_N = 8192`):
+    //    - GDN `in_proj_qkvz` (`16384x2560`, `N >= 8192`) uses resident raw i8 + f32 scale ->
+    //      0 unpacks, 6 quantize, 6 MatmulInt8, 6 rescale!
+    //    - Replaced `gdn_out` (`2560x6144`, `N < 8192`) cleanly falls back to BF16
+    //      `dequant_bf16` + cuBLASLt (calibrated on live CMP 170HX where N=3072 INT8 TC was +20.7% slower).
     let req = v4a_exec.acquire().unwrap();
     v4a_exec.initialize_fresh(req).unwrap();
     mock::clear_launches();
@@ -7395,12 +7396,9 @@ fn wave_v4a_prefill_w8a8_int8_tc_vram_dispatch_tiling_and_fallbacks() {
         .collect();
     assert_eq!(
         unpacks.len(),
-        1,
-        "M=3072 GDN layer must unpack only gdn_out (in_proj_qkvz reuses resident s8): {unpacks:?}"
+        0,
+        "M=3072 GDN layer must not unpack gdn_out (N=2560 < PREFILL_W8A8_MIN_N=8192) and reuses resident s8 for in_proj_qkvz: {unpacks:?}"
     );
-    assert_eq!(unpacks[0].grid, [2_560 / 64, 6_144 / 128, 1]);
-    assert_eq!(unpacks[0].block, [128, 1, 1]);
-    assert_eq!(&unpacks[0].arguments[4..], &[2_560, 6_144, 2_560]);
 
     let quants: Vec<_> = launches_3072
         .iter()
@@ -7408,16 +7406,12 @@ fn wave_v4a_prefill_w8a8_int8_tc_vram_dispatch_tiling_and_fallbacks() {
         .collect();
     assert_eq!(
         quants.len(),
-        12,
-        "6 tiles x 2 projections = 12 quantize launches"
+        6,
+        "6 tiles x 1 wide-N projection (in_proj_qkvz) = 6 quantize launches"
     );
-    for q in &quants[..6] {
+    for q in &quants {
         assert_eq!(q.grid, [512, 1, 1]);
         assert_eq!(&q.arguments[3..], &[512, 2_560]);
-    }
-    for q in &quants[6..] {
-        assert_eq!(q.grid, [512, 1, 1]);
-        assert_eq!(&q.arguments[3..], &[512, 6_144]);
     }
 
     let rescales: Vec<_> = launches_3072
@@ -7426,18 +7420,13 @@ fn wave_v4a_prefill_w8a8_int8_tc_vram_dispatch_tiling_and_fallbacks() {
         .collect();
     assert_eq!(
         rescales.len(),
-        12,
-        "6 tiles x 2 projections = 12 rescale launches"
+        6,
+        "6 tiles x 1 wide-N projection (in_proj_qkvz) = 6 rescale launches"
     );
-    for r in &rescales[..6] {
+    for r in &rescales {
         assert_eq!(r.grid, [16_384_u32.div_ceil(1024), 512, 1]);
         assert_eq!(r.block, [256, 1, 1]);
         assert_eq!(&r.arguments[4..], &[512, 16_384]);
-    }
-    for r in &rescales[6..] {
-        assert_eq!(r.grid, [2_560_u32.div_ceil(1024), 512, 1]);
-        assert_eq!(r.block, [256, 1, 1]);
-        assert_eq!(&r.arguments[4..], &[512, 2_560]);
     }
 
     let int8_gemms: Vec<_> = blas_3072
@@ -7455,10 +7444,10 @@ fn wave_v4a_prefill_w8a8_int8_tc_vram_dispatch_tiling_and_fallbacks() {
         .collect();
     assert_eq!(
         int8_gemms.len(),
-        12,
-        "6 tiles x 2 projections = 12 INT8 TC GEMMs"
+        6,
+        "6 tiles x 1 wide-N projection (in_proj_qkvz) = 6 INT8 TC GEMMs"
     );
-    // Verify the first 6 MatmulInt8 calls feed resident `in_proj_qkvz.sm80_w8a16_q` directly.
+    // Verify all 6 MatmulInt8 calls feed resident `in_proj_qkvz.sm80_w8a16_q` directly.
     let resident_qkvz_ptr = match v4a_exec
         .tensor("layers.0.linear_attn.in_proj_qkvz.sm80_w8a16_q")
         .unwrap()
@@ -7466,17 +7455,20 @@ fn wave_v4a_prefill_w8a8_int8_tc_vram_dispatch_tiling_and_fallbacks() {
         TensorBuffer::I8(buf) => buf.raw_address(),
         _ => panic!("expected resident I8 qkvz"),
     };
-    for call in &int8_gemms[..6] {
+    for call in &int8_gemms {
         assert!(matches!(
             call,
             blas_mock::Call::MatmulInt8 { a, .. } if *a == resident_qkvz_ptr
         ));
     }
     assert!(
-        launches_3072.iter().all(
-            |l| l.name != marlin_dense::DEQUANT_BF16 && !l.name.starts_with("marlin_dense_u8_")
-        ),
-        "M=3072 with V4A enabled must route eligible W8 projections via INT8 TC, not P1a/Marlin"
+        launches_3072
+            .iter()
+            .any(|l| l.name == marlin_dense::DEQUANT_BF16)
+            && launches_3072
+                .iter()
+                .all(|l| !l.name.starts_with("marlin_dense_u8_")),
+        "M=3072 with V4A enabled must route gdn_out (N=2560 < 8192) via P1a BF16 dequant+cuBLAS, not Marlin dense"
     );
 
     // 4. Prefill M=511 (< 512) falls through cleanly (0 INT8 TC launches).
@@ -7585,7 +7577,7 @@ fn wave_v4a_prefill_w8a8_int8_tc_vram_dispatch_tiling_and_fallbacks() {
         "GenerationDecode must never dispatch lossy W8A8 INT8 TC even at M=512"
     );
 
-    // 8. Non-128-multiple logical N (336-row HC padded to 384): unpacks logical 336 rows, never 384!
+    // 8a. Narrow-N (336-row HC < PREFILL_W8A8_MIN_N=8192) cleanly falls through without INT8 TC.
     v4a_exec.step_kind.set(StepKind::GenerationPrefill);
     let hc_w = TensorBuffer::U8(ctx.allocate::<u8>(384 * 2560).unwrap());
     let hc_s = TensorBuffer::Bf16(ctx.allocate::<u16>(384).unwrap());
@@ -7609,23 +7601,52 @@ fn wave_v4a_prefill_w8a8_int8_tc_vram_dispatch_tiling_and_fallbacks() {
             false,
         )
         .unwrap();
+    assert!(
+        !hc_handled,
+        "N=336 < PREFILL_W8A8_MIN_N=8192 must fall through"
+    );
+
+    // 8b. Non-128-multiple wide logical N (8240 padded to 8320 >= PREFILL_W8A8_MIN_N=8192):
+    // unpacks logical 8240 rows with size_n_padded=8320 and rescales logical 8240 rows!
+    let wide_w = TensorBuffer::U8(ctx.allocate::<u8>(8320 * 2560).unwrap());
+    let wide_s = TensorBuffer::Bf16(ctx.allocate::<u16>(8320).unwrap());
+    let wide_out = ctx.allocate::<u16>(512 * 8240).unwrap();
+    mock::clear_launches();
+    blas_mock::clear_calls();
+    let wide_handled = v4a_exec
+        .try_launch_prefill_w8a8_int8_tc(
+            &v4a_exec.stream,
+            None,
+            dense,
+            &v4a_exec.scratch.attn_input,
+            0,
+            &wide_w,
+            &wide_s,
+            None,
+            &wide_out,
+            512,
+            8240,
+            2560,
+            false,
+        )
+        .unwrap();
     v4a_exec.step_kind.set(prev_kind);
-    assert!(hc_handled);
-    let hc_launches = mock::launches();
-    let hc_unpack = hc_launches
+    assert!(wide_handled);
+    let wide_launches = mock::launches();
+    let wide_unpack = wide_launches
         .iter()
         .find(|l| l.name == marlin_dense::UNPACK_S8)
-        .expect("336-row HC unpacks logical rows");
+        .expect("8240-row wide projection unpacks logical rows");
     assert_eq!(
-        &hc_unpack.arguments[4..],
-        &[336, 2560, 384],
-        "336-row HC must pass logical size_n=336 and size_n_padded=384"
+        &wide_unpack.arguments[4..],
+        &[8240, 2560, 8320],
+        "8240-row wide projection must pass logical size_n=8240 and size_n_padded=8320"
     );
-    let hc_rescale = hc_launches
+    let wide_rescale = wide_launches
         .iter()
         .find(|l| l.name == marlin_dense::RESCALE_S32_TO_BF16)
-        .expect("336-row HC rescales logical rows");
-    assert_eq!(&hc_rescale.arguments[4..], &[512, 336]);
+        .expect("8240-row wide projection rescales logical rows");
+    assert_eq!(&wide_rescale.arguments[4..], &[512, 8240]);
 
     // 9. OFF path: M=512 prefill never runs INT8 TC.
     let req_off = off_exec.acquire().unwrap();
