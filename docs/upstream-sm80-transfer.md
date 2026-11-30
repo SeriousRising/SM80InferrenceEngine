@@ -117,3 +117,22 @@ Each cell is the median of nine warm CPU-wall observations, including refreshing
 ### TensorFold’s per-request stopping rule on native MTP
 
 A native four-draft run logged the sampled token probabilities and accepted prefix for every lane while leaving execution unchanged. In 1,525 full verification groups of four requests, TensorFold’s default cumulative confidence threshold of 0.4 would have removed **3,382 of 30,500 target rows (11.1%)**. It would also have dropped **924 of 18,548 proposals that the target accepted (5.0%)**. In **1,039 groups (68.1%)**, the four requests wanted different depths. Native currently pays for one common depth. This trace measures the trade-off available to a mixed-length verifier. A serving gain still depends on the actual time to verify those row counts and how much additional generation the shorter chains require. [TensorFold per-lane stopping rule](https://github.com/ashhart/TensorFold/blob/33e71646259b57f7e2ea83175dfc8823dde134f5/zig/src/families/flashnext/cuda_mtp.zig#L53-L75)
+
+## Reproduce the combined native profile
+
+Use the PyTorch 2.13 CUDA environment and the target and draft weights described in the [native DFlash2 build](qwen-dflash2.md). `TENSORFOLD_DIR` is a local checkout of the audited repository. `PACKAGE_DIR` holds the export and its matching bridge. `DRAFTER_DIR` and `TARGET_DIR` contain the real drafter and the unquantized target embedding and head tables.
+
+```bash
+mkdir -p "$PACKAGE_DIR"
+git -C "$TENSORFOLD_DIR" show \
+  33e71646259b57f7e2ea83175dfc8823dde134f5:zig/src/families/flashnext/draft_vocab_default.txt |
+  python3 -c 'import json, sys; print(json.dumps(list(map(int, sys.stdin)), separators=(",", ":")))' \
+  > "$PACKAGE_DIR/draft-ids.json"
+python3 tools/build_qwen_dflash2_bridge.py --fused-gconv --draft-graphs \
+  --output "$PACKAGE_DIR/libsm80_dflash2.so"
+python3 tools/export_qwen_dflash2.py --drafter "$DRAFTER_DIR" --target "$TARGET_DIR" \
+  --grouped-attention --fused-gconv --draft-vocab "$PACKAGE_DIR/draft-ids.json" \
+  --output "$PACKAGE_DIR/qwen-dflash2.pt"
+```
+
+The 79,591-ID JSON in this command has SHA-256 `a67df4c40cc68554071e8d2dc8b98fc1387d707dbfd68f8ab8f8a31d7781e593`. Point the native DFlash2 server’s existing `--dflash2` argument at the resulting model and keep the seven-token verifier. For the full-vocabulary fusion comparison, export using only `--fused-gconv`. The optional padded graph measurement uses the same model archive as its eager control. Building with `--draft-graphs` makes replay available, and the launch environment selects it explicitly.
