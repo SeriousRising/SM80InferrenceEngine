@@ -1212,6 +1212,42 @@ def check_conv_prepare_parity(
                     f"{case['name']} failed conv_prepare_ba_prefill_v5 parity: "
                     f"state={state_max}, q={q_max}, k={k_max}, v={v_max}, g={g_max}, bet={bet_max}"
                 )
+        # Finite gate overflow edge case (A_log=88, x_gate=20 -> raw g=-Inf):
+        # direct-log v5 must floor at logf(1e-38f) and produce finite outputs (zero NaNs).
+        ov = make_conv_prepare_prefill_case([64], has_initial_state=False, include_null=False, seed=9901, device=device)
+        ov["A_log"][0] = 88.0
+        ov["dt_bias"][0] = torch.tensor(0.0, dtype=torch.bfloat16, device=device)
+        ov["ba"][:, GDN_HV + 0] = torch.tensor(20.0, dtype=torch.bfloat16, device=device)
+        ov_ref = reference_conv_prepare_ba_prefill_torch(
+            ov["x_qkvz"], ov["conv_w"], ov["conv_state"], ov["conv_state_indices"],
+            ov["num_accepted"], ov["query_starts"], ov["A_log"], ov["ba"], ov["dt_bias"],
+        )
+        ov_state = ov["conv_state"].clone()
+        ov_q = torch.empty((64, GDN_H, GDN_K), dtype=torch.bfloat16, device=device)
+        ov_k = torch.empty((64, GDN_H, GDN_K), dtype=torch.float32, device=device)
+        ov_v = torch.empty((64, GDN_HV, GDN_V), dtype=torch.bfloat16, device=device)
+        ov_g = torch.empty((64, GDN_HV), dtype=torch.float32, device=device)
+        ov_beta = torch.empty((64, GDN_HV), dtype=torch.float32, device=device)
+        driver.launch(
+            v5_entry,
+            (1, ov["batch"] * GDN_CONV_CHUNKS, 1),
+            [
+                ov["x_qkvz"], ov["conv_w"], ov_state, ov["conv_state_indices"],
+                ov["num_accepted"], ov["query_starts"], 0, ov_q, ov_k, ov_v,
+                ov["A_log"], ov["ba"], ov["dt_bias"], ov_g, ov_beta,
+                Q_SCALE, 1.0, 20.0, ov["batch"], ov["num_cache_lines"],
+                GDN_QKVZ_WIDTH, GDN_CONV_DIM,
+            ],
+            stream_ptr,
+        )
+        torch.cuda.synchronize()
+        ov_ref_g = torch.minimum(torch.log(torch.clamp(ov_ref["decay"], min=1e-38)), torch.zeros_like(ov_ref["decay"]))
+        if not torch.isfinite(ov_g).all():
+            raise AssertionError("conv_prepare_ba_prefill_v5 produced non-finite log-decay on A_log=88, x_gate=20")
+        if float((ov_g - ov_ref_g).abs().max().item()) > CONV_PREPARE_MAX_ABS_TOL:
+            raise AssertionError(
+                f"conv_prepare_ba_prefill_v5 finite-overflow mismatch: max_abs={float((ov_g - ov_ref_g).abs().max().item())}"
+            )
     return results
 
 

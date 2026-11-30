@@ -48,7 +48,7 @@ extern "C" __global__ void router_top10_cuda(
   float local_sum = 0.0f;
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
-    const float e = __expf(vals[i] - max_logit);
+    const float e = expf(vals[i] - max_logit);
     probs[i] = e;
     local_sum += e;
   }
@@ -150,7 +150,7 @@ extern "C" __global__ void silu_and_mul_strided_bf16(
       x + static_cast<int64_t>(token) * static_cast<int64_t>(row_stride);
   const float gate = __bfloat162float(row[col]);
   const float up = __bfloat162float(row[col + 640]);
-  const float sig = 1.0f / (1.0f + __expf(-gate));
+  const float sig = 1.0f / (1.0f + expf(-gate));
   out[static_cast<int64_t>(token) * 640 + col] =
       __float2bfloat16_rn(gate * sig * up);
 }
@@ -190,7 +190,7 @@ extern "C" __global__ void moe_reduce_shared_gate_strided_bf16(
       __bfloat1622float2(shared2[static_cast<int64_t>(token) * 1280 + pair_col]);
   const float g_raw = __bfloat162float(
       shared_gate[static_cast<int64_t>(token) * static_cast<int64_t>(shared_gate_stride)]);
-  const float gate = 1.0f / (1.0f + __expf(-g_raw));
+  const float gate = 1.0f / (1.0f + expf(-g_raw));
   out2[static_cast<int64_t>(token) * 1280 + pair_col] = __halves2bfloat162(
       __float2bfloat16_rn(acc0 + sh.x * gate),
       __float2bfloat16_rn(acc1 + sh.y * gate));
@@ -261,7 +261,7 @@ extern "C" __global__ __launch_bounds__(32) void moe_reduce_shared_gate_strided_
 
   const float g_raw = __bfloat162float(
       shared_gate[static_cast<int64_t>(token) * static_cast<int64_t>(shared_gate_stride)]);
-  const float gate = 1.0f / (1.0f + __expf(-g_raw));
+  const float gate = 1.0f / (1.0f + expf(-g_raw));
 
   const __nv_bfloat162 o0 = __halves2bfloat162(
       __float2bfloat16_rn(acc0 + s0.x * gate),
@@ -543,7 +543,7 @@ DEFINE_MOE_ALIGN_FAST(64)
 #undef DEFINE_MOE_ALIGN_FAST
 
 // Wave V3: 1-pass M<=3072 Marlin M=32 MoE alignment (er_reg[30], no 2-pass fallback branch,
-// < 64 regs / 0 B spills at 1024 threads, bit-exact with marlin_moe_align32_fast_e512_k10).
+// 64 regs / 0 B stack / 0 B spills on SM80 CUDA 12.9 at 1024 threads, bit-exact with marlin_moe_align32_fast_e512_k10).
 extern "C" __global__ __launch_bounds__(1024) void marlin_moe_align32_fast3072_e512_k10(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -642,7 +642,7 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_fused_e512
     float local_sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
-      const float e = __expf(vals[i] - max_logit);
+      const float e = expf(vals[i] - max_logit);
       probs[i] = e;
       local_sum += e;
     }
@@ -1059,7 +1059,7 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_m8_v2_e512
     if (!row_bad && lane < topk) {
       const float max_val = order_key_to_float(max_u16);
       const float val = order_key_to_float(static_cast<uint16_t>(k >> 16));
-      w = __expf(val - max_val);
+      w = expf(val - max_val);
     }
 
     float selected_sum = w;
@@ -1335,7 +1335,7 @@ extern "C" __global__ __launch_bounds__(128) void moe_reduce_shared_gate_strided
 
   const float g_raw = __bfloat162float(
       shared_gate[static_cast<int64_t>(token) * static_cast<int64_t>(shared_gate_stride)]);
-  const float gate = 1.0f / (1.0f + __expf(-g_raw));
+  const float gate = 1.0f / (1.0f + expf(-g_raw));
 
   const __nv_bfloat162 o0 = __halves2bfloat162(
       __float2bfloat16_rn(acc0 + s0.x * gate),
@@ -1500,10 +1500,10 @@ extern "C" __global__ __launch_bounds__(128) void ple_short_conv_prefill_cuda(
     const float c2 = __bfloat162float(__float2bfloat16_rn(acc2));
     const float c3 = __bfloat162float(__float2bfloat16_rn(acc3));
 
-    const float co0 = __bfloat162float(__float2bfloat16_rn(c0 / (1.0f + __expf(-c0))));
-    const float co1 = __bfloat162float(__float2bfloat16_rn(c1 / (1.0f + __expf(-c1))));
-    const float co2 = __bfloat162float(__float2bfloat16_rn(c2 / (1.0f + __expf(-c2))));
-    const float co3 = __bfloat162float(__float2bfloat16_rn(c3 / (1.0f + __expf(-c3))));
+    const float co0 = __bfloat162float(__float2bfloat16_rn(c0 / (1.0f + expf(-c0))));
+    const float co1 = __bfloat162float(__float2bfloat16_rn(c1 / (1.0f + expf(-c1))));
+    const float co2 = __bfloat162float(__float2bfloat16_rn(c2 / (1.0f + expf(-c2))));
+    const float co3 = __bfloat162float(__float2bfloat16_rn(c3 / (1.0f + expf(-c3))));
 
     const int64_t row_off = static_cast<int64_t>(t) * C + c_base;
     const uint2 res_raw = *reinterpret_cast<const uint2*>(residual_ptr + row_off);

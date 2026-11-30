@@ -34438,6 +34438,42 @@ fn wave_v2a_gdn_linear_conv_window_commit_lifecycle() {
     .unwrap();
     assert!(err.to_string().contains("--gdn-decode-fast"), "{err}");
 
+    // Legacy gdn_cuda pack without dedicated *_window_cuda entries must be rejected at startup
+    // when --gdn-linear-conv-window-commit is enabled (never pass null snapshot_ptr to legacy kernels).
+    let legacy_gdn_dir = Directory::new();
+    gdn_cuda::write_mock_pack_with_fused_norm(&legacy_gdn_dir.0, false);
+    {
+        let manifest_path = legacy_gdn_dir.0.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest["kernels"].as_array_mut().unwrap().retain(|entry| {
+            let name = entry["name"].as_str().unwrap_or("");
+            name != gdn_cuda::CONV_PREPARE_BA_WINDOW_KERNEL
+                && name != gdn_cuda::CONV_PREPARE_BA_K8_WINDOW_KERNEL
+        });
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+    let legacy_err = load_range(
+        &ctx,
+        &pkg,
+        &k8_layer0,
+        &ExecutorOptions {
+            gdn_cuda_kernels: Some(legacy_gdn_dir.0.clone()),
+            gdn_linear_conv_window_commit: true,
+            ..base_opts.clone()
+        },
+    )
+    .err()
+    .expect("legacy gdn_cuda pack without *_window_cuda must be rejected at startup");
+    assert!(
+        legacy_err.to_string().contains("rebuild"),
+        "expected rebuild hint for legacy gdn_cuda pack, got: {legacy_err}"
+    );
+
     // 0 B VRAM delta vs baseline.
     let baseline = load_range(&ctx, &pkg, &k8_layer0, &base_opts).unwrap();
     let mut exec = load_range(
@@ -34460,8 +34496,9 @@ fn wave_v2a_gdn_linear_conv_window_commit_lifecycle() {
     exec.initialize_fresh(req0).unwrap();
     assert_eq!(exec.slots[req0.slot_index()].conv_offset, 0);
 
-    // 1. Multi-round linear decode (T<=5): snapshot_ptr == 0, conv_accepted tracks conv_offset + 1,
-    //    and commit_many launches ZERO gdn_batch_commit_restore_cuda / gdn_restore_conv kernels!
+    // 1. Multi-round linear decode (T<=5): dispatches dedicated CONV_PREPARE_BA_K8_WINDOW_KERNEL
+    //    with snapshot_ptr == 0, conv_accepted tracks conv_offset + 1, and commit_many launches
+    //    ZERO gdn_batch_commit_restore_cuda / gdn_restore_conv kernels!
     for (round, (expected_offset, accept)) in [(0usize, 3usize), (3, 4), (4, 1)].iter().enumerate()
     {
         mock::clear_launches();
@@ -34473,7 +34510,7 @@ fn wave_v2a_gdn_linear_conv_window_commit_lifecycle() {
         );
         let conv_launches: Vec<_> = mock::launches()
             .into_iter()
-            .filter(|l| l.name == gdn_cuda::CONV_PREPARE_BA_K8_KERNEL)
+            .filter(|l| l.name == gdn_cuda::CONV_PREPARE_BA_K8_WINDOW_KERNEL)
             .collect();
         assert_eq!(
             conv_launches.len(),
@@ -34557,14 +34594,41 @@ fn wave_v2a_gdn_linear_conv_window_commit_lifecycle() {
     mock::clear_launches();
     let _ = exec.bench_step_generation(&[decode(req0, 5)]).unwrap();
     assert_eq!(exec.staging.conv_accepted.as_slice().unwrap()[0], 1);
-    for l in mock::launches()
-        .iter()
-        .filter(|l| l.name == gdn_cuda::CONV_PREPARE_BA_K8_KERNEL)
-    {
+    let post_tree_win: Vec<_> = mock::launches()
+        .into_iter()
+        .filter(|l| l.name == gdn_cuda::CONV_PREPARE_BA_K8_WINDOW_KERNEL)
+        .collect();
+    assert_eq!(post_tree_win.len(), 3);
+    for l in &post_tree_win {
         assert_eq!(l.arguments[6], 0);
     }
     exec.commit(req0, 3).unwrap();
     assert_eq!(exec.slots[req0.slot_index()].conv_offset, 3);
+
+    // 4b. Post-launch failure on a window-commit step invalidates the slot so neither a retry
+    //     nor fork() can observe overwritten conv history until release().
+    let req_abort = exec.fork(req0).unwrap();
+    exec.step_kind.set(StepKind::GenerationDecode);
+    let abort_err =
+        exec.run_timed_with_post_launch(&[decode(req_abort, 5)], None, None, false, |_| {
+            Err(ExecutorError::InvalidBatch(
+                "synthetic post-launch failure".to_owned(),
+            ))
+        });
+    assert!(abort_err.is_err());
+    assert!(
+        exec.slots[req_abort.slot_index()].conv_invalidated,
+        "post-launch failure on window-commit step must invalidate slot"
+    );
+    assert!(
+        exec.bench_step_generation(&[decode(req_abort, 5)]).is_err(),
+        "retrying invalidated slot must be rejected"
+    );
+    assert!(
+        exec.fork(req_abort).is_err(),
+        "forking invalidated slot must be rejected"
+    );
+    exec.release(req_abort).unwrap();
 
     // 5. k > 4 (token_count = 7 > 5) fallback: passes non-null snapshot_ptr, runs restore on commit,
     //    and resets conv_offset = 0.
@@ -35149,7 +35213,12 @@ fn qsa_v2b_split_histogram_dispatch_and_fused_prep_ring_modes() {
         ..baseline
     };
     let mut exec = load_range(&ctx, &package, &layer0, &opts).unwrap();
-    assert_eq!(exec.footprint().total(), bytes);
+    assert_eq!(
+        exec.footprint().total() - bytes,
+        qsa_cuda::QsaCudaSplitScratch::device_bytes_for(qsa_cuda::MAX_SPLIT_ROWS)
+            - qsa_cuda::QsaCudaSplitScratch::device_bytes_for(qsa_cuda::LEGACY_MAX_SPLIT_ROWS),
+        "--qsa-scores-fused-hist opts into 40-row split scratch (+1,130,880 B) while legacy split stays 16 rows"
+    );
     exec.step_kind.set(StepKind::GenerationDecode);
     let layer = exec.layers.iter().position(|&l| l == 3).unwrap();
     let staged = StagedStep {

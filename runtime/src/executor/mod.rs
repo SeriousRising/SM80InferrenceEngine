@@ -3872,6 +3872,10 @@ struct Slot {
     /// True when the pending decode step skipped `conv_snapshots` writes (`snapshot_ptr = nullptr`)
     /// so `commit_many` can advance `conv_offset` in O(1) without launching conv restore.
     used_conv_window_commit: bool,
+    /// True after a post-launch failure during a `used_conv_window_commit` step, because
+    /// in-place writes into `pool.conv` may have overwritten the committed 3-tap history.
+    /// Rejects subsequent steps and `fork()` until `initialize()` or `release()`.
+    conv_invalidated: bool,
 }
 
 impl Slot {
@@ -3892,6 +3896,7 @@ impl Slot {
             delta_step_write_bank: 0,
             conv_offset: 0,
             used_conv_window_commit: false,
+            conv_invalidated: false,
         }
     }
 
@@ -3912,6 +3917,13 @@ impl Slot {
     }
 
     fn begin_step(&mut self, kind: StepKind) -> Result<(), ExecutorError> {
+        if self.conv_invalidated {
+            return Err(ExecutorError::InvalidBatch(
+                "GDN conv state was overwritten by an aborted window-commit step; \
+                 reinitialize or release the slot"
+                    .to_owned(),
+            ));
+        }
         match self.state {
             SlotState::Ready => {
                 self.state = SlotState::StepPending(kind);
@@ -5699,27 +5711,54 @@ impl<'ctx> Layer0Executor<'ctx> {
                         cache_bytes += bytes;
                     }
                 };
-            for &layer in &layers {
-                if !is_qsa(layer) && !qkvz_bf16 {
-                    let stem = format!("layers.{layer}.linear_attn.in_proj_qkvz");
-                    if package
-                        .tensor_metadata_with_host(
-                            &format!("{stem}.sm80_w8a16_q"),
-                            options.host_tensors.as_deref(),
-                        )
-                        .is_some()
-                    {
-                        consider(
-                            w8a16_copy_names(&stem),
-                            QKVZ_WIDTH,
-                            HIDDEN_SIZE,
-                            DenseFormat::W8a16,
-                        );
+            // When `--prefill-w8a8-int8-tc` is active, W8A8 intercepts eligible W8A16
+            // prefill projections (`k % 16 == 0`) ahead of the BF16 dequant cache; prioritize
+            // weights that will actually hit the BF16 cache (e.g. W4A16 projections first).
+            for projection in &projection_plan {
+                if projection.replace
+                    && projection.format == DenseFormat::W4a16
+                    && matches!(
+                        int8_projection_shape(&projection.weight),
+                        Some((
+                            Int8ProjectionFamily::GdnOut | Int8ProjectionFamily::Qsa,
+                            _,
+                            _
+                        ))
+                    )
+                {
+                    consider(
+                        projection.names(),
+                        projection.n,
+                        projection.k,
+                        projection.format,
+                    );
+                }
+            }
+            if !options.prefill_w8a8_int8_tc {
+                for &layer in &layers {
+                    if !is_qsa(layer) && !qkvz_bf16 {
+                        let stem = format!("layers.{layer}.linear_attn.in_proj_qkvz");
+                        if package
+                            .tensor_metadata_with_host(
+                                &format!("{stem}.sm80_w8a16_q"),
+                                options.host_tensors.as_deref(),
+                            )
+                            .is_some()
+                        {
+                            consider(
+                                w8a16_copy_names(&stem),
+                                QKVZ_WIDTH,
+                                HIDDEN_SIZE,
+                                DenseFormat::W8a16,
+                            );
+                        }
                     }
                 }
             }
             for projection in &projection_plan {
                 if projection.replace
+                    && projection.format == DenseFormat::W8a16
+                    && !(options.prefill_w8a8_int8_tc && projection.k % 16 == 0)
                     && matches!(
                         int8_projection_shape(&projection.weight),
                         Some((
@@ -6077,13 +6116,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ),
             qsa_cache: qsa_cache_bytes,
             qsa_scratch: if qsa_count > 0 {
+                let qsa_split_max_rows = if options.qsa_scores_fused_hist {
+                    qsa_cuda::MAX_SPLIT_ROWS
+                } else if options.qsa_cuda_select_split {
+                    qsa_cuda::LEGACY_MAX_SPLIT_ROWS
+                } else {
+                    0
+                };
                 QsaScratch::device_bytes(
                     max_context,
                     parallel_elements,
                     flat,
                     options.qwen_slim_scratch,
                     options.qsa_cuda_select,
-                    options.qsa_cuda_select_split,
+                    qsa_split_max_rows,
                 )
             } else {
                 0
@@ -6191,6 +6237,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         let qsa = if states.iter().any(|pool| pool.qsa().is_some()) {
+            let qsa_split_max_rows = if options.qsa_scores_fused_hist {
+                qsa_cuda::MAX_SPLIT_ROWS
+            } else if options.qsa_cuda_select_split {
+                qsa_cuda::LEGACY_MAX_SPLIT_ROWS
+            } else {
+                0
+            };
             Some(QsaScratch::new(
                 ctx,
                 &stream,
@@ -6199,7 +6252,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 flat,
                 options.qwen_slim_scratch,
                 options.qsa_cuda_select,
-                options.qsa_cuda_select_split,
+                qsa_split_max_rows,
             )?)
         } else {
             None
@@ -6752,13 +6805,26 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("gdn_cuda")
             });
-            Some(gdn_cuda::GdnCudaBackend::load(
+            let loaded = gdn_cuda::GdnCudaBackend::load(
                 ctx,
                 &directory,
                 options.gdn_decode_fast,
                 options.gdn_prefill_norm_cuda,
                 extended_decode,
-            )?)
+            )?;
+            if options.gdn_linear_conv_window_commit && !loaded.has_conv_window(extended_decode) {
+                return Err(ExecutorError::Manifest(format!(
+                    "--gdn-linear-conv-window-commit requires `{}`{} in gdn_cuda \
+                     (rebuild with tools/build_kernels.py --set gdn_cuda)",
+                    gdn_cuda::CONV_PREPARE_BA_WINDOW_KERNEL,
+                    if extended_decode {
+                        format!(" and `{}`", gdn_cuda::CONV_PREPARE_BA_K8_WINDOW_KERNEL)
+                    } else {
+                        String::new()
+                    },
+                )));
+            }
+            Some(loaded)
         } else {
             None
         };
@@ -8941,6 +9007,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         slot.delta_step_write_bank = 0;
         slot.conv_offset = 0;
         slot.used_conv_window_commit = false;
+        slot.conv_invalidated = false;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
         if let Some(bp) = &mut self.batch_presence_topk {
@@ -8965,6 +9032,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         let from = self.validate_request(source)?;
         if self.slots[from].is_pending() {
             return Err(ExecutorError::StepPending);
+        }
+        if self.slots[from].conv_invalidated {
+            return Err(ExecutorError::InvalidBatch(
+                "cannot fork slot whose GDN conv state was invalidated by an aborted \
+                 window-commit step; reinitialize or release the slot"
+                    .to_owned(),
+            ));
         }
         if self.gdn_delta_replay {
             self.flush_gdn_delta_replay_slot(from)?;
@@ -9264,6 +9338,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.slots[index].delta_step_write_bank = 0;
         self.slots[index].conv_offset = 0;
         self.slots[index].used_conv_window_commit = false;
+        self.slots[index].conv_invalidated = false;
         Ok(())
     }
 
@@ -9362,6 +9437,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.slots[index].delta_step_write_bank = 0;
         self.slots[index].conv_offset = 0;
         self.slots[index].used_conv_window_commit = false;
+        self.slots[index].conv_invalidated = false;
         self.scratch.output_tokens[index] = 0;
         self.scratch.latest_step[index] = false;
         if let Some(bp) = &mut self.batch_presence_topk {
@@ -9605,8 +9681,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             Ok(())
         }) {
             for decode in batch {
-                // Keep the original error; every batch slot was begun, so this cannot fail.
-                let _ = self.slots[decode.request.slot_index()].abort_step();
+                let slot = &mut self.slots[decode.request.slot_index()];
+                if slot.used_conv_window_commit {
+                    slot.conv_invalidated = true;
+                }
+                let _ = slot.abort_step();
             }
             return Err(error);
         }
@@ -12027,6 +12106,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             .set(self.use_presence_topk20_for_batch(batch));
         self.head_topk_batch_presence20
             .set(self.use_batch_presence_topk20_for_batch(batch));
+        let mut step_launched = false;
         let result = (|| {
             let host_started = Instant::now();
             let staged = match prepared {
@@ -12055,6 +12135,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             // Recorded after staging, so gpu_seconds is launch work only and
             // never the host PLE gather/dequant or the metadata sync inside staging.
             let start = self.stream.record_event()?;
+            step_launched = true;
             if injections.is_some() {
                 *self.last_graph.borrow_mut() = GraphStepInfo::default();
                 self.launch_step(staged, batch.len() as u32, true)?;
@@ -12134,7 +12215,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.timed_kernels.borrow_mut().clear();
             for decode in batch {
                 // Keep the original error; every batch slot was begun, so this cannot fail.
-                let _ = self.slots[decode.request.slot_index()].abort_step();
+                // If a window-commit step had already launched kernels, its in-place writes
+                // into `pool.conv` may have overwritten committed history; invalidate the slot
+                // so retries or forks cannot observe rejected tokens.
+                let slot = &mut self.slots[decode.request.slot_index()];
+                if step_launched && slot.used_conv_window_commit {
+                    slot.conv_invalidated = true;
+                }
+                let _ = slot.abort_step();
             }
             return Err(error);
         }
@@ -17421,10 +17509,34 @@ impl<'ctx> Layer0Executor<'ctx> {
                         (CONV_DIM as i64).into(),
                     ];
                     if self.decode_slot_stride > MAX_TOKENS {
+                        if gdn_skip_conv_snapshot {
+                            self.timed(
+                                || gdn_cuda::CONV_PREPARE_BA_K8_WINDOW_KERNEL.to_owned(),
+                                || {
+                                    gdn_cuda.launch_conv_prepare_ba_k8_window(
+                                        &self.stream,
+                                        batch,
+                                        &conv_ba_args,
+                                    )
+                                },
+                            )?;
+                        } else {
+                            self.timed(
+                                || gdn_cuda::CONV_PREPARE_BA_K8_KERNEL.to_owned(),
+                                || {
+                                    gdn_cuda.launch_conv_prepare_ba_k8(
+                                        &self.stream,
+                                        batch,
+                                        &conv_ba_args,
+                                    )
+                                },
+                            )?;
+                        }
+                    } else if gdn_skip_conv_snapshot {
                         self.timed(
-                            || gdn_cuda::CONV_PREPARE_BA_K8_KERNEL.to_owned(),
+                            || gdn_cuda::CONV_PREPARE_BA_WINDOW_KERNEL.to_owned(),
                             || {
-                                gdn_cuda.launch_conv_prepare_ba_k8(
+                                gdn_cuda.launch_conv_prepare_ba_window(
                                     &self.stream,
                                     batch,
                                     &conv_ba_args,
@@ -18160,9 +18272,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             score_bucket >= qsa_cuda::SPLIT_MIN_SCORES_TOKENS
         };
-        let split_scratch = scratch.select_split.as_ref().filter(|_| {
+        let split_scratch = scratch.select_split.as_ref().filter(|split| {
             !step.prefill
-                && tokens <= qsa_cuda::MAX_SPLIT_ROWS as u32
+                && tokens <= split.max_rows() as u32
                 && deep
                 && self.qsa_cuda.as_ref().is_some_and(|pack| pack.has_split())
         });
@@ -22565,6 +22677,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let slot = &mut self.slots[index];
         slot.conv_offset = 0;
         slot.used_conv_window_commit = false;
+        slot.conv_invalidated = false;
         slot.used_qsa_ring_snapshot = false;
         slot.uses_c1_shared_recurrent = false;
         if let Some(sampler) = &mut self.samplers[index] {
@@ -23587,12 +23700,12 @@ impl<'ctx> QsaScratch<'ctx> {
         flat: usize,
         slim: bool,
         qsa_cuda_select: bool,
-        qsa_cuda_select_split: bool,
+        qsa_split_max_rows: usize,
     ) -> usize {
         let partial_slots = Self::partial_slots_for(flat, slim);
         let select_elems = Self::select_scratch_elements(max_context, flat, slim, qsa_cuda_select);
-        let split_bytes = if qsa_cuda_select_split {
-            qsa_cuda::QsaCudaSplitScratch::device_bytes()
+        let split_bytes = if qsa_split_max_rows > 0 {
+            qsa_cuda::QsaCudaSplitScratch::device_bytes_for(qsa_split_max_rows)
         } else {
             0
         };
@@ -23615,13 +23728,13 @@ impl<'ctx> QsaScratch<'ctx> {
         flat: usize,
         slim: bool,
         qsa_cuda_select: bool,
-        qsa_cuda_select_split: bool,
+        qsa_split_max_rows: usize,
     ) -> Result<Self, ExecutorError> {
         let rotary = crate::reference::qsa::ROTARY_DIM;
         let partial_slots = Self::partial_slots_for(flat, slim);
         let select_elems = Self::select_scratch_elements(max_context, flat, slim, qsa_cuda_select);
-        let select_split = qsa_cuda_select_split
-            .then(|| qsa_cuda::QsaCudaSplitScratch::new(ctx, stream))
+        let select_split = (qsa_split_max_rows > 0)
+            .then(|| qsa_cuda::QsaCudaSplitScratch::new(ctx, stream, qsa_split_max_rows))
             .transpose()?;
         let scratch = Self {
             max_context,

@@ -822,7 +822,7 @@ void gdn_recurrent_warp_k8_fused_norm(
 
 namespace {
 
-template <int MAX_TOK>
+template <int MAX_TOK, bool WRITE_SNAPSHOT = true>
 __device__ __forceinline__ void gdn_conv_prepare_ba_impl(
     const __nv_bfloat16* __restrict__ x_ptr,
     const __nv_bfloat16* __restrict__ w_ptr,
@@ -906,13 +906,16 @@ __device__ __forceinline__ void gdn_conv_prepare_ba_impl(
         neg_exp_a_log = -expf(A_log_ptr[head]);
     }
 
-    __nv_bfloat16* snap_base =
-        (snapshot_ptr != nullptr)
-            ? (snapshot_ptr +
-               (conv_state_idx - 1) * static_cast<int64_t>(MAX_TOK) *
-                   (static_cast<int64_t>(GDN_CONV_DIM) * 3) +
-               feat * 3)
-            : nullptr;
+    __nv_bfloat16* snap_base = nullptr;
+    if constexpr (WRITE_SNAPSHOT) {
+        if (snapshot_ptr != nullptr) {
+            snap_base =
+                snapshot_ptr +
+                (conv_state_idx - 1) * static_cast<int64_t>(MAX_TOK) *
+                    (static_cast<int64_t>(GDN_CONV_DIM) * 3) +
+                feat * 3;
+        }
+    }
 
     for (int64_t idx_token = 0; idx_token < req_seqlen; ++idx_token) {
         const int64_t token = query_start + idx_token;
@@ -922,12 +925,14 @@ __device__ __forceinline__ void gdn_conv_prepare_ba_impl(
             conv_base[2 + idx_token] = x_bf16;
         }
 
-        if (snapshot_ptr != nullptr && idx_token < MAX_TOK) {
-            __nv_bfloat16* snap_tok =
-                snap_base + idx_token * (static_cast<int64_t>(GDN_CONV_DIM) * 3);
-            snap_tok[0] = col1;
-            snap_tok[1] = col2;
-            snap_tok[2] = x_bf16;
+        if constexpr (WRITE_SNAPSHOT) {
+            if (snap_base != nullptr && idx_token < MAX_TOK) {
+                __nv_bfloat16* snap_tok =
+                    snap_base + idx_token * (static_cast<int64_t>(GDN_CONV_DIM) * 3);
+                snap_tok[0] = col1;
+                snap_tok[1] = col2;
+                snap_tok[2] = x_bf16;
+            }
         }
 
         const float sum = fmaf(
@@ -1066,7 +1071,74 @@ void gdn_conv_prepare_ba_k8_cuda(
     int32_t num_cache_lines,
     int64_t stride_x_token,
     int64_t stride_o_token) {
-    gdn_conv_prepare_ba_impl<8>(
+    gdn_conv_prepare_ba_impl<8, true>(
+        x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
+        query_start_loc_ptr, snapshot_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr,
+        ba_ptr, dt_bias_ptr, decay_ptr, beta_ptr, scale, softplus_beta,
+        softplus_threshold, batch, num_cache_lines, stride_x_token, stride_o_token);
+}
+
+// Wave V2A: Distinct window-commit entry points (WRITE_SNAPSHOT=false, snapshot_ptr unused)
+// so older hash-verified gdn_cuda packs without these symbols are rejected at startup when
+// --gdn-linear-conv-window-commit is enabled instead of dereferencing a null snapshot_ptr.
+extern "C" __global__ __launch_bounds__(128)
+void gdn_conv_prepare_ba_window_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    __nv_bfloat16* __restrict__ conv_state_ptr,
+    const int32_t* __restrict__ conv_state_indices_ptr,
+    const int32_t* __restrict__ num_accepted_tokens_ptr,
+    const int32_t* __restrict__ query_start_loc_ptr,
+    __nv_bfloat16* __restrict__ snapshot_ptr,
+    __nv_bfloat16* __restrict__ o_ptr,
+    float* __restrict__ q_ptr,
+    float* __restrict__ k_ptr,
+    __nv_bfloat16* __restrict__ v_ptr,
+    const float* __restrict__ A_log_ptr,
+    const __nv_bfloat16* __restrict__ ba_ptr,
+    const __nv_bfloat16* __restrict__ dt_bias_ptr,
+    float* __restrict__ decay_ptr,
+    float* __restrict__ beta_ptr,
+    float scale,
+    float softplus_beta,
+    float softplus_threshold,
+    int32_t batch,
+    int32_t num_cache_lines,
+    int64_t stride_x_token,
+    int64_t stride_o_token) {
+    gdn_conv_prepare_ba_impl<GDN_SNAPSHOT_TOKENS, false>(
+        x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
+        query_start_loc_ptr, snapshot_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr,
+        ba_ptr, dt_bias_ptr, decay_ptr, beta_ptr, scale, softplus_beta,
+        softplus_threshold, batch, num_cache_lines, stride_x_token, stride_o_token);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void gdn_conv_prepare_ba_k8_window_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    __nv_bfloat16* __restrict__ conv_state_ptr,
+    const int32_t* __restrict__ conv_state_indices_ptr,
+    const int32_t* __restrict__ num_accepted_tokens_ptr,
+    const int32_t* __restrict__ query_start_loc_ptr,
+    __nv_bfloat16* __restrict__ snapshot_ptr,
+    __nv_bfloat16* __restrict__ o_ptr,
+    float* __restrict__ q_ptr,
+    float* __restrict__ k_ptr,
+    __nv_bfloat16* __restrict__ v_ptr,
+    const float* __restrict__ A_log_ptr,
+    const __nv_bfloat16* __restrict__ ba_ptr,
+    const __nv_bfloat16* __restrict__ dt_bias_ptr,
+    float* __restrict__ decay_ptr,
+    float* __restrict__ beta_ptr,
+    float scale,
+    float softplus_beta,
+    float softplus_threshold,
+    int32_t batch,
+    int32_t num_cache_lines,
+    int64_t stride_x_token,
+    int64_t stride_o_token) {
+    gdn_conv_prepare_ba_impl<8, false>(
         x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
         query_start_loc_ptr, snapshot_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr,
         ba_ptr, dt_bias_ptr, decay_ptr, beta_ptr, scale, softplus_beta,

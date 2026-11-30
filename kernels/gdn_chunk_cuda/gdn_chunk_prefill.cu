@@ -788,10 +788,12 @@ void gdn_chunk64_wy_prep_v5_cuda(
 
     __shared__ Stage1V5Smem smem;
 
-    // Phase 1.1: Load direct log-decay g (already clamped <= 0 by conv_prepare_v5) and beta,
-    // and compute inclusive prefix sum g_cum[0..63] in FP32 without logf/fmaxf.
+    // Phase 1.1: Load direct log-decay g (clamped to [logf(1e-38f), 0] to match
+    // reference floor and guard finite gate overflow/NaN) and beta, and compute
+    // inclusive prefix sum g_cum[0..63] in FP32 without logf.
     if (tid < GDN_CHUNK) {
-        float val = (tid < L) ? decay[(t_start + tid) * GDN_HV + i_hv] : 0.0f;
+        constexpr float kMinLogDecay = -87.4982300f;
+        float val = (tid < L) ? fminf(fmaxf(decay[(t_start + tid) * GDN_HV + i_hv], kMinLogDecay), 0.0f) : 0.0f;
         const float bet_val = (tid < L) ? beta[(t_start + tid) * GDN_HV + i_hv] : 0.0f;
         #pragma unroll
         for (int offset = 1; offset < 32; offset <<= 1) {
@@ -2133,7 +2135,12 @@ __device__ __forceinline__ void gdn_conv_prepare_ba_prefill_impl(
                     : x_gate;
             const float g = -gdn_expf<FAST_EXP>(A_log_ptr[head]) * softplus_x;
             if constexpr (DIRECT_G) {
-                decay_ptr[gate_offset] = fminf(g, 0.0f);
+                // Match reference `fminf(logf(fmaxf(expf(g), 1e-38f)), 0.0f)`:
+                // `logf(1e-38f) == -87.4982300f` prevents finite gate overflow
+                // (`A_log=88, x_gate=20 -> g=-Inf`) or NaN from reaching the
+                // causal diagonal `g_r - g_c` as `-Inf - -Inf = NaN`.
+                constexpr float kMinLogDecay = -87.4982300f;
+                decay_ptr[gate_offset] = fminf(fmaxf(g, kMinLogDecay), 0.0f);
             } else {
                 decay_ptr[gate_offset] = expf(g);
             }

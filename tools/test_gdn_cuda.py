@@ -490,6 +490,8 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
         "gdn_prefill_warp": arguments(RECURRENT_ARGUMENTS),
         "gdn_recurrent_warp": arguments(RECURRENT_ARGUMENTS),
         "gdn_conv_prepare_ba_cuda": arguments(CONV_PREPARE_BA_ARGUMENTS),
+        "gdn_conv_prepare_ba_window_cuda": arguments(CONV_PREPARE_BA_ARGUMENTS),
+        "gdn_conv_prepare_ba_k8_window_cuda": arguments(CONV_PREPARE_BA_ARGUMENTS),
         "gdn_gated_rms_norm_cuda": arguments(GATED_RMS_NORM_ARGUMENTS),
         "gdn_gated_rms_norm_v2_cuda": arguments(GATED_RMS_NORM_ARGUMENTS),
         "gdn_recurrent_warp_k8": arguments(RECURRENT_ARGUMENTS),
@@ -896,8 +898,13 @@ def check_conv_prepare_ba_parity(driver: Driver, functions: dict[str, Any], devi
         f"  conv_ba_nullptr_o                PASS (conv/snap exact, q_max={q_null_max:.3e}, k_max={k_null_max:.3e})"
     )
 
-    # Wave V2A (--gdn-linear-conv-window-commit): multi-round linear window commit with
-    # snapshot_ptr = nullptr (0) and sliding conv_offset in 0..=4 without any snapshot restore.
+    # Wave V2A (--gdn-linear-conv-window-commit): multi-round linear window commit using the
+    # dedicated gdn_conv_prepare_ba_window_cuda entry (WRITE_SNAPSHOT=false, snapshot_ptr = 0)
+    # with sliding conv_offset in 0..=4 without any snapshot restore.
+    win_entry = functions["gdn_conv_prepare_ba_window_cuda"]
+    win_local = driver.local_size_bytes(win_entry[1])
+    if win_local != 0:
+        raise AssertionError(f"gdn_conv_prepare_ba_window_cuda spilled {win_local} B to local memory")
     win_data0 = make_conv_prepare_ba_inputs([5, 4], [1, 1], device, seed=9292)
     conv_win = win_data0["conv_state"].clone()
     conv_restore_ref = win_data0["conv_state"].clone()
@@ -923,7 +930,7 @@ def check_conv_prepare_ba_parity(driver: Driver, functions: dict[str, Any], devi
         d_w = torch.full((r_data["rows"], HV), -5.0, dtype=torch.float32, device=device)
         b_w = torch.full((r_data["rows"], HV), -5.0, dtype=torch.float32, device=device)
         driver.launch(
-            entry,
+            win_entry,
             (r_data["batch"], CONV_DIM // K, 1),
             [
                 r_data["qkvz"],

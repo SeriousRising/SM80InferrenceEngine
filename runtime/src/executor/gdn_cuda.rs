@@ -37,6 +37,8 @@ pub(crate) const RECURRENT_K8_KERNEL: &str = "gdn_recurrent_warp_k8";
 pub(crate) const RECURRENT_K8_FUSED_NORM_KERNEL: &str = "gdn_recurrent_warp_k8_fused_norm";
 pub(crate) const CONV_PREPARE_BA_KERNEL: &str = "gdn_conv_prepare_ba_cuda";
 pub(crate) const CONV_PREPARE_BA_K8_KERNEL: &str = "gdn_conv_prepare_ba_k8_cuda";
+pub(crate) const CONV_PREPARE_BA_WINDOW_KERNEL: &str = "gdn_conv_prepare_ba_window_cuda";
+pub(crate) const CONV_PREPARE_BA_K8_WINDOW_KERNEL: &str = "gdn_conv_prepare_ba_k8_window_cuda";
 pub(crate) const GATED_RMS_NORM_KERNEL: &str = "gdn_gated_rms_norm_cuda";
 pub(crate) const GATED_RMS_NORM_V2_KERNEL: &str = "gdn_gated_rms_norm_v2_cuda";
 pub(crate) const BATCH_COMMIT_RESTORE_KERNEL: &str = "gdn_batch_commit_restore_cuda";
@@ -460,6 +462,61 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         Ok(stream.launch(function, config, args)?)
     }
 
+    pub fn has_conv_window(&self, require_k8: bool) -> bool {
+        self.functions.contains_key(CONV_PREPARE_BA_WINDOW_KERNEL)
+            && (!require_k8
+                || self
+                    .functions
+                    .contains_key(CONV_PREPARE_BA_K8_WINDOW_KERNEL))
+    }
+
+    pub fn launch_conv_prepare_ba_window(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), CONV_PREPARE_BA_ARGS.len());
+        let spec = self.specs.get(CONV_PREPARE_BA_WINDOW_KERNEL).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "--gdn-linear-conv-window-commit requires {CONV_PREPARE_BA_WINDOW_KERNEL} in gdn_cuda \
+                 (rebuild with tools/build_kernels.py --set gdn_cuda)"
+            ))
+        })?;
+        let function = &self.functions[CONV_PREPARE_BA_WINDOW_KERNEL];
+        let config = LaunchConfig::new(
+            [batch, 80, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        Ok(stream.launch(function, config, args)?)
+    }
+
+    pub fn launch_conv_prepare_ba_k8_window(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), CONV_PREPARE_BA_ARGS.len());
+        let spec = self
+            .specs
+            .get(CONV_PREPARE_BA_K8_WINDOW_KERNEL)
+            .ok_or_else(|| {
+                ExecutorError::Manifest(format!(
+                    "--gdn-linear-conv-window-commit requires {CONV_PREPARE_BA_K8_WINDOW_KERNEL} in gdn_cuda \
+                     (rebuild with tools/build_kernels.py --set gdn_cuda)"
+                ))
+            })?;
+        let function = &self.functions[CONV_PREPARE_BA_K8_WINDOW_KERNEL];
+        let config = LaunchConfig::new(
+            [batch, 80, 1],
+            [spec.num_warps * 32, 1, 1],
+            spec.shared_memory_bytes,
+        );
+        Ok(stream.launch(function, config, args)?)
+    }
+
     pub fn has_gated_rms_norm(&self) -> bool {
         self.functions.contains_key(GATED_RMS_NORM_KERNEL)
     }
@@ -698,7 +755,10 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             abi::expected_arguments("gdn_recurrent_prepared").expect("gdn_recurrent_prepared ABI")
         }
         RECURRENT_K8_FUSED_NORM_KERNEL => RECURRENT_FUSED_NORM_ARGS,
-        CONV_PREPARE_BA_KERNEL | CONV_PREPARE_BA_K8_KERNEL => CONV_PREPARE_BA_ARGS,
+        CONV_PREPARE_BA_KERNEL
+        | CONV_PREPARE_BA_K8_KERNEL
+        | CONV_PREPARE_BA_WINDOW_KERNEL
+        | CONV_PREPARE_BA_K8_WINDOW_KERNEL => CONV_PREPARE_BA_ARGS,
         GATED_RMS_NORM_KERNEL | GATED_RMS_NORM_V2_KERNEL => GATED_RMS_NORM_ARGS,
         BATCH_COMMIT_RESTORE_KERNEL => BATCH_COMMIT_RESTORE_ARGS,
         RECURRENT_TREE_K8_KERNEL => RECURRENT_TREE_ARGS,
@@ -838,11 +898,17 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     }
     if matches!(
         spec.name.as_str(),
-        CONV_PREPARE_BA_KERNEL | CONV_PREPARE_BA_K8_KERNEL | CONV_PREPARE_BA_TREE_K8_KERNEL
+        CONV_PREPARE_BA_KERNEL
+            | CONV_PREPARE_BA_K8_KERNEL
+            | CONV_PREPARE_BA_WINDOW_KERNEL
+            | CONV_PREPARE_BA_K8_WINDOW_KERNEL
+            | CONV_PREPARE_BA_TREE_K8_KERNEL
     ) {
         let expected_tokens = if matches!(
             spec.name.as_str(),
-            CONV_PREPARE_BA_K8_KERNEL | CONV_PREPARE_BA_TREE_K8_KERNEL
+            CONV_PREPARE_BA_K8_KERNEL
+                | CONV_PREPARE_BA_K8_WINDOW_KERNEL
+                | CONV_PREPARE_BA_TREE_K8_KERNEL
         ) {
             8
         } else {
@@ -1070,6 +1136,40 @@ fn write_mock_pack_entries(
         serde_json::json!({
             "name": CONV_PREPARE_BA_K8_KERNEL,
             "entry_symbol": CONV_PREPARE_BA_K8_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(B, 80, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240,
+                "SEQLEN": 8, "STATE_LEN": 7, "SNAPSHOT_TOKENS": 8,
+                "STRIDE_CONV_STATE_SEQ": 71680, "STRIDE_STATE_INDICES": 8, "BA_STRIDE": 96,
+            },
+            "arguments": args_json(CONV_PREPARE_BA_ARGS),
+        }),
+        serde_json::json!({
+            "name": CONV_PREPARE_BA_WINDOW_KERNEL,
+            "entry_symbol": CONV_PREPARE_BA_WINDOW_KERNEL,
+            "cubin": "gdn_warp.cubin",
+            "sha256": hash,
+            "num_warps": 4,
+            "num_stages": 1,
+            "shared_memory_bytes": 0,
+            "hidden_arguments": [],
+            "grid": "(B, 80, 1)",
+            "constexprs": {
+                "H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240,
+                "SEQLEN": 5, "STATE_LEN": 7, "SNAPSHOT_TOKENS": 5,
+                "STRIDE_CONV_STATE_SEQ": 71680, "STRIDE_STATE_INDICES": 5, "BA_STRIDE": 96,
+            },
+            "arguments": args_json(CONV_PREPARE_BA_ARGS),
+        }),
+        serde_json::json!({
+            "name": CONV_PREPARE_BA_K8_WINDOW_KERNEL,
+            "entry_symbol": CONV_PREPARE_BA_K8_WINDOW_KERNEL,
             "cubin": "gdn_warp.cubin",
             "sha256": hash,
             "num_warps": 4,

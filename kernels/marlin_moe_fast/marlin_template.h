@@ -1832,7 +1832,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
                   reinterpret_cast<const nv_bfloat162*>(&inputs)[j]);
               const float act = has_caps
                   ? sm80_moe::softcapped_swiglu_scalar(gu.x, gu.y, gate_cap, up_cap)
-                  : (gu.x / (1.0f + __expf(-gu.x))) * gu.y;
+                  : (gu.x / (1.0f + expf(-gu.x))) * gu.y;
               reinterpret_cast<nv_bfloat16*>(&result)[4 * i + j] =
                   __float2bfloat16_rn(act);
             }

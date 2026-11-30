@@ -34,6 +34,7 @@ pub(crate) const TREE_REMAP_SELECTION_KERNEL: &str = "qsa_tree_remap_selection_c
 pub(crate) const TREE_COMMIT_COMPACT_KERNEL: &str = "qsa_tree_commit_compact_cuda";
 pub(crate) const TREE_SHORT_SELECTION_KERNEL: &str = "qsa_tree_short_selection_cuda";
 
+pub(crate) const LEGACY_MAX_SPLIT_ROWS: usize = 16;
 pub(crate) const MAX_SPLIT_ROWS: usize = 40;
 pub(crate) const PREP_KERNEL: &str = "qsa_prep_fused_cuda";
 pub(crate) const HIST12_BINS: usize = 4096;
@@ -185,10 +186,12 @@ const TREE_COMMIT_COMPACT_ARGS: &[(&str, &str)] = &[
     ("compact_streams", "i32"),
 ];
 
-/// Scratch buffers for Wave Q31 `--qsa-cuda-select-split`.
+/// Scratch buffers for Wave Q31 `--qsa-cuda-select-split` (16 rows = 753,920 B legacy;
+/// 40 rows = 1,884,800 B when `--qsa-scores-fused-hist` opts into batched split selection).
 /// Allocated ONLY when `options.qsa_cuda_select_split` is enabled (0 B when off).
 /// `global_hist` is zeroed once at initialization and self-zeroed by Kernel 2 on every run.
 pub(crate) struct QsaCudaSplitScratch<'ctx> {
+    max_rows: usize,
     pub global_hist: DeviceBuffer<'ctx, u32>,
     pub meta: DeviceBuffer<'ctx, u32>,
     pub cand_keys: DeviceBuffer<'ctx, u32>,
@@ -196,25 +199,34 @@ pub(crate) struct QsaCudaSplitScratch<'ctx> {
 }
 
 impl<'ctx> QsaCudaSplitScratch<'ctx> {
-    pub const fn device_bytes() -> usize {
-        MAX_SPLIT_ROWS * HIST12_BINS * size_of::<u32>()
-            + MAX_SPLIT_ROWS * SPLIT_META_STRIDE * size_of::<u32>()
-            + MAX_SPLIT_ROWS * CAND_CAP * size_of::<u32>()
-            + MAX_SPLIT_ROWS * CAND_CAP * size_of::<i32>()
+    pub const fn device_bytes_for(max_rows: usize) -> usize {
+        max_rows * HIST12_BINS * size_of::<u32>()
+            + max_rows * SPLIT_META_STRIDE * size_of::<u32>()
+            + max_rows * CAND_CAP * size_of::<u32>()
+            + max_rows * CAND_CAP * size_of::<i32>()
     }
 
-    pub fn new(ctx: &'ctx Context, stream: &Stream<'ctx>) -> Result<Self, ExecutorError> {
-        let hist_len = MAX_SPLIT_ROWS * HIST12_BINS;
+    pub fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
+    pub fn new(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        max_rows: usize,
+    ) -> Result<Self, ExecutorError> {
+        let hist_len = max_rows * HIST12_BINS;
         let global_hist = ctx.allocate::<u32>(hist_len)?;
-        let meta = ctx.allocate::<u32>(MAX_SPLIT_ROWS * SPLIT_META_STRIDE)?;
-        let cand_keys = ctx.allocate::<u32>(MAX_SPLIT_ROWS * CAND_CAP)?;
-        let cand_idx = ctx.allocate::<i32>(MAX_SPLIT_ROWS * CAND_CAP)?;
+        let meta = ctx.allocate::<u32>(max_rows * SPLIT_META_STRIDE)?;
+        let cand_keys = ctx.allocate::<u32>(max_rows * CAND_CAP)?;
+        let cand_idx = ctx.allocate::<i32>(max_rows * CAND_CAP)?;
         // `allocate_pinned` zeroes host memory; copy once so `global_hist` starts all-zero
         // and stays self-zeroed after every Kernel 2 invocation (zero cuMemset in graphs).
         let zeros = ctx.allocate_pinned::<u32>(hist_len)?;
         stream.copy_from_host_async(&zeros, &global_hist)?;
         stream.record_event()?.synchronize()?;
         Ok(Self {
+            max_rows,
             global_hist,
             meta,
             cand_keys,
@@ -1109,10 +1121,17 @@ mod tests {
         write_mock_pack(&full.0);
         let backend = QsaCudaBackend::load(&ctx, &full.0).unwrap();
         assert!(backend.has_split());
-        assert_eq!(QsaCudaSplitScratch::device_bytes(), 1_884_800);
+        assert_eq!(
+            QsaCudaSplitScratch::device_bytes_for(LEGACY_MAX_SPLIT_ROWS),
+            753_920
+        );
+        assert_eq!(
+            QsaCudaSplitScratch::device_bytes_for(MAX_SPLIT_ROWS),
+            1_884_800
+        );
         assert_eq!(MAX_SPLIT_ROWS, 40);
 
-        let split_scratch = QsaCudaSplitScratch::new(&ctx, &stream).unwrap();
+        let split_scratch = QsaCudaSplitScratch::new(&ctx, &stream, MAX_SPLIT_ROWS).unwrap();
         let scores = ctx.allocate::<f32>(16 * 8192).unwrap();
         let positions = ctx.allocate::<i32>(16).unwrap();
         let selection = ctx.allocate::<i32>(16 * qsa::SELECTION_STRIDE).unwrap();

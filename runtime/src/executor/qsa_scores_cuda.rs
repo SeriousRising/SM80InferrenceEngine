@@ -172,16 +172,18 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
                 }
             }
         }
-        let images = super::manifest::verify_cubins(directory, specs.values())?;
+        let active_specs: Vec<_> = specs
+            .values()
+            .filter(|spec| {
+                !(spec.name.contains("_persist") && !persistent
+                    || spec.name.ends_with("_hist_cuda")
+                        && (!hist || spec.name.contains("_persist") != persistent))
+            })
+            .collect();
+        let images = super::manifest::verify_cubins(directory, active_specs.iter().copied())?;
         let mut modules = HashMap::new();
         let mut functions = HashMap::new();
-        for spec in specs.values() {
-            if spec.name.contains("_persist") && !persistent
-                || spec.name.ends_with("_hist_cuda")
-                    && (!hist || spec.name.contains("_persist") != persistent)
-            {
-                continue;
-            }
+        for spec in active_specs {
             if !modules.contains_key(&spec.cubin) {
                 modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
             }

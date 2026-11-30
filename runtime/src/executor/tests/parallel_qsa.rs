@@ -2926,15 +2926,18 @@ fn qsa_cuda_select_split_validation_vram_dispatch_and_legacy_fallback() {
     assert!(off_exec.qsa.as_ref().unwrap().select_split.is_none());
     drop(off_exec);
 
-    // 3. Opt-in ON: allocates exact QsaCudaSplitScratch::device_bytes() (< 0.75 MiB).
+    // 3. Legacy opt-in ON (without --qsa-scores-fused-hist): preserves exact 16-row allocation (753,920 B < 0.75 MiB).
     let on_opts = ExecutorOptions {
         qsa_cuda_select_split: true,
         ..off_opts.clone()
     };
     let mut exec = load_range(&ctx, &package, &directory, &on_opts).unwrap();
     assert!(exec.qsa.as_ref().unwrap().select_split.is_some());
-    let expected_delta = super::qsa_cuda::QsaCudaSplitScratch::device_bytes();
-    assert_eq!(expected_delta, 1_884_800);
+    let expected_delta = super::qsa_cuda::QsaCudaSplitScratch::device_bytes_for(
+        super::qsa_cuda::LEGACY_MAX_SPLIT_ROWS,
+    );
+    assert_eq!(expected_delta, 753_920);
+    assert_eq!(super::qsa_cuda::LEGACY_MAX_SPLIT_ROWS, 16);
     assert_eq!(super::qsa_cuda::MAX_SPLIT_ROWS, 40);
     assert_eq!(
         exec.footprint.qsa_scratch - off_footprint.qsa_scratch,
@@ -3004,7 +3007,7 @@ fn qsa_cuda_select_split_validation_vram_dispatch_and_legacy_fallback() {
     }));
     exec.commit(reqs[0], 0).unwrap();
 
-    // 3d. Deep decode M=20 (4 requests x 5 tokens) uses four CTAs per row.
+    // 3d. Deep decode M=20 (4 reqs x 5 tokens > 16) -> single-kernel fallback under legacy split!
     for &r in &reqs {
         exec.slots[r.slot_index()].position = 85_000;
     }
@@ -3013,9 +3016,13 @@ fn qsa_cuda_select_split_validation_vram_dispatch_and_legacy_fallback() {
     exec.bench_step_generation(&batch20).unwrap();
     let m20_cap = mock::captured_launches();
     assert!(m20_cap.iter().any(|l| {
-        l.name == "qsa_select_split_hist_cuda" && l.grid == [20, 4, 1] && l.block == [512, 1, 1]
+        l.name == "qsa_select_hist_cuda" && l.grid == [20, 1, 1] && l.block == [512, 1, 1]
     }));
-    assert!(m20_cap.iter().all(|l| l.name != "qsa_select_hist_cuda"));
+    assert!(
+        m20_cap
+            .iter()
+            .all(|l| !l.name.starts_with("qsa_select_split_"))
+    );
     let commits20: Vec<_> = reqs.iter().map(|&r| (r, 4)).collect();
     exec.commit_many(&commits20).unwrap();
 

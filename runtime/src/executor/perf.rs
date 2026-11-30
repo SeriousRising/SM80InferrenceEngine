@@ -111,6 +111,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::gdn_cuda::RECURRENT_TREE_K8_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_K8_KERNEL
+        | super::gdn_cuda::CONV_PREPARE_BA_WINDOW_KERNEL
+        | super::gdn_cuda::CONV_PREPARE_BA_K8_WINDOW_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_TREE_K8_KERNEL
         | super::gdn_cuda::GATED_RMS_NORM_KERNEL
         | super::gdn_cuda::BATCH_COMMIT_RESTORE_KERNEL
@@ -127,6 +129,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         name if name.starts_with("marlin_dense_u8_") => "gdn_projection",
         "qsa_qk_norm_rope_cache"
         | "qsa_index_prep"
+        | "qsa_prep_fused_cuda"
         | "qsa_ring_snapshot_k8"
         | "qsa_index_scores"
         | super::qsa::FULL80_SCORES
@@ -135,8 +138,9 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::qsa_scores_cuda::SCORES_M1_KERNEL
         | super::qsa_scores_cuda::SCORES_M8_KERNEL
         | super::qsa_scores_cuda::SCORES_M16_KERNEL
-        | super::qsa_scores_cuda::SCORES_M32_KERNEL
-        | "qsa_select"
+        | super::qsa_scores_cuda::SCORES_M32_KERNEL => "qsa_attention",
+        name if name.starts_with("qsa_index_scores_") => "qsa_attention",
+        "qsa_select"
         | super::qsa_cuda::SELECT_KERNEL
         | super::qsa_cuda::SELECT_SPLIT_HIST_KERNEL
         | super::qsa_cuda::SELECT_SPLIT_THRESH_KERNEL

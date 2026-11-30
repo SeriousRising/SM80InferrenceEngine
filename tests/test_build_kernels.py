@@ -676,6 +676,8 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "gdn_recurrent_warp_k8",
                     "gdn_conv_prepare_ba_cuda",
                     "gdn_conv_prepare_ba_k8_cuda",
+                    "gdn_conv_prepare_ba_window_cuda",
+                    "gdn_conv_prepare_ba_k8_window_cuda",
                     "gdn_gated_rms_norm_cuda",
                     "gdn_gated_rms_norm_v2_cuda",
                     "gdn_batch_commit_restore_cuda",

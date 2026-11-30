@@ -852,16 +852,19 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             ));
         }
         let mut functions = HashMap::new();
-        let images = super::manifest::verify_cubins(directory, specs.values())?;
+        let active_specs: Vec<_> = specs
+            .values()
+            .filter(|spec| {
+                !((!w4a16
+                    && (U4_GEMMS.iter().any(|cfg| cfg.0 == spec.name)
+                        || U4_PREPROCESS.contains(&spec.name.as_str())))
+                    || (!batch_decode
+                        && BATCH_DECODE_GEMM_NAMES[6..].contains(&spec.name.as_str())))
+            })
+            .collect();
+        let images = super::manifest::verify_cubins(directory, active_specs.iter().copied())?;
         let mut modules = HashMap::new();
-        for spec in specs.values() {
-            if (!w4a16
-                && (U4_GEMMS.iter().any(|cfg| cfg.0 == spec.name)
-                    || U4_PREPROCESS.contains(&spec.name.as_str())))
-                || (!batch_decode && BATCH_DECODE_GEMM_NAMES[6..].contains(&spec.name.as_str()))
-            {
-                continue;
-            }
+        for spec in active_specs {
             if !modules.contains_key(&spec.cubin) {
                 modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
             }

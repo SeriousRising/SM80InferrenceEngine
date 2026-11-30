@@ -2323,9 +2323,10 @@ pub(crate) mod mock {
                         (13, &[])
                     }
                     "gdn_recurrent_warp_k8_fused_norm" => (21, &[18, 19, 20]),
-                    "gdn_conv_prepare_ba_cuda" | "gdn_conv_prepare_ba_k8_cuda" => {
-                        (23, &[16, 17, 18, 19, 20])
-                    }
+                    "gdn_conv_prepare_ba_cuda"
+                    | "gdn_conv_prepare_ba_k8_cuda"
+                    | "gdn_conv_prepare_ba_window_cuda"
+                    | "gdn_conv_prepare_ba_k8_window_cuda" => (23, &[16, 17, 18, 19, 20]),
                     "gdn_gated_rms_norm_cuda" => (7, &[4, 5, 6]),
                     "gdn_batch_commit_restore_cuda" => (15, &[10, 11, 12, 13, 14]),
                     "gdn_chunk64_wy_prep_cuda" => (12, &[]),
