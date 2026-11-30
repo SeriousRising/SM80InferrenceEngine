@@ -22,7 +22,8 @@
     "upstream_commit": "d4bba8ae3cc43ac2345953d3c8da0a8f36ae5561",
     "upstream_workload": "https://github.com/misericorde98/a100pro-qwen38-flash-next-vllm/blob/d4bba8ae3cc43ac2345953d3c8da0a8f36ae5561/bench/conc8.py",
     "upstream_hardware_and_engine": "Two unlocked CMP 170HX (126 / 124 SM), PCIe 3.0 x16, vLLM TP2+EP, heretic W4A16 target",
-    "qualification": "Only two sampled batches per native engine. The published run also changes hardware, quantization, engine and parallelism."
+    "qualification": "Only two sampled batches per native engine. The published run also changes hardware, quantization, engine and parallelism.",
+    "upstream_results": "https://github.com/misericorde98/a100pro-qwen38-flash-next-vllm/blob/d4bba8ae3cc43ac2345953d3c8da0a8f36ae5561/README.md#numbers"
   },
   "protocol": {
     "requests_per_batch": 8,
@@ -45,7 +46,12 @@
         "enable_thinking": false
       }
     },
-    "upstream_script_sha256": "c45f3c794c9ef96d05679dde9e1820707f5ba14af0b1f7f83ffdef8b8993fe54"
+    "upstream_script_sha256": "c45f3c794c9ef96d05679dde9e1820707f5ba14af0b1f7f83ffdef8b8993fe54",
+    "warmups_per_profile": 1,
+    "profile_order": [
+      "mtp",
+      "dflash2"
+    ]
   },
   "checkpoint": {
     "repository": "incoai/Qwen3.8-Flash-Next-DFlash2",
@@ -59,57 +65,58 @@
       45
     ],
     "draft_length": 7,
-    "proposal": "greedy walk over learned conditional scores, sampled target"
+    "proposal": "greedy walk over learned conditional scores, sampled target",
+    "precision": "Apply RMS learned scales in FP32 before BF16 rounding. Compute attention in FP32, then round the output to BF16."
   },
   "mtp": {
     "runs": [
       {
         "label": "rep1",
-        "wall_s": 5.5564713689964265,
-        "completion_tokens": 5368,
-        "aggregate_tok_s": 966.0807450483693,
+        "wall_s": 5.856283110100776,
+        "completion_tokens": 6189,
+        "aggregate_tok_s": 1056.8136621204944,
         "peak_inflight": 8,
         "per_request_completion_tokens": [
-          614,
-          800,
-          612,
           800,
           800,
-          735,
           800,
-          207
+          800,
+          800,
+          589,
+          800,
+          800
         ],
         "finish_reasons": [
-          "stop",
+          "length",
+          "length",
+          "length",
+          "length",
           "length",
           "stop",
           "length",
-          "length",
-          "stop",
-          "length",
-          "stop"
+          "length"
         ]
       },
       {
         "label": "rep2",
-        "wall_s": 6.004451544955373,
-        "completion_tokens": 5674,
-        "aggregate_tok_s": 944.9655738777673,
+        "wall_s": 5.7662085180636495,
+        "completion_tokens": 5608,
+        "aggregate_tok_s": 972.562817045545,
         "peak_inflight": 8,
         "per_request_completion_tokens": [
-          437,
+          565,
+          417,
           800,
-          658,
           800,
           800,
-          579,
+          626,
           800,
           800
         ],
         "finish_reasons": [
           "stop",
-          "length",
           "stop",
+          "length",
           "length",
           "length",
           "stop",
@@ -118,18 +125,18 @@
         ]
       }
     ],
-    "tokens": 11042,
-    "wall_s": 11.5609229139518,
-    "pooled_output_tok_s": 955.1140581237196,
+    "tokens": 11797,
+    "wall_s": 11.622491628164425,
+    "pooled_output_tok_s": 1015.0147126294928,
     "periodic_acceptance_all": {
-      "covered_request_rounds": 2560,
-      "accepted_per_request_round": 2.66885234375,
-      "drafted_per_request_round": 3.2597804687500003
+      "covered_request_rounds": 2814,
+      "accepted_per_request_round": 2.6072117981520964,
+      "drafted_per_request_round": 3.150954157782516
     },
     "periodic_acceptance_full_groups": {
-      "covered_request_rounds": 1024,
-      "accepted_per_request_round": 2.45925,
-      "drafted_per_request_round": 2.996
+      "covered_request_rounds": 1792,
+      "accepted_per_request_round": 2.5005714285714284,
+      "drafted_per_request_round": 2.9977142857142858
     },
     "backend": "Qualified v16 MTP with sampled proposals, adaptive depth, typically three drafts per full group, and two overlapped four-request groups."
   },
@@ -137,23 +144,23 @@
     "runs": [
       {
         "label": "rep1",
-        "wall_s": 9.990206975024194,
-        "completion_tokens": 5600,
-        "aggregate_tok_s": 560.5489469837975,
+        "wall_s": 11.08749393094331,
+        "completion_tokens": 6263,
+        "aggregate_tok_s": 564.870658690602,
         "peak_inflight": 8,
         "per_request_completion_tokens": [
           800,
-          279,
           800,
           800,
           800,
-          521,
+          800,
+          663,
           800,
           800
         ],
         "finish_reasons": [
           "length",
-          "stop",
+          "length",
           "length",
           "length",
           "length",
@@ -164,24 +171,24 @@
       },
       {
         "label": "rep2",
-        "wall_s": 12.310872216010466,
-        "completion_tokens": 6153,
-        "aggregate_tok_s": 499.8021173510302,
+        "wall_s": 10.311431062873453,
+        "completion_tokens": 5696,
+        "aggregate_tok_s": 552.3966523432989,
         "peak_inflight": 8,
         "per_request_completion_tokens": [
+          721,
+          459,
           800,
           800,
-          686,
           800,
-          800,
-          667,
+          516,
           800,
           800
         ],
         "finish_reasons": [
-          "length",
-          "length",
           "stop",
+          "stop",
+          "length",
           "length",
           "length",
           "stop",
@@ -190,45 +197,45 @@
         ]
       }
     ],
-    "tokens": 11753,
-    "wall_s": 22.30107919103466,
-    "pooled_output_tok_s": 527.0148542732796,
+    "tokens": 11959,
+    "wall_s": 21.398924993816763,
+    "pooled_output_tok_s": 558.8598494296122,
     "verification": {
-      "request_rounds": 2291,
-      "drafted": 16037,
-      "accepted": 9482,
-      "accepted_per_request_round": 4.138804015713662,
-      "mean_emitted_before_terminal_truncation": 5.138804015713662
+      "request_rounds": 2245,
+      "drafted": 15715,
+      "accepted": 9739,
+      "accepted_per_request_round": 4.338084632516704,
+      "mean_emitted_before_terminal_truncation": 5.338084632516704
     },
     "mean_phase_ms_all": {
-      "calls": 387,
-      "target_ms": 35.32923255813954,
-      "absorb_ms": 4.166622739018088,
-      "draft_ms": 16.99809819121447
+      "calls": 341,
+      "target_ms": 38.66848093841642,
+      "absorb_ms": 4.6123577712609976,
+      "draft_ms": 18.22456598240469
     },
     "mean_phase_ms_eight": {
-      "calls": 163,
-      "target_ms": 43.64015337423313,
-      "absorb_ms": 4.718239263803682,
-      "draft_ms": 20.365595092024538
+      "calls": 206,
+      "target_ms": 44.04879611650485,
+      "absorb_ms": 4.877873786407767,
+      "draft_ms": 20.020582524271845
     },
     "backend": "Greedy DFlash2 proposals, native sampled target verification, synchronous pipeline ranks, host-staged target features, in-process C++ libtorch 2.13.0+cu130.",
     "phase_timing_note": "Per-call host elapsed time in measured repetitions. Asynchronous cache projection may finish in the following draft interval. Full-width covers only eight-request calls."
   },
   "difference": {
-    "dflash_minus_mtp_tok_s": -428.09920385043995,
-    "relative_pct": -44.82178858213253,
-    "mtp_gap_tok_s": 169.8859418762804,
-    "dflash_gap_tok_s": 597.9851457267204,
-    "gap_closed_pct": -251.99213020357126,
+    "dflash_minus_mtp_tok_s": -456.15486319988065,
+    "relative_pct": -44.94071440779097,
+    "mtp_gap_tok_s": 109.9852873705072,
+    "dflash_gap_tok_s": 566.1401505703878,
+    "gap_closed_pct": -414.74171146476414,
     "previous_native_mtp_tok_s": 963.8726982470789,
-    "gap_closed_vs_previous_pct": -271.1258981073823
+    "gap_closed_vs_previous_pct": -251.36202518833792
   },
   "bins": {
     "mtp": "464fd90c5835563f37dfe72c59970fe49e37290d8232017cea5372d2c0d29262",
-    "dflash2": "ba0c735a83b340921d3a2741d08e91af231e5201d2bea69461428267c139bbbe",
+    "dflash2": "78a10461da4a3660c318db28ef71a1ac054d394f3b5f32153a9b571b2d89f402",
     "bridge": "c44bc0504e4331dd233bc14473e2f5c7720ca4eb3f2415e0a169d6f0e40718f6",
-    "exported_model": "bb54eabf8a3f2bbf55c4fe7c6b70c15e3357551d5a2f14a4dacef7ecec3ec279"
+    "exported_model": "adbdcad3b8d94a5eb542689b7a0683632a35e956e87c162ac9523c76b874481b"
   },
   "correctness": {
     "gpu_vs_cpu_matched_proposals": 14,
@@ -244,7 +251,25 @@
       ]
     ],
     "tap_cuda_graph_replay_passed": true,
-    "restoration_verified": true
+    "restoration_verified": true,
+    "real_weight_cpu_kv_projection": {
+      "layers": 5,
+      "positions": 23,
+      "bf16_components": 235520,
+      "mismatches": 0
+    },
+    "full_vllm_target_layer_and_logit_parity_measured": false,
+    "restoration": {
+      "elapsed_window_seconds": 448.05,
+      "model": "qwen3.8-flash-next",
+      "health": {
+        "busy": false,
+        "inflight": 0,
+        "status": "ok"
+      },
+      "binary_and_argv_sha256_verified": true,
+      "generation_answers_match_control": true
+    }
   },
-  "benchmark_commit": "a2bce81f"
+  "benchmark_commit": "05219ab2c87389cf48e5402e41e29a83784154b2"
 }

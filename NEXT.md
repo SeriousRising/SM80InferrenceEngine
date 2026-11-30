@@ -4,7 +4,7 @@
 
 | Unit | Result on VM131 | State | Subagent model, effort and review rounds |
 | --- | --- | --- | --- |
-| Qwen DFlash2 | Eight coding requests, two repetitions. MTP pooled 955.11 output tok/s and DFlash2 pooled 527.01. DFlash2 accepted 4.14 of seven proposals per request-round. | Opt-in on the feature branch. Production restored to qualified v16 MTP. | Draft export, Sonnet 5.5 medium. Target capture and serving, GPT-6.2 Astra medium. Independent review, Fable 5.2 high. |
+| Qwen DFlash2 | Eight coding requests, two repetitions. MTP pooled 1,015.01 output tok/s and corrected DFlash2 (`05219ab2`) pooled 558.86. The target accepted 4.34 of seven proposals per request per round. | Opt-in on the feature branch. Restored and verified qualified v16 MTP in production. | Draft export, Sonnet 5.5 medium. Target capture and serving, GPT-6.2 Astra medium. Independent review, Fable 5.2 high, two rounds. |
 
 [Native build and benchmark](docs/qwen-dflash2.md) · [Per-run results](baselines/2026-11-29-qwen38-dflash2-conc8.json)
 
