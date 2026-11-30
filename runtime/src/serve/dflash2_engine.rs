@@ -6,6 +6,7 @@ use crate::executor::generate::{BatchedGenerator, BatchedRequest, MtpDraftStop};
 use crate::executor::mtp::ForcedRows;
 use crate::executor::sample::Sampling;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub(super) const K: usize = 7;
 const WIDTH: usize = crate::executor::HIDDEN_SIZE * 5;
@@ -208,6 +209,8 @@ impl BatchBackend for Backend {
         let mut results = Vec::new();
         let mut anchors = Vec::new();
         let mut indices = Vec::new();
+        let mut target_time = Duration::ZERO;
+        let mut absorb_time = Duration::ZERO;
         // Sampled target top-k supports up to 64 flattened rows.
         let page = self.target.max_step_tokens().min(64) / (K + 1);
         for batch in inputs.chunks(page) {
@@ -221,16 +224,20 @@ impl BatchBackend for Backend {
             } else {
                 &forced[start..start + batch.len()]
             };
+            let started = Instant::now();
             let (outcomes, _) = self
                 .target
                 .verify_step_timed(&verify, forced)
                 .map_err(internal)?;
+            target_time += started.elapsed();
             let layout: Vec<_> = batch
                 .iter()
                 .zip(&outcomes)
                 .map(|(i, o)| (i.0, K + 1, 1 + o.accepted.count))
                 .collect();
+            let started = Instant::now();
             self.absorb(&layout)?;
+            absorb_time += started.elapsed();
             for (input, outcome) in batch.iter().zip(outcomes) {
                 let a = outcome.accepted;
                 if !stop.finishes(results.len(), &a.emitted) {
@@ -245,14 +252,18 @@ impl BatchBackend for Backend {
                 });
             }
         }
+        let started = Instant::now();
         for (i, drafts) in indices.into_iter().zip(self.drafts(&anchors)?) {
             results[i].next_drafts = drafts;
         }
         eprintln!(
-            "DFlash2 verify: requests={} drafted={} accepted={}",
+            "DFlash2 verify: requests={} drafted={} accepted={} target_us={} absorb_us={} draft_us={}",
             inputs.len(),
             inputs.len() * K,
-            results.iter().map(|r| r.accepted).sum::<usize>()
+            results.iter().map(|r| r.accepted).sum::<usize>(),
+            target_time.as_micros(),
+            absorb_time.as_micros(),
+            started.elapsed().as_micros()
         );
         Ok(results)
     }
