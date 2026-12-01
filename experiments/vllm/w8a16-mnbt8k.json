@@ -1,1 +1,0 @@
-{"name": "w8a16-mnbt8k", "description": "recommended candidate: W8A16 dense overlay plus max-num-batched-tokens 8192", "args": {"--max-num-batched-tokens": "8192"}, "overlays": {"patches/vllm/w8a16/low_latency_gemm.py": "/build/vllm/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py"}, "env": {"SM80_W8A16": "1"}}

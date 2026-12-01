@@ -77,7 +77,7 @@ For each proof module, the final `ALL PROOFS CHECK` is from **`--verdict` with t
 
 [`policy.bend`](../experiments/bend/policy.bend) mirrors `ReferencePolicy::admit` using Nat capacities, usage, and token/cache reservations. [`BUDGET_PROOF.bend`](../experiments/bend/BUDGET_PROOF.bend) proves 13 laws: accepted and rejected transitions preserve request/token/cache bounds from valid usage, admission is monotone under componentwise-smaller usage, rejection changes nothing, and acceptance adds exactly the reservation.
 
-The checked-in [`generate_cases.py`](../experiments/bend/generate_cases.py) produces 6,561 exhaustive small-input cases and 2,048 seeded random cases. Compiled JavaScript and `ReferencePolicy` agree on all 8,609; the Rust test reads the committed case file and needs no Bend installation. The standalone native C executable passes the policy's four boundary examples; the selected runtime bridge below passes the full corpus.
+The checked-in [`generate_cases.py`](../experiments/bend/generate_cases.py) produces 6,561 exhaustive small-input cases and 2,048 seeded random cases. Compiled JavaScript and `ReferencePolicy` agree on all 8,609. Cargo decodes the committed corpus for the Rust test. The standalone native C executable passes the policy's four boundary examples, and the selected runtime bridge below passes the full corpus.
 
 These proofs cover the pure functions, not request-identity lifecycle rules, transport, generated-code behavior outside the tested cases, the Rust implementation generally, or CUDA execution.
 
@@ -100,7 +100,7 @@ For FFI, [`bridge.bend`](../experiments/bend/bridge.bend) returns the pure admis
 
 **Choice: in-process FFI.** Its median and p99 were about 259× and 263× lower respectively, it needs no runtime process or Node installation, and failure reporting is simpler; its cost is a `cc` build dependency and deliberate coupling to the pinned generated C rather than a supported stable native ABI. The Bend proofs still cover only the pure policy laws: they do not prove the shim, generated machine code, transport, range checks, or Rust integration. Inputs or reservation sums above the runtime's `2^48-1` immediate Nat limit are reported and rejected closed before generated code can fail-stop. The frontend uses `ReferencePolicy` by default and selects this bridge with `--policy bend`; the full corpus, failure accounting, and flag selection are Rust tests.
 
-The build needs only the committed C artifact and a C compiler, not Bend. `check.sh` regenerates both the C and JavaScript artifacts into `.local/` and fails if either committed copy is stale. Node is needed only to reproduce the comparison benchmark, not for `BendPolicy`.
+The Cargo build uses the committed C artifact, a C compiler, and `gzip` to decode both corpora into `OUT_DIR`. For proof verification, `check.sh` regenerates the C and JavaScript artifacts and both corpora into `.local/` and compares them with the committed artifacts and the decoded corpus bytes. The corpus generators write to stdout. Use `gzip -n -9` to reproduce the committed archives.
 
 ### Reproducing the independent kernel
 

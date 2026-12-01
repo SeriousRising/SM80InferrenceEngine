@@ -21,15 +21,18 @@ printf '%s\n' "$lifecycle_actual"
 "$bend" "$repo/experiments/bend/PROOF.bend"
 "$bend" "$repo/experiments/bend/BUDGET_PROOF.bend"
 "$bend" "$repo/experiments/bend/LIFECYCLE_PROOF.bend"
-python3 "$repo/experiments/bend/generate_cases.py" --check
+python3 "$repo/experiments/bend/generate_cases.py" > "$output/admission_cases.txt"
+gzip -dc "$repo/experiments/bend/admission_cases.txt.gz" | cmp "$output/admission_cases.txt" -
 "$bend" "$repo/experiments/bend/scheduler.bend" -o "$output/scheduler.mjs"
 "$bend" "$repo/experiments/bend/policy.bend" -o "$output/policy.mjs"
 "$bend" "$repo/experiments/bend/lifecycle.bend" -o "$output/lifecycle.mjs"
 cmp "$output/policy.mjs" "$repo/runtime/bend/policy.mjs"
 node "$repo/experiments/bend/check.mjs" "$output/scheduler.mjs"
 node "$repo/experiments/bend/check_policy.mjs" "$output/policy.mjs" \
-  "$repo/experiments/bend/admission_cases.txt"
-node "$repo/experiments/bend/generate_lifecycle_cases.mjs" "$output/lifecycle.mjs" --check
+  "$output/admission_cases.txt"
+node "$repo/experiments/bend/generate_lifecycle_cases.mjs" "$output/lifecycle.mjs" > "$output/lifecycle_cases.txt"
+gzip -dc "$repo/experiments/bend/lifecycle_cases.txt.gz" | cmp "$output/lifecycle_cases.txt" -
+printf 'Compiled Bend JS: 69905 exhaustive lifecycle sequences passed.\n'
 export BENDTT=${BENDTT:-"$repo/.local/bendtt"}
 "$bend" "$repo/experiments/bend/PROOF.bend" --verdict
 "$bend" "$repo/experiments/bend/BUDGET_PROOF.bend" --verdict

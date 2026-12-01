@@ -14,7 +14,7 @@ A native **Rust + raw CUDA (SM80)** LLM inference engine and OpenAI-compatible H
 
 ## Benchmarks
 
-All numbers below are from interleaved/flanked hardware qualification runs with checked-in JSON receipts under [`baselines/`](baselines/). Hardware platforms are kept strictly separated because `CMP 170HX` (`74` SMs, `175 W`, PCIe Gen2) and `A100-SXM4-80GB` (`108` SMs, `400 W`, `2,039 GB/s` HBM2e) have different compute, power, and memory-bandwidth ceilings.
+The numbers below come from interleaved or flanked hardware qualification runs. Current receipts are under [`baselines/`](baselines/). Historical receipts, reports, and vLLM variants and overlays are in the [archive checkout at `660fd5d7`](https://github.com/SeriousRising/SM80InferrenceEngine/tree/660fd5d7). Hardware platforms are kept strictly separated because `CMP 170HX` (`74` SMs, `175 W`, PCIe Gen2) and `A100-SXM4-80GB` (`108` SMs, `400 W`, `2,039 GB/s` HBM2e) have different compute, power, and memory-bandwidth ceilings.
 
 ### 1. Qwen3.8-Flash-Next-NVFP4 (`v17`, `2× NVIDIA CMP 170HX` 64 GiB SM80, `PP=2`)
 
@@ -52,7 +52,7 @@ All numbers below are from interleaved/flanked hardware qualification runs with 
 ### 2. Inkling-2-Mini (NVFP4/MXFP8 MoE + BF16 SWA/Global Attention + DSpark MTP, Wave-15 Champion)
 
 #### A. `1× NVIDIA A100-SXM4-80GB` (`SM80`, `400 W`, `DP=1`)
-- **Receipt:** [`baselines/2026-11-24-inkling2-wave15-a100.json`](baselines/2026-11-24-inkling2-wave15-a100.json) (`170/170` SM80 kernel entries at `0 B` spills/stack).
+- **Receipt:** [`baselines/2026-11-24-inkling2-wave15-a100.json`](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/baselines/2026-11-24-inkling2-wave15-a100.json) (`170/170` SM80 kernel entries at `0 B` spills/stack).
 
 | Workload | Wave-15 Measured | Notes |
 |---|---:|---|
@@ -64,7 +64,7 @@ All numbers below are from interleaved/flanked hardware qualification runs with 
 | **`sm80-serve` `122K / 3-slot` (`34.4 GiB` VRAM)** | **`5,895.2 tok/s` prefill** · **`155.15 tok/s` cold decode** | `3/3` needles exact, `0.52 s` warm TTFT (`121,856` cached tok) |
 
 #### B. `2× NVIDIA CMP 170HX` 64 GiB (`SM80`, `175 W` each, `DP=2` & `1-GPU`)
-- **Receipts:** Wave-15 baseline on `2× CMP 170HX` (recorded in [STATUS.md](STATUS.md), `LoopCD OFF`) and [`baselines/2026-11-22-inkling2-wave2-wave3-vm131.json`](baselines/2026-11-22-inkling2-wave2-wave3-vm131.json).
+- **Receipts:** Wave-15 baseline on `2× CMP 170HX` (recorded in [STATUS.md](STATUS.md), `LoopCD OFF`) and [`baselines/2026-11-22-inkling2-wave2-wave3-vm131.json`](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/baselines/2026-11-22-inkling2-wave2-wave3-vm131.json).
 
 | Workload | Measured (`2× CMP 170HX`) | Notes |
 |---|---:|---|

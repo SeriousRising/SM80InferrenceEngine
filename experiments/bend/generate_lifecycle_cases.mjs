@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const output = fileURLToPath(new URL("lifecycle_cases.txt", import.meta.url));
+if (process.argv.length !== 3) {
+  throw new Error("usage: generate_lifecycle_cases.mjs LIFECYCLE_MJS (run check.sh to verify the archive)");
+}
 const { default: lifecycle } = await import(pathToFileURL(resolve(process.argv[2])).href);
 const kinds = ["Submit", "Started", "Token", "Completed", "Failed", "Cancel", "CancelAck", "WorkerDied"];
 const stateCodes = { Idle: 0, Running: 1, Cancelling: 3, Released: 4 };
@@ -44,12 +44,4 @@ for (const sequence of sequences([], 4)) {
   checked++;
 }
 assert.equal(checked, 69905);
-const content = lines.join("\n") + "\n";
-if (process.argv[3] === "--check") {
-  assert.equal(readFileSync(output, "utf8"), content, `${output} is stale`);
-} else if (process.argv[3] === undefined) {
-  writeFileSync(output, content);
-} else {
-  throw new Error("usage: generate_lifecycle_cases.mjs LIFECYCLE_MJS [--check]");
-}
-console.log(`Compiled Bend JS: ${checked} exhaustive lifecycle sequences passed.`);
+process.stdout.write(lines.join("\n") + "\n");

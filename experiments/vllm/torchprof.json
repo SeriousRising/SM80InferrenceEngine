@@ -1,1 +1,0 @@
-{"name": "torchprof", "description": "baseline plus the torch profiler (POST /start_profile, /stop_profile); for kernel breakdown only, never for timing", "args": {"--profiler-config": "{\"profiler\":\"torch\",\"torch_profiler_dir\":\"/root/.cache/prof\",\"torch_profiler_with_stack\":false}"}}

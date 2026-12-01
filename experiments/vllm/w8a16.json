@@ -1,1 +1,0 @@
-{"name": "w8a16", "description": "int8 per-row copy of BF16 layers with N >= 8192 (GDN in_proj_qkvz, attention qkv, lm_head) read by a Triton skinny kernel for M <= 16; prefill stays on cuBLAS BF16", "overlays": {"patches/vllm/w8a16/low_latency_gemm.py": "/build/vllm/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py"}, "env": {"SM80_W8A16": "1"}}

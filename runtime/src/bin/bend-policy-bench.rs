@@ -80,7 +80,7 @@ fn fields(case: Case) -> (WorkerCapacities, Usage, Reservation) {
 }
 
 fn corpus() -> Vec<Case> {
-    include_str!("../../../experiments/bend/admission_cases.txt")
+    include_str!(concat!(env!("OUT_DIR"), "/admission_cases.txt"))
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| {

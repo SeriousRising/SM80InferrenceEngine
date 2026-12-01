@@ -88,7 +88,7 @@ The copy is skipped, and the request is not delayed, when:
 - no executor slot can be spared (see the capacity rule);
 - a step through the proposed snapshot position carried another request.
   Under `--batched-prefill` the kernel rounds by the flattened row count
-  ([batched serving](batched-serving.md)). A shared step clears the pending
+  ([batched serving](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/batched-serving.md)). A shared step clears the pending
   copy because that state can differ at a near-tie from a solo prefill.
   The rule also applies after a request forks from an existing entry. If
   the request has already saved a solo snapshot, subsequent batched suffix
@@ -154,7 +154,7 @@ tokens. On a hit, every member reports the number of rows restored from the
 retained entry. Any rows computed by the leader during this submission
 are excluded from the cached count.
 
-On the two CMP 170HX cards, later three-client groups restored 96,080 tokens per member on the 96k test. The first visit still processed the full shared document. [Timing by context and reproduction commands](shared-prefill-2026-11-19.md)
+On the two CMP 170HX cards, later three-client groups restored 96,080 tokens per member on the 96k test. The first visit still processed the full shared document. [Timing by context and reproduction commands](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/shared-prefill-2026-11-19.md)
 
 ## Capacity rule
 
@@ -335,7 +335,7 @@ and 7,521–7,524 prompt tokens. The last three questions reused 7,440 tokens.
 Median first content fell from 4.84 s to 0.135 s on first submission, while
 exact repeats rose from 0.050 s to 0.137 s. All 1,280 generated IDs matched.
 The ordinary 128-token workload also matched all 3,072 IDs, with equal cache
-counts and finish reasons. [Paired native measurements](../baselines/2026-11-18-learned-prefix.json)
+counts and finish reasons. [Paired native measurements](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/baselines/2026-11-18-learned-prefix.json)
 
 ## Original cache-on versus cache-off test plan
 

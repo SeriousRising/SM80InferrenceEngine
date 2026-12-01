@@ -39,7 +39,7 @@ The core has 125B parameters with 6B active per token, plus 51B n-gram embedding
 
 The PCIe x4 link makes frequent inter-GPU collectives and host transfers expensive. Preserve the existing PP2 baseline first; test TP or a new layer split only with paired measurements. Do not assume managed memory behaves like DGX Spark's memory system.
 
-The completed [SM80 feasibility review](qwen-sm80-feasibility.md) adds implementation gates: preserve the mixed NVFP4 checkpoint with host FP8 PLE; keep the QSA indexer BF16; verify actual Marlin expert execution and Triton/FLA GDN prefill on the retained build. Stock vLLM v0.32.0 rejects the relevant PP/PLE combination, while the reviewed newer source is still unvalidated on this rig. Do not upgrade or add FP8 cache flags to the baseline run. Checkpoint-size calculations are capacity estimates, not measured allocations or proof that local weights match the upstream artifact.
+The completed [SM80 feasibility review](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/qwen-sm80-feasibility.md) adds implementation gates: preserve the mixed NVFP4 checkpoint with host FP8 PLE; keep the QSA indexer BF16; verify actual Marlin expert execution and Triton/FLA GDN prefill on the retained build. Stock vLLM v0.32.0 rejects the relevant PP/PLE combination, while the reviewed newer source is still unvalidated on this rig. Do not upgrade or add FP8 cache flags to the baseline run. Checkpoint-size calculations are capacity estimates, not measured allocations or proof that local weights match the upstream artifact.
 
 ## Borrow Flare's boundaries
 

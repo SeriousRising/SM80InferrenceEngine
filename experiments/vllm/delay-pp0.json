@@ -1,1 +1,0 @@
-{"name": "delay-pp0", "description": "critical-path probe: sleep 3 ms in build_attn_metadata on PP rank 0 only (diagnostic)", "overlays": {"patches/vllm/timing/attn_utils.py": "/build/vllm/vllm/v1/worker/gpu/attn_utils.py"}, "env": {"SM80_BUILD_DELAY_MS": "3", "SM80_BUILD_DELAY_RANK": "0"}}

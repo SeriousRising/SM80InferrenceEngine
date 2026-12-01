@@ -40,7 +40,9 @@ systemd-run --user --unit=rw-sm80-qwen-window2 ... flock ~/.local/state/ds41-vm1
 systemctl --user stop rw-sm80-swap
 ```
 
-## Capture window
+## Historical vLLM capture window
+
+Use the [archive checkout at `660fd5d7`](https://github.com/SeriousRising/SM80InferrenceEngine/tree/660fd5d7) for the bundled vLLM capture variants, overlays, and the rank 0 and rank 1 capture commands below.
 
 Needs a window Cody approves. Run on the desktop, not on VM131: `bash tools/capture_window.sh [MINUTES]` (default 40). It holds `~/.local/state/ds41-vm131.lock` with the `rw-sm80-capture` user unit so keep-serving stands down, stops Maya, syncs the repo, launches `experiments/vllm/capture-layer0.json` (MTP4, eager, capture env set), runs `tools/capture_layer0.sh`, copies the captures to `.local/captures/layers0-3-<timestamp>/`, lists them with `tools/inspect_capture.py`, and on any exit stops the experiment container, releases the unit and restarts Maya with keep-serving's own command under the lock, then checks its GPUs and one keyed request. Expected duration about 25 minutes (about 10 of them vLLM startup). Compare afterwards with `python3 tools/compare_layer0.py <capture dir>`.
 

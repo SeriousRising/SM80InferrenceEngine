@@ -1,1 +1,0 @@
-{"name":"fp8-lm_head","description":"Online FP8 W8A16 for the target ParallelLMHead","overlays":{"patches/vllm/fp8dense/model_executor/layers/quantization/modelopt.py":"/build/vllm/vllm/model_executor/layers/quantization/modelopt.py","patches/vllm/fp8dense/models/qwen4_exp/nvidia/model.py":"/build/vllm/vllm/models/qwen4_exp/nvidia/model.py"},"env":{"SM80_FP8_DENSE":"lm_head"}}

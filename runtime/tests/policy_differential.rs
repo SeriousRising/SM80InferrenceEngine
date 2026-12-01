@@ -2,7 +2,7 @@ use sm80_runtime::{BendPolicy, Policy, ReferencePolicy, Reservation, Usage, Work
 
 #[test]
 fn bend_policy_matches_reference_on_compiled_bend_cases() {
-    let input = include_str!("../../experiments/bend/admission_cases.txt");
+    let input = include_str!(concat!(env!("OUT_DIR"), "/admission_cases.txt"));
     let bend = BendPolicy::new();
     let mut checked = 0;
     for (index, line) in input.lines().enumerate() {

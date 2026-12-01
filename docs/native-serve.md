@@ -700,7 +700,7 @@ unchanged, and no field is added.
   batching. Up to `--max-queued` additional requests can wait
   (default 16). Once the limit is reached, the server returns 429 with
   `Retry-After: 1`. The frontend can apply an earlier limit through
-  `--max-requests`. [Batched serving](batched-serving.md) · [Frontend admission](worker-contract.md)
+  `--max-requests`. [Batched serving](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/batched-serving.md) · [Frontend admission](worker-contract.md)
 
   A batched scheduler pass releases the waiting place of a disconnected
   single request even when all engine slots are occupied. A disconnected
@@ -734,7 +734,7 @@ unchanged, and no field is added.
 - **Configurable prefill chunks.** `--prefill-chunk N` is shared with
   `sm80-generate`, accepts 1..=80 and defaults to 5. Larger chunks are eager,
   use final-state-only GDN/PLE kernels and leave decode/MTP at five rows. See
-  [docs/long-prefill.md](long-prefill.md) for numerics and the GPU gate.
+  [docs/long-prefill.md](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/long-prefill.md) for numerics and the GPU gate.
 - **Async detokenization in both modes (Units MMM + QQQ).** A dedicated
   detokenization thread owns a *second* tokenizer helper and all
   `decode` + event delivery. The batched engine thread forwards one
@@ -744,7 +744,7 @@ unchanged, and no field is added.
   steps again immediately, aborting only on the disconnect flag or a
   detok notice (Unit QQQ). Both modes deliver decoded text without
   blocking the engine thread. Design and gates are in
-  [docs/batched-serving.md](batched-serving.md) stages 5 and 8.
+  [docs/batched-serving.md](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/batched-serving.md) stages 5 and 8.
 - **Prompt encoding.** In batched mode, a dedicated thread owns the
   first tokenizer helper. The scheduler keeps the backlog within the
   HTTP admission limit and sends one encode at a time. A disconnect
@@ -825,7 +825,7 @@ unchanged, and no field is added.
   At finish a full decode supplies the authoritative text and final
   delta. The per-request `detokenize_ms` measures tokenizer calls.
   A CPU fixture also measures the Rust work to deliver each delta.
-  [Workstation measurements and repeat command](../baselines/2026-11-18-stream-deltas.json)
+  [Workstation measurements and repeat command](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/baselines/2026-11-18-stream-deltas.json)
 - **`--mock-engine`** swaps in a byte-level mock tokenizer (token id =
   byte, EOS 256) and a scripted engine, no GPU or checkpoint. It exists
   for CPU smoke tests of the wire shape (curl, bench harness, frontend);
@@ -1207,7 +1207,7 @@ With an idle server, seven alternating short/long pairs took median round trips 
 2.87 and 519.34 ms on the later stock process, and 2.97 and 521.25 ms on the
 encoder process. The returned token IDs matched on all calls.
 
-All 18,944 generated IDs in 56 ordered requests matched, including the fixed-seed controls. Repeated 512-token dialogues changed median matched decode throughput by −0.31%, −0.24% and −0.28% at 8k, 96k and 185k respectively. The two-member start group and both participants in each concurrent chat also matched on generated IDs and text. [Paired observations](../baselines/2026-11-18-async-encoder.json)
+All 18,944 generated IDs in 56 ordered requests matched, including the fixed-seed controls. Repeated 512-token dialogues changed median matched decode throughput by −0.31%, −0.24% and −0.28% at 8k, 96k and 185k respectively. The two-member start group and both participants in each concurrent chat also matched on generated IDs and text. [Paired observations](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/baselines/2026-11-18-async-encoder.json)
 
 ### Reusing tokenization across document questions
 
@@ -1257,14 +1257,14 @@ that prime before the timed groups.
 VM131 ran one fresh process per setting, cache off first. Combined idle
 proportional set size for its two helper processes was 1,876.6 MiB with the
 cache off and 1,892.8 MiB with it on. These process snapshots bracketed the
-group workload and follow-up prompt checks. [Per-branch clocks, output digests, memory and device telemetry](../baselines/2026-11-19-cmp170-tokenizer-prefix.json)
+group workload and follow-up prompt checks. [Per-branch clocks, output digests, memory and device telemetry](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/baselines/2026-11-19-cmp170-tokenizer-prefix.json)
 
 #### Reproduce the three-client tokenizer comparison
 
 Build the measured Rust server from `7ace25325dda1b1d4225d419bf641432a5f89e02`
 and start one fresh process per arm with the same checkpoint, model packages
 and kernels. Start from `server.argv_after_listen` in the
-[retained native launch](../baselines/2026-11-18-native-serving.json). Listen on
+[retained native launch](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/baselines/2026-11-18-native-serving.json). Listen on
 `127.0.0.1:18431`, use `qsa-parallel-stockscore` for `--qsa-kernels`, and add
 `--group-prefix-cache`. This keeps split 26, 80-token prefill chunks,
 262,144 context tokens, MTP4, five slots, three active clients, and two GPU
@@ -1274,7 +1274,7 @@ processes. Set `SM80_TOKENIZER_PREFIX_CACHE=0` for stock and `=1` for reuse in
 the server environment. The reuse helper prints `tokenizer prompt encoding
 cache enabled` on startup.
 
-Generate the 994,437-byte document and set `doc` to its path. [Corpus recipe](cmp170-native-2026-11-18.md#how-the-serving-comparisons-were-made)
+Generate the 994,437-byte document and set `doc` to its path. [Corpus recipe](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/cmp170-native-2026-11-18.md#how-the-serving-comparisons-were-made)
 
 Set `fresh_plan` to a new file under `.local/`. Generate the request plan
 from this checkout with the local tokenizer Python and snapshot, then verify
