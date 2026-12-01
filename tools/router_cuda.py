@@ -51,6 +51,25 @@ FUSED_ROUTER_ALIGN8_ARGS = [
     ("max_num_m_blocks", "i32"),
 ]
 
+SILU_STRIDED_ARGS = [("x", "*bf16"), ("out", "*bf16"),
+                     ("row_stride", "i32"), ("tokens", "i32")]
+MOE_REDUCE_STRIDED_ARGS = [("partial", "*bf16"), ("shared", "*bf16"),
+                          ("shared_gate", "*bf16"), ("out", "*bf16"),
+                          ("shared_gate_stride", "i32"), ("tokens", "i32")]
+PLE_GATE_ARGS = [
+    ("key_ptr", "*bf16"), ("value_ptr", "*bf16"), ("hidden_ptr", "*bf16"),
+    ("nk_ptr", "*bf16"), ("nq_ptr", "*bf16"), ("ncw_ptr", "*bf16"),
+    ("gated_ptr", "*bf16"), ("normed_ptr", "*bf16"),
+    ("key_rs", "i32"), ("value_rs", "i32"), ("eps", "fp32"),
+]
+PLE_SHORT_CONV_DECODE_ARGS = [
+    ("x_ptr", "*bf16"), ("state_ptr", "*bf16"), ("w_ptr", "*bf16"),
+    ("residual_ptr", "*bf16"), ("outer_residual_ptr", "*bf16"), ("out_ptr", "*bf16"),
+    ("history_ptr", "*bf16"), ("state_indices_ptr", "*i32"),
+    ("token_request_ptr", "*i32"), ("query_start_ptr", "*i32"),
+    ("snapshot_stride", "i32"),
+]
+
 # (name, arguments, warps, shared_bytes, grid, constexprs)
 KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]] = [
     (
@@ -69,12 +88,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         "silu_and_mul_strided_bf16",
-        [
-            ("x", "*bf16"),
-            ("out", "*bf16"),
-            ("row_stride", "i32"),
-            ("tokens", "i32"),
-        ],
+        SILU_STRIDED_ARGS,
         4,
         0,
         "(M, 5, 1)",
@@ -82,14 +96,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         "moe_reduce_shared_gate_strided_bf16",
-        [
-            ("partial", "*bf16"),
-            ("shared", "*bf16"),
-            ("shared_gate", "*bf16"),
-            ("out", "*bf16"),
-            ("shared_gate_stride", "i32"),
-            ("tokens", "i32"),
-        ],
+        MOE_REDUCE_STRIDED_ARGS,
         4,
         0,
         "(M, 10, 1)",
@@ -260,6 +267,23 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         0,
         "(1, 1, 1)",
         {"EXPERTS": 512, "MAX_TOKENS": 64, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
+    ),
+    (
+        "silu_and_mul_strided_bf16_v2", SILU_STRIDED_ARGS,
+        5, 0, "(cdiv(M, 2), 1, 1)", {"N": 640, "VEC_WIDTH": 8},
+    ),
+    (
+        "moe_reduce_shared_gate_strided_bf16_v4", MOE_REDUCE_STRIDED_ARGS,
+        5, 0, "(M, 2, 1)", {"H": 2560, "TOPK": 10, "VEC_WIDTH": 8},
+    ),
+    (
+        "ple_gate_cuda", PLE_GATE_ARGS,
+        4, 0, "(M, 4, 1)", {"H": 2560, "HC": 4},
+    ),
+    (
+        "ple_short_conv_decode_k8_cuda", PLE_SHORT_CONV_DECODE_ARGS,
+        4, 0, "(B, 20, 1)",
+        {"C": 10240, "DILATION": 3, "KERNEL_SIZE": 4, "STATE_LEN": 9, "MAX_TOKENS": 8},
     ),
 ]
 

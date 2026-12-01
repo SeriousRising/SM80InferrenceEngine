@@ -3509,6 +3509,60 @@ mod tests {
     }
 
     #[test]
+    fn wave_w3b_cli_flags_default_off_and_validate() {
+        let parse = |extra: &[&str]| {
+            let base = [
+                "--rank0-package",
+                "r0.qep",
+                "--rank1-package",
+                "r1.qep",
+                "--kernels",
+                "kernels_root",
+            ];
+            arguments_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
+        };
+        let options = parse(&[]).unwrap().unwrap().engine.options;
+        assert!(!options.qwen_hc_down_epilogue_cuda);
+        assert!(!options.qwen_moe_silu_reduce_v2);
+        assert!(!options.ple_decode_cuda);
+        assert!(!options.gdn_batch_fused_norm);
+
+        for flag in [
+            "--qwen-hc-down-epilogue-cuda",
+            "--qwen-moe-silu-reduce-v2",
+            "--ple-decode-cuda",
+            "--gdn-batch-fused-norm",
+        ] {
+            let err = parse(&[flag]).err().expect("missing flag dependency");
+            assert!(err.contains(flag), "{err}");
+            assert!(super::ENGINE_USAGE.contains(flag));
+        }
+
+        let options = parse(&[
+            "--hc-kernels",
+            "fused-exact",
+            "--qwen-hc-cuda",
+            "bf16",
+            "--qwen-hc-down-epilogue-cuda",
+            "--moe-zero-copy-overlap",
+            "--qwen-moe-silu-reduce-v2",
+            "--ple-decode-cuda",
+            "--gdn-kernels",
+            "cuda-warp",
+            "--gdn-delta-replay",
+            "--gdn-batch-fused-norm",
+        ])
+        .unwrap()
+        .unwrap()
+        .engine
+        .options;
+        assert!(options.qwen_hc_down_epilogue_cuda);
+        assert!(options.qwen_moe_silu_reduce_v2);
+        assert!(options.ple_decode_cuda);
+        assert!(options.gdn_batch_fused_norm);
+    }
+
+    #[test]
     fn wave_v3_cli_flags_default_off_and_validate() {
         let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
         let base = parse(&[

@@ -688,6 +688,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "gdn_recurrent_delta_replay_k8",
                     "gdn_recurrent_delta_replay_k8_v2",
                     "gdn_recurrent_delta_replay_k8_fused_norm",
+                    "gdn_recurrent_delta_replay_k8_batch_fused_norm",
                     "gdn_recurrent_delta_replay_tree_k8",
                     "gdn_flush_delta_replay_cuda",
                 },

@@ -501,11 +501,13 @@ pub const ENGINE_USAGE: &str = "\
  --pp-peer-double-buffer       double-buffer rank 0 overlapped prefill peer payload into dedicated peer_staging VRAM to hide PCIe P2P wait (requires --pp-overlap-prefill and --pp-peer auto|on; default off)\n\
  --pp-prefill-async-dma        Wave P2 opt-in dedicated GPU-1 async P2P DMA stream + 2-slot receive ring and async MTP embed H2D overlap during overlapped prefill (requires --pp-overlap-prefill, --pp-peer-double-buffer, and --pp-peer auto|on; ~75 MiB GPU 1 / 0 B GPU 0 when on, 0 B when off; default off)\n\
  --pp-prefill-lossless-pack    Wave V3 (Astra A13) opt-in lossless bit-exact BF16 exponent-delta block compression on PP=2 prefill P2P transfers with incompressible raw fallback (requires --moe-zero-copy-overlap and --pp-peer auto|on; 0 B VRAM when off; default off)\n\
+ --ple-decode-cuda           use CUDA PLE gate and short convolution on linear decode (requires --moe-zero-copy-overlap, default off)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-prep-overlap           Wave Q23b opt-in secondary-stream overlap of decode qsa_qk_norm_rope_cache and qsa_index_prep (0 B extra VRAM; default off)\n\
  --fast-commit                Wave D4 opt-in single-launch batched multi-layer commit restore, zero-copy c1_shared_recurrent, async rank-0 commit overlap behind GPU-1 draft, and qsa_extended_ring prep overlap (default off)\n\
  --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --gdn-fused-norm             Wave D10c (Q50) opt-in fused GDN decode gated RMSNorm epilogue in gdn_recurrent_warp_k8_fused_norm (requires --gdn-decode-fast; default off)\n\
+ --gdn-batch-fused-norm      fuse GDN delta replay and gated RMSNorm at batch >= 4 (requires --gdn-delta-replay, default off)\n\
  --gdn-prefill-conv-fused     Wave P5a opt-in fused SM80 CUDA prefill conv1d+SiLU+final_state+q/k/v+ba (gdn_conv_prepare_ba_prefill_cuda; requires --gdn-kernels cuda-chunk; 0 B extra VRAM; default off)\n\
  --gdn-prefill-chunk-v5       Wave V3 opt-in direct-g + hoisted-P + 100%-warp-inv + coalesced w_out/u_out GDN chunk prefill v5 (requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused; flat*6144 B when on, 0 B when off; default off)\n\
  --gdn-prefill-norm-cuda      Wave P5c opt-in SM80 CUDA gdn_gated_rms_norm_cuda during prefill (requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
@@ -542,6 +544,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-fused-router-align    fuse decode router_top10_cuda + marlin_moe_align8 into one router_cuda kernel at M<=16 (requires --moe-zero-copy-overlap and --moe-backend marlin; default off)\n\
  --qwen-router-align-v2       Wave D9 (Q49) opt-in fused no-512-exp/div router + M<=8 bitonic align8 + vectorized uint4 moe_reduce_v2 at 1<=M<=8 (requires --moe-zero-copy-overlap and --moe-backend marlin; 0 B extra VRAM; default off)\n\
  --qwen-moe-reduce-v2-all-m   Wave P3 opt-in lifting M<=8 cap on vectorized uint4 moe_reduce_shared_gate_strided_bf16_v2 to all M=1..4096 (requires --moe-zero-copy-overlap; 0 B extra VRAM; default off)\n\
+ --qwen-moe-silu-reduce-v2   vectorize shared-expert SiLU and MoE reduction (requires --moe-zero-copy-overlap, default off)\n\
  --qwen-hc-cuda off|bf16|w8a16  opt-in SM80 CUDA Hyper-Connections kernels (requires --hc-kernels fused-exact; default off)\n\
  --qwen-hc-cuda-kernels DIR   build_kernels.py --set hc_cuda output (defaults to sibling hc_cuda)\n\
  --qwen-hc-cuda-max-m N       max flattened tokens M in 1..=64 using fused hc_down/hc_up CUDA kernels (default 16; 17..=64 uses Wave P3 v6 m64 kernels and requires --qwen-hc-cuda w8a16 --qwen-hc-cuda-v5)\n\
@@ -549,6 +552,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-hc-cuda-v5            Wave D6/D11a opt-in stream-fused combine_norm+hc_down (M<=5) + in-place repacked W_down_q (M=6..16) + vectorized hc_up_v2 (M<=8) (requires --qwen-hc-cuda w8a16; 0 B extra steady-state VRAM; default off)\n\
  --qwen-hc-down-n24-sk5       Wave V2A opt-in N_TILE=24 SPLIT_K=5 (70 CTAs) W8A16 repacked hc_down + 160-thread hc_combine_norm_160 for M<=8 (requires --qwen-hc-cuda w8a16 --qwen-hc-cuda-v5; 0 B extra VRAM; default off)\n\
  --qwen-hc-combine-160        Wave V2A opt-in 160-thread zero-divergence hc_combine_norm_160_cuda (requires --qwen-hc-cuda bf16|w8a16; 0 B extra VRAM; default off)\n\
+ --qwen-hc-down-epilogue-cuda  use the CUDA HC down epilogue (requires --qwen-hc-cuda bf16|w8a16, default off)\n\
  --qwen-hc-gated-mix-cuda     Wave P5b opt-in vectorized uint4 SM80 CUDA hc_gated_mix_chunks_cuda for prefill M>qwen_hc_cuda_max_m (requires --qwen-hc-cuda bf16|w8a16; 0 B extra VRAM; default off)\n\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
  --qwen-skip-prefill-final-hc Wave P3 opt-in skipping wasted FinalHC mixer on non-final prefill chunks (preserving Rank-1 hc_combine for MTP target_multi) and slicing FinalHC to last rows on final prefill chunks (requires --qwen-prefill-last-logits; 0 B extra VRAM; default off)\n\
@@ -646,6 +650,7 @@ impl EngineConfig {
             "--gdn-fused-norm" => self.options.gdn_fused_norm = true,
             "--gdn-delta-replay" => self.options.gdn_delta_replay = true,
             "--gdn-delta-replay-v2" => self.options.gdn_delta_replay_v2 = true,
+            "--gdn-batch-fused-norm" => self.options.gdn_batch_fused_norm = true,
             "--gdn-linear-conv-window-commit" => self.options.gdn_linear_conv_window_commit = true,
             "--gdn-prefill-conv-fused" => self.options.gdn_prefill_conv_fused = true,
             "--gdn-prefill-norm-cuda" => self.options.gdn_prefill_norm_cuda = true,
@@ -708,8 +713,10 @@ impl EngineConfig {
             "--qwen-router-align-v2-batch" => self.options.qwen_router_align_v2_batch = true,
             "--qwen-moe-reduce-v2-all-m" => self.options.qwen_moe_reduce_v2_all_m = true,
             "--qwen-moe-reduce-v3" => self.options.qwen_moe_reduce_v3 = true,
+            "--qwen-moe-silu-reduce-v2" => self.options.qwen_moe_silu_reduce_v2 = true,
             "--fast-gpu-embed-ple-upload" => self.options.fast_gpu_embed_ple_upload = true,
             "--ple-prefill-cuda" => self.options.ple_prefill_cuda = true,
+            "--ple-decode-cuda" => self.options.ple_decode_cuda = true,
             "--mtp-tree-implicit-short-selection" => {
                 self.options.mtp_tree_implicit_short_selection = true
             }
@@ -722,6 +729,7 @@ impl EngineConfig {
             "--qwen-hc-cuda-v5" => self.options.qwen_hc_cuda_v5 = true,
             "--qwen-hc-down-n24-sk5" => self.options.qwen_hc_down_n24_sk5 = true,
             "--qwen-hc-combine-160" => self.options.qwen_hc_combine_160 = true,
+            "--qwen-hc-down-epilogue-cuda" => self.options.qwen_hc_down_epilogue_cuda = true,
             "--qwen-hc-gated-mix-cuda" => self.options.qwen_hc_gated_mix_cuda = true,
             "--qwen-prefill-last-logits" => self.options.qwen_prefill_last_logits = true,
             "--qwen-skip-prefill-final-hc" => self.options.qwen_skip_prefill_final_hc = true,
@@ -1856,6 +1864,9 @@ impl EngineConfig {
         if self.options.qwen_moe_reduce_v2_all_m && !self.options.moe_zero_copy_overlap {
             return Err("--qwen-moe-reduce-v2-all-m requires --moe-zero-copy-overlap".to_owned());
         }
+        if self.options.qwen_moe_silu_reduce_v2 && !self.options.moe_zero_copy_overlap {
+            return Err("--qwen-moe-silu-reduce-v2 requires --moe-zero-copy-overlap".to_owned());
+        }
         if self.options.qwen_moe_reduce_v3 && !self.options.moe_zero_copy_overlap {
             return Err("--qwen-moe-reduce-v3 requires --moe-zero-copy-overlap".to_owned());
         }
@@ -1867,6 +1878,9 @@ impl EngineConfig {
                 "--fast-gpu-embed-ple-upload requires --moe-zero-copy-overlap and --fast-ple-stage"
                     .to_owned(),
             );
+        }
+        if self.options.ple_decode_cuda && !self.options.moe_zero_copy_overlap {
+            return Err("--ple-decode-cuda requires --moe-zero-copy-overlap".to_owned());
         }
         if self.options.ple_prefill_cuda && !self.options.moe_zero_copy_overlap {
             return Err("--ple-prefill-cuda requires --moe-zero-copy-overlap".to_owned());
@@ -1951,6 +1965,11 @@ impl EngineConfig {
         }
         if self.options.qwen_hc_cuda_v5 && !self.options.qwen_hc_cuda.uses_w8a16() {
             return Err("--qwen-hc-cuda-v5 requires --qwen-hc-cuda w8a16".to_owned());
+        }
+        if self.options.qwen_hc_down_epilogue_cuda && !self.options.qwen_hc_cuda.is_enabled() {
+            return Err(
+                "--qwen-hc-down-epilogue-cuda requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
+            );
         }
         if self.options.qwen_hc_combine_160 && !self.options.qwen_hc_cuda.is_enabled() {
             return Err("--qwen-hc-combine-160 requires --qwen-hc-cuda bf16 or w8a16".to_owned());
@@ -2224,6 +2243,9 @@ impl EngineConfig {
         }
         if self.options.gdn_linear_conv_window_commit && !self.options.gdn_decode_fast {
             return Err("--gdn-linear-conv-window-commit requires --gdn-decode-fast".to_owned());
+        }
+        if self.options.gdn_batch_fused_norm && !self.options.gdn_delta_replay {
+            return Err("--gdn-batch-fused-norm requires --gdn-delta-replay".to_owned());
         }
         if self.options.gdn_delta_replay_v2 && !self.options.gdn_delta_replay {
             return Err("--gdn-delta-replay-v2 requires --gdn-delta-replay".to_owned());
@@ -3162,6 +3184,7 @@ fn mtp_drafter_options(
         fast_gpu_embed_ple_upload: false,
         gdn_delta_replay: false,
         gdn_delta_replay_v2: false,
+        gdn_batch_fused_norm: false,
         gdn_linear_conv_window_commit: false,
         fast_presence_topk20: false,
         fast_batch_topk: false,
@@ -3176,6 +3199,9 @@ fn mtp_drafter_options(
         qwen_hc_up_repacked: config.options.qwen_hc_up_repacked,
         qwen_hc_cuda_v5: config.options.qwen_hc_cuda_v5,
         qwen_hc_down_n24_sk5: config.options.qwen_hc_down_n24_sk5,
+        qwen_hc_down_epilogue_cuda: config.options.qwen_hc_down_epilogue_cuda,
+        qwen_moe_silu_reduce_v2: config.options.qwen_moe_silu_reduce_v2,
+        ple_decode_cuda: config.options.ple_decode_cuda,
         qwen_hc_combine_160: config.options.qwen_hc_combine_160,
         qwen_hc_gated_mix_cuda: config.options.qwen_hc_gated_mix_cuda,
         qwen_fused_mlp_tc: config.options.qwen_fused_mlp_tc,

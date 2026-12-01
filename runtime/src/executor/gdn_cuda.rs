@@ -28,6 +28,7 @@ use crate::execution_package::sha256;
 
 use super::ExecutorError;
 use super::abi;
+use super::grid::Grid;
 use super::manifest::{KernelManifest, KernelSpec};
 
 pub(crate) const PREFILL_PREPARE_KERNEL: &str = "gdn_prefill_prepare";
@@ -49,6 +50,8 @@ pub(crate) const DELTA_REPLAY_K8_KERNEL: &str = "gdn_recurrent_delta_replay_k8";
 pub(crate) const DELTA_REPLAY_K8_V2_KERNEL: &str = "gdn_recurrent_delta_replay_k8_v2";
 pub(crate) const DELTA_REPLAY_K8_FUSED_NORM_KERNEL: &str =
     "gdn_recurrent_delta_replay_k8_fused_norm";
+pub(crate) const DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL: &str =
+    "gdn_recurrent_delta_replay_k8_batch_fused_norm";
 pub(crate) const DELTA_REPLAY_TREE_K8_KERNEL: &str = "gdn_recurrent_delta_replay_tree_k8";
 pub(crate) const FLUSH_DELTA_REPLAY_KERNEL: &str = "gdn_flush_delta_replay_cuda";
 
@@ -265,6 +268,31 @@ const DELTA_REPLAY_FUSED_NORM_ARGS: &[(&str, &str)] = &[
     ("gated_out_ptr", "*bf16"),
     ("cta_sq_ptr", "*fp32"),
     ("cta_done_ptr", "*u32"),
+    ("eps", "fp32"),
+    ("qkvz_stride", "i32"),
+];
+
+const DELTA_REPLAY_BATCH_FUSED_NORM_ARGS: &[(&str, &str)] = &[
+    ("decay", "*fp32"),
+    ("beta", "*fp32"),
+    ("q", "*fp32"),
+    ("k", "*fp32"),
+    ("v", "*bf16"),
+    ("h0", "*fp32"),
+    ("ht", "*fp32"),
+    ("cu_seqlens", "*i32"),
+    ("N", "i64"),
+    ("T", "i64"),
+    ("delta_decay", "*fp32"),
+    ("delta_k", "*fp32"),
+    ("delta_dv", "*fp32"),
+    ("delta_slot_ids", "*i32"),
+    ("delta_base_rows", "*i32"),
+    ("delta_dst_rows", "*i32"),
+    ("delta_meta_packed", "*u64"),
+    ("z_ptr", "*bf16"),
+    ("weight_ptr", "*bf16"),
+    ("gated_out_ptr", "*bf16"),
     ("eps", "fp32"),
     ("qkvz_stride", "i32"),
 ];
@@ -719,6 +747,30 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         Ok(stream.launch(function, config, args)?)
     }
 
+    pub fn has_delta_replay_batch_fused_norm(&self) -> bool {
+        self.functions
+            .contains_key(DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL)
+            && self
+                .specs
+                .get(DELTA_REPLAY_K8_KERNEL)
+                .is_some_and(|spec| spec.constexprs["LANES_PER_ROW"] == 16)
+    }
+
+    pub fn launch_delta_replay_batch_fused_norm(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        debug_assert_eq!(args.len(), DELTA_REPLAY_BATCH_FUSED_NORM_ARGS.len());
+        let name = DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL;
+        Ok(stream.launch(
+            &self.functions[name],
+            recurrent_config(&self.specs[name], batch),
+            args,
+        )?)
+    }
+
     pub fn launch_delta_replay_k8_fused_norm(
         &self,
         stream: &Stream<'ctx>,
@@ -783,6 +835,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         PLE_SHORT_CONV_TREE_K8_KERNEL => PLE_SHORT_CONV_TREE_ARGS,
         DELTA_REPLAY_K8_KERNEL | DELTA_REPLAY_K8_V2_KERNEL => DELTA_REPLAY_ARGS,
         DELTA_REPLAY_K8_FUSED_NORM_KERNEL => DELTA_REPLAY_FUSED_NORM_ARGS,
+        DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL => DELTA_REPLAY_BATCH_FUSED_NORM_ARGS,
         DELTA_REPLAY_TREE_K8_KERNEL => DELTA_REPLAY_TREE_ARGS,
         FLUSH_DELTA_REPLAY_KERNEL => FLUSH_DELTA_REPLAY_ARGS,
         other => {
@@ -820,6 +873,35 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             ExecutorError::Manifest(format!("{}: missing constexpr {key}", spec.name))
         })
     };
+    if spec.name == DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL {
+        for (key, expected) in [
+            ("H", 16),
+            ("HV", 48),
+            ("K", 128),
+            ("V", 128),
+            ("VALUE_DIM", 6144),
+            ("LANES_PER_ROW", 16),
+            ("R_V", 4),
+            ("WARPS_PER_BLOCK", 16),
+            ("V_TILES", 1),
+            ("STREAMING_STORE", 1),
+            ("MAX_STEPS", 8),
+        ] {
+            if get(key)? != expected {
+                return Err(ExecutorError::Manifest(format!(
+                    "{}: expected {key}={expected}",
+                    spec.name
+                )));
+            }
+        }
+        if spec.num_warps != 16 || spec.grid != Grid::parse("(1, B * 48, 1)")? {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: invalid batch fused launch geometry",
+                spec.name
+            )));
+        }
+        return Ok(());
+    }
     if matches!(
         spec.name.as_str(),
         GATED_RMS_NORM_KERNEL | GATED_RMS_NORM_V2_KERNEL

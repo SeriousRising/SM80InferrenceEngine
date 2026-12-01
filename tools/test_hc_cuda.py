@@ -287,6 +287,20 @@ def reference_hc_gated_mix_chunks_np(normed: np.ndarray, gates: np.ndarray) -> n
     return f32_to_bf16_rn_np(acc * np.float32(0.25))
 
 
+DOWN_EPILOGUE_CASES = [(m, n) for m in (1, 40, 64, 3072) for n in (324, 336)]
+
+
+def check_down_epilogue_abi(manifest: dict[str, Any]) -> None:
+    spec = next(k for k in manifest["kernels"] if k["name"] == "hc_down_epilogue_cuda")
+    assert spec["entry_symbol"] == spec["name"]
+    assert (spec["grid"], spec["num_warps"], spec["shared_memory_bytes"]) == ("(M, 1, 1)", 3, 0)
+    assert [(a["name"], a["type"]) for a in spec["arguments"]] == [
+        ("x_ptr", "*bf16"), ("lowrank_out_ptr", "*bf16"),
+        ("injection_out_ptr", "*bf16"), ("down_n", "i32"),
+    ]
+    assert spec["hidden_arguments"] == []
+
+
 def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any]:
     return {
         "mode": "dry-run",
@@ -295,6 +309,7 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
         "kernels_dir": str(kernels_dir) if kernels_dir is not None else None,
         "kernels": [name for name, *_ in KERNEL_CONFIGS],
         "m_values": list(TEST_MS),
+        "down_epilogue_cases": DOWN_EPILOGUE_CASES,
         "repacked_parity_m_values": list(REPACKED_PARITY_MS),
         "v5_parity_m_values": list(V5_PARITY_MS),
         "v6_m64_parity_m_values": list(V6_M64_PARITY_MS),
@@ -493,6 +508,39 @@ def _bench_cuda_fn(fn, *, warmup: int = BENCH_WARMUP, iters: int = BENCH_ITERS) 
     return (float(start.elapsed_time(end)) * 1000.0) / float(iters)  # microseconds/launch
 
 
+def check_down_epilogue(driver, entry, stream, gen, bench: bool) -> dict[str, Any]:
+    import torch
+    from kernels.layer0.hc import hc_down_epilogue_kernel
+
+    device = gen.device
+    timings = {}
+    for m, n in DOWN_EPILOGUE_CASES:
+        x = torch.randn((m, n), dtype=torch.bfloat16, device=device, generator=gen) * 6
+        x[0, :5] = torch.tensor([-400, -0.0, 0.0, 400, -380], device=device)
+        lr = torch.empty((m, HC_R), dtype=x.dtype, device=device)
+        inj = torch.empty((m, HC_STREAMS), dtype=x.dtype, device=device)
+        ref_lr, ref_inj = torch.empty_like(lr), torch.empty_like(inj)
+
+        def reference():
+            hc_down_epilogue_kernel[(m,)](
+                x, ref_lr, ref_inj, n, HC_R, HC_STREAMS, 512, num_warps=4, num_stages=2,
+            )
+
+        def candidate():
+            driver.launch(entry, (m, 1, 1), (96, 1, 1), 0, [x, lr, inj, n], stream)
+
+        reference()
+        candidate()
+        assert torch.equal(lr.view(torch.int16), ref_lr.view(torch.int16)), (m, n, "lowrank")
+        assert torch.equal(inj.view(torch.int16), ref_inj.view(torch.int16)), (m, n, "injection")
+        if bench:
+            timings[f"M={m},N={n}"] = {
+                "triton_us": _bench_cuda_fn(reference),
+                "cuda_us": _bench_cuda_fn(candidate),
+            }
+    return {"cases": len(DOWN_EPILOGUE_CASES), "bench_us": timings}
+
+
 def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str, Any]:
     import torch
 
@@ -504,6 +552,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
     driver = Driver()
     manifest_data = json.loads((kernels_dir / "manifest.json").read_text(encoding="utf-8"))
+    check_down_epilogue_abi(manifest_data)
     if "ptxas" in manifest_data:
         verify_ptxas_stats(manifest_data["ptxas"])
     functions = driver.load_pack(kernels_dir)
@@ -521,6 +570,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
     gen = torch.Generator(device=device)
     gen.manual_seed(20261126)
+    down_epilogue = check_down_epilogue(
+        driver, functions["hc_down_epilogue_cuda"], stream, gen, bench,
+    )
 
     max_combine_ulp = 0
     max_norm_ulp = 0
@@ -1749,6 +1801,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         assert torch.all(split_counters == 0), "hc_down_sk5 counters dirty after replay"
 
     result: dict[str, Any] = {
+        "down_epilogue": down_epilogue,
         "mode": "execute",
         "status": "PASS",
         "m_values": list(TEST_MS),

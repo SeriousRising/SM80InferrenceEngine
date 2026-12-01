@@ -2005,3 +2005,286 @@ extern "C" __global__ __launch_bounds__(1024) void router_top10_align8_m64_v2_e5
     sorted_token_ids[index] = tid;
   }
 }
+
+namespace {
+
+__device__ __forceinline__ float bf16_round(float x) {
+  return __bfloat162float(__float2bfloat16_rn(x));
+}
+
+__device__ __forceinline__ float2 unpack_bf16_pair(uint32_t word) {
+  return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&word));
+}
+
+__device__ __forceinline__ uint32_t pack_bf16_pair(float a, float b) {
+  const __nv_bfloat162 pair = __floats2bfloat162_rn(a, b);
+  return *reinterpret_cast<const uint32_t*>(&pair);
+}
+
+__device__ __forceinline__ float sigmoid_ieee(float x) {
+  return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float triton_div(float a, float b) {
+  float result;
+  asm("div.full.f32 %0, %1, %2;" : "=f"(result) : "f"(a), "f"(b));
+  return result;
+}
+
+__device__ __forceinline__ float triton_sigmoid(float x) {
+  float e;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(e) : "f"(-x * 0x1.715476p+0f));
+  return triton_div(1.0f, 1.0f + e);
+}
+
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(160) void silu_and_mul_strided_bf16_v2(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int32_t row_stride,
+    int32_t tokens) {
+  const int token = blockIdx.x * 2 + threadIdx.x / 80;
+  const int col = (threadIdx.x % 80) * 8;
+  if (token >= tokens) return;
+
+  const __nv_bfloat16* row = x + static_cast<int64_t>(token) * row_stride + col;
+  __nv_bfloat16* dst = out + static_cast<int64_t>(token) * 640 + col;
+  if ((row_stride % 8 == 0) && (reinterpret_cast<uintptr_t>(row) % 16 == 0)) {
+    const uint4 gate = *reinterpret_cast<const uint4*>(row);
+    const uint4 up = *reinterpret_cast<const uint4*>(row + 640);
+    const uint32_t g[] = {gate.x, gate.y, gate.z, gate.w};
+    const uint32_t u[] = {up.x, up.y, up.z, up.w};
+    uint32_t result[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 g2 = unpack_bf16_pair(g[i]);
+      const float2 u2 = unpack_bf16_pair(u[i]);
+      result[i] = pack_bf16_pair(g2.x * sigmoid_ieee(g2.x) * u2.x,
+                                 g2.y * sigmoid_ieee(g2.y) * u2.y);
+    }
+    *reinterpret_cast<uint4*>(dst) = make_uint4(result[0], result[1], result[2], result[3]);
+  } else {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float gate = __bfloat162float(row[i]);
+      dst[i] = __float2bfloat16_rn(gate * sigmoid_ieee(gate) * __bfloat162float(row[640 + i]));
+    }
+  }
+}
+
+extern "C" __global__ __launch_bounds__(160) void moe_reduce_shared_gate_strided_bf16_v4(
+    const __nv_bfloat16* __restrict__ partial,
+    const __nv_bfloat16* __restrict__ shared,
+    const __nv_bfloat16* __restrict__ shared_gate,
+    __nv_bfloat16* __restrict__ out,
+    int32_t shared_gate_stride,
+    int32_t tokens) {
+  const int64_t token = blockIdx.x;
+  if (token >= tokens) return;
+  const int col = blockIdx.y * 160 + threadIdx.x;
+  const uint4* src = reinterpret_cast<const uint4*>(partial) + token * 10 * 320 + col;
+  const int64_t out_idx = token * 320 + col;
+  float gate = 0.0f;
+  if ((threadIdx.x & 31) == 0) {
+    gate = sigmoid_ieee(__bfloat162float(shared_gate[token * shared_gate_stride]));
+  }
+  gate = __shfl_sync(0xffffffffu, gate, 0);
+
+  float2 sum[4] = {};
+  #pragma unroll
+  for (int rank = 0; rank < 10; ++rank) {
+    const uint4 raw = src[rank * 320];
+    const uint32_t words[] = {raw.x, raw.y, raw.z, raw.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = unpack_bf16_pair(words[i]);
+      sum[i].x += f.x;
+      sum[i].y += f.y;
+    }
+  }
+  const uint4 sh = reinterpret_cast<const uint4*>(shared)[out_idx];
+  const uint32_t words[] = {sh.x, sh.y, sh.z, sh.w};
+  uint32_t result[4];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 f = unpack_bf16_pair(words[i]);
+    result[i] = pack_bf16_pair(sum[i].x + f.x * gate, sum[i].y + f.y * gate);
+  }
+  reinterpret_cast<uint4*>(out)[out_idx] = make_uint4(result[0], result[1], result[2], result[3]);
+}
+
+namespace {
+
+__device__ __forceinline__ void ple_sum_warp(float sum, float* warp_sums) {
+  #pragma unroll
+  for (int offset = 16; offset >= 1; offset >>= 1) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+  }
+  if ((threadIdx.x & 31) == 0) warp_sums[threadIdx.x >> 5] = sum;
+}
+
+__device__ __forceinline__ float ple_sum_head(const float* warp_sums) {
+  return (warp_sums[0] + warp_sums[2]) + (warp_sums[1] + warp_sums[3]);
+}
+
+__device__ __forceinline__ float ple_rms_scale(float sq, float eps) {
+  const float d = triton_div(sq, 2560.0f) + eps;
+  float result;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(result) : "f"(d));
+  return result;
+}
+
+}  // namespace
+
+// The head-wide dot and RMS reductions use the Triton 128-thread layout and order.
+extern "C" __global__ __launch_bounds__(128) void ple_gate_cuda(
+    const __nv_bfloat16* __restrict__ key_ptr,
+    const __nv_bfloat16* __restrict__ value_ptr,
+    const __nv_bfloat16* __restrict__ hidden_ptr,
+    const __nv_bfloat16* __restrict__ nk_ptr,
+    const __nv_bfloat16* __restrict__ nq_ptr,
+    const __nv_bfloat16* __restrict__ ncw_ptr,
+    __nv_bfloat16* __restrict__ gated_ptr,
+    __nv_bfloat16* __restrict__ normed_ptr,
+    int32_t key_rs,
+    int32_t value_rs,
+    float eps) {
+  constexpr int H = 2560;
+  constexpr int C = 4 * H;
+  const int64_t t = blockIdx.x;
+  const int head = blockIdx.y * H;
+  const int lane = threadIdx.x;
+  const auto* key = key_ptr + t * key_rs + head;
+  const auto* query = hidden_ptr + t * C + head;
+  const auto* value = value_ptr + t * value_rs;
+  const auto* nk = nk_ptr + head;
+  const auto* nq = nq_ptr + head;
+  const auto* ncw = ncw_ptr + head;
+  auto* gated = gated_ptr + t * C + head;
+  auto* normed = normed_ptr + t * C + head;
+  __shared__ float sums[4][4];
+
+  float k_sq = 0.0f, q_sq = 0.0f;
+  #pragma unroll 4
+  for (int c = lane; c < H; c += 128) {
+    const float k = __bfloat162float(key[c]);
+    const float q = __bfloat162float(query[c]);
+    k_sq = fmaf(k, k, k_sq);
+    q_sq = fmaf(q, q, q_sq);
+  }
+  ple_sum_warp(k_sq, sums[0]);
+  ple_sum_warp(q_sq, sums[1]);
+  __syncthreads();
+  const float ks = ple_rms_scale(ple_sum_head(sums[0]), eps);
+  const float qs = ple_rms_scale(ple_sum_head(sums[1]), eps);
+
+  float dot = 0.0f;
+  #pragma unroll 4
+  for (int c = lane; c < H; c += 128) {
+    const float k = bf16_round(__bfloat162float(key[c]) * ks * (1.0f + __bfloat162float(nk[c])));
+    const float q = bf16_round(__bfloat162float(query[c]) * qs * (1.0f + __bfloat162float(nq[c])));
+    dot += bf16_round(k * q);
+  }
+  ple_sum_warp(dot, sums[2]);
+  __syncthreads();
+  const float d = bf16_round(triton_div(bf16_round(ple_sum_head(sums[2])), 0x1.94c584p+5f));
+  const float abs_d = fmaxf(fabsf(d), 1e-6f);
+  float magnitude;
+  asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(magnitude) : "f"(abs_d));
+  const float sign = (d > 0.0f) ? 1.0f : (d < 0.0f) ? -1.0f : 0.0f;
+  const float gate = bf16_round(triton_sigmoid(sign * bf16_round(magnitude)));
+
+  float g_sq = 0.0f;
+  #pragma unroll 4
+  for (int c = lane; c < H; c += 128) {
+    const __nv_bfloat16 g = __float2bfloat16_rn(gate * __bfloat162float(value[c]));
+    gated[c] = g;
+    const float f = __bfloat162float(g);
+    g_sq = fmaf(f, f, g_sq);
+  }
+  ple_sum_warp(g_sq, sums[3]);
+  __syncthreads();
+  const float gs = ple_rms_scale(ple_sum_head(sums[3]), eps);
+  #pragma unroll 4
+  for (int c = lane * 4; c < H; c += 512) {
+    const uint2 v = *reinterpret_cast<const uint2*>(value + c);
+    const uint2 w = *reinterpret_cast<const uint2*>(ncw + c);
+    const float2 a = unpack_bf16_pair(v.x), b = unpack_bf16_pair(v.y);
+    const float2 wa = unpack_bf16_pair(w.x), wb = unpack_bf16_pair(w.y);
+    *reinterpret_cast<uint2*>(normed + c) = make_uint2(
+        pack_bf16_pair(bf16_round(gate * a.x) * gs * (1.0f + wa.x),
+                       bf16_round(gate * a.y) * gs * (1.0f + wa.y)),
+        pack_bf16_pair(bf16_round(gate * b.x) * gs * (1.0f + wb.x),
+                       bf16_round(gate * b.y) * gs * (1.0f + wb.y)));
+  }
+}
+
+extern "C" __global__ __launch_bounds__(128) void ple_short_conv_decode_k8_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const __nv_bfloat16* __restrict__ state_ptr,
+    const __nv_bfloat16* __restrict__ w_ptr,
+    const __nv_bfloat16* __restrict__ residual_ptr,
+    const __nv_bfloat16* outer_residual_ptr,
+    __nv_bfloat16* out_ptr,
+    __nv_bfloat16* __restrict__ history_ptr,
+    const int32_t* __restrict__ state_indices_ptr,
+    const int32_t* __restrict__ token_request_ptr,
+    const int32_t* __restrict__ query_start_ptr,
+    int32_t snapshot_stride) {
+  constexpr int C = 10240;
+  constexpr int WINDOW = 9;
+  const int r = blockIdx.x;
+  const int c = blockIdx.y * 512 + threadIdx.x * 4;
+  const int begin = query_start_ptr[r], end = query_start_ptr[r + 1];
+  const int64_t slot = state_indices_ptr[r];
+  if (slot <= 0 || begin >= end || end - begin > snapshot_stride ||
+      token_request_ptr[begin] != r) return;
+
+  // Four channel-major windows occupy 72 bytes, so adjacent lanes are 8-byte aligned.
+  alignas(8) __nv_bfloat16 history[4 * WINDOW];
+  const auto* init = state_ptr + (slot * C + c) * WINDOW;
+  const auto* init_vec = reinterpret_cast<const uint2*>(init);
+  #pragma unroll
+  for (int i = 0; i < WINDOW; ++i) {
+    reinterpret_cast<uint2*>(history)[i] = init_vec[i];
+  }
+  const uint4 wa = reinterpret_cast<const uint4*>(w_ptr)[c / 2];
+  const uint4 wb = reinterpret_cast<const uint4*>(w_ptr)[c / 2 + 1];
+  const uint32_t w01[] = {wa.x, wa.z, wb.x, wb.z};
+  const uint32_t w23[] = {wa.y, wa.w, wb.y, wb.w};
+
+  for (int t = begin; t < end; ++t) {
+    const int64_t row = static_cast<int64_t>(t) * C + c;
+    const uint2 in = *reinterpret_cast<const uint2*>(x_ptr + row);
+    const uint2 res = *reinterpret_cast<const uint2*>(residual_ptr + row);
+    const uint2 outer = *reinterpret_cast<const uint2*>(outer_residual_ptr + row);
+    const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(&in);
+    const __nv_bfloat16* residual = reinterpret_cast<const __nv_bfloat16*>(&res);
+    const __nv_bfloat16* original = reinterpret_cast<const __nv_bfloat16*>(&outer);
+    float output[4];
+    #pragma unroll
+    for (int ch = 0; ch < 4; ++ch) {
+      const float2 a = unpack_bf16_pair(w01[ch]), b = unpack_bf16_pair(w23[ch]);
+      float acc = fmaf(a.x, __bfloat162float(history[ch * WINDOW + 0]), 0.0f);
+      acc = fmaf(a.y, __bfloat162float(history[ch * WINDOW + 3]), acc);
+      acc = fmaf(b.x, __bfloat162float(history[ch * WINDOW + 6]), acc);
+      acc = fmaf(b.y, __bfloat162float(x[ch]), acc);
+      const float conv = bf16_round(acc);
+      const float silu = bf16_round(conv * triton_sigmoid(conv));
+      output[ch] = __bfloat162float(original[ch]) +
+                   bf16_round(__bfloat162float(residual[ch]) + silu);
+      #pragma unroll
+      for (int i = 0; i < WINDOW - 1; ++i) history[ch * WINDOW + i] = history[ch * WINDOW + i + 1];
+      history[ch * WINDOW + WINDOW - 1] = x[ch];
+    }
+    *reinterpret_cast<uint2*>(out_ptr + row) = make_uint2(
+        pack_bf16_pair(output[0], output[1]), pack_bf16_pair(output[2], output[3]));
+
+    auto* snap = history_ptr + (((slot - 1) * snapshot_stride + t - begin) * C + c) * WINDOW;
+    #pragma unroll
+    for (int i = 0; i < WINDOW; ++i) {
+      reinterpret_cast<uint2*>(snap)[i] = reinterpret_cast<const uint2*>(history)[i];
+    }
+  }
+}

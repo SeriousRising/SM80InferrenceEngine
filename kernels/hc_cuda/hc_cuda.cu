@@ -3043,3 +3043,37 @@ extern "C" __global__ __launch_bounds__(HC_COMBINE_160_THREADS) void hc_combine_
   normed4[tid + HC_COMBINE_160_THREADS] =
       norm_vec_bf16(c1, weight4[tid + HC_COMBINE_160_THREADS], scale);
 }
+
+// One CTA per token. Both supported row strides are 8-byte aligned.
+extern "C" __global__ __launch_bounds__(96) void hc_down_epilogue_cuda(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    __nv_bfloat16* __restrict__ lowrank_out_ptr,
+    __nv_bfloat16* __restrict__ injection_out_ptr,
+    int32_t down_n) {
+  const int64_t token = blockIdx.x;
+  const int vec = threadIdx.x;
+  const uint2* row = reinterpret_cast<const uint2*>(x_ptr + token * down_n);
+  if (vec < HC_R / 4) {
+    uint2 raw = row[vec];
+    uint32_t* words[] = {&raw.x, &raw.y};
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const float2 pair =
+          __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(words[i]));
+      const float scaled[] = {pair.x * 0.25f, pair.y * 0.25f};
+      float out[2];
+      #pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        float e, sig;
+        // Match Triton's exp2 and div.full before the BF16 rounding.
+        asm("ex2.approx.f32 %0, %1;" : "=f"(e) : "f"(-scaled[j] * 0x1.715476p+0f));
+        asm("div.full.f32 %0, 0f3F800000, %1;" : "=f"(sig) : "f"(1.0f + e));
+        out[j] = scaled[j] * sig;
+      }
+      *words[i] = pack_bf16x2_rn(out[0], out[1]);
+    }
+    reinterpret_cast<uint2*>(lowrank_out_ptr)[token * (HC_R / 4) + vec] = raw;
+  } else if (vec == HC_R / 4 && down_n >= HC_DOWN_OUT_COLS) {
+    reinterpret_cast<uint2*>(injection_out_ptr)[token] = row[vec];
+  }
+}

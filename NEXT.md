@@ -6,6 +6,7 @@
 |---|---|---|---|
 | **Wave W1** (`fbe35a5b`) | `--fast-native-tokenizer`: CPU-only Qwen3.8 ASCII prompt encoding + shared checkpoint parse + lazy helper fallback. Matched Python token-for-token on 4,500 raw/chat cases + 14 fallbacks; median encode latency `-98.0%` @ 33t, `-99.1%` @ 15kt, `-99.3%` @ 244kt. | Merged to `t3/v18-latency-sprint` | `gpt-6.2-sol`, high; review pending |
 | **Wave W3a** (`eb95c263`) | `--qsa-stable-splits`: removes split-count changes at 32-token boundaries below position 4096 (87 QSA + 38 serve tests PASS). | Merged to `t3/v18-latency-sprint` | `gpt-6.2-sol`, high; review pending |
+| **Wave W3b** | Adds six opt-in kernels for the HC down epilogue, MoE SiLU and reduction, linear PLE decode, and GDN replay with fused normalization at batch ≥4. CUDA 12.9 and 13.0 report 0 B stack and spills for all three packs. GDN uses 64 registers and 256 B shared memory per CTA. | GPU parity and latency pending | `gpt-6.2-sol`, high, 0 review rounds |
 
 ## November 30 Qwen 3.8 Flash Next NVFP4 v17 Latency Sprint (`main` `bb626cc7`) — **Merged, Qualified on VM131 (`2× CMP 170HX`), & Promoted Live on `:18420`**
 

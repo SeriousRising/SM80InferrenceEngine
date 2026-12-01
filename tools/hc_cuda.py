@@ -433,6 +433,15 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         "(M, 4, 1)",
         {"H": HC_H, "HC": HC_STREAMS, "THREADS": HC_COMBINE_160_THREADS},
     ),
+    (
+        "hc_down_epilogue_cuda",
+        [("x_ptr", "*bf16"), ("lowrank_out_ptr", "*bf16"),
+         ("injection_out_ptr", "*bf16"), ("down_n", "i32")],
+        3,
+        0,
+        "(M, 1, 1)",
+        {"R": HC_R, "HC": HC_STREAMS},
+    ),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")

@@ -29,6 +29,7 @@ CPU_KERNEL_HARNESS = r'''
 #include <iostream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -60,6 +61,10 @@ struct int4 {
 static inline int4 make_int4(int32_t x, int32_t y, int32_t z, int32_t w) {
   return int4{x, y, z, w};
 }
+static inline uint2 make_uint2(uint32_t x, uint32_t y) { return {x, y}; }
+static inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+  return {x, y, z, w};
+}
 static inline float __bfloat162float(__nv_bfloat16 v) {
   uint32_t bits = static_cast<uint32_t>(v.raw) << 16;
   float out;
@@ -81,6 +86,9 @@ static inline float2 __bfloat1622float2(__nv_bfloat162 v) {
 }
 static inline __nv_bfloat162 __halves2bfloat162(__nv_bfloat16 x, __nv_bfloat16 y) {
   return __nv_bfloat162{x, y};
+}
+static inline __nv_bfloat162 __floats2bfloat162_rn(float x, float y) {
+  return {__float2bfloat16_rn(x), __float2bfloat16_rn(y)};
 }
 static inline float __int_as_float(int32_t v) {
   float out;
@@ -188,6 +196,10 @@ uint32_t __shfl_sync(unsigned mask, uint32_t value, int src_lane) {
   return res;
 }
 
+float __shfl_sync(unsigned mask, float value, int src_lane) {
+  return std::bit_cast<float>(__shfl_sync(mask, std::bit_cast<uint32_t>(value), src_lane));
+}
+
 int32_t __shfl_sync(unsigned mask, int32_t value, int src_lane) {
   assert(mask == 0xffffffffu);
   g_exchange[threadIdx.x] = static_cast<uint32_t>(value);
@@ -215,7 +227,9 @@ unsigned __ballot_sync(unsigned mask, int predicate) {
   return bits;
 }
 
+#define asm(...) throw std::logic_error("PTX instruction in CPU harness")
 #include "router_kernels.inc"
+#undef asm
 
 template <typename Fn>
 static void run_cta(int threads, int bx, Fn fn) {
@@ -840,7 +854,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / router_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 20)
+            self.assertEqual(len(manifest["kernels"]), 24)
             names = [k["name"] for k in manifest["kernels"]]
             self.assertEqual(
                 names,
@@ -865,8 +879,13 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "bf16_pp_pack_cuda",
                     "bf16_pp_unpack_cuda",
                     "router_top10_align8_m64_v2_e512_k10",
+                    "silu_and_mul_strided_bf16_v2",
+                    "moe_reduce_shared_gate_strided_bf16_v4",
+                    "ple_gate_cuda",
+                    "ple_short_conv_decode_k8_cuda",
                 ],
             )
+            test_router_cuda.check_w3b_manifest_abi(manifest)
             legacy_align = manifest["kernels"][5]
             for index, kernel in enumerate(manifest["kernels"]):
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
@@ -961,6 +980,8 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                         kernel["constexprs"],
                         {"EXPERTS": 512, "MAX_TOKENS": 64, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
                     )
+                elif index in (20, 21):
+                    expected_warps = 5
                 self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["cubin"], router_cuda.CUBIN_NAME)
@@ -985,7 +1006,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 20 kernels", proc.stdout)
+            self.assertIn("wrote 24 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -1012,7 +1033,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             self.assertEqual(payload["router_align_m64_v2_m_values"], [0, 1, 5, 8, 9, 16, 32, 40, 64])
             self.assertEqual(payload["moe_reduce_v2_m_values"], [1, 2, 5, 7, 8, 20, 40, 80])
             self.assertTrue(payload["ptxas_spill_check"])
-            self.assertEqual(len(payload["kernels"]), 20)
+            self.assertEqual(len(payload["kernels"]), 24)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_reference_marlin_align8_python_handles_up_to_256_tokens(self):

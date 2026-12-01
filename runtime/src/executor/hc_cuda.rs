@@ -53,6 +53,7 @@ pub(crate) const UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL: &str =
 pub(crate) const GATED_MIX_CHUNKS_KERNEL: &str = "hc_gated_mix_chunks_cuda";
 pub(crate) const UP_GATED_MIX_BF16_LARGE_M_KERNEL: &str = "hc_up_gated_mix_bf16_large_m_cuda";
 pub(crate) const DOWN_W8A16_REPACKED_N24_SK5_KERNEL: &str = "hc_down_w8a16_repacked_n24_sk5_cuda";
+pub(crate) const DOWN_EPILOGUE_KERNEL: &str = "hc_down_epilogue_cuda";
 pub(crate) const COMBINE_NORM_160_KERNEL: &str = "hc_combine_norm_160_cuda";
 pub(crate) const HC_CUDA_GATED_MIX_CHUNKS: u32 = 5;
 pub(crate) const HC_CUDA_UP_LARGE_M_BM: u32 = 32;
@@ -1063,6 +1064,24 @@ impl<'ctx> HcCudaBackend<'ctx> {
             .contains_key(DOWN_W8A16_REPACKED_N24_SK5_KERNEL)
     }
 
+    pub fn has_down_epilogue(&self) -> bool {
+        self.functions.contains_key(DOWN_EPILOGUE_KERNEL)
+    }
+
+    pub fn launch_down_epilogue(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        let spec = &self.specs[DOWN_EPILOGUE_KERNEL];
+        Ok(stream.launch(
+            &self.functions[DOWN_EPILOGUE_KERNEL],
+            LaunchConfig::new([tokens, 1, 1], [spec.num_warps * 32, 1, 1], 0),
+            args,
+        )?)
+    }
+
     pub fn has_combine_norm_160(&self) -> bool {
         self.functions.contains_key(COMBINE_NORM_160_KERNEL)
     }
@@ -1464,6 +1483,16 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ],
                 8,
                 "(cdiv(N, 24), 5, 1)",
+            ),
+            DOWN_EPILOGUE_KERNEL => (
+                &[
+                    ("x_ptr", "*bf16"),
+                    ("lowrank_out_ptr", "*bf16"),
+                    ("injection_out_ptr", "*bf16"),
+                    ("down_n", "i32"),
+                ],
+                3,
+                "(M, 1, 1)",
             ),
             COMBINE_NORM_160_KERNEL => (
                 &[

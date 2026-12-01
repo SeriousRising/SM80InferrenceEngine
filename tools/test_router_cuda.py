@@ -137,6 +137,8 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
         "kernels_dir": str(kernels_dir) if kernels_dir is not None else None,
         "kernels": [name for name, *_ in KERNEL_CONFIGS],
         "m_values": list(TEST_MS),
+        "w3b_moe_rows": W3B_MOE_ROWS,
+        "w3b_ple_shapes": W3B_PLE_SHAPES,
         "align256_m_values": list(ALIGN256_TEST_MS),
         "align_fast_m_values": list(ALIGN_FAST_TEST_MS),
         "align_fast_block_sizes": list(ALIGN_FAST_KERNELS),
@@ -244,6 +246,10 @@ def check_ptxas_zero_spills(nvcc: str | None = None) -> dict[str, dict[str, int]
         PLE_SHORT_CONV_PREFILL_KERNEL,
         BF16_PP_PACK_KERNEL,
         BF16_PP_UNPACK_KERNEL,
+        "silu_and_mul_strided_bf16_v2",
+        "moe_reduce_shared_gate_strided_bf16_v4",
+        "ple_gate_cuda",
+        "ple_short_conv_decode_k8_cuda",
     )
     for target in targets:
         assert target in stats, f"ptxas -v output missing {target}"
@@ -331,10 +337,155 @@ class Driver:
                 values.append(ctypes.c_uint64(ptr))
             elif arg["type"] == "i32":
                 values.append(ctypes.c_int32(int(value)))
+            elif arg["type"] == "fp32":
+                values.append(ctypes.c_float(float(value)))
             else:
                 raise RuntimeError(f"unsupported arg type {arg['type']}")
         pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
         self.check(self.lib.cuLaunchKernel(fn, *grid, *block, shared, stream, pointers, None))
+
+
+W3B_MOE_ROWS = (1, 5, 40, 64, 3072, 4096)
+W3B_PLE_SHAPES = ((5, [1]), (5, [5]), (8, [8]), (8, [0, 1, 8, 3]),
+                  (8, [5] * 8), (8, [4] * 16))
+
+
+def check_w3b_manifest_abi(manifest: dict[str, Any]) -> None:
+    from tools.router_cuda import (
+        MOE_REDUCE_STRIDED_ARGS, PLE_GATE_ARGS, PLE_SHORT_CONV_DECODE_ARGS, SILU_STRIDED_ARGS,
+    )
+
+    expected = {
+        "silu_and_mul_strided_bf16_v2": (SILU_STRIDED_ARGS, "(cdiv(M, 2), 1, 1)", 5),
+        "moe_reduce_shared_gate_strided_bf16_v4": (MOE_REDUCE_STRIDED_ARGS, "(M, 2, 1)", 5),
+        "ple_gate_cuda": (PLE_GATE_ARGS, "(M, 4, 1)", 4),
+        "ple_short_conv_decode_k8_cuda": (PLE_SHORT_CONV_DECODE_ARGS, "(B, 20, 1)", 4),
+    }
+    by_name = {spec["name"]: spec for spec in manifest["kernels"]}
+    for name, (args, grid, warps) in expected.items():
+        spec = by_name[name]
+        assert spec["entry_symbol"] == name
+        assert [(a["name"], a["type"]) for a in spec["arguments"]] == args
+        assert (spec["grid"], spec["num_warps"], spec["shared_memory_bytes"]) == (grid, warps, 0)
+        assert spec["hidden_arguments"] == []
+
+
+def check_w3b_kernels(driver, functions, stream, gen, bench: bool) -> dict[str, Any]:
+    import torch
+    from kernels.layer0.ple import ple_gate_kernel, ple_short_conv_kernel
+    from tools.test_hc_cuda import _bench_cuda_fn
+
+    device = gen.device
+    timings = {}
+
+    def rand(shape):
+        return torch.randn(shape, dtype=torch.bfloat16, device=device, generator=gen)
+
+    def launch(name, grid, args):
+        entry = functions[name]
+        spec, _ = entry
+        driver.launch(entry, grid, (spec["num_warps"] * 32, 1, 1), 0, args, stream)
+
+    def compare(label, got, want, candidate, reference, max_ulp=0):
+        if max_ulp:
+            def ordered_bf16(tensor):
+                bits = tensor.view(torch.int16).int()
+                return torch.where(bits < 0, -32768 - bits, bits)
+
+            ulp = (ordered_bf16(got) - ordered_bf16(want)).abs().max().item()
+            assert ulp <= max_ulp, (label, ulp)
+        else:
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), label
+        if bench:
+            timings[label] = {
+                "baseline_us": _bench_cuda_fn(reference),
+                "candidate_us": _bench_cuda_fn(candidate),
+            }
+
+    for m in W3B_MOE_ROWS:
+        for stride in (1280, FUSED_MLP_STRIDE, ODD_STRIDE):
+            x = rand((m, stride)) * 8
+            out, ref = rand((m, 640)), rand((m, 640))
+
+            def silu_new():
+                launch("silu_and_mul_strided_bf16_v2", ((m + 1) // 2, 1, 1), [x, out, stride, m])
+
+            def silu_old():
+                launch("silu_and_mul_strided_bf16", (m, 5, 1), [x, ref, stride, m])
+
+            silu_new()
+            silu_old()
+            compare(f"silu/M={m}/stride={stride}", out, ref, silu_new, silu_old)
+        partial, shared = rand((m, 10, 2560)), rand((m, 2560))
+        for stride in (1, FUSED_MLP_STRIDE):
+            gate = rand((m, stride)) * 8
+            out, ref = torch.empty_like(shared), torch.empty_like(shared)
+
+            def reduce_new():
+                launch("moe_reduce_shared_gate_strided_bf16_v4", (m, 2, 1),
+                       [partial, shared, gate, out, stride, m])
+
+            def reduce_old():
+                launch("moe_reduce_shared_gate_strided_bf16", (m, 10, 1),
+                       [partial, shared, gate, ref, stride, m])
+
+            reduce_new()
+            reduce_old()
+            compare(f"reduce/M={m}/stride={stride}", out, ref, reduce_new, reduce_old)
+
+    for stride, lengths in W3B_PLE_SHAPES:
+        b, m, c, h = len(lengths), sum(lengths), 10240, 2560
+        label = f"B={b}/M={m}/snapshot_stride={stride}"
+        kv = rand((m, c + h))
+        key, value = kv, kv[:, c:]
+        hidden = rand((m, c))
+        nk, nq, ncw = (rand((c,)) * 0.2 for _ in range(3))
+        gated, normed, ref_gated, ref_normed = [torch.empty_like(hidden) for _ in range(4)]
+        gate_args = [key, value, hidden, nk, nq, ncw]
+        scalar_args = [c + h, c + h, 1e-6]
+
+        def gate_new():
+            launch("ple_gate_cuda", (m, 4, 1), gate_args + [gated, normed] + scalar_args)
+
+        def gate_old():
+            ple_gate_kernel[(m, 4)](
+                *gate_args, ref_gated, ref_normed, *scalar_args, h, 4, 4096, num_warps=4, num_stages=2,
+            )
+
+        gate_new()
+        gate_old()
+        compare(f"ple_gate/{label}", normed, ref_normed, gate_new, gate_old, max_ulp=1)
+        assert torch.equal(gated.view(torch.int16), ref_gated.view(torch.int16)), f"PLE gated/{label}"
+
+        starts = [0]
+        req = []
+        for i, length in enumerate(lengths):
+            starts.append(starts[-1] + length)
+            req.extend([i] * length)
+        offsets = [torch.tensor(a, dtype=torch.int32, device=device)
+                   for a in (list(range(b, 0, -1)), req, starts)]
+        state, weight = rand((b + 1, c, 9)), rand((c, 4)) * 0.1
+        outer_new, outer_old = hidden.clone(), hidden.clone()
+        snap_new = torch.full((b, stride, c, 9), 7.0, dtype=hidden.dtype, device=device)
+        snap_old = snap_new.clone()
+
+        def conv_new(outer, out):
+            launch("ple_short_conv_decode_k8_cuda", (b, 20, 1),
+                   [ref_normed, state, weight, ref_gated, outer, out, snap_new, *offsets, stride])
+
+        def conv_old(outer, out):
+            ple_short_conv_kernel[(m, 20)](
+                ref_normed, state, weight, ref_gated, outer, out, snap_old, *offsets,
+                c, 512, 9, 3, 4, stride, num_warps=8, num_stages=2,
+            )
+
+        conv_new(outer_new, outer_new)
+        conv_old(outer_old, outer_old)
+        compare(f"ple_decode/{label}", outer_new, outer_old,
+                lambda: conv_new(hidden, outer_new), lambda: conv_old(hidden, outer_old), max_ulp=1)
+        assert torch.equal(snap_new.view(torch.int16), snap_old.view(torch.int16)), f"PLE snapshots/{label}"
+
+    return {"moe_rows": W3B_MOE_ROWS, "ple_cases": len(W3B_PLE_SHAPES), "bench_us": timings}
 
 
 def execute_device_checks(
@@ -1502,6 +1653,10 @@ def execute_device_checks(
             torch.cuda.synchronize(device)
             bf16_pp_stats["m3072_unpack_ms"] = round(s_ev.elapsed_time(e_ev) / iters_p, 3)
 
+    w3b_stats = {}
+    if "ple_gate_cuda" in functions:
+        check_w3b_manifest_abi(json.loads((kernels_dir / "manifest.json").read_text(encoding="utf-8")))
+        w3b_stats = check_w3b_kernels(driver, functions, stream, gen, bench)
     ptxas_stats = check_ptxas_zero_spills() if check_spills else {}
 
     return {
@@ -1525,6 +1680,7 @@ def execute_device_checks(
         "router_align_m64_v2_max_weight_diff": m64_v2_max_weight_diff,
         "moe_reduce_v2_cases": reduce_v2_cases,
         "ptxas_spills": ptxas_stats,
+        "wave_w3b": w3b_stats,
         "bench_us": bench_results,
         "max_router_weight_diff": max_weight_diff,
     }

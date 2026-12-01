@@ -79,8 +79,10 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "marlin_nvfp4_m8_k128_n64_t128"
         | "silu_and_mul"
         | "silu_and_mul_strided_bf16"
+        | super::router_cuda::SILU_STRIDED_V2_KERNEL
         | "moe_reduce_shared_gate_strided_bf16"
         | "moe_reduce_shared_gate_strided_bf16_v2"
+        | super::router_cuda::MOE_REDUCE_SHARED_GATE_V4_KERNEL
         | super::small_gemm_cuda::TC_M8_SILU_MUL_N8_KERNEL
         | super::small_gemm_cuda::TC_M8_SILU_MUL_N16_KERNEL
         | super::small_gemm_cuda::TC_M8_SILU_MUL_N8_PREPACKED_KERNEL
@@ -121,6 +123,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::gdn_cuda::DELTA_REPLAY_K8_KERNEL
         | super::gdn_cuda::DELTA_REPLAY_K8_V2_KERNEL
         | super::gdn_cuda::DELTA_REPLAY_K8_FUSED_NORM_KERNEL
+        | super::gdn_cuda::DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL
         | super::gdn_cuda::DELTA_REPLAY_TREE_K8_KERNEL
         | super::gdn_cuda::FLUSH_DELTA_REPLAY_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
@@ -178,6 +181,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "hc_combine_norm_finish"
         | "hc_lowrank_silu"
         | "hc_down_epilogue"
+        | super::hc_cuda::DOWN_EPILOGUE_KERNEL
         | "hc_gated_mix"
         | "hc_gated_mix_chunks"
         | "split_hc_down_bf16"
@@ -201,6 +205,8 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "ple_short_conv"
         | "ple_short_conv_k8"
         | "ple_short_conv_prefill_cuda"
+        | super::router_cuda::PLE_GATE_KERNEL
+        | super::router_cuda::PLE_SHORT_CONV_DECODE_KERNEL
         | super::gdn_cuda::PLE_SHORT_CONV_TREE_K8_KERNEL => "ple",
         "lm_argmax"
         | "lm_topk"

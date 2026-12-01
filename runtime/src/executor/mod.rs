@@ -1322,6 +1322,8 @@ pub struct ExecutorOptions {
     /// (`gdn_recurrent_delta_replay_k8_v2`, 4 CTAs/head x 8 warps/CTA, streaming `__ldcs`/`__stcs`
     /// state bursts, `0 B` VRAM delta when OFF and ON; requires `--gdn-delta-replay`; default off).
     pub gdn_delta_replay_v2: bool,
+    /// Fuse delta replay and gated RMSNorm on linear decode batches with at least four requests.
+    pub gdn_batch_fused_norm: bool,
     /// Wave V2A (`--gdn-linear-conv-window-commit`): opt-in O(1) sliding-window commit for linear
     /// GDN decode (`token_count <= 5`, non-tree, non-diagnostics). Passes `snapshot_ptr = nullptr`
     /// to `gdn_conv_prepare_ba*` (saving `60 KiB/layer * 36 layers` of snapshot writes) and tracks
@@ -1666,6 +1668,8 @@ pub struct ExecutorOptions {
     /// Wave v16 (Neon A12): 128-thread (4 warps/CTA) uint4 MoE reduce + shared-expert gate
     /// (`moe_reduce_shared_gate_strided_bf16_v3`, requires `--moe-zero-copy-overlap`; `0 B` VRAM; default off).
     pub qwen_moe_reduce_v3: bool,
+    /// Vectorize shared-expert SiLU and MoE reduction.
+    pub qwen_moe_silu_reduce_v2: bool,
     /// Wave v16 (Neon A3): upload 1x BF16 embed + raw FP8 PLE over PCIe (`78.64 -> 23.59 MB` at M=3072)
     /// and expand on GPU via `embed_broadcast_ple_fp8_lut_cuda` (`0 ULP` bit-exact; requires
     /// `--moe-zero-copy-overlap` + `--fast-ple-stage`; default off).
@@ -1675,6 +1679,8 @@ pub struct ExecutorOptions {
     /// auto-enabled when `--fast-gpu-embed-ple-upload` is on and the kernel is present; requires
     /// `--moe-zero-copy-overlap`; default off).
     pub ple_prefill_cuda: bool,
+    /// Use the CUDA PLE gate and short convolution on linear decode.
+    pub ple_decode_cuda: bool,
     /// Wave v16 (Astra A2): collapse `qsa_select*` + `qsa_tree_remap_selection` into a single
     /// zero-smem `qsa_tree_short_selection_cuda` launch when `visible_blocks <= 512` (`scores_tokens == 0`).
     /// Requires `--mtp-tree-spec` + `--qsa-cuda-select`; `0 B` extra VRAM; default off.
@@ -1737,6 +1743,8 @@ pub struct ExecutorOptions {
     /// `hc_combine_norm_160_cuda` (`2 uint4`/thread, `warp_sums[5]`) replacing
     /// `hc_combine_norm_cuda` (`0 B` extra VRAM; requires `--qwen-hc-cuda bf16|w8a16`; default off).
     pub qwen_hc_combine_160: bool,
+    /// Use the CUDA HC down epilogue on materialized projections.
+    pub qwen_hc_down_epilogue_cuda: bool,
     /// Wave P5b (`--qwen-hc-gated-mix-cuda`): opt-in vectorized `uint4` SM80 CUDA
     /// `hc_gated_mix_chunks_cuda` replacing Triton `hc_gated_mix_chunks` on the prefill
     /// path (`M > qwen_hc_cuda_max_m`, arbitrary `M = 1..=4096`). Requires `--qwen-hc-cuda bf16|w8a16`
@@ -1897,6 +1905,7 @@ impl Default for ExecutorOptions {
             gdn_fused_norm: false,
             gdn_delta_replay: false,
             gdn_delta_replay_v2: false,
+            gdn_batch_fused_norm: false,
             gdn_linear_conv_window_commit: false,
             gdn_prefill_conv_fused: false,
             gdn_prefill_norm_cuda: false,
@@ -1991,8 +2000,10 @@ impl Default for ExecutorOptions {
             qwen_router_align_v2_batch: false,
             qwen_moe_reduce_v2_all_m: false,
             qwen_moe_reduce_v3: false,
+            qwen_moe_silu_reduce_v2: false,
             fast_gpu_embed_ple_upload: false,
             ple_prefill_cuda: false,
+            ple_decode_cuda: false,
             mtp_tree_implicit_short_selection: false,
             qsa_merge_one_head_cta: false,
             qsa_prefill_attn_tc: false,
@@ -2007,6 +2018,7 @@ impl Default for ExecutorOptions {
             qwen_hc_cuda_v5: false,
             qwen_hc_down_n24_sk5: false,
             qwen_hc_combine_160: false,
+            qwen_hc_down_epilogue_cuda: false,
             qwen_hc_gated_mix_cuda: false,
             qwen_prefill_last_logits: false,
             qwen_skip_prefill_final_hc: false,
@@ -4577,6 +4589,7 @@ pub struct Layer0Executor<'ctx> {
     gdn_fused_norm_scratch: Option<GdnFusedNormScratch<'ctx>>,
     gdn_delta_replay: bool,
     gdn_delta_replay_v2: bool,
+    gdn_batch_fused_norm: bool,
     gdn_delta_replay_scratch: Option<GdnDeltaReplayScratch<'ctx>>,
     gdn_linear_conv_window_commit: bool,
     fast_pipeline_stage: bool,
@@ -4636,6 +4649,7 @@ pub struct Layer0Executor<'ctx> {
     qwen_hc_cuda_v5: bool,
     qwen_hc_down_n24_sk5: bool,
     qwen_hc_combine_160: bool,
+    qwen_hc_down_epilogue_cuda: bool,
     qwen_hc_gated_mix_cuda: bool,
     qwen_moe_block_size: QwenMoeBlockSize,
     qwen_moe_fused_swiglu: bool,
@@ -4646,8 +4660,10 @@ pub struct Layer0Executor<'ctx> {
     qwen_router_align_v2_batch: bool,
     qwen_moe_reduce_v2_all_m: bool,
     qwen_moe_reduce_v3: bool,
+    qwen_moe_silu_reduce_v2: bool,
     fast_gpu_embed_ple_upload: bool,
     ple_prefill_cuda: bool,
+    ple_decode_cuda: bool,
     mtp_tree_implicit_short_selection: bool,
     qsa_merge_one_head_cta: bool,
     qsa_prefill_attn_tc: bool,
@@ -5209,6 +5225,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         let decode_slot_stride = options.decode_slot_stride()?;
         let extended_decode = max_decode_tokens > MAX_TOKENS;
         let has_gdn_layers = layers.iter().any(|&layer| !is_qsa(layer));
+        if options.gdn_batch_fused_norm && !options.gdn_delta_replay {
+            return Err(ExecutorError::Manifest(
+                "--gdn-batch-fused-norm requires --gdn-delta-replay".to_owned(),
+            ));
+        }
         if options.gdn_delta_replay_v2 && !options.gdn_delta_replay {
             return Err(ExecutorError::Manifest(
                 "--gdn-delta-replay-v2 requires --gdn-delta-replay".to_owned(),
@@ -5476,6 +5497,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--qwen-moe-reduce-v2-all-m requires --moe-zero-copy-overlap".to_owned(),
             ));
         }
+        if options.qwen_moe_silu_reduce_v2 && !options.moe_zero_copy_overlap {
+            return Err(ExecutorError::Manifest(
+                "--qwen-moe-silu-reduce-v2 requires --moe-zero-copy-overlap".to_owned(),
+            ));
+        }
         if options.qwen_moe_reduce_v3 && !options.moe_zero_copy_overlap {
             return Err(ExecutorError::Manifest(
                 "--qwen-moe-reduce-v3 requires --moe-zero-copy-overlap".to_owned(),
@@ -5487,6 +5513,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::Manifest(
                 "--fast-gpu-embed-ple-upload requires --moe-zero-copy-overlap and --fast-ple-stage"
                     .to_owned(),
+            ));
+        }
+        if options.ple_decode_cuda && !options.moe_zero_copy_overlap {
+            return Err(ExecutorError::Manifest(
+                "--ple-decode-cuda requires --moe-zero-copy-overlap".to_owned(),
             ));
         }
         if options.ple_prefill_cuda && !options.moe_zero_copy_overlap {
@@ -5584,6 +5615,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         if options.qwen_hc_cuda_v5 && !options.qwen_hc_cuda.uses_w8a16() {
             return Err(ExecutorError::Manifest(
                 "--qwen-hc-cuda-v5 requires --qwen-hc-cuda w8a16".to_owned(),
+            ));
+        }
+        if options.qwen_hc_down_epilogue_cuda && !options.qwen_hc_cuda.is_enabled() {
+            return Err(ExecutorError::Manifest(
+                "--qwen-hc-down-epilogue-cuda requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
             ));
         }
         if options.qwen_hc_combine_160 && !options.qwen_hc_cuda.is_enabled() {
@@ -7779,6 +7815,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.qwen_hc_gated_mix_cuda,
                 options.qwen_hc_cuda_max_m,
             )?;
+            if options.qwen_hc_down_epilogue_cuda && !loaded.has_down_epilogue() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--qwen-hc-down-epilogue-cuda requires `{}` in hc_cuda (rebuild hc_cuda)",
+                    hc_cuda::DOWN_EPILOGUE_KERNEL,
+                )));
+            }
             if options.qwen_hc_up_bf16_fused_large_m && !loaded.has_up_bf16_large_m() {
                 return Err(ExecutorError::Manifest(format!(
                     "--qwen-hc-up-bf16-fused-large-m requires `{}` in hc_cuda (rebuild hc_cuda)",
@@ -8093,6 +8135,24 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--fast-gpu-embed-ple-upload requires `{}` in router_cuda (rebuild router_cuda)",
                 router_cuda::EMBED_BROADCAST_PLE_FP8_LUT_KERNEL
             )));
+        }
+        if options.ple_decode_cuda
+            && !router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_ple_decode)
+        {
+            return Err(ExecutorError::Manifest(
+                "--ple-decode-cuda requires ple_gate_cuda and ple_short_conv_decode_k8_cuda in router_cuda (rebuild router_cuda)".to_owned(),
+            ));
+        }
+        if options.qwen_moe_silu_reduce_v2
+            && !router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_silu_reduce_v2)
+        {
+            return Err(ExecutorError::Manifest(
+                "--qwen-moe-silu-reduce-v2 requires silu_and_mul_strided_bf16_v2 and moe_reduce_shared_gate_strided_bf16_v4 in router_cuda (rebuild router_cuda)".to_owned(),
+            ));
         }
         if options.ple_prefill_cuda
             && !router_cuda
@@ -8529,6 +8589,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .to_owned(),
                 ));
             }
+            if options.gdn_batch_fused_norm
+                && !gdn_cuda
+                    .as_ref()
+                    .is_some_and(gdn_cuda::GdnCudaBackend::has_delta_replay_batch_fused_norm)
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "--gdn-batch-fused-norm requires `{}` and 16-lane delta replay in gdn_cuda (rebuild gdn_cuda)",
+                    gdn_cuda::DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL,
+                )));
+            }
             if gdn_delta_replay_v2
                 && !gdn_cuda
                     .as_ref()
@@ -8645,6 +8715,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 gdn_fused_norm_scratch,
                 gdn_delta_replay,
                 gdn_delta_replay_v2,
+                gdn_batch_fused_norm: options.gdn_batch_fused_norm && gdn_delta_replay,
                 gdn_delta_replay_scratch,
                 gdn_linear_conv_window_commit: options.gdn_linear_conv_window_commit,
                 fast_pipeline_stage: options.fast_pipeline_stage,
@@ -8712,6 +8783,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_hc_cuda_v5: options.qwen_hc_cuda_v5,
                 qwen_hc_down_n24_sk5: options.qwen_hc_down_n24_sk5,
                 qwen_hc_combine_160: options.qwen_hc_combine_160,
+                qwen_hc_down_epilogue_cuda: options.qwen_hc_down_epilogue_cuda,
                 qwen_hc_gated_mix_cuda: options.qwen_hc_gated_mix_cuda,
                 qwen_moe_block_size: options.qwen_moe_block_size,
                 qwen_moe_fused_swiglu: options.qwen_moe_fused_swiglu,
@@ -8722,8 +8794,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_router_align_v2_batch: options.qwen_router_align_v2_batch,
                 qwen_moe_reduce_v2_all_m: options.qwen_moe_reduce_v2_all_m,
                 qwen_moe_reduce_v3: options.qwen_moe_reduce_v3,
+                qwen_moe_silu_reduce_v2: options.qwen_moe_silu_reduce_v2,
                 fast_gpu_embed_ple_upload: options.fast_gpu_embed_ple_upload,
                 ple_prefill_cuda: options.ple_prefill_cuda,
+                ple_decode_cuda: options.ple_decode_cuda,
                 mtp_tree_implicit_short_selection: options.mtp_tree_implicit_short_selection,
                 qsa_merge_one_head_cta: options.qsa_merge_one_head_cta,
                 qsa_prefill_attn_tc: options.qsa_prefill_attn_tc,
@@ -16985,27 +17059,34 @@ impl<'ctx> Layer0Executor<'ctx> {
             PLE_KV_WIDTH as u32,
             PLE_EMBED as u32,
         )?;
-        self.launch(
-            "ple_gate",
-            tokens,
-            batch,
-            1,
-            &[
-                ple.kv.as_arg(),
-                ple.kv.as_arg_at(HC_WIDTH)?,
-                self.scratch.streams_a.as_arg(),
-                self.tensor(&(prefix.clone() + "norm_key.weight"))?.as_arg(),
-                self.tensor(&(prefix.clone() + "norm_query.weight"))?
-                    .as_arg(),
-                self.tensor(&(prefix.clone() + "norm_conv.weight"))?
-                    .as_arg(),
-                ple.gated.as_arg(),
-                ple.normed.as_arg(),
-                (PLE_KV_WIDTH as i32).into(),
-                (PLE_KV_WIDTH as i32).into(),
-                RMS_EPS.into(),
-            ],
-        )?;
+        let decode_cuda = self.router_cuda.as_ref().filter(|_| {
+            self.ple_decode_cuda
+                && self.step_kind.get() == StepKind::GenerationDecode
+                && self.active_tree_step.get().is_none()
+        });
+        let gate_args = [
+            ple.kv.as_arg(),
+            ple.kv.as_arg_at(HC_WIDTH)?,
+            self.scratch.streams_a.as_arg(),
+            self.tensor(&(prefix.clone() + "norm_key.weight"))?.as_arg(),
+            self.tensor(&(prefix.clone() + "norm_query.weight"))?
+                .as_arg(),
+            self.tensor(&(prefix.clone() + "norm_conv.weight"))?
+                .as_arg(),
+            ple.gated.as_arg(),
+            ple.normed.as_arg(),
+            (PLE_KV_WIDTH as i32).into(),
+            (PLE_KV_WIDTH as i32).into(),
+            RMS_EPS.into(),
+        ];
+        if let Some(rc) = decode_cuda {
+            self.timed(
+                || router_cuda::PLE_GATE_KERNEL.to_owned(),
+                || rc.launch_ple_gate(&self.stream, tokens, &gate_args),
+            )?;
+        } else {
+            self.launch("ple_gate", tokens, batch, 1, &gate_args)?;
+        }
         let is_k8 = self.decode_slot_stride > MAX_TOKENS;
         if self.active_tree_step.get().is_some()
             && !self.step_kind.get().is_prefill()
@@ -17031,6 +17112,25 @@ impl<'ctx> Layer0Executor<'ctx> {
                 || gdn_cuda.launch_ple_short_conv_tree_k8(&self.stream, tokens, &tree_args),
             )?;
             return Ok(());
+        }
+        if let Some(rc) = decode_cuda {
+            let conv_args = [
+                ple.normed.as_arg(),
+                ple.state.as_arg(),
+                self.tensor(&(prefix + "conv1d.weight"))?.as_arg(),
+                ple.gated.as_arg(),
+                self.scratch.streams_a.as_arg(),
+                self.scratch.streams_a.as_arg(),
+                ple.snapshots.as_arg(),
+                self.scratch.conv_indices.as_arg(),
+                self.scratch.token_request.as_arg(),
+                self.scratch.query_starts.as_arg(),
+                (self.decode_slot_stride as i32).into(),
+            ];
+            return self.timed(
+                || router_cuda::PLE_SHORT_CONV_DECODE_KERNEL.to_owned(),
+                || rc.launch_ple_short_conv_decode(&self.stream, batch, &conv_args),
+            );
         }
         let use_ple_prefill_cuda = self.step_kind.get().is_prefill()
             && (self.ple_prefill_cuda || self.fast_gpu_embed_ple_upload)
@@ -17555,18 +17655,23 @@ impl<'ctx> Layer0Executor<'ctx> {
             down_n,
             10240,
         )?;
-        self.launch(
-            "hc_down_epilogue",
-            tokens,
-            tokens,
-            1,
-            &[
-                self.scratch.down_projection.as_arg(),
-                self.scratch.lowrank.as_arg(),
-                self.scratch.pending_injection.as_arg(),
-                (down_n as i32).into(),
-            ],
-        )?;
+        let epilogue_args = [
+            self.scratch.down_projection.as_arg(),
+            self.scratch.lowrank.as_arg(),
+            self.scratch.pending_injection.as_arg(),
+            (down_n as i32).into(),
+        ];
+        if self.qwen_hc_down_epilogue_cuda
+            && matches!(down_n, 324 | 336)
+            && let Some(hc) = &self.hc_cuda
+        {
+            self.timed(
+                || hc_cuda::DOWN_EPILOGUE_KERNEL.to_owned(),
+                || hc.launch_down_epilogue(&self.stream, tokens, &epilogue_args),
+            )?;
+        } else {
+            self.launch("hc_down_epilogue", tokens, tokens, 1, &epilogue_args)?;
+        }
         if self.qwen_hc_up_bf16_fused_large_m
             && let Some(hc) = &self.hc_cuda
             && hc.has_up_bf16_large_m()
@@ -18150,7 +18255,46 @@ impl<'ctx> Layer0Executor<'ctx> {
                         && let Some(dr_pool) = &states.delta_replay
                         && let Some(dr_scratch) = &self.gdn_delta_replay_scratch
                     {
-                        if self.gdn_fused_norm
+                        if self.gdn_batch_fused_norm
+                            && self.step_kind.get() == StepKind::GenerationDecode
+                            && batch >= 4
+                        {
+                            let batch_fused_args = [
+                                self.scratch.decay.as_arg(),
+                                self.scratch.beta.as_arg(),
+                                self.scratch.prepared_q.as_arg(),
+                                self.scratch.prepared_k.as_arg(),
+                                self.scratch.v.as_arg(),
+                                states.recurrent.as_arg(),
+                                states.recurrent.as_arg(),
+                                self.scratch.query_starts.as_arg(),
+                                (batch as i64).into(),
+                                (tokens as i64).into(),
+                                dr_pool.delta_decay.as_arg(),
+                                dr_pool.delta_k.as_arg(),
+                                dr_pool.delta_dv.as_arg(),
+                                dr_scratch.dev_slot_ids.as_arg(),
+                                dr_scratch.dev_base_rows.as_arg(),
+                                dr_scratch.dev_dst_rows.as_arg(),
+                                dr_scratch.dev_meta_packed.as_arg(),
+                                self.scratch.qkvz.as_arg_at(CONV_DIM)?,
+                                self.tensor(&name("norm.weight"))?.as_arg(),
+                                self.scratch.gated.as_arg(),
+                                RMS_EPS.into(),
+                                (QKVZ_WIDTH as i32).into(),
+                            ];
+                            self.timed(
+                                || gdn_cuda::DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL.to_owned(),
+                                || {
+                                    gdn_cuda.launch_delta_replay_batch_fused_norm(
+                                        &self.stream,
+                                        batch,
+                                        &batch_fused_args,
+                                    )
+                                },
+                            )?;
+                            fused_norm_ran = true;
+                        } else if self.gdn_fused_norm
                             && let Some(fn_scratch) = &self.gdn_fused_norm_scratch
                             && (tokens as usize) <= fn_scratch.max_tokens
                         {
@@ -19774,7 +19918,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 (self.scratch.shared_gate.as_arg(), 1)
             };
-            if self.qwen_moe_reduce_v3 && rc.has_moe_reduce_shared_gate_v3() {
+            if self.qwen_moe_reduce_v3
+                && !self.qwen_moe_silu_reduce_v2
+                && rc.has_moe_reduce_shared_gate_v3()
+            {
                 self.timed(
                     || router_cuda::MOE_REDUCE_SHARED_GATE_V3_KERNEL.to_owned(),
                     || {
@@ -19792,6 +19939,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else if (self.qwen_moe_reduce_v2_all_m
                 || (self.qwen_router_align_v2
                     && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)))
+                && !self.qwen_moe_silu_reduce_v2
                 && rc.has_moe_reduce_shared_gate_v2()
             {
                 self.timed(
@@ -19809,11 +19957,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                     },
                 )?;
             } else {
+                let kernel = if self.qwen_moe_silu_reduce_v2 {
+                    router_cuda::MOE_REDUCE_SHARED_GATE_V4_KERNEL
+                } else {
+                    router_cuda::MOE_REDUCE_SHARED_GATE_KERNEL
+                };
                 self.timed(
-                    || "moe_reduce_shared_gate_strided_bf16".to_owned(),
+                    || kernel.to_owned(),
                     || {
                         rc.launch_moe_reduce_shared_gate_strided(
                             &self.stream,
+                            kernel,
                             &self.scratch.expert_partial,
                             &self.scratch.shared_output,
                             shared_gate_arg,
@@ -20367,12 +20521,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                         SHARED_GATE_UP_N as u32,
                     )
                 };
+                let kernel = if self.qwen_moe_silu_reduce_v2 {
+                    router_cuda::SILU_STRIDED_V2_KERNEL
+                } else {
+                    router_cuda::SILU_STRIDED_KERNEL
+                };
                 self.timed_on(
                     stream,
-                    || "silu_and_mul_strided_bf16".to_owned(),
+                    || kernel.to_owned(),
                     || {
                         rc.launch_silu_and_mul_strided(
                             stream,
+                            kernel,
                             x_arg,
                             &self.scratch.shared_hidden,
                             row_stride,

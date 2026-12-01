@@ -36,6 +36,12 @@ pub(super) const FUSED_ROUTER_ALIGN8_M8_V2_KERNEL: &str = "router_top10_align8_m
 pub(super) const FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS: u32 = 8;
 pub(super) const FUSED_ROUTER_ALIGN8_M64_V2_KERNEL: &str = "router_top10_align8_m64_v2_e512_k10";
 pub(super) const FUSED_ROUTER_ALIGN8_M64_V2_MAX_TOKENS: u32 = 64;
+pub(super) const SILU_STRIDED_KERNEL: &str = "silu_and_mul_strided_bf16";
+pub(super) const SILU_STRIDED_V2_KERNEL: &str = "silu_and_mul_strided_bf16_v2";
+pub(super) const MOE_REDUCE_SHARED_GATE_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16";
+pub(super) const MOE_REDUCE_SHARED_GATE_V4_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16_v4";
+pub(super) const PLE_GATE_KERNEL: &str = "ple_gate_cuda";
+pub(super) const PLE_SHORT_CONV_DECODE_KERNEL: &str = "ple_short_conv_decode_k8_cuda";
 pub(super) const MOE_REDUCE_SHARED_GATE_V2_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16_v2";
 pub(super) const MOE_REDUCE_SHARED_GATE_V3_KERNEL: &str = "moe_reduce_shared_gate_strided_bf16_v3";
 pub(super) const EMBED_BROADCAST_PLE_FP8_LUT_KERNEL: &str = "embed_broadcast_ple_fp8_lut_cuda";
@@ -148,6 +154,7 @@ impl<'ctx> RouterCudaBackend<'ctx> {
     pub fn launch_silu_and_mul_strided(
         &self,
         stream: &Stream<'ctx>,
+        kernel: &str,
         x: KernelArg<'ctx, '_>,
         out: &DeviceBuffer<'ctx, u16>,
         row_stride: u32,
@@ -155,7 +162,7 @@ impl<'ctx> RouterCudaBackend<'ctx> {
     ) -> Result<(), ExecutorError> {
         self.launch(
             stream,
-            "silu_and_mul_strided_bf16",
+            kernel,
             tokens,
             &[
                 x,
@@ -170,6 +177,7 @@ impl<'ctx> RouterCudaBackend<'ctx> {
     pub fn launch_moe_reduce_shared_gate_strided(
         &self,
         stream: &Stream<'ctx>,
+        kernel: &str,
         partial: &DeviceBuffer<'ctx, u16>,
         shared: &DeviceBuffer<'ctx, u16>,
         shared_gate: KernelArg<'ctx, '_>,
@@ -179,7 +187,7 @@ impl<'ctx> RouterCudaBackend<'ctx> {
     ) -> Result<(), ExecutorError> {
         self.launch(
             stream,
-            "moe_reduce_shared_gate_strided_bf16",
+            kernel,
             tokens,
             &[
                 partial.as_arg(),
@@ -295,6 +303,34 @@ impl<'ctx> RouterCudaBackend<'ctx> {
 
     pub fn has_moe_reduce_shared_gate_v2(&self) -> bool {
         self.specs.contains_key(MOE_REDUCE_SHARED_GATE_V2_KERNEL)
+    }
+
+    pub fn has_silu_reduce_v2(&self) -> bool {
+        self.specs.contains_key(SILU_STRIDED_V2_KERNEL)
+            && self.specs.contains_key(MOE_REDUCE_SHARED_GATE_V4_KERNEL)
+    }
+
+    pub fn has_ple_decode(&self) -> bool {
+        self.specs.contains_key(PLE_GATE_KERNEL)
+            && self.specs.contains_key(PLE_SHORT_CONV_DECODE_KERNEL)
+    }
+
+    pub fn launch_ple_gate(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        self.launch(stream, PLE_GATE_KERNEL, tokens, args)
+    }
+
+    pub fn launch_ple_short_conv_decode(
+        &self,
+        stream: &Stream<'ctx>,
+        batch: u32,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        self.launch(stream, PLE_SHORT_CONV_DECODE_KERNEL, batch, args)
     }
 
     pub fn has_moe_reduce_shared_gate_v3(&self) -> bool {
@@ -754,6 +790,22 @@ impl<'ctx> RouterCudaBackend<'ctx> {
     }
 }
 
+const SILU_STRIDED_ARGS: &[(&str, &str)] = &[
+    ("x", "*bf16"),
+    ("out", "*bf16"),
+    ("row_stride", "i32"),
+    ("tokens", "i32"),
+];
+
+const MOE_REDUCE_STRIDED_ARGS: &[(&str, &str)] = &[
+    ("partial", "*bf16"),
+    ("shared", "*bf16"),
+    ("shared_gate", "*bf16"),
+    ("out", "*bf16"),
+    ("shared_gate_stride", "i32"),
+    ("tokens", "i32"),
+];
+
 fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
     let (expected_args, expected_grid_str, expected_consts, expected_warps): (
         &[(&str, &str)],
@@ -774,25 +826,13 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             4,
         ),
         "silu_and_mul_strided_bf16" => (
-            &[
-                ("x", "*bf16"),
-                ("out", "*bf16"),
-                ("row_stride", "i32"),
-                ("tokens", "i32"),
-            ],
+            SILU_STRIDED_ARGS,
             "(M, 5, 1)",
             &[("N", 640), ("BLOCK_N", 128)],
             4,
         ),
         "moe_reduce_shared_gate_strided_bf16" => (
-            &[
-                ("partial", "*bf16"),
-                ("shared", "*bf16"),
-                ("shared_gate", "*bf16"),
-                ("out", "*bf16"),
-                ("shared_gate_stride", "i32"),
-                ("tokens", "i32"),
-            ],
+            MOE_REDUCE_STRIDED_ARGS,
             "(M, 10, 1)",
             &[("H", 2560), ("TOPK", 10), ("BLOCK_H", 256)],
             4,
@@ -955,6 +995,60 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("MOE_BLOCK_SIZE", 32),
             ],
             32,
+        ),
+        SILU_STRIDED_V2_KERNEL => (
+            SILU_STRIDED_ARGS,
+            "(cdiv(M, 2), 1, 1)",
+            &[("N", 640), ("VEC_WIDTH", 8)],
+            5,
+        ),
+        MOE_REDUCE_SHARED_GATE_V4_KERNEL => (
+            MOE_REDUCE_STRIDED_ARGS,
+            "(M, 2, 1)",
+            &[("H", 2560), ("TOPK", 10), ("VEC_WIDTH", 8)],
+            5,
+        ),
+        PLE_GATE_KERNEL => (
+            &[
+                ("key_ptr", "*bf16"),
+                ("value_ptr", "*bf16"),
+                ("hidden_ptr", "*bf16"),
+                ("nk_ptr", "*bf16"),
+                ("nq_ptr", "*bf16"),
+                ("ncw_ptr", "*bf16"),
+                ("gated_ptr", "*bf16"),
+                ("normed_ptr", "*bf16"),
+                ("key_rs", "i32"),
+                ("value_rs", "i32"),
+                ("eps", "fp32"),
+            ],
+            "(M, 4, 1)",
+            &[("H", 2560), ("HC", 4)],
+            4,
+        ),
+        PLE_SHORT_CONV_DECODE_KERNEL => (
+            &[
+                ("x_ptr", "*bf16"),
+                ("state_ptr", "*bf16"),
+                ("w_ptr", "*bf16"),
+                ("residual_ptr", "*bf16"),
+                ("outer_residual_ptr", "*bf16"),
+                ("out_ptr", "*bf16"),
+                ("history_ptr", "*bf16"),
+                ("state_indices_ptr", "*i32"),
+                ("token_request_ptr", "*i32"),
+                ("query_start_ptr", "*i32"),
+                ("snapshot_stride", "i32"),
+            ],
+            "(B, 20, 1)",
+            &[
+                ("C", 10240),
+                ("DILATION", 3),
+                ("KERNEL_SIZE", 4),
+                ("STATE_LEN", 9),
+                ("MAX_TOKENS", 8),
+            ],
+            4,
         ),
         PLE_SHORT_CONV_PREFILL_KERNEL => (
             &[
