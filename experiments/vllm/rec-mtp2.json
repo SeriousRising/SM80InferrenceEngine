@@ -1,1 +1,0 @@
-{"name": "rec-mtp2", "description": "recommended config with MTP depth 2 (throughput at 8-16 users)", "args": {"--max-num-batched-tokens": "8192", "--speculative-config": "{\"method\":\"mtp\",\"num_speculative_tokens\":2}"}, "overlays": {"patches/vllm/w8a16/low_latency_gemm.py": "/build/vllm/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py"}, "env": {"SM80_W8A16": "1"}}

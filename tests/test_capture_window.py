@@ -18,6 +18,7 @@ REAL_SLEEP = shutil.which('sleep') or '/bin/sleep'
 WILDCARD_SM80_RE = re.compile(r'name=\^sm80-(?:[\s\'"]|$)')
 NAME_FILTER_RE = re.compile(r'--filter\s+["\']?name=')
 DEFAULT_CID = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+CAPTURE_VARIANTS = ('capture-layer0.json', 'capture-rank0.json', 'capture-rank1.json')
 
 
 def _write_executable(path: Path, content: str) -> None:
@@ -45,8 +46,10 @@ class CaptureWindowHarness:
 
         self.script_path = self.root / 'tools/capture_window.sh'
         shutil.copy2(SCRIPT, self.script_path)
-        for variant in (ROOT / 'experiments/vllm').glob('capture-*.json'):
-            shutil.copy2(variant, self.root / 'experiments/vllm' / variant.name)
+        for variant in CAPTURE_VARIANTS:
+            (self.root / 'experiments/vllm' / variant).write_text(
+                json.dumps({'name': 'capture-layer0'}), encoding='utf-8',
+            )
 
         self._install_stubs()
 
@@ -810,8 +813,8 @@ class CaptureWindowTests(unittest.TestCase):
         self.assertFalse(any(c['tool'] == 'systemctl' and 'stop' in c['args'] for c in calls))
         self.assertEqual(list(h.temp_dir.glob('sm80-capture-cid.*')), [])
 
-    def test_all_repo_capture_variants_and_custom_variant_resolve_exact_container_name(self):
-        for variant_name in ('capture-layer0.json', 'capture-rank0.json', 'capture-rank1.json'):
+    def test_capture_variants_resolve_exact_container_name(self):
+        for variant_name in CAPTURE_VARIANTS:
             with self.subTest(variant=variant_name):
                 h = self._make_harness()
                 proc, calls = h.run(

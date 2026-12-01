@@ -1,1 +1,0 @@
-{"name": "mnbt8k", "description": "max-num-batched-tokens 8192 instead of 2048 for larger prefill chunks", "args": {"--max-num-batched-tokens": "8192"}}

@@ -1,1 +1,0 @@
-{"name": "async", "description": "explicit --async-scheduling (fails fast if PP+MTP cannot use it)", "args": {"--async-scheduling": true}}

@@ -40,7 +40,7 @@ fn send(worker: &mut Option<WorkerIo>, event: WorkerEvent) {
 
 #[test]
 fn runtime_matches_compiled_bend_on_exhaustive_lifecycle_sequences() {
-    let input = include_str!("../../experiments/bend/lifecycle_cases.txt");
+    let input = include_str!(concat!(env!("OUT_DIR"), "/lifecycle_cases.txt"));
     let mut checked = 0;
     for (index, line) in input.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') {

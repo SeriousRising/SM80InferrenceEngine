@@ -1,1 +1,0 @@
-{"name": "moe-humming", "description": "NVFP4 MoE through the Humming backend instead of Marlin (--moe-backend humming)", "args": {"--moe-backend": "humming"}}

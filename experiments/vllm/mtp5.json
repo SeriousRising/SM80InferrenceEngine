@@ -1,1 +1,0 @@
-{"name": "mtp5", "description": "MTP draft depth 5; QSA ring capacity 12 needs a block size divisible by 12 (1680, as in the 2026-10-19 trial)", "args": {"--speculative-config": "{\"method\":\"mtp\",\"num_speculative_tokens\":5}", "--block-size": "1680"}}

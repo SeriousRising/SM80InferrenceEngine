@@ -2,7 +2,7 @@
 
 This is the verified November 2026 All-21 native serving stack (`main` `61c07a8`, PRs #51–#74). Every inference and kernel flag below is opt-in so a bare `sm80-serve` keeps conservative defaults with zero extra VRAM; startup optimizations (Units P29, P33, P34, P35) run automatically while preserving full FIPS 180-4 SHA-256 verification and exact parity. See [`STATUS.md`](../STATUS.md) for the complete measured progression.
 
-Since Unit DDDD (drafter hidden norm on device, PCIe Gen2) the recommended pipeline split is `--pp-split 26`. Match the configuration below to your workload (and confirm service pauses/restarts with the current operator on VM131 before touching production port `18420`). [Execution handoff](execution.md) · [Performance plan](perf-plan-2026-11-19.md)
+Since Unit DDDD (drafter hidden norm on device, PCIe Gen2) the recommended pipeline split is `--pp-split 26`. Match the configuration below to your workload (and confirm service pauses/restarts with the current operator on VM131 before touching production port `18420`). [Execution handoff](execution.md) · [Performance plan](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/perf-plan-2026-11-19.md)
 
 ## Artifacts
 
@@ -23,7 +23,7 @@ Build and export these once from a `main` checkout on VM131. Paths are relative 
 | `../build/kernels/topk_cuda` | `tools/build_kernels.py --set topk_cuda` (`NVCC`) | Unit P5v4 split-V CUDA top-64 draft sampling |
 | `../.local/packages/layers0-27.ref.qep` | `tools/export_package.py --layers 0-27 --embedding --reference-weights` | Rank 0 package (`--pp-split 26` loads 0–25) |
 | `../.local/packages/layers24-47.ref.qep` | `tools/export_package.py --layers 24-47 --head --reference-weights` | Rank 1 package (`--pp-split 26` loads 26–47) |
-| `../.local/packages/mtp.ref.qep` | MTP drafter package ([mtp.md](mtp.md)) | Layer 48 drafter |
+| `../.local/packages/mtp.ref.qep` | MTP drafter package ([mtp.md](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/mtp.md)) | Layer 48 drafter |
 | `../.local/draft-ids-65536.json` | `tools/draft_vocab.py` | Pruned 64k W8A16 draft vocabulary |
 | `../.local/timing/w8a16-tuning-uu.json` | `layer0-run --tune` ([execution.md](execution.md)) | W8A16 dense Marlin schedule |
 | `../.local/timing/cublaslt-serve-tuning.json` | One-time `sm80-serve --cublaslt-autotune-startup --cublaslt-tuning-save ...` | **Config B (`chunk=80`) only** — omit on Config A (`chunk=256`) |

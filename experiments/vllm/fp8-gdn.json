@@ -1,1 +1,0 @@
-{"name":"fp8-gdn","description":"Online FP8 W8A16 for Gated DeltaNet input and output projections","overlays":{"patches/vllm/fp8dense/model_executor/layers/quantization/modelopt.py":"/build/vllm/vllm/model_executor/layers/quantization/modelopt.py"},"env":{"SM80_FP8_DENSE":"gdn"}}
