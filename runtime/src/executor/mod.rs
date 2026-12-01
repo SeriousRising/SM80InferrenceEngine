@@ -22,6 +22,7 @@ pub use marlin_dense::{
 };
 pub mod mtp;
 pub mod npz;
+mod ordered_io;
 pub mod perf;
 pub mod qsa;
 mod qsa_cuda;
@@ -1676,6 +1677,9 @@ pub struct ExecutorOptions {
     /// and expand on GPU via `embed_broadcast_ple_fp8_lut_cuda` (`0 ULP` bit-exact; requires
     /// `--moe-zero-copy-overlap` + `--fast-ple-stage`; default off).
     pub fast_gpu_embed_ple_upload: bool,
+    pub fast_packed_lookahead: bool,
+    pub fast_host_stage: bool,
+    pub fast_startup_ordered_io: bool,
     /// Wave V3 (`--ple-prefill-cuda`): replace Triton `ple_short_conv_prefill` with raw SM80 CUDA
     /// `ple_short_conv_prefill_cuda` (`router_cuda`, 0 B smem, 0 B spills, 0 B extra VRAM; also
     /// auto-enabled when `--fast-gpu-embed-ple-upload` is on and the kernel is present; requires
@@ -2011,6 +2015,9 @@ impl Default for ExecutorOptions {
             qwen_moe_reduce_v3: false,
             qwen_moe_silu_reduce_v2: false,
             fast_gpu_embed_ple_upload: false,
+            fast_packed_lookahead: false,
+            fast_host_stage: false,
+            fast_startup_ordered_io: false,
             ple_prefill_cuda: false,
             ple_decode_cuda: false,
             mtp_tree_implicit_short_selection: false,
@@ -2582,12 +2589,13 @@ pub fn open_host_tensors_deferred_ple_shared_cache(
         ExecutorError::Ple("the package has checkpoint references; pass their directory".to_owned())
     })?;
     let started = Instant::now();
-    let (host, deferred) = HostTensors::open_with_device_deferred_ple_shared_cache(
+    let (host, deferred) = HostTensors::open_with_device_deferred_host_tables(
         descriptors,
         device_descriptors,
         &directory,
         cache,
         options.startup_hash_workers,
+        options.fast_startup_ordered_io,
     )
     .map_err(|error| ExecutorError::Ple(error.to_string()))?;
     options.host_tensors = Some(host);
@@ -3943,23 +3951,48 @@ pub(crate) struct PreparedHostStaging {
     ple_gather_seconds: f64,
     ple_dequant_seconds: f64,
     fast_gpu_embed_ple: bool,
+    packed_lookahead_key: Option<PackedLookaheadKey>,
     gdn_skip_conv_snapshot: bool,
 }
 
-/// Pure-CPU pre-gathered embedding + PLE rows for the next single-request
-/// prefill chunk, built on host heap buffers while GPU 0 executes the current
-/// chunk (Wave Q16, 0 B GPU VRAM, zero pinned-buffer mutation while H2D is in
-/// flight). Consumed on the next chunk only when `(request, expected_position,
-/// expected_ngram_context, token_ids)` match 100% identically.
+/// Host rows for the next single-request prefill chunk. A hit requires matching
+/// request, position, n-gram context and token IDs. Packed rows stay in the
+/// executor's reusable pinned buffer and are identified by slot and generation.
 pub(crate) struct PreparedPleAndEmbed {
     request: Request,
     expected_position: i64,
     expected_ngram_context: [i64; 2],
     token_ids: Vec<i64>,
+    packed: Option<PackedLookaheadKey>,
     /// Pre-gathered 1x embedding rows `[tokens, HIDDEN_SIZE]`.
     embed_bf16: Vec<u16>,
     /// Pre-gathered + dequantized PLE rows `[tokens, PLE_EMBED]`, when PLE is present.
     ple_bf16: Option<Vec<u16>>,
+}
+
+#[derive(Clone, Copy)]
+struct PackedLookaheadKey {
+    slot: usize,
+    generation: u64,
+}
+
+struct PackedLookahead<'ctx> {
+    buffers: [PinnedBuffer<'ctx, u16>; 2],
+    generations: [u64; 2],
+    next: usize,
+    ple_ids: Vec<i64>,
+}
+
+fn packed_embed_ple_len(rows: usize, has_ple: bool) -> usize {
+    rows * (HIDDEN_SIZE + if has_ple { PLE_EMBED / 2 } else { 0 })
+}
+
+fn packed_embed_ple_slices(staging: &mut [u16], rows: usize) -> (&mut [u16], &mut [u8]) {
+    let (embed, ple) = staging.split_at_mut(rows * HIDDEN_SIZE);
+    // SAFETY: u8 has alignment 1 and every bit pattern is valid.
+    let ple =
+        unsafe { std::slice::from_raw_parts_mut(ple.as_mut_ptr().cast::<u8>(), size_of_val(ple)) };
+    (embed, ple)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4676,6 +4709,12 @@ pub struct Layer0Executor<'ctx> {
     qwen_moe_reduce_v3: bool,
     qwen_moe_silu_reduce_v2: bool,
     fast_gpu_embed_ple_upload: bool,
+    packed_lookahead: Option<Box<RefCell<PackedLookahead<'ctx>>>>,
+    packed_lookahead_router: Option<Box<router_cuda::RouterCudaBackend<'ctx>>>,
+    fast_host_stage: bool,
+    flat_token_ids: Vec<i64>,
+    // The drafter has already written this step's rows to staging.pending_block.
+    host_mtp_embed_staged: bool,
     ple_prefill_cuda: bool,
     ple_decode_cuda: bool,
     mtp_tree_implicit_short_selection: bool,
@@ -4918,7 +4957,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         already_cached_bytes: usize,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
-        if options.fast_startup_single_pass {
+        if options.fast_startup_single_pass || options.fast_startup_ordered_io {
             let started = Instant::now();
             let structural = package.validate_structure_only()?;
             let package_validation_seconds = started.elapsed().as_secs_f64();
@@ -4976,7 +5015,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         options: &ExecutorOptions,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
-        if options.fast_startup_single_pass {
+        if options.fast_startup_single_pass || options.fast_startup_ordered_io {
             let started = Instant::now();
             let structural = package.validate_structure_only()?;
             let package_validation_seconds = started.elapsed().as_secs_f64();
@@ -6505,6 +6544,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 0
             } else {
                 PleState::device_bytes(slots, decode_slot_stride, flat)
+                    + if options.fast_packed_lookahead
+                        && embedding.is_some()
+                        && !options.fast_gpu_embed_ple_upload
+                    {
+                        size_of::<[u16; 256]>()
+                    } else {
+                        0
+                    }
             },
             step_scratch: Scratch::device_bytes(scratch_cfg)
                 + marlin_scratch
@@ -6697,9 +6744,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .iter()
                         .map(|range| range.byte_length)
                         .sum::<u64>();
-                (total + bytes, largest.max(bytes))
+                let largest_piece = if options.fast_startup_ordered_io {
+                    descriptor
+                        .ranges
+                        .iter()
+                        .map(|range| range.byte_length)
+                        .fold(descriptor.zero_tail_bytes, u64::max)
+                } else {
+                    bytes
+                };
+                (total + bytes, largest.max(largest_piece))
             });
-        let staging_cap = if options.fast_startup_single_pass {
+        let staging_cap = if options.fast_startup_single_pass || options.fast_startup_ordered_io {
             FAST_STARTUP_STAGED_BYTES
         } else {
             MAX_STAGED_BYTES
@@ -6709,7 +6765,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             device_total.saturating_add(inline_total),
             device_largest.max(inline_largest),
             staging_cap,
-            options.fast_startup_single_pass,
+            options.fast_startup_single_pass || options.fast_startup_ordered_io,
             options.startup_hash_workers,
         )?;
         let mut tensors = HashMap::new();
@@ -6839,7 +6895,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .as_deref()
                     .and_then(|host| host.device(&name))
                 {
-                    if !pending.is_empty()
+                    if !options.fast_startup_ordered_io
+                        && !pending.is_empty()
                         && pending_bytes + byte_length as usize > device_uploader.staging_capacity()
                     {
                         let (staged, hashed, uploaded) = device_uploader.enqueue_group(
@@ -6873,8 +6930,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
             if !pending.is_empty() {
-                let (staged, hashed, uploaded) =
-                    device_uploader.enqueue_group(ctx, &stream, pending, &mut tensors)?;
+                let (staged, hashed, uploaded) = if options.fast_startup_ordered_io {
+                    device_uploader.enqueue_ordered_ranges(ctx, &stream, pending, &mut tensors)?
+                } else {
+                    device_uploader.enqueue_group(ctx, &stream, pending, &mut tensors)?
+                };
                 timing.pinned_staging_seconds += staged.as_secs_f64();
                 timing.device_range_hash_seconds += hashed.as_secs_f64();
                 timing.h2d_upload_seconds += uploaded.as_secs_f64();
@@ -8071,7 +8131,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         let allow_router_cuda = options.moe_zero_copy_overlap
             || (flat > MAX_STEP_TOKENS && options.moe_backend.uses_marlin())
             || need_fast_align;
-        if !allow_router_cuda && options.router_cuda_kernels.is_some() {
+        if !allow_router_cuda
+            && !options.fast_packed_lookahead
+            && options.router_cuda_kernels.is_some()
+        {
             return Err(ExecutorError::Manifest(
                 "--router-cuda-kernels requires --moe-zero-copy-overlap or large/fast Marlin MoE alignment"
                     .to_owned(),
@@ -8231,8 +8294,41 @@ impl<'ctx> Layer0Executor<'ctx> {
                 router_cuda::BF16_PP_UNPACK_KERNEL
             )));
         }
+        let packed_enabled = options.fast_packed_lookahead && embedding.is_some();
+        let packed_lookahead_router = if packed_enabled
+            && !router_cuda
+                .as_ref()
+                .is_some_and(router_cuda::RouterCudaBackend::has_embed_broadcast_ple_fp8_lut)
+        {
+            let sibling = kernels_dir
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("router_cuda");
+            let directory = options.router_cuda_kernels.as_deref().unwrap_or(&sibling);
+            let router = router_cuda::RouterCudaBackend::load(ctx, directory)?;
+            if !router.has_embed_broadcast_ple_fp8_lut() {
+                return Err(ExecutorError::Manifest(format!(
+                    "--fast-packed-lookahead requires `{}` in router_cuda (rebuild router_cuda)",
+                    router_cuda::EMBED_BROADCAST_PLE_FP8_LUT_KERNEL
+                )));
+            }
+            Some(Box::new(router))
+        } else {
+            None
+        };
         let mut ple = ple;
-        if options.fast_gpu_embed_ple_upload
+        let packed_lookahead = if packed_enabled {
+            let len = packed_embed_ple_len(flat, ple.is_some());
+            Some(Box::new(RefCell::new(PackedLookahead {
+                buffers: [ctx.allocate_pinned(len)?, ctx.allocate_pinned(len)?],
+                generations: [0; 2],
+                next: 0,
+                ple_ids: Vec::new(),
+            })))
+        } else {
+            None
+        };
+        if (options.fast_gpu_embed_ple_upload || packed_enabled)
             && let Some(ple_state) = &mut ple
         {
             let mut lut_host = ctx.allocate_pinned::<u16>(256)?;
@@ -8666,7 +8762,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     gdn_cuda::DELTA_REPLAY_K8_V2_KERNEL
                 )));
             }
-            Some(GdnDeltaReplayScratch::new(ctx)?)
+            Some(GdnDeltaReplayScratch::new(ctx, options.fast_host_stage)?)
         } else {
             None
         };
@@ -8854,6 +8950,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_moe_reduce_v3: options.qwen_moe_reduce_v3,
                 qwen_moe_silu_reduce_v2: options.qwen_moe_silu_reduce_v2,
                 fast_gpu_embed_ple_upload: options.fast_gpu_embed_ple_upload,
+                packed_lookahead,
+                packed_lookahead_router,
+                fast_host_stage: options.fast_host_stage,
+                flat_token_ids: Vec::new(),
+                host_mtp_embed_staged: false,
                 ple_prefill_cuda: options.ple_prefill_cuda,
                 ple_decode_cuda: options.ple_decode_cuda,
                 mtp_tree_implicit_short_selection: options.mtp_tree_implicit_short_selection,
@@ -9363,13 +9464,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         let index = self.validate_commit(request, accepted)?;
         let slot = &self.slots[index];
         if let Some(ple) = &self.ple {
-            let mut next = [0i64; 2];
-            let context = ple
-                .host
-                .hash
-                .advance(&slot.ngram_context, &slot.step_tokens[..=accepted]);
-            next.copy_from_slice(&context);
-            Ok(next)
+            let accepted = &slot.step_tokens[..=accepted];
+            if self.fast_host_stage {
+                Ok(crate::ple::advance_ngram_context_2(
+                    slot.ngram_context,
+                    accepted,
+                ))
+            } else {
+                let mut next = [0i64; 2];
+                next.copy_from_slice(&ple.host.hash.advance(&slot.ngram_context, accepted));
+                Ok(next)
+            }
         } else {
             Ok(slot.ngram_context)
         }
@@ -9395,6 +9500,19 @@ impl<'ctx> Layer0Executor<'ctx> {
             return Err(ExecutorError::NoStep);
         }
         if let Some(ple) = &self.ple {
+            if self.fast_host_stage {
+                let mut next = slot.ngram_context;
+                for &node in accepted_path {
+                    let token = slot.step_tokens.get(node).ok_or_else(|| {
+                        ExecutorError::InvalidBatch(format!(
+                            "tree accepted_path node {node} out of range (step_tokens={})",
+                            slot.step_tokens.len()
+                        ))
+                    })?;
+                    next = [next[1], *token];
+                }
+                return Ok(next);
+            }
             let mut path_tokens = Vec::with_capacity(accepted_path.len());
             for &node in accepted_path {
                 let &tok = slot.step_tokens.get(node).ok_or_else(|| {
@@ -10004,35 +10122,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         let meta = u64::from(pending.accepted_len)
             | (u64::from(pending.read_bank) << 4)
             | (u64::from(pending.path_packed) << 32);
-        dr_scratch.host_slot_ids.as_mut_slice()?[0] = slot_index as i32;
-        dr_scratch.host_base_rows.as_mut_slice()?[0] = pending.base_row as i32;
-        dr_scratch.host_dst_rows.as_mut_slice()?[0] = pending.dst_row as i32;
-        dr_scratch.host_meta_packed.as_mut_slice()?[0] = meta;
-        self.stream.copy_from_host_prefix_async(
-            &dr_scratch.host_slot_ids,
-            &dr_scratch.dev_slot_ids,
-            1,
+        dr_scratch.stage(
+            0,
+            slot_index as i32,
+            pending.base_row as i32,
+            pending.dst_row as i32,
+            meta,
         )?;
-        self.stream.copy_from_host_prefix_async(
-            &dr_scratch.host_base_rows,
-            &dr_scratch.dev_base_rows,
-            1,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &dr_scratch.host_dst_rows,
-            &dr_scratch.dev_dst_rows,
-            1,
-        )?;
-        self.stream.copy_from_host_prefix_async(
-            &dr_scratch.host_meta_packed,
-            &dr_scratch.dev_meta_packed,
-            1,
-        )?;
+        dr_scratch.upload(&self.stream, 1)?;
         for pool in self.states.iter().filter_map(LayerPools::gdn) {
             let dr_pool = pool
                 .delta_replay
                 .as_ref()
                 .expect("validated delta_replay pool");
+            let [slot_ids, base_rows, dst_rows, metadata] = dr_scratch.args()?;
             let flush_args = [
                 pool.recurrent.as_arg(),
                 pool.recurrent.as_arg(),
@@ -10040,10 +10143,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 dr_pool.delta_decay.as_arg(),
                 dr_pool.delta_k.as_arg(),
                 dr_pool.delta_dv.as_arg(),
-                dr_scratch.dev_slot_ids.as_arg(),
-                dr_scratch.dev_base_rows.as_arg(),
-                dr_scratch.dev_dst_rows.as_arg(),
-                dr_scratch.dev_meta_packed.as_arg(),
+                slot_ids,
+                base_rows,
+                dst_rows,
+                metadata,
             ];
             gdn_cuda.launch_flush_delta_replay(&self.stream, 1, &flush_args)?;
         }
@@ -10643,12 +10746,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         result
     }
 
-    /// Pure-CPU lookahead gather of embedding + PLE rows for the next
-    /// single-request prefill chunk, touching zero CUDA state and zero pinned
-    /// staging buffers so it can run inside `post_launch` while GPU 0 executes
-    /// the current chunk (Wave Q16). Returns `Ok(None)` when the hint is not
-    /// eligible (e.g. no host embedding table or out-of-range token id), so a
-    /// speculative hint never fails the in-flight chunk.
+    pub(crate) fn has_packed_lookahead(&self) -> bool {
+        self.packed_lookahead.is_some()
+    }
+
+    /// Gathers the next single-request prefill's embedding and PLE rows from the host.
+    /// The packed path writes only to an idle lookahead buffer. Neither path submits
+    /// CUDA work, so the gather can run while the current chunk executes.
     pub(crate) fn prepare_ple_and_embed_lookahead(
         &self,
         request: Request,
@@ -10687,6 +10791,73 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && self.c1_shared_recurrent_base.is_some()
                 && kind == StepKind::GenerationPrompt
                 && token_ids.len() > MAX_TOKENS);
+        if matches!(
+            kind,
+            StepKind::GenerationPrefill | StepKind::GenerationPrompt
+        ) && let Some(packed) = &self.packed_lookahead
+        {
+            let mut packed = packed.borrow_mut();
+            let next = packed.next;
+            let Some(buffer_slot) = [next, 1 - next]
+                .into_iter()
+                .find(|&index| packed.buffers[index].as_slice().is_ok())
+            else {
+                // Both buffers are still owned by the stream. A missing hint uses
+                // ordinary staging, and cannot invalidate an in-flight transfer.
+                return Ok(None);
+            };
+            packed.next = 1 - buffer_slot;
+            packed.generations[buffer_slot] += 1;
+            let key = PackedLookaheadKey {
+                slot: buffer_slot,
+                generation: packed.generations[buffer_slot],
+            };
+            let PackedLookahead {
+                buffers, ple_ids, ..
+            } = &mut *packed;
+            ple_ids.clear();
+            if let Some(ple) = &self.ple {
+                ple.host
+                    .hash
+                    .ids_into(token_ids, &expected_ngram_context, ple_ids);
+            }
+            let len = packed_embed_ple_len(token_ids.len(), self.ple.is_some());
+            let (embed, raw_ple) = packed_embed_ple_slices(
+                &mut buffers[buffer_slot].as_mut_slice()?[..len],
+                token_ids.len(),
+            );
+            if let Some(pool) = self.ple_pool.as_ref() {
+                pool.stage_embed_1x_and_ple_raw_fp8_parallel(
+                    token_ids,
+                    table,
+                    HIDDEN_SIZE,
+                    embed,
+                    self.ple
+                        .as_ref()
+                        .map(|ple| (ple.host.as_ref(), ple_ids.as_slice(), raw_ple)),
+                    true,
+                )
+                .map_err(ExecutorError::Ple)?;
+            } else {
+                for (&id, row) in token_ids.iter().zip(embed.chunks_exact_mut(HIDDEN_SIZE)) {
+                    crate::ple::embed_token_row(table, id, HIDDEN_SIZE, row);
+                }
+                if let Some(ple) = &self.ple {
+                    ple.host
+                        .gather(ple_ids, raw_ple)
+                        .map_err(ExecutorError::Ple)?;
+                }
+            }
+            return Ok(Some(PreparedPleAndEmbed {
+                request,
+                expected_position,
+                expected_ngram_context,
+                token_ids: token_ids.to_vec(),
+                packed: Some(key),
+                embed_bf16: Vec::new(),
+                ple_bf16: None,
+            }));
+        }
         let mut ple_ids = Vec::new();
         if let Some(ple) = &self.ple {
             ple_ids.reserve(token_ids.len() * ple.host.hash.heads());
@@ -10751,6 +10922,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             expected_position,
             expected_ngram_context,
             token_ids: token_ids.to_vec(),
+            packed: None,
             embed_bf16,
             ple_bf16,
         }))
@@ -12739,7 +12911,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mtp_batch = batch.iter().any(|decode| decode.mtp_glue.is_some());
         self.mtp_step.set(mtp_batch);
         self.mtp_device_embed
-            .set(mtp_batch && batch[0].device_inputs);
+            .set(mtp_batch && batch[0].device_inputs && !self.host_mtp_embed_staged);
         let skip_drafter_head = self.mtp_head
             && (self.qwen_prefill_last_logits || self.mtp_prefill_cache_only)
             && self.step_kind.get() == StepKind::GenerationPrefill
@@ -12951,7 +13123,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 // Device-glue steps are all-or-none per batch (one upload
                 // target pair and one pair of GEMMs in launch_step).
                 let valid_glue_rows = if decode.device_inputs {
-                    self.has_mtp_embed_async_dma()
+                    (self.host_mtp_embed_staged || self.has_mtp_embed_async_dma())
                         && glue.normed_embed_bf16.is_empty()
                         && glue.hidden_rows() == Some(token_count)
                 } else {
@@ -13082,7 +13254,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mtp_batch = batch.iter().any(|decode| decode.mtp_glue.is_some());
         self.mtp_step.set(mtp_batch);
         self.mtp_device_embed
-            .set(mtp_batch && batch[0].device_inputs);
+            .set(mtp_batch && batch[0].device_inputs && !self.host_mtp_embed_staged);
         // Reference steps never sample; do not inherit the last generation step's flag.
         self.head_topk.set(false);
         self.head_topk_fast20.set(false);
@@ -14910,12 +15082,23 @@ impl<'ctx> Layer0Executor<'ctx> {
                         && slot.ngram_context == cached.expected_ngram_context
                 }
                 && batch[0].token_ids == cached.token_ids
-                && cached.embed_bf16.len() == batch[0].token_ids.len() * HIDDEN_SIZE
-                && cached.ple_bf16.as_ref().map(Vec::len)
-                    == self
-                        .ple
-                        .as_ref()
-                        .map(|_| batch[0].token_ids.len() * PLE_EMBED)
+                && if let Some(key) = cached.packed {
+                    matches!(
+                        self.step_kind.get(),
+                        StepKind::GenerationPrefill | StepKind::GenerationPrompt
+                    ) && self.packed_lookahead.as_ref().is_some_and(|packed| {
+                        let packed = packed.borrow();
+                        packed.generations[key.slot] == key.generation
+                            && packed.buffers[key.slot].as_slice().is_ok()
+                    })
+                } else {
+                    cached.embed_bf16.len() == batch[0].token_ids.len() * HIDDEN_SIZE
+                        && cached.ple_bf16.as_ref().map(Vec::len)
+                            == self
+                                .ple
+                                .as_ref()
+                                .map(|_| batch[0].token_ids.len() * PLE_EMBED)
+                }
         });
         let lookahead_hit = matched_lookahead.is_some();
         // PLE n-gram ids first (they need only token ids and the committed
@@ -14987,7 +15170,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             && batch
                 .iter()
                 .all(|d| d.mtp_glue.is_none() && !d.device_inputs && d.tokens_bf16.is_empty());
-        let mut fused_token_ids = Vec::with_capacity(if fused_token_stage { total } else { 0 });
+        let mut legacy_token_ids = Vec::new();
+        let fused_token_ids = if self.fast_host_stage {
+            &mut self.flat_token_ids
+        } else {
+            &mut legacy_token_ids
+        };
+        if fused_token_stage {
+            fused_token_ids.clear();
+            fused_token_ids.reserve(total);
+        }
         // Device hidden rows (MTP) never pass through the inputs staging.
         let device_hidden = batch[0]
             .mtp_glue
@@ -15012,7 +15204,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         match pending_mode {
             PendingStageMode::Legacy | PendingStageMode::Mixed => {
-                self.staging.pending_block.as_mut_slice()?[..lengths.pending_block].fill(0);
+                if !self.host_mtp_embed_staged {
+                    self.staging.pending_block.as_mut_slice()?[..lengths.pending_block].fill(0);
+                }
                 self.staging.pending_injection.as_mut_slice()?[..lengths.pending_injection].fill(0);
                 self.staging.has_pending.as_mut_slice()?[..lengths.has_pending].fill(0);
             }
@@ -15104,13 +15298,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 | (u64::from(read_bank) << 4)
                                 | (u64::from(write_bank) << 5)
                                 | (u64::from(path_packed) << 32);
-                            dr_scratch.host_slot_ids.as_mut_slice()?[request_index] =
-                                slot_index as i32;
-                            dr_scratch.host_base_rows.as_mut_slice()?[request_index] =
-                                base_row as i32;
-                            dr_scratch.host_dst_rows.as_mut_slice()?[request_index] =
-                                dst_row as i32;
-                            dr_scratch.host_meta_packed.as_mut_slice()?[request_index] = meta;
+                            dr_scratch.stage(
+                                request_index,
+                                slot_index as i32,
+                                base_row as i32,
+                                dst_row as i32,
+                                meta,
+                            )?;
                             slot.delta_step_base_row = dst_row;
                             slot.delta_step_write_bank = write_bank;
                         }
@@ -15173,7 +15367,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                             [start_compact * HC_WIDTH..(start_compact + token_count) * HC_WIDTH]
                             .copy_from_slice(&normed[..token_count * HC_WIDTH]);
                     }
-                    if !decode.device_inputs {
+                    if !decode.device_inputs && !self.host_mtp_embed_staged {
                         staging.pending_block.as_mut_slice()?[start_compact * HIDDEN_SIZE
                             ..(start_compact + token_count) * HIDDEN_SIZE]
                             .copy_from_slice(&glue.normed_embed_bf16[..token_count * HIDDEN_SIZE]);
@@ -15317,8 +15511,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         stage.qsa_seconds = qsa_started.elapsed().as_secs_f64();
         let mut ple_gather_seconds = 0.0f64;
         let mut ple_dequant_seconds = 0.0f64;
-        let mut fast_gpu_embed_ple = false;
-        if let Some(cached) = matched_lookahead {
+        let packed_lookahead_key = matched_lookahead.as_ref().and_then(|cached| cached.packed);
+        let mut fast_gpu_embed_ple = packed_lookahead_key.is_some();
+        if fast_gpu_embed_ple {
+            // Already gathered directly into the pinned upload source.
+        } else if let Some(cached) = matched_lookahead {
             let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * HC_WIDTH];
             let copy_started = Instant::now();
             if let Some(pool) = self.ple_pool.as_ref() {
@@ -15378,24 +15575,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             let gather_started = Instant::now();
             if use_gpu_embed_ple {
                 fast_gpu_embed_ple = true;
-                let embed_len = compact * HIDDEN_SIZE;
-                let ple_u16_len = if self.ple.is_some() {
-                    compact * (PLE_EMBED / 2)
-                } else {
-                    0
-                };
-                let staging_slice =
-                    &mut self.staging.inputs.as_mut_slice()?[..embed_len + ple_u16_len];
-                let (embed_1x_out, ple_u16_out) = staging_slice.split_at_mut(embed_len);
+                let len = packed_embed_ple_len(compact, self.ple.is_some());
+                let (embed_1x_out, ple_fp8_out) = packed_embed_ple_slices(
+                    &mut self.staging.inputs.as_mut_slice()?[..len],
+                    compact,
+                );
                 if let Some(ple) = &mut self.ple {
-                    // SAFETY: `ple_u16_out` is a contiguous initialized mutable slice of
-                    // `compact * (PLE_EMBED / 2)` `u16`s (`compact * PLE_EMBED` bytes).
-                    let ple_fp8_out = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            ple_u16_out.as_mut_ptr() as *mut u8,
-                            compact * PLE_EMBED,
-                        )
-                    };
                     pool.stage_embed_1x_and_ple_raw_fp8_parallel(
                         &fused_token_ids[..compact],
                         table,
@@ -15507,6 +15692,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ple_gather_seconds,
                 ple_dequant_seconds,
                 fast_gpu_embed_ple,
+                packed_lookahead_key,
                 gdn_skip_conv_snapshot,
             },
             lookahead_hit,
@@ -15543,6 +15729,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ple_gather_seconds,
             ple_dequant_seconds,
             fast_gpu_embed_ple,
+            packed_lookahead_key,
             gdn_skip_conv_snapshot,
         } = prepared;
         let qsa_before = stage.qsa_seconds;
@@ -15608,26 +15795,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             && !self.step_kind.get().is_prefill()
             && let Some(dr_scratch) = &self.gdn_delta_replay_scratch
         {
-            self.stream.copy_from_host_prefix_async(
-                &dr_scratch.host_slot_ids,
-                &dr_scratch.dev_slot_ids,
-                batch.len(),
-            )?;
-            self.stream.copy_from_host_prefix_async(
-                &dr_scratch.host_base_rows,
-                &dr_scratch.dev_base_rows,
-                batch.len(),
-            )?;
-            self.stream.copy_from_host_prefix_async(
-                &dr_scratch.host_dst_rows,
-                &dr_scratch.dev_dst_rows,
-                batch.len(),
-            )?;
-            self.stream.copy_from_host_prefix_async(
-                &dr_scratch.host_meta_packed,
-                &dr_scratch.dev_meta_packed,
-                batch.len(),
-            )?;
+            dr_scratch.upload(&self.stream, batch.len())?;
         }
         if let Some(inputs) = &self.layer_inputs
             && inputs.used
@@ -15650,23 +15818,39 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             (&scratch.inputs, &scratch.pending_block)
         };
-        let mtp_device_embed = mtp && batch[0].device_inputs;
+        let mtp_device_embed = mtp && batch[0].device_inputs && !self.host_mtp_embed_staged;
         let stream = &self.stream;
         if fast_gpu_embed_ple {
             let upload_started = Instant::now();
             let embed_len = compact * HIDDEN_SIZE;
-            let has_ple = self.ple.is_some();
-            let upload_u16_len = embed_len
-                + if has_ple {
-                    compact * (PLE_EMBED / 2)
-                } else {
-                    0
-                };
-            stream.copy_from_host_prefix_async(&staging.inputs, &scratch.normed, upload_u16_len)?;
-            let rc = self
-                .router_cuda
-                .as_ref()
-                .expect("fast_gpu_embed_ple requires router_cuda");
+            let upload_u16_len = packed_embed_ple_len(compact, self.ple.is_some());
+            if let Some(key) = packed_lookahead_key {
+                let packed = self
+                    .packed_lookahead
+                    .as_ref()
+                    .expect("packed lookahead")
+                    .borrow();
+                if packed.generations[key.slot] != key.generation {
+                    return Err(ExecutorError::InvalidBatch(
+                        "packed lookahead staging was replaced before upload".into(),
+                    ));
+                }
+                stream.copy_from_host_prefix_async(
+                    &packed.buffers[key.slot],
+                    &scratch.normed,
+                    upload_u16_len,
+                )?;
+            } else {
+                stream.copy_from_host_prefix_async(
+                    &staging.inputs,
+                    &scratch.normed,
+                    upload_u16_len,
+                )?;
+            }
+            let rc = packed_lookahead_key
+                .and(self.packed_lookahead_router.as_deref())
+                .or(self.router_cuda.as_ref())
+                .expect("packed upload requires router_cuda");
             let (ple_fp8_arg, ple_lut_arg, ple_out_arg) = if let Some(ple) = &self.ple {
                 (
                     scratch.normed.as_arg_at(embed_len)?,
@@ -18173,6 +18357,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     && let Some(dr_pool) = &states.delta_replay
                     && let Some(dr_scratch) = &self.gdn_delta_replay_scratch
                 {
+                    let [slot_ids, base_rows, dst_rows, metadata] = dr_scratch.args()?;
                     let tree_dr_args = [
                         self.scratch.decay.as_arg(),
                         self.scratch.beta.as_arg(),
@@ -18188,10 +18373,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                         dr_pool.delta_decay.as_arg(),
                         dr_pool.delta_k.as_arg(),
                         dr_pool.delta_dv.as_arg(),
-                        dr_scratch.dev_slot_ids.as_arg(),
-                        dr_scratch.dev_base_rows.as_arg(),
-                        dr_scratch.dev_dst_rows.as_arg(),
-                        dr_scratch.dev_meta_packed.as_arg(),
+                        slot_ids,
+                        base_rows,
+                        dst_rows,
+                        metadata,
                         tree_scratch.parent_arg()?,
                     ];
                     self.timed(
@@ -18358,6 +18543,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                             && self.step_kind.get() == StepKind::GenerationDecode
                             && batch >= 4
                         {
+                            let [slot_ids, base_rows, dst_rows, metadata] = dr_scratch.args()?;
                             let batch_fused_args = [
                                 self.scratch.decay.as_arg(),
                                 self.scratch.beta.as_arg(),
@@ -18372,10 +18558,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 dr_pool.delta_decay.as_arg(),
                                 dr_pool.delta_k.as_arg(),
                                 dr_pool.delta_dv.as_arg(),
-                                dr_scratch.dev_slot_ids.as_arg(),
-                                dr_scratch.dev_base_rows.as_arg(),
-                                dr_scratch.dev_dst_rows.as_arg(),
-                                dr_scratch.dev_meta_packed.as_arg(),
+                                slot_ids,
+                                base_rows,
+                                dst_rows,
+                                metadata,
                                 self.scratch.qkvz.as_arg_at(CONV_DIM)?,
                                 self.tensor(&name("norm.weight"))?.as_arg(),
                                 self.scratch.gated.as_arg(),
@@ -18397,6 +18583,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                             && let Some(fn_scratch) = &self.gdn_fused_norm_scratch
                             && (tokens as usize) <= fn_scratch.max_tokens
                         {
+                            let [slot_ids, base_rows, dst_rows, metadata] = dr_scratch.args()?;
                             let dr_fused_args = [
                                 self.scratch.decay.as_arg(),
                                 self.scratch.beta.as_arg(),
@@ -18412,10 +18599,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 dr_pool.delta_decay.as_arg(),
                                 dr_pool.delta_k.as_arg(),
                                 dr_pool.delta_dv.as_arg(),
-                                dr_scratch.dev_slot_ids.as_arg(),
-                                dr_scratch.dev_base_rows.as_arg(),
-                                dr_scratch.dev_dst_rows.as_arg(),
-                                dr_scratch.dev_meta_packed.as_arg(),
+                                slot_ids,
+                                base_rows,
+                                dst_rows,
+                                metadata,
                                 self.scratch.qkvz.as_arg_at(CONV_DIM)?,
                                 self.tensor(&name("norm.weight"))?.as_arg(),
                                 self.scratch.gated.as_arg(),
@@ -18436,6 +18623,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                             )?;
                             fused_norm_ran = true;
                         } else {
+                            let [slot_ids, base_rows, dst_rows, metadata] = dr_scratch.args()?;
                             let dr_args = [
                                 self.scratch.decay.as_arg(),
                                 self.scratch.beta.as_arg(),
@@ -18451,10 +18639,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 dr_pool.delta_decay.as_arg(),
                                 dr_pool.delta_k.as_arg(),
                                 dr_pool.delta_dv.as_arg(),
-                                dr_scratch.dev_slot_ids.as_arg(),
-                                dr_scratch.dev_base_rows.as_arg(),
-                                dr_scratch.dev_dst_rows.as_arg(),
-                                dr_scratch.dev_meta_packed.as_arg(),
+                                slot_ids,
+                                base_rows,
+                                dst_rows,
+                                metadata,
                             ];
                             if self.gdn_delta_replay_v2 && gdn_cuda.has_delta_replay_v2() {
                                 self.timed(
@@ -23159,11 +23347,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 PLE_STATE_ELEMENTS,
             )?;
             let slot = &mut self.slots[index];
-            let context = ple
-                .host
-                .hash
-                .advance(&slot.ngram_context, &slot.step_tokens[..=accepted]);
-            slot.ngram_context.copy_from_slice(&context);
+            let accepted = &slot.step_tokens[..=accepted];
+            if self.fast_host_stage {
+                slot.ngram_context =
+                    crate::ple::advance_ngram_context_2(slot.ngram_context, accepted);
+            } else {
+                let context = ple.host.hash.advance(&slot.ngram_context, accepted);
+                slot.ngram_context.copy_from_slice(&context);
+            }
         }
         if !prefill && self.slots[index].used_qsa_ring_snapshot {
             let first_pos = (self.slots[index].position + 1) as usize;
@@ -23649,8 +23840,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 PLE_STATE_ELEMENTS,
             )?;
             let slot = &mut self.slots[index];
-            let context = ple.host.hash.advance(&slot.ngram_context, &path_tokens);
-            slot.ngram_context.copy_from_slice(&context);
+            if self.fast_host_stage {
+                slot.ngram_context =
+                    crate::ple::advance_ngram_context_2(slot.ngram_context, &path_tokens);
+            } else {
+                let context = ple.host.hash.advance(&slot.ngram_context, &path_tokens);
+                slot.ngram_context.copy_from_slice(&context);
+            }
         }
 
         // 4. GDN recurrent state O(1) index flip (or shared->private copy if !fast_commit).
@@ -24837,7 +25033,15 @@ impl<'ctx> GdnDeltaReplayPool<'ctx> {
     }
 }
 
-struct GdnDeltaReplayScratch<'ctx> {
+enum GdnDeltaReplayScratch<'ctx> {
+    Legacy(LegacyDeltaReplayScratch<'ctx>),
+    Packed {
+        host: PinnedBuffer<'ctx, u64>,
+        device: DeviceBuffer<'ctx, u64>,
+    },
+}
+
+struct LegacyDeltaReplayScratch<'ctx> {
     host_slot_ids: PinnedBuffer<'ctx, i32>,
     host_base_rows: PinnedBuffer<'ctx, i32>,
     host_dst_rows: PinnedBuffer<'ctx, i32>,
@@ -24848,9 +25052,30 @@ struct GdnDeltaReplayScratch<'ctx> {
     dev_meta_packed: DeviceBuffer<'ctx, u64>,
 }
 
+// Three tightly packed i32 arrays followed by one naturally aligned u64 array.
+const DELTA_I32_WORDS: usize = MAX_REQUESTS.div_ceil(2);
+const DELTA_META_OFFSET: usize = 3 * DELTA_I32_WORDS;
+const DELTA_PACKED_WORDS: usize = DELTA_META_OFFSET + MAX_REQUESTS;
+
+fn stage_delta_metadata(data: &mut [u64], row: usize, indices: [i32; 3], meta: u64) {
+    let shift = (row % 2) * 32;
+    let mask = u64::from(u32::MAX) << shift;
+    for (array, index) in indices.into_iter().enumerate() {
+        let word = &mut data[array * DELTA_I32_WORDS + row / 2];
+        *word = (*word & !mask) | (u64::from(index as u32) << shift);
+    }
+    data[DELTA_META_OFFSET + row] = meta;
+}
+
 impl<'ctx> GdnDeltaReplayScratch<'ctx> {
-    fn new(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
-        Ok(Self {
+    fn new(ctx: &'ctx Context, packed: bool) -> Result<Self, ExecutorError> {
+        if packed {
+            return Ok(Self::Packed {
+                host: ctx.allocate_pinned(DELTA_PACKED_WORDS)?,
+                device: ctx.allocate(DELTA_PACKED_WORDS)?,
+            });
+        }
+        Ok(Self::Legacy(LegacyDeltaReplayScratch {
             host_slot_ids: ctx.allocate_pinned(MAX_REQUESTS)?,
             host_base_rows: ctx.allocate_pinned(MAX_REQUESTS)?,
             host_dst_rows: ctx.allocate_pinned(MAX_REQUESTS)?,
@@ -24859,6 +25084,64 @@ impl<'ctx> GdnDeltaReplayScratch<'ctx> {
             dev_base_rows: ctx.allocate(MAX_REQUESTS)?,
             dev_dst_rows: ctx.allocate(MAX_REQUESTS)?,
             dev_meta_packed: ctx.allocate(MAX_REQUESTS)?,
+        }))
+    }
+
+    fn stage(
+        &mut self,
+        row: usize,
+        slot: i32,
+        base: i32,
+        dst: i32,
+        meta: u64,
+    ) -> Result<(), ExecutorError> {
+        match self {
+            Self::Packed { host, .. } => {
+                stage_delta_metadata(host.as_mut_slice()?, row, [slot, base, dst], meta);
+            }
+            Self::Legacy(s) => {
+                s.host_slot_ids.as_mut_slice()?[row] = slot;
+                s.host_base_rows.as_mut_slice()?[row] = base;
+                s.host_dst_rows.as_mut_slice()?[row] = dst;
+                s.host_meta_packed.as_mut_slice()?[row] = meta;
+            }
+        }
+        Ok(())
+    }
+
+    fn upload(&self, stream: &Stream<'ctx>, rows: usize) -> Result<(), ExecutorError> {
+        match self {
+            Self::Packed { host, device } => {
+                stream.copy_from_host_prefix_async(host, device, DELTA_META_OFFSET + rows)?;
+            }
+            Self::Legacy(s) => {
+                stream.copy_from_host_prefix_async(&s.host_slot_ids, &s.dev_slot_ids, rows)?;
+                stream.copy_from_host_prefix_async(&s.host_base_rows, &s.dev_base_rows, rows)?;
+                stream.copy_from_host_prefix_async(&s.host_dst_rows, &s.dev_dst_rows, rows)?;
+                stream.copy_from_host_prefix_async(
+                    &s.host_meta_packed,
+                    &s.dev_meta_packed,
+                    rows,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn args(&self) -> Result<[KernelArg<'ctx, '_>; 4], ExecutorError> {
+        Ok(match self {
+            Self::Packed { device, .. } => [
+                device.as_arg(),
+                device.as_arg_at(DELTA_I32_WORDS)?,
+                device.as_arg_at(2 * DELTA_I32_WORDS)?,
+                device.as_arg_at(DELTA_META_OFFSET)?,
+            ],
+            Self::Legacy(s) => [
+                s.dev_slot_ids.as_arg(),
+                s.dev_base_rows.as_arg(),
+                s.dev_dst_rows.as_arg(),
+                s.dev_meta_packed.as_arg(),
+            ],
         })
     }
 }

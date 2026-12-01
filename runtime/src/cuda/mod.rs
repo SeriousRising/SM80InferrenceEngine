@@ -1513,8 +1513,25 @@ impl<'ctx> Stream<'ctx> {
         source_offset: usize,
         destination: &DeviceBuffer<'ctx, T>,
     ) -> Result<()> {
+        self.copy_from_host_byte_subrange_async(
+            source,
+            source_offset,
+            destination,
+            0,
+            destination.byte_len(),
+        )
+    }
+
+    pub(crate) fn copy_from_host_byte_subrange_async<T: Element>(
+        &self,
+        source: &PinnedBuffer<'ctx, u8>,
+        source_offset: usize,
+        destination: &DeviceBuffer<'ctx, T>,
+        destination_offset: usize,
+        byte_len: usize,
+    ) -> Result<()> {
         self.inner.context.make_current()?;
-        let source_end = source_offset.checked_add(destination.byte_len());
+        let source_end = source_offset.checked_add(byte_len);
         if source_end.is_none_or(|end| end > source.len) {
             return Err(CudaError::InvalidLength {
                 what: "pinned source byte range",
@@ -1522,14 +1539,28 @@ impl<'ctx> Stream<'ctx> {
                 actual: source_end.unwrap_or(usize::MAX),
             });
         }
+        let destination_end = destination_offset.checked_add(byte_len);
+        if destination_end.is_none_or(|end| end > destination.byte_len()) {
+            return Err(CudaError::InvalidLength {
+                what: "device destination byte range",
+                expected: destination.byte_len(),
+                actual: destination_end.unwrap_or(usize::MAX),
+            });
+        }
         let source_pointer = (source.allocation.allocation.pointer.get() as usize)
             .checked_add(source_offset)
             .ok_or(CudaError::SizeOverflow("pinned source pointer"))?
             as *mut std::ffi::c_void;
+        let destination_pointer = destination
+            .allocation
+            .pointer
+            .get()
+            .checked_add(destination_offset as u64)
+            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
         self.inner.context.driver.copy_host_to_device(
-            destination.allocation.pointer.get(),
+            destination_pointer,
             source_pointer,
-            destination.byte_len(),
+            byte_len,
             self.inner.handle.get(),
         )?;
         source.allocation.submit();

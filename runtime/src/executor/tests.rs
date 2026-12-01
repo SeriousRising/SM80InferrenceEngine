@@ -11,7 +11,7 @@ const REAL_MANIFEST: &str = include_str!("../../../docs/kernels-layer0.manifest.
 pub(super) struct Directory(pub(super) PathBuf);
 
 impl Directory {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "sm80-layer0-executor-{}-{sequence}",
@@ -19875,6 +19875,7 @@ fn upload_device_group_parallel_multi_range_and_zero_tail() {
             sha256: sha256(slice),
         });
         sources.push(DeviceRangeSource {
+            shard_file_index: 0,
             file: if use_b { &handle_b } else { &handle_a },
             path: if use_b { &file_b } else { &file_a },
             offset: offset as u64,
@@ -19955,6 +19956,7 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
                 sha256: hash,
             });
             sources.push(DeviceRangeSource {
+                shard_file_index: 0,
                 file: &handle,
                 path: &file_path,
                 offset: offset as u64,
@@ -20048,6 +20050,7 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
             }],
         };
         let first_sources = vec![DeviceRangeSource {
+            shard_file_index: 0,
             file: &race_handle,
             path: &race_path,
             offset: 0,
@@ -20069,6 +20072,7 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
             }],
         };
         let second_sources = vec![DeviceRangeSource {
+            shard_file_index: 0,
             file: &race_handle,
             path: &race_path,
             offset: 0,
@@ -20136,6 +20140,7 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         }],
     };
     let range_only_src = vec![DeviceRangeSource {
+        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 0,
@@ -20207,6 +20212,7 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         }],
     };
     let eof_src = vec![DeviceRangeSource {
+        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 128,
@@ -20228,6 +20234,7 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         }],
     };
     let bad_hash_src = vec![DeviceRangeSource {
+        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 0,
@@ -20265,6 +20272,7 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         }],
     };
     let oversized_src = vec![DeviceRangeSource {
+        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 0,
@@ -20338,6 +20346,7 @@ fn device_group_uploader_ping_pong_overlaps_h2d_and_uploads_bit_exact() {
             }],
         };
         let src = vec![DeviceRangeSource {
+            shard_file_index: 0,
             file: &handle,
             path: &file_path,
             offset: offset as u64,
@@ -20545,6 +20554,7 @@ fn device_group_uploader_error_in_group2_drains_inflight_group1_cleanly() {
         }],
     };
     let group0_src = vec![DeviceRangeSource {
+        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 0,
@@ -20577,6 +20587,7 @@ fn device_group_uploader_error_in_group2_drains_inflight_group1_cleanly() {
         }],
     };
     let group1_src = vec![DeviceRangeSource {
+        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 4096,
@@ -20640,6 +20651,7 @@ fn upload_device_group_equal_length_batches_and_error_precedence() {
                 sha256: sha256(slice),
             });
             sources.push(DeviceRangeSource {
+                shard_file_index: 0,
                 file: &handle,
                 path: &file_path,
                 offset: offset as u64,
@@ -34073,7 +34085,11 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
         "round 1 must launch gdn_recurrent_delta_replay_k8"
     );
     {
-        let scratch = exec.gdn_delta_replay_scratch.as_ref().unwrap();
+        let GdnDeltaReplayScratch::Legacy(scratch) =
+            exec.gdn_delta_replay_scratch.as_ref().unwrap()
+        else {
+            panic!("expected legacy metadata staging");
+        };
         assert_eq!(scratch.host_slot_ids.as_slice().unwrap()[0], 0);
         assert_eq!(scratch.host_base_rows.as_slice().unwrap()[0], 1);
         assert_eq!(scratch.host_dst_rows.as_slice().unwrap()[0], 1);
@@ -34100,7 +34116,11 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
     // 3. Round 2 decode (M=5 chain -> replays bank 0 [0,1,2] base=1->dst=2, writes bank 1).
     let _ = exec.bench_step_generation(&[decode(req0, 5)]).unwrap();
     {
-        let scratch = exec.gdn_delta_replay_scratch.as_ref().unwrap();
+        let GdnDeltaReplayScratch::Legacy(scratch) =
+            exec.gdn_delta_replay_scratch.as_ref().unwrap()
+        else {
+            panic!("expected legacy metadata staging");
+        };
         assert_eq!(scratch.host_base_rows.as_slice().unwrap()[0], 1);
         assert_eq!(scratch.host_dst_rows.as_slice().unwrap()[0], 2);
         let meta = scratch.host_meta_packed.as_slice().unwrap()[0];
@@ -35956,4 +35976,253 @@ fn qsa_v2b_prep_alone_preserves_selector_and_requires_new_pack() {
     .err()
     .unwrap();
     assert!(err.to_string().contains(qsa_cuda::PREP_KERNEL));
+}
+
+#[test]
+fn w2_packed_lookahead_upload_matches_legacy_rows_and_fences_reuse() {
+    let ctx = context();
+    let kernels = kernels();
+    let qsa = qsa_kernels();
+    let host = embedding_directory();
+    let package = hybrid_package_through(3, true);
+    let router = Directory::new();
+    router_cuda::write_mock_pack(&router.0);
+    let path = router.0.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["kernels"].as_array_mut().unwrap();
+    let digest = entries[0]["sha256"].clone();
+    entries.push(serde_json::json!({
+        "name": router_cuda::EMBED_BROADCAST_PLE_FP8_LUT_KERNEL,
+        "entry_symbol": router_cuda::EMBED_BROADCAST_PLE_FP8_LUT_KERNEL,
+        "arguments": [
+            {"name": "embed_1x", "type": "*bf16"}, {"name": "streams_out", "type": "*bf16"},
+            {"name": "ple_fp8", "type": "*u8"}, {"name": "ple_lut", "type": "*u16"},
+            {"name": "ple_out", "type": "*bf16"}, {"name": "tokens", "type": "i32"},
+        ],
+        "hidden_arguments": [],
+        "constexprs": {"H": 2560, "HC_STREAMS": 4, "PLE_EMBED": 2560},
+        "num_warps": 2,
+        "num_stages": 1,
+        "shared_memory_bytes": 0,
+        "grid": "(M, 5, 1)",
+        "cubin": "router_top10.cubin",
+        "sha256": digest
+    }));
+    std::fs::write(path, manifest.to_string()).unwrap();
+    let opts = hybrid_options(&package, &host, &qsa);
+    let mut legacy = load_range(&ctx, &package, &kernels, &opts).unwrap();
+    let mut packed = load_range(
+        &ctx,
+        &package,
+        &kernels,
+        &ExecutorOptions {
+            fast_packed_lookahead: true,
+            router_cuda_kernels: Some(router.0.clone()),
+            ..opts
+        },
+    )
+    .unwrap();
+    let old_request = legacy.acquire().unwrap();
+    let new_request = packed.acquire().unwrap();
+    legacy.initialize_fresh(old_request).unwrap();
+    packed.initialize_fresh(new_request).unwrap();
+    let ids = [1, 3, 2, 7, 5, 4, 3, 1];
+    let kind = StepKind::GenerationPrefill;
+    let hint = legacy
+        .prepare_ple_and_embed_lookahead(old_request, &ids, 0, None, kind)
+        .unwrap()
+        .unwrap();
+    let expected_embed = hint.embed_bf16;
+    let expected_ple = hint.ple_bf16.unwrap();
+    let first = packed
+        .prepare_ple_and_embed_lookahead(new_request, &ids, 0, None, kind)
+        .unwrap()
+        .unwrap();
+    let first_key = first.packed.unwrap();
+    let batch = [DecodeRequest {
+        request: new_request,
+        token_ids: ids.to_vec(),
+        tokens_bf16: Vec::new(),
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    }];
+    let (prepared, hit) = packed
+        .prepare_generation_staging_with_lookahead(&batch, kind, Some(first))
+        .unwrap();
+    assert!(hit);
+    packed.step_kind.set(kind);
+    mock::enable_upload_contents();
+    mock::clear_uploads();
+    mock::clear_launches();
+    packed.upload_prepared_staging(prepared, &batch).unwrap();
+    assert!(
+        mock::launches()
+            .iter()
+            .any(|launch| launch.name == router_cuda::EMBED_BROADCAST_PLE_FP8_LUT_KERNEL)
+    );
+    let all = mock::upload_contents();
+    let payload = all
+        .iter()
+        .find(|content| content.len() == ids.len() * (2 * HIDDEN_SIZE + PLE_EMBED))
+        .unwrap();
+    let split = ids.len() * HIDDEN_SIZE * 2;
+    assert_eq!(
+        payload[..split]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect::<Vec<_>>(),
+        expected_embed
+    );
+    let mut decoded_ple = vec![0; ids.len() * PLE_EMBED];
+    packed
+        .ple
+        .as_ref()
+        .unwrap()
+        .host
+        .dequantize(&payload[split..], &mut decoded_ple);
+    assert_eq!(decoded_ple, expected_ple);
+    assert!(
+        all.iter()
+            .all(|content| content.len() != ids.len() * HC_WIDTH * 2)
+    );
+
+    let second = packed
+        .prepare_ple_and_embed_lookahead(new_request, &[2, 4], 0, None, kind)
+        .unwrap()
+        .unwrap()
+        .packed
+        .unwrap();
+    assert_ne!(first_key.slot, second.slot);
+    {
+        let buffers = packed.packed_lookahead.as_ref().unwrap().borrow();
+        assert_eq!(
+            buffers.buffers[first_key.slot].as_slice().err(),
+            Some(CudaError::HostInFlight)
+        );
+        packed
+            .stream
+            .copy_from_host_prefix_async(
+                &buffers.buffers[second.slot],
+                &packed.scratch.normed,
+                packed_embed_ple_len(2, true),
+            )
+            .unwrap();
+    }
+    assert!(
+        packed
+            .prepare_ple_and_embed_lookahead(new_request, &[6], 0, None, kind)
+            .unwrap()
+            .is_none()
+    );
+    packed.stream.synchronize().unwrap();
+    let third = packed
+        .prepare_ple_and_embed_lookahead(new_request, &[6], 0, None, kind)
+        .unwrap()
+        .unwrap()
+        .packed
+        .unwrap();
+    assert_eq!(first_key.slot, third.slot);
+    assert_ne!(first_key.generation, third.generation);
+}
+
+#[test]
+fn w2_gdn_delta_metadata_upload_preserves_pointer_offsets_and_values() {
+    let ctx = context();
+    let stream = ctx.stream().unwrap();
+    let mut metadata = GdnDeltaReplayScratch::new(&ctx, true).unwrap();
+    let inputs = [
+        ([7, 31, 42], 0x0000_0210_0000_0023),
+        ([2, -1, 49], 0x0000_0010_0000_0012),
+        ([0, 1, 2], 0x0123_4567_89ab_cdef),
+    ];
+    for (row, ([slot, base, dst], bits)) in inputs.into_iter().enumerate() {
+        metadata.stage(row, slot, base, dst, bits).unwrap();
+    }
+    let GdnDeltaReplayScratch::Packed { device, .. } = &metadata else {
+        panic!()
+    };
+    let start = device.address();
+    mock::enable_upload_contents();
+    mock::clear_uploads();
+    metadata.upload(&stream, inputs.len()).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(mock::uploads().len(), 1);
+    assert_eq!(mock::uploads()[0].destination, start);
+    let data = &mock::upload_contents()[0];
+    for (row, (indices, bits)) in inputs.into_iter().enumerate() {
+        for (array, index) in indices.into_iter().enumerate() {
+            let offset = array * MAX_REQUESTS * size_of::<i32>() + row * size_of::<i32>();
+            assert_eq!(data[offset..offset + 4], index.to_le_bytes());
+        }
+        let offset = 3 * MAX_REQUESTS * size_of::<i32>() + row * size_of::<u64>();
+        assert_eq!(offset % align_of::<u64>(), 0);
+        assert_eq!(data[offset..offset + 8], bits.to_le_bytes());
+    }
+    assert_eq!(data.len(), 3 * MAX_REQUESTS * 4 + inputs.len() * 8);
+}
+
+#[test]
+fn w2_fast_host_stage_uploads_the_same_drafter_glue_on_consecutive_rounds() {
+    let ctx = context();
+    let directory = kernels();
+    let qsa = qsa_kernels();
+    let (host, records) = mtp_glue_directory();
+    let package = mtp_package(&records);
+    let run = |fast| {
+        let opts = ExecutorOptions {
+            mtp_head: true,
+            external_lm_head: true,
+            qsa_kernels: Some(qsa.0.clone()),
+            fast_host_stage: fast,
+            ..ple_options(&package, &host)
+        };
+        let mut executor = load_range(&ctx, &package, &directory, &opts).unwrap();
+        executor
+            .install_shared_lm_head(donor_lm_head(&ctx, &directory))
+            .unwrap();
+        let mut drafter =
+            mtp::BatchedMtpDrafter::new(executor, opts.host_tensors.unwrap()).unwrap();
+        let r0 = drafter.admit().unwrap();
+        let r1 = drafter.admit().unwrap();
+        let hidden = vec![0; 2 * HC_WIDTH];
+        mock::enable_upload_contents();
+        let mut rounds = Vec::new();
+        for (a, b) in [([1, 2], [3, 4]), ([3, 2], [1, 4]), ([1, 2], [3, 4])] {
+            mock::clear_uploads();
+            let embed_target = drafter.executor().scratch.attn_input.address();
+            let draft = drafter
+                .draft_batched(
+                    &[
+                        mtp::DraftBatchInput {
+                            request: r0,
+                            next_token_ids: &a,
+                            target_multi: mtp::TargetMulti::Host(&hidden),
+                        },
+                        mtp::DraftBatchInput {
+                            request: r1,
+                            next_token_ids: &b,
+                            target_multi: mtp::TargetMulti::Host(&hidden),
+                        },
+                    ],
+                    2,
+                )
+                .unwrap();
+            let embed_uploads = mock::uploads()
+                .into_iter()
+                .zip(mock::upload_contents())
+                .filter_map(|(upload, bytes)| (upload.destination == embed_target).then_some(bytes))
+                .collect::<Vec<_>>();
+            assert_eq!(embed_uploads.len(), 2);
+            assert_eq!(embed_uploads[0].len(), 4 * HIDDEN_SIZE * 2);
+            rounds.push((draft, embed_uploads));
+        }
+        rounds
+    };
+    assert_eq!(run(true), run(false));
 }

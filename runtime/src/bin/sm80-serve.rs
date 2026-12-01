@@ -98,6 +98,10 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --fast-startup-parallel      Wave V5C opt-in multi-threaded single-pass startup: overlaps parallel PLE shard hashing with concurrent Rank 0 & Rank 1 single-pass upload+SHA-256 (default off; 100% verified)\n\
                      --fast-startup-single-pass   Wave V5C opt-in single-pass hash-during-upload for inline .qep tensors and 8-wide AVX2 batched 256 MiB ping-pong device upload (default off; 100% verified)\n\
                      --fast-tokenizer-ipc         enable tokenizer prefix+exact cache, pipelined prompt encoder queue, fast stream/non-stream detok, and TCP_NODELAY (default off; byte-identical)\n\
+                     --fast-startup-ordered-io    load verified checkpoint ranges in file order (default off; 0 B extra VRAM)\n\
+                     --fast-host-stage            reuse decode host staging and pack GDN metadata (default off; 0 B extra VRAM)\n\
+                     --fast-packed-lookahead      gather prefill lookahead into reusable packed pinned buffers (default off)\n\
+                     --prefix-cache-fine-cut      retain and learn prefix cuts on a 64-token grid (default off; 0 B extra VRAM)\n\
                      --fast-native-tokenizer      encode supported Qwen3.8 ASCII prompts in-process (default off; 0 B extra VRAM)\n\
                      --fast-native-detokenizer    enable in-process Rust ByteLevel detokenizer parsed once from checkpoint tokenizer.json (default off; 0 B extra VRAM; falls back cleanly to helper if unsupported)\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
@@ -118,6 +122,10 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 engine.fast_tokenizer_ipc = true;
             }
             "--fast-native-tokenizer" => engine.fast_native_tokenizer = true,
+            "--prefix-cache-fine-cut" => engine.prefix_cache_fine_cut = true,
+            "--fast-packed-lookahead" => engine.options.fast_packed_lookahead = true,
+            "--fast-host-stage" => engine.options.fast_host_stage = true,
+            "--fast-startup-ordered-io" => engine.options.fast_startup_ordered_io = true,
             "--fast-native-detokenizer" => engine.fast_native_detokenizer = true,
             "--model-card-sampling" => serve.model_card_sampling = true,
             "--check-topk" => engine.check_topk = true,
@@ -516,6 +524,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     let prefix_cache = if batched { arguments.prefix_cache } else { 0 };
     let group_prefix_cache = arguments.engine.group_prefix_cache;
+    let prefix_cache_fine_cut = arguments.engine.prefix_cache_fine_cut;
     if arguments.prefix_cache > 0 && !batched {
         eprintln!("--prefix-cache ignored without --max-batch > 1");
     }
@@ -612,8 +621,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 )
                                 .with_batched_prefill(batched_prefill)
                                 .with_overlap_mixed_turns(overlap_mixed_turns)
-                                .with_prefix_cache(prefix_cache)
-                                .with_group_prefix_cache(group_prefix_cache)
+                                .with_prefix_cache_options(
+                                    prefix_cache,
+                                    group_prefix_cache,
+                                    prefix_cache_fine_cut,
+                                )
                                 .with_lookup_shadow(lookup_shadow)
                                 .with_tool_call_header_newline(header)
                                 .with_thinking_budget(budget),
@@ -1002,6 +1014,30 @@ mod tests {
             let spec = engine.tokenizer_command().unwrap();
             assert_eq!(spec.native_tokenizer, encode);
             assert_eq!(spec.native_detokenizer, decode);
+        }
+    }
+
+    #[test]
+    fn w2_cli_flags_are_independent_and_default_off() {
+        let flags = [
+            "--prefix-cache-fine-cut",
+            "--fast-packed-lookahead",
+            "--fast-host-stage",
+            "--fast-startup-ordered-io",
+        ];
+        for selected in 0..=flags.len() {
+            let mut args = vec!["--mock-engine"];
+            args.extend(flags.get(selected).copied());
+            let config = parse(&args).unwrap().unwrap().engine;
+            assert_eq!(
+                [
+                    config.prefix_cache_fine_cut,
+                    config.options.fast_packed_lookahead,
+                    config.options.fast_host_stage,
+                    config.options.fast_startup_ordered_io
+                ],
+                std::array::from_fn(|i| i == selected),
+            );
         }
     }
 

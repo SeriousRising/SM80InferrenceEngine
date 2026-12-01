@@ -1,3 +1,4 @@
+use crate::ple::advance_ngram_context_2;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
@@ -665,18 +666,6 @@ struct MtpRank1Job {
     payload_mode: PpPayloadMode,
     phase_timing: bool,
     ple_prefetcher: Option<PlePrefetcher>,
-}
-
-/// Exact 2-token post-commit PLE n-gram context after committing `accepted` tokens
-/// (`accepted` is `token_ids[..=accepted_count]`). Matches [`crate::ple::NgramHash::advance`]
-/// for `context_len == 2` without heap allocation.
-#[inline]
-pub(crate) fn advance_ngram_context_2(context: [i64; 2], accepted: &[i64]) -> [i64; 2] {
-    match accepted.len() {
-        0 => context,
-        1 => [context[1], accepted[0]],
-        n => [accepted[n - 2], accepted[n - 1]],
-    }
 }
 
 /// Exact 2-token PLE n-gram context immediately preceding the newest draft token in
@@ -3747,7 +3736,8 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         } else {
             super::StepKind::GenerationPrompt
         };
-        let lookahead_spec: Option<(Request, &[i64], &[i64])> = if fast
+        let lookahead_spec: Option<(Request, &[i64], &[i64])> = if (fast
+            || self.rank0.has_packed_lookahead())
             && inputs.len() == 1
             && let Some((hint_req, hint_tokens)) = next_chunk_hint
             && hint_req == inputs[0].request
@@ -3849,7 +3839,7 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
         } else {
             (None, None)
         };
-        let step_result = if fast {
+        let step_result = if fast || self.rank0.has_packed_lookahead() {
             let worker_slot = self.device1_worker.get_or_insert_with(Device1Worker::spawn);
             let rank0 = &mut self.rank0;
             let rank1 = &mut self.rank1;

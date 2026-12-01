@@ -318,6 +318,15 @@ impl NgramHash {
     }
 }
 
+/// Advances the executor's two-token context without allocating.
+pub(crate) fn advance_ngram_context_2(context: [i64; 2], accepted: &[i64]) -> [i64; 2] {
+    match accepted {
+        [] => context,
+        [token] => [context[1], *token],
+        [.., previous, last] => [*previous, *last],
+    }
+}
+
 /// Everything the host needs to turn token ids into one PLE layer's embedding rows.
 pub struct PleHost {
     pub hash: NgramHash,
@@ -1075,7 +1084,7 @@ impl PleGatherPool {
         self.prefetch_shared.enqueue_chunks(split);
     }
 
-    fn run_parallel<F>(&self, num_chunks: usize, f: F)
+    pub(crate) fn run_parallel<F>(&self, num_chunks: usize, f: F)
     where
         F: Fn(usize, usize) + Sync,
     {
@@ -2480,7 +2489,7 @@ mod tests {
 
     #[test]
     fn advance_and_draft_token_context_2_match_ngram_hash() {
-        use crate::executor::generate::{advance_ngram_context_2, draft_token_context_2};
+        use crate::executor::generate::draft_token_context_2;
 
         let hash = NgramHash::new(
             vec![0x5851F42D4C957F2D, 0x14057B7EF767814F, 0x2545F4914F6CDD1D],

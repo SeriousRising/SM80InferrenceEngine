@@ -11,6 +11,18 @@ The client does nothing.
 The default is `--prefix-cache 0`. The VM131 measurements below compare two
 cache policies with two retained entries and the deployed 80-token chunk.
 
+`--prefix-cache-fine-cut` optionally uses a 64-token grid for ordinary
+retention and learned sibling cuts when `--prefill-chunk` is a multiple
+of 64. The existing chunk grid applies for other chunk sizes. An ordinary
+leaf keeps at least one suffix token, including the token used as the
+drafter's lookahead. Reusing that leaf for an exact repeat leaves 1–64
+tokens to prefill. The start-group fork cut still follows its configured
+chunk grid.
+
+The fine cut can split a cold prefill chunk. CPU tests cover scheduler
+boundaries, the lookahead key, and seeded and greedy reuse. Numerical
+parity between the two grids and latency on VM131 still need device tests.
+
 ## Data shape
 
 - **A retained prefix** is `RetainedPrefix { tokens, slot, shared }`

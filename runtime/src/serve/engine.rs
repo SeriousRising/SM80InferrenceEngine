@@ -135,6 +135,7 @@ pub struct EngineConfig {
     pub draft_sampling: bool,
     /// `sm80-serve --group-prefix-cache` (docs/prefix-cache.md).
     pub group_prefix_cache: bool,
+    pub prefix_cache_fine_cut: bool,
     pub fast_tokenizer_ipc: bool,
     /// Encode supported Qwen3.8 ASCII prompts in-process (default off).
     pub fast_native_tokenizer: bool,
@@ -298,6 +299,7 @@ impl Default for EngineConfig {
             lookup_shadow: false,
             draft_sampling: false,
             group_prefix_cache: false,
+            prefix_cache_fine_cut: false,
             fast_tokenizer_ipc: false,
             fast_native_tokenizer: false,
             fast_native_detokenizer: false,
@@ -643,6 +645,10 @@ impl EngineConfig {
             "--qsa-prep-overlap-prefill" => self.options.qsa_prep_overlap_prefill = true,
             "--fast-commit" => self.options.fast_commit = true,
             "--fast-native-tokenizer" => self.fast_native_tokenizer = true,
+            "--prefix-cache-fine-cut" => self.prefix_cache_fine_cut = true,
+            "--fast-packed-lookahead" => self.options.fast_packed_lookahead = true,
+            "--fast-host-stage" => self.options.fast_host_stage = true,
+            "--fast-startup-ordered-io" => self.options.fast_startup_ordered_io = true,
             "--fast-native-detokenizer" => self.fast_native_detokenizer = true,
             "--fast-startup-parallel" => {
                 self.fast_startup_parallel = true;
@@ -2214,7 +2220,10 @@ impl EngineConfig {
                 || self.options.qwen_fast_moe_align
                 || self.options.qwen_fast_moe_align_decode)
                 && self.options.moe_backend.uses_marlin());
-        if !allow_router_cuda && self.options.router_cuda_kernels.is_some() {
+        if !allow_router_cuda
+            && !self.options.fast_packed_lookahead
+            && self.options.router_cuda_kernels.is_some()
+        {
             return Err(
                 "--router-cuda-kernels requires --moe-zero-copy-overlap or large/fast Marlin MoE alignment"
                     .to_owned(),
@@ -3426,20 +3435,31 @@ fn load_engine_with<'ctx>(
     let draft_head_additional_device_bytes =
         draft_head_additional_device_bytes(config, draft_vocab.as_deref());
 
-    let fast_startup_parallel = config.fast_startup_parallel;
-    let rank_hash_workers = if fast_startup_parallel
-        && config.parallel_rank_load
+    let ordered_io = config.options.fast_startup_ordered_io;
+    let overlapped_startup = config.fast_startup_parallel || ordered_io;
+    let parallel_ranks = config.parallel_rank_load
         && config.device0 != config.device1
-        && !config.options.cublaslt_autotune_startup
-    {
+        && !config.options.cublaslt_autotune_startup;
+    let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+    let rank_hash_workers = (overlapped_startup && parallel_ranks)
+        .then_some(cpus.div_euclid(2).max(if ordered_io { 1 } else { 2 }));
+    let rank_budget = rank_hash_workers.unwrap_or(cpus);
+    let deferred_workers = if ordered_io {
+        (rank_budget / 4).clamp(1, 4)
+    } else {
+        4
+    };
+    let rank0_workers = if ordered_io {
+        let available = rank_budget.saturating_sub(deferred_workers).max(1);
         Some(
-            std::thread::available_parallelism()
-                .map_or(4, usize::from)
-                .div_euclid(2)
-                .max(2),
+            config
+                .options
+                .startup_hash_workers
+                .unwrap_or(available)
+                .min(available),
         )
     } else {
-        None
+        rank_hash_workers.or(config.options.startup_hash_workers)
     };
     let host_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
     let (rank0_layers, rank1_layers) = pp_layer_ranges(config.pp_split)?;
@@ -3466,17 +3486,17 @@ fn load_engine_with<'ctx>(
         },
         mtp_tree_implicit_short_selection: batched_drafter
             && config.options.mtp_tree_implicit_short_selection,
-        fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
-        startup_hash_workers: rank_hash_workers.or(config.options.startup_hash_workers),
+        fast_startup_single_pass: overlapped_startup || config.options.fast_startup_single_pass,
+        startup_hash_workers: rank0_workers,
         ..config.options.clone()
     };
-    let prevalidate_rank1 = (!fast_startup_parallel).then_some(rank1_package);
+    let prevalidate_rank1 = (!overlapped_startup).then_some(rank1_package);
     let (rank0, (rank1, drafter, shared_cublaslt_tuning)) = run_with_prevalidated_packages_opt(
         prevalidate_rank1,
-        config.mtp_package.as_deref(),
+        config.mtp_package.as_deref().filter(|_| !ordered_io),
         PREVALIDATE_MAX_WORKERS,
         |prevalidator| {
-            let (eager_mapped0, eager_options0) = if fast_startup_parallel {
+            let (eager_mapped0, eager_options0) = if overlapped_startup {
                 (None, None)
             } else {
                 let mapped0 = MappedFile::open(rank0_package)?;
@@ -3499,7 +3519,7 @@ fn load_engine_with<'ctx>(
                 config,
                 Context::new,
                 move |context0| {
-                    let rank0 = if fast_startup_parallel {
+                    let rank0 = if overlapped_startup {
                         let mapped0 = MappedFile::open(rank0_package)?;
                         let pkg0 = ExecutionPackage::parse(mapped0.bytes())?;
                         let (options0, deferred_ple, _) =
@@ -3510,7 +3530,8 @@ fn load_engine_with<'ctx>(
                             )?;
                         if let Some(deferred) = deferred_ple {
                             let (load_res, ple_res) = std::thread::scope(|scope| {
-                                let ple_handle = scope.spawn(move || deferred.verify(4));
+                                let ple_handle =
+                                    scope.spawn(move || deferred.verify(deferred_workers));
                                 let load_res = Layer0Executor::load_with_options(
                                     context0, pkg0, kernels, &options0,
                                 );
@@ -3592,13 +3613,13 @@ fn load_engine_with<'ctx>(
                             MtpTreeConfig::default()
                         },
                         defer_replaced_lm_head_drop: defer_lm_head_drop,
-                        fast_startup_single_pass: fast_startup_parallel
+                        fast_startup_single_pass: overlapped_startup
                             || config.options.fast_startup_single_pass,
                         startup_hash_workers: rank_hash_workers
                             .or(config.options.startup_hash_workers),
                         ..config.options.clone()
                     };
-                    let mut rank1 = if fast_startup_parallel {
+                    let mut rank1 = if overlapped_startup {
                         let mapped1 = MappedFile::open(rank1_package)?;
                         let pkg1 = ExecutionPackage::parse(mapped1.bytes())?;
                         let (options1, _) = open_host_tensors_from_manifest_shared_cache(
@@ -3672,17 +3693,36 @@ fn load_engine_with<'ctx>(
                     if defer_lm_head_drop && config.options.draft_head != DraftHead::W4a16 {
                         rank1.drop_replaced_bf16_lm_head();
                     }
-                    let drafter = match prevalidator.take_mtp()? {
-                        Some(validated_mtp) => {
-                            let options = mtp_drafter_options(
+                    let validated_mtp = prevalidator.take_mtp()?;
+                    let mapped_mtp = config
+                        .mtp_package
+                        .as_deref()
+                        .filter(|_| ordered_io)
+                        .map(MappedFile::open)
+                        .transpose()?;
+                    let raw_mtp = mapped_mtp
+                        .as_ref()
+                        .map(|mapped| ExecutionPackage::parse(mapped.bytes()))
+                        .transpose()?;
+                    let mtp_manifest = raw_mtp
+                        .as_ref()
+                        .map(ExecutionPackage::manifest)
+                        .or_else(|| validated_mtp.as_ref().map(|package| package.manifest()));
+                    let drafter = match mtp_manifest {
+                        Some(manifest) => {
+                            let mut options = mtp_drafter_options(
                                 config,
                                 draft_vocab.clone(),
                                 shared_cublaslt_tuning.clone(),
                                 batched_drafter,
                             );
-                            let (options, _) = if fast_startup_parallel {
+                            if ordered_io {
+                                options.startup_hash_workers =
+                                    rank_hash_workers.or(options.startup_hash_workers);
+                            }
+                            let (options, _) = if overlapped_startup {
                                 open_host_tensors_from_manifest_shared_cache(
-                                    validated_mtp.manifest(),
+                                    manifest,
                                     &options,
                                     &host_cache,
                                 )?
@@ -3691,9 +3731,7 @@ fn load_engine_with<'ctx>(
                                     .lock()
                                     .expect("verified host cache mutex poisoned");
                                 open_host_tensors_from_manifest_cached(
-                                    validated_mtp.manifest(),
-                                    &options,
-                                    &mut guard,
+                                    manifest, &options, &mut guard,
                                 )?
                             };
                             let host = options.host_tensors.clone().ok_or(
@@ -3718,16 +3756,28 @@ fn load_engine_with<'ctx>(
                             } else {
                                 None
                             };
-                            let (mut executor, _) =
-                                Layer0Executor::load_validated_with_shared_scratch(
+                            let already_cached = cache_used + rank1.prefill_dequant_cache_bytes();
+                            let (mut executor, _) = if let Some(package) = raw_mtp {
+                                Layer0Executor::load_with_shared_scratch(
                                     context1,
-                                    validated_mtp,
+                                    package,
                                     kernels,
                                     &options,
                                     shared_qsa_step,
                                     shared_marlin_dequant,
-                                    cache_used + rank1.prefill_dequant_cache_bytes(),
-                                )?;
+                                    already_cached,
+                                )?
+                            } else {
+                                Layer0Executor::load_validated_with_shared_scratch(
+                                    context1,
+                                    validated_mtp.expect("validated MTP package"),
+                                    kernels,
+                                    &options,
+                                    shared_qsa_step,
+                                    shared_marlin_dequant,
+                                    already_cached,
+                                )?
+                            };
                             if let Some(table) = executor.export_cublaslt_tuning()
                                 && !table.entries.is_empty()
                             {
@@ -7684,11 +7734,22 @@ const PREFIX_CACHE_LOG_INTERVAL: u64 = 16;
 struct PrefixCache<S> {
     limit: usize,
     groups: bool,
+    fine_cut: bool,
     entries: Vec<RetainedPrefix<S>>,
     stats: PrefixCacheStats,
 }
 
 impl<S> PrefixCache<S> {
+    fn cut_grid(&self, chunk: usize) -> usize {
+        let gdn_chunk = crate::executor::gdn_chunk_cuda::GDN_CHUNK_SIZE as usize;
+        // The normal prefill steps must reach the cut from a whole GDN tile.
+        if self.fine_cut && chunk.is_multiple_of(gdn_chunk) {
+            gdn_chunk
+        } else {
+            chunk
+        }
+    }
+
     /// The deepest entry `prompt` can continue from.
     fn deepest(&self, prompt: &[i64]) -> Option<usize> {
         self.entries
@@ -7957,6 +8018,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             prefix_cache: PrefixCache {
                 limit: 0,
                 groups: false,
+                fine_cut: false,
                 entries: Vec::new(),
                 stats: PrefixCacheStats::default(),
             },
@@ -8037,6 +8099,18 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// Lets start groups use and populate the same retained prefixes.
     pub fn with_group_prefix_cache(mut self, enabled: bool) -> Self {
         self.prefix_cache.groups = enabled;
+        self
+    }
+
+    pub fn with_prefix_cache_options(
+        mut self,
+        entries: usize,
+        groups: bool,
+        fine_cut: bool,
+    ) -> Self {
+        self.prefix_cache.limit = entries;
+        self.prefix_cache.groups = groups;
+        self.prefix_cache.fine_cut = fine_cut;
         self
     }
 
@@ -8162,7 +8236,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         if self.prefix_cache.limit == 0 {
             return Ok((self.backend.admit()?, 0, None));
         }
-        let at = prefix_cut(&[prompt], &[prompt.len()], self.prefill_chunk);
+        let grid = self.prefix_cache.cut_grid(self.prefill_chunk);
+        let at = prefix_cut(&[prompt], &[prompt.len()], grid);
         let cut = if let Some(index) = self.prefix_cache.deepest(prompt) {
             if let Some((slot, position, kind)) = self.fork_cached(index)? {
                 let keep_shared = match kind {
@@ -8179,7 +8254,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             }
             at
         } else {
-            self.prefix_cache.miss_cut(prompt, at, self.prefill_chunk)
+            self.prefix_cache.miss_cut(prompt, at, grid)
         };
         self.prefix_cache.count_lookup(false);
         Ok((self.backend.admit()?, 0, (cut > 0).then_some(cut)))
@@ -8190,6 +8265,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// ended at the request's prefill limit, so it is committed on every
     /// executor (an overlapped step was drained) and nothing is pending.
     fn retain_prefixes(&mut self) -> Result<(), ApiError> {
+        let grid = self.prefix_cache.cut_grid(self.prefill_chunk);
         for index in 0..self.requests.len() {
             let request = &mut self.requests[index];
             let SchedPhase::Prefilling {
@@ -8204,7 +8280,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     prefilled,
                     retain_at: None,
                 };
-                let leaf_end = (request.prompt.len() - 1) / self.prefill_chunk * self.prefill_chunk;
+                let leaf_end = (request.prompt.len() - 1) / grid * grid;
                 let (id, source, tokens) =
                     (request.id, request.slot, request.prompt[..=at].to_vec());
                 let kind = if self.in_group(id) {
@@ -9243,8 +9319,11 @@ pub fn native_batched_engine<'ctx>(
                 )
                 .with_batched_prefill(batched_prefill)
                 .with_overlap_mixed_turns(overlap_mixed)
-                .with_prefix_cache(prefix_cache)
-                .with_group_prefix_cache(config.group_prefix_cache)
+                .with_prefix_cache_options(
+                    prefix_cache,
+                    config.group_prefix_cache,
+                    config.prefix_cache_fine_cut,
+                )
                 .with_lookup_shadow(config.lookup_shadow)
                 .with_tool_call_header_newline(header)
                 .with_thinking_budget(budget),
@@ -9261,8 +9340,11 @@ pub fn native_batched_engine<'ctx>(
                     eos_ids,
                 )
                 .with_batched_prefill(batched_prefill)
-                .with_prefix_cache(prefix_cache)
-                .with_group_prefix_cache(config.group_prefix_cache)
+                .with_prefix_cache_options(
+                    prefix_cache,
+                    config.group_prefix_cache,
+                    config.prefix_cache_fine_cut,
+                )
                 .with_tool_call_header_newline(header)
                 .with_thinking_budget(budget),
             ))
@@ -15858,6 +15940,84 @@ mod tests {
             let expected = if id == 1 { 0 } else { 18 };
             assert_eq!(cached_turn(&mut engine, id, &prompt, 64).0, expected);
         }
+    }
+
+    #[test]
+    fn w2_prefix_cache_fine_cut_caps_every_repeat_remainder() {
+        let mode = Mode { chunk: 3072, ..MTP };
+        for remainder in 1..3072 {
+            let prompt = long_prompt(7, mode.chunk + remainder);
+            let mut fine =
+                cache_scheduler(3, mode, false, 1).with_prefix_cache_options(1, false, true);
+            fine.max_context = 8192;
+            let cold = cached_turn(&mut fine, 1, &prompt, 1);
+            let warm = cached_turn(&mut fine, 2, &prompt, 1);
+            assert_eq!(warm.0, (prompt.len() - 1) / 64 * 64);
+            assert_eq!(warm.1, cold.1);
+            assert_eq!(warm.2, [prompt.len() - warm.0]);
+            assert!((1..=64).contains(&warm.2[0]));
+            assert!(
+                cold.2[..cold.2.len() - 1]
+                    .iter()
+                    .all(|n| n.is_multiple_of(64))
+            );
+        }
+        for len in [1, 63, 64, 65, 3072, 3073, 4097] {
+            let prompt = long_prompt(7, len);
+            for (fine, grid) in [(false, 3072), (true, 64)] {
+                let mut engine =
+                    cache_scheduler(3, mode, true, 1).with_prefix_cache_options(1, false, fine);
+                engine.max_context = 8192;
+                cached_turn(&mut engine, 1, &prompt, 1);
+                assert_eq!(
+                    cached_turn(&mut engine, 2, &prompt, 1).0,
+                    (len - 1) / grid * grid
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w2_prefix_cache_fine_cut_learns_sibling_and_keeps_sampling_neutral() {
+        let mode = Mode {
+            chunk: 3072,
+            pipeline: true,
+            ..MTP
+        };
+        let source = long_prompt(7, 4200);
+        let mut sibling = source[..197].to_vec();
+        sibling.extend(long_prompt(991, 4030));
+        let mut engine =
+            cache_scheduler(3, mode, true, 1).with_prefix_cache_options(1, false, true);
+        engine.max_context = 8192;
+        engine.backend_mut().draft_sampling = true;
+        assert_eq!(
+            cached_turn_sampled(&mut engine, 1, &source, 16, warm(19)).0,
+            0
+        );
+        assert_eq!(
+            cached_turn_sampled(&mut engine, 2, &sibling, 16, warm(17)).0,
+            0
+        );
+        assert_eq!(engine.prefix_cache.entries[0].tokens.len(), 193);
+        assert_eq!(engine.backend().live_slots(), 1);
+        for (id, sampling) in [(3, Sampling::GREEDY), (4, warm(22)), (5, warm(23))] {
+            let mut cold = cache_scheduler(3, mode, true, 0);
+            cold.max_context = 8192;
+            cold.backend_mut().draft_sampling = true;
+            let expected = cached_turn_sampled(&mut cold, id, &sibling, 16, sampling).1;
+            let (credited, actual, rows) =
+                cached_turn_sampled(&mut engine, id, &sibling, 16, sampling);
+            assert_eq!(credited, 192);
+            assert_eq!(actual, expected);
+            assert_eq!(rows.iter().sum::<usize>(), sibling.len() - 192);
+        }
+        let no_lookahead = source[..192]
+            .iter()
+            .copied()
+            .chain(1..4500)
+            .collect::<Vec<_>>();
+        assert_eq!(cached_turn(&mut engine, 6, &no_lookahead, 1).0, 0);
     }
 
     #[test]
