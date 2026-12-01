@@ -168,9 +168,7 @@ fn drafter_scenario(drafter: &mut mtp::BatchedMtpDrafter<'_>) -> Observed {
 fn default_slots_keep_the_driver_trace_recorded_before_slots_were_a_choice() {
     let mut digests = Vec::new();
     for (peer, cuda_graph) in [(false, false), (true, false), (false, true)] {
-        mock::reset();
-        let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
-        let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+        let (ctx0, ctx1) = contexts();
         let mut generator = batched_test_generator_opts(&ctx0, &ctx1, peer, cuda_graph, true);
         mock::enable_upload_contents();
         let observed = generator_scenario(&mut generator);
@@ -256,9 +254,7 @@ struct Sized {
 }
 
 fn sized(slots: Option<usize>, max_context: Option<usize>) -> Sized {
-    mock::reset();
-    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
-    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let (ctx0, ctx1) = contexts();
     let generator =
         batched_test_generator_sized(&ctx0, &ctx1, false, false, true, slots, max_context);
     let drafter = batched_test_drafter_sized(&ctx1, slots, max_context);
@@ -363,7 +359,7 @@ fn footprint_and_memory_check_follow_the_slot_count() {
     };
     let footprint = |slots| {
         let ctx = context();
-        let executor = load_range(&ctx, &package, &directory, &options(slots)).unwrap();
+        let executor = load_with(&ctx, &package, &directory, &options(slots)).unwrap();
         assert_eq!(executor.footprint().allocated(), mock::allocated_bytes());
         (executor.footprint().total(), executor.slot_pool_bytes())
     };
@@ -376,19 +372,19 @@ fn footprint_and_memory_check_follow_the_slot_count() {
     let ctx = context();
     mock::set_memory_info(four, 64 << 30);
     assert_eq!(
-        load_range(&ctx, &package, &directory, &options(Some(4)))
+        load_with(&ctx, &package, &directory, &options(Some(4)))
             .unwrap()
             .slot_count(),
         4
     );
-    let Err(error) = load_range(&ctx, &package, &directory, &options(None)) else {
+    let Err(error) = load_with(&ctx, &package, &directory, &options(None)) else {
         panic!("sixteen slots must not fit");
     };
     assert!(matches!(error, ExecutorError::DeviceMemory { .. }));
     assert!(error.to_string().contains("--slots"), "{error}");
 
     for slots in [0, MAX_REQUESTS + 1] {
-        let Err(error) = load_range(&ctx, &package, &directory, &options(Some(slots))) else {
+        let Err(error) = load_with(&ctx, &package, &directory, &options(Some(slots))) else {
             panic!("{slots} slots must be refused");
         };
         assert!(
@@ -466,9 +462,7 @@ fn is_conv(launch: &mock::LaunchRecord) -> bool {
 
 /// Runs the scenario; `inspect` then sees rank 0 and rank 1 in turn.
 fn generator_run(slots: Option<usize>, mut inspect: impl FnMut(&Layer0Executor<'_>)) -> Run {
-    mock::reset();
-    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
-    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let (ctx0, ctx1) = contexts();
     let mut generator = batched_test_generator_sized(&ctx0, &ctx1, false, false, true, slots, None);
     mock::enable_upload_contents();
     mock::clear_uploads();
@@ -692,7 +686,7 @@ fn a_fifth_request_and_a_fork_are_refused_when_four_slots_are_held() {
         slots: Some(4),
         ..hybrid_options(&package, &table, &qsa)
     };
-    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     let held: Vec<_> = (0..4).map(|_| executor.acquire().unwrap()).collect();
     assert_eq!(
         held.iter()
@@ -740,9 +734,7 @@ fn a_fifth_request_and_a_fork_are_refused_when_four_slots_are_held() {
     assert_eq!(free_slots(&mut executor), 4);
     drop(executor);
 
-    mock::reset();
-    let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
-    let ctx1 = Context::with_driver(mock::driver(), 1).unwrap();
+    let (ctx0, ctx1) = contexts();
     let mut generator =
         batched_test_generator_sized(&ctx0, &ctx1, false, false, true, Some(4), None);
     assert_eq!(generator.slot_count(), 4);
@@ -861,4 +853,47 @@ fn conv_kernels_receive_the_pool_line_count_in_every_gdn_mode() {
             );
         }
     }
+}
+
+#[test]
+fn reused_slots_reject_stale_generations_and_retained_prefixes_evict_at_capacity() {
+    use crate::serve::engine::{BatchedEngine, BatchedScheduler};
+
+    let (ctx0, ctx1) = contexts();
+    let mut generator =
+        batched_test_generator_sized(&ctx0, &ctx1, false, false, false, Some(4), Some(4096));
+    let stale = generator.admit().unwrap();
+    generator.release(stale).unwrap();
+    let fresh = generator.admit().unwrap();
+    assert_eq!(stale.rank0.slot_index(), fresh.rank0.slot_index());
+    assert_eq!(stale.rank1.slot_index(), fresh.rank1.slot_index());
+    assert_ne!(stale, fresh);
+    assert!(matches!(
+        generator.fork(stale),
+        Err(ExecutorError::InvalidRequest)
+    ));
+    assert!(matches!(
+        generator.decode_step(&[(stale, 3)]),
+        Err(ExecutorError::InvalidRequest)
+    ));
+    assert_eq!(generator.committed_positions(fresh).unwrap(), (-1, -1));
+    generator.release(fresh).unwrap();
+
+    let mut scheduler = BatchedScheduler::new(generator, 4, 4, 4096, Vec::new())
+        .with_prefix_cache_options(1, false, true);
+    for (turn, first, hit) in [(0, 1, false), (1, 1, true), (2, 2, false), (3, 1, false)] {
+        let mut prompt = vec![first; 10];
+        prompt.push(7);
+        let cached = scheduler.submit(turn, prompt, 1).unwrap();
+        assert_eq!(cached > 0, hit, "turn {turn}");
+        for _ in 0..6 {
+            if scheduler.is_idle() {
+                break;
+            }
+            scheduler.step(&mut Vec::new()).unwrap();
+        }
+        assert!(scheduler.is_idle(), "turn {turn}");
+        assert_eq!(scheduler.capacity(), 3);
+    }
+    assert_eq!(scheduler.prefix_cache_stats().evictions, 2);
 }
