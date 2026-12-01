@@ -511,6 +511,7 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
  --qsa-prefill-attn-tc        Wave V5A opt-in 100% lossless multi-query SM80 Tensor-Core QSA prefill attention (QM=4, 6 warps, adaptive 4-way union KV sharing; 0 B extra VRAM; default off)\n\
  --qsa-decode-cuda            Unit P19 opt-in raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing qsa_prefill_cuda with static graph-safe split-K (--qsa-decode-cuda-splits auto|1|2|4|8|16|32; --qsa-prefill-cuda-kernels DIR)\n\
+ --qsa-stable-splits          keep QSA decode attention split counts fixed for each batch token count below position 4096 (default off)\n\
  --qsa-decode-splits-v2       Wave D3 opt-in balanced deep-context QSA decode split-K (M=1 -> 32, 2<=M<=8 -> 16; requires --qsa-decode-cuda; 0 B extra VRAM; default off)\n\
  --qsa-coarse-graph-buckets   Wave D3 opt-in 2-tier coarse QSA decode graph buckets (<=20480 blocks single-CTA select, >20480 max_context/4 split select; 0 B extra VRAM; default off)\n\
  --qsa-scores-cuda            Unit P25 opt-in raw SM80 CUDA BF16 Tensor-Core tiled QSA prefill index scorer (--qsa-scores-cuda-kernels DIR)\n\
@@ -648,6 +649,7 @@ impl EngineConfig {
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
             "--qsa-prefill-attn-tc" => self.options.qsa_prefill_attn_tc = true,
             "--qsa-decode-cuda" => self.options.qsa_decode_cuda = true,
+            "--qsa-stable-splits" => self.options.qsa_stable_splits = true,
             "--qsa-decode-splits-v2" => self.options.qsa_decode_splits_v2 = true,
             "--qsa-coarse-graph-buckets" => self.options.qsa_coarse_graph_buckets = true,
             "--qsa-scores-cuda" => self.options.qsa_scores_cuda = true,

@@ -1,5 +1,11 @@
 # Next steps
 
+## Wave W3a branch
+
+| Unit | Scope & verified evidence | State | Model, effort and review rounds |
+|---|---|---|---|
+| W3a | `--qsa-stable-splits` removes split-count changes at 32-token boundaries below position 4096. QSA scoring starts at 2051 and still changes the graph bucket. | CPU checks passed on `t3/qsa-stable-splits`. QSA filter passed 87 tests with 2 ignored. Server suite passed 38 tests. GPU parity and latency pending. | `gpt-6.2-sol`, high. 0 independent review rounds. |
+
 ## November 30 Qwen 3.8 Flash Next NVFP4 v17 Latency Sprint (`main` `bb626cc7`) — **Merged, Qualified on VM131 (`2× CMP 170HX`), & Promoted Live on `:18420`**
 
 Receipts: `.local/hillclimb-v17/{THEORY.md,PLAN.md,ledger.jsonl,local_sm80_build_spills.json,local_sm80_cuda13_spills.json,a100_v17_results.json,cmp170_pack_parity_bench.json,perf_v16_*.json,perf_v17_*.json,screen_v17_r1.json,screen_v17_r2.json,screen_v17_r3.json,screen_v17_r4.json,qual_v17_final.json,qualify_v17_final.py}`. Delivered 9 opt-in waves (`V1A`–`V5C`, `default = false`, `0 B` VRAM delta when OFF), verified across all **11 SM80 packs** (`0 B` stack / `0 B` spills on every new kernel; 10/10 live CMP 170HX `--execute` parity PASS), Rust (`1,099` lib + `81` bin = `1,180` PASS, `0` failures), Python (`534` PASS), Bend (`ALL PROOFS CHECK`), and **5 rounds of independent read-only review** (`gpt-6.2-astra max` R1–R3 + **`gemini-4-neon high` R4 & R5 both `APPROVED (0/0)`**). Screened across 4 controlled VM131 rounds (pruning `moe_aux`-contending `shared_down`/`small_bf16_tc`, `--mtp-tree-proposal-presence`, `--qsa-prefill-attn-tc`, `--gdn-delta-replay-v2`, `--qsa-visible-tile-loop`, and lossy Track 2 `--prefill-w8a8-int8-tc`), alternating-qualified (`qual_v17_final.json`), fast-forward merged onto `main` (`bb626cc7`), and promoted live on VM131 `:18420` (`sm80-serve-qwen38-v17`, `pid 2087509`, `health 200` in `111 s`, `61,478 / 61,360 MiB` idle, `"391"` + accented UTF-8 streaming PASS, instant rollback preserved to `serve-18420.sh.bak-v16-20261130` + `v15`–`All-21`).
