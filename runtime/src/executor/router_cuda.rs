@@ -1424,6 +1424,60 @@ pub(crate) fn write_mock_pack_v17(directory: &Path) {
 }
 
 #[cfg(test)]
+pub(crate) fn write_mock_pack_v18(directory: &Path) {
+    write_mock_pack_v17(directory);
+    let path = directory.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let kernels = manifest["kernels"].as_array_mut().unwrap();
+    let template = kernels[0].clone();
+    for (name, args, grid, warps, constexprs) in [
+        (
+            SILU_STRIDED_V2_KERNEL,
+            SILU_STRIDED_ARGS,
+            "(cdiv(M, 2), 1, 1)",
+            5,
+            serde_json::json!({"N": 640, "VEC_WIDTH": 8}),
+        ),
+        (
+            MOE_REDUCE_SHARED_GATE_V4_KERNEL,
+            MOE_REDUCE_STRIDED_ARGS,
+            "(M, 2, 1)",
+            5,
+            serde_json::json!({"H": 2560, "TOPK": 10, "VEC_WIDTH": 8}),
+        ),
+        (
+            PLE_GATE_KERNEL,
+            PLE_GATE_ARGS,
+            "(M, 4, 1)",
+            4,
+            serde_json::json!({"H": 2560, "HC": 4}),
+        ),
+        (
+            PLE_SHORT_CONV_DECODE_KERNEL,
+            PLE_SHORT_CONV_DECODE_ARGS,
+            "(B, 20, 1)",
+            4,
+            serde_json::json!({"C": 10240, "DILATION": 3, "KERNEL_SIZE": 4,
+                               "STATE_LEN": 9, "MAX_TOKENS": 8}),
+        ),
+    ] {
+        let mut entry = template.clone();
+        entry["name"] = name.into();
+        entry["entry_symbol"] = name.into();
+        entry["grid"] = grid.into();
+        entry["num_warps"] = warps.into();
+        entry["constexprs"] = constexprs;
+        entry["arguments"] = args
+            .iter()
+            .map(|(name, ty)| serde_json::json!({"name": name, "type": ty}))
+            .collect();
+        kernels.push(entry);
+    }
+    std::fs::write(&path, manifest.to_string()).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::cuda::ffi::mock;

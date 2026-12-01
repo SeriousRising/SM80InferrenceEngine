@@ -3538,6 +3538,9 @@ struct GraphKey {
     mtp_glue: bool,
     /// Generation steps skip `save_snapshots`, so their launch list differs.
     generation_step: bool,
+    /// Wave W3b: linear decode PLE uses CUDA kernels only on `GenerationDecode` (not
+    /// `GenerationPrompt` or tree steps), so the graph key must distinguish them.
+    ple_decode_cuda: bool,
     /// A step with a sampled request launches `lm_topk` after `lm_argmax`.
     head_topk: bool,
     /// Wave D2: sampled step uses `lm_topk20_{split,merge}_cuda` (`top_k <= 20`, no active penalties).
@@ -13301,6 +13304,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             layer_inputs_used: self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used),
             mtp_glue: batch.iter().any(|decode| decode.mtp_glue.is_some()),
             generation_step: self.step_kind.get().is_generation(),
+            ple_decode_cuda: self.ple_decode_cuda
+                && self.step_kind.get() == StepKind::GenerationDecode
+                && !staged.tree_mode
+                && self.router_cuda.is_some(),
             head_topk: self.head_topk.get(),
             head_topk_fast20: self.head_topk_fast20.get(),
             head_topk_presence20: self.head_topk_presence20.get(),

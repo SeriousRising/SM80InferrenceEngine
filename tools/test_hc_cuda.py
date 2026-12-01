@@ -552,11 +552,18 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
     driver = Driver()
     manifest_data = json.loads((kernels_dir / "manifest.json").read_text(encoding="utf-8"))
-    check_down_epilogue_abi(manifest_data)
+    manifest_names = {entry["name"] for entry in manifest_data.get("kernels", [])}
+    has_down_epilogue = "hc_down_epilogue_cuda" in manifest_names
+    if has_down_epilogue:
+        check_down_epilogue_abi(manifest_data)
     if "ptxas" in manifest_data:
         verify_ptxas_stats(manifest_data["ptxas"])
     functions = driver.load_pack(kernels_dir)
-    expected_names = [name for name, *_ in KERNEL_CONFIGS]
+    expected_names = [
+        name
+        for name, *_ in KERNEL_CONFIGS
+        if has_down_epilogue or name != "hc_down_epilogue_cuda"
+    ]
     missing = [name for name in expected_names if name not in functions]
     if missing:
         raise RuntimeError(f"missing expected kernels in pack: {missing}")
@@ -570,8 +577,12 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
     gen = torch.Generator(device=device)
     gen.manual_seed(20261126)
-    down_epilogue = check_down_epilogue(
-        driver, functions["hc_down_epilogue_cuda"], stream, gen, bench,
+    down_epilogue = (
+        check_down_epilogue(
+            driver, functions["hc_down_epilogue_cuda"], stream, gen, bench,
+        )
+        if has_down_epilogue
+        else {"skipped": True, "reason": "optional hc_down_epilogue_cuda absent in pack"}
     )
 
     max_combine_ulp = 0

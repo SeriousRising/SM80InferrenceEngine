@@ -36096,3 +36096,58 @@ fn w2_fast_host_stage_uploads_the_same_drafter_glue_on_consecutive_rounds() {
     };
     assert_eq!(run(true), run(false));
 }
+
+#[test]
+fn ple_decode_cuda_separates_prompt_and_decode_graph_keys() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let router_pack = Directory::new();
+    super::router_cuda::write_mock_pack_v18(&router_pack.0);
+    let mut executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            cuda_graph: true,
+            gemm: GemmBackend::MockCublas,
+            moe_zero_copy_overlap: true,
+            router_cuda_kernels: Some(router_pack.0.clone()),
+            ple_decode_cuda: true,
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let request = executor.acquire().unwrap();
+    let batch = [DecodeRequest {
+        request,
+        tokens_bf16: Vec::new(),
+        token_ids: vec![10],
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    }];
+    let staged = StagedStep {
+        tokens: 1,
+        qsa_contiguous_full80: false,
+        qsa_contiguous_pages: false,
+        qsa_uniform_five: false,
+        qsa_extended_ring: false,
+        qsa_skip_ring_write: false,
+        qsa_reuse_selection: false,
+        tree_mode: false,
+        gdn_skip_conv_snapshot: false,
+    };
+    executor.step_kind.set(StepKind::GenerationPrompt);
+    let prompt_key = executor.graph_key(&batch, staged).unwrap();
+    assert!(!prompt_key.ple_decode_cuda);
+    executor.step_kind.set(StepKind::GenerationDecode);
+    let decode_key = executor.graph_key(&batch, staged).unwrap();
+    assert!(decode_key.ple_decode_cuda);
+    assert_ne!(prompt_key, decode_key);
+    let mut tree_staged = staged;
+    tree_staged.tree_mode = true;
+    let tree_key = executor.graph_key(&batch, tree_staged).unwrap();
+    assert!(!tree_key.ple_decode_cuda);
+}
