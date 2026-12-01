@@ -1064,8 +1064,6 @@ pub(crate) mod mock {
         host_allocations: Vec<Box<[u8]>>,
         functions: HashMap<usize, String>,
         function_registers: HashMap<String, c_int>,
-        multiprocessor_count: Option<c_int>,
-        max_shared_memory_per_block_optin: Option<c_int>,
         launches: Vec<LaunchRecord>,
         launch_streams: Vec<(String, usize)>,
         device_copies: Vec<DeviceCopy>,
@@ -1170,14 +1168,6 @@ pub(crate) mod mock {
                 .function_registers
                 .insert(name.to_owned(), registers)
         });
-    }
-
-    pub(crate) fn set_multiprocessor_count(count: c_int) {
-        STATE.with(|state| state.borrow_mut().multiprocessor_count = Some(count));
-    }
-
-    pub(crate) fn set_max_shared_memory_per_block_optin(bytes: Option<c_int>) {
-        STATE.with(|state| state.borrow_mut().max_shared_memory_per_block_optin = bytes);
     }
 
     pub(crate) fn clear_calls() {
@@ -1294,17 +1284,6 @@ pub(crate) mod mock {
 
     pub(crate) fn is_capturing() -> bool {
         STATE.with(|state| state.borrow().capturing)
-    }
-
-    pub(crate) fn captured_nodes() -> Vec<CapturedNode> {
-        STATE.with(|state| {
-            let state = state.borrow();
-            state
-                .graphs
-                .get(&state.last_graph)
-                .cloned()
-                .unwrap_or_default()
-        })
     }
 
     /// Kernel launches of the most recently ended capture, in capture order.
@@ -1600,15 +1579,8 @@ pub(crate) mod mock {
             unsafe {
                 *value = match attribute {
                     DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => 8,
-                    DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => {
-                        STATE.with(|state| state.borrow().multiprocessor_count.unwrap_or(74))
-                    }
-                    DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => STATE.with(|state| {
-                        state
-                            .borrow()
-                            .max_shared_memory_per_block_optin
-                            .unwrap_or(163_900)
-                    }),
+                    DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => 74,
+                    DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => 163_900,
                     _ => 0,
                 }
             };
@@ -2211,89 +2183,7 @@ pub(crate) mod mock {
                         (24, &[15, 16, 17, 18, 19, 20, 21])
                     }
                     "mtp_chain_step_link_v4_cuda" => (27, &[15, 16, 17, 18, 19, 20, 21, 26]),
-                    "router_sigmoid_top8_align8_e128_k8_cuda"
-                    | "router_sigmoid_top8_align16_e128_k8_cuda"
-                    | "router_sigmoid_top8_align8_m64_e128_k8_cuda"
-                    | "router_sigmoid_top8_align16_m64_e128_k8_cuda"
-                    | "router_sigmoid_top8_align8_m64_fast_e128_k8_cuda"
-                    | "router_sigmoid_top8_align16_m64_fast_e128_k8_cuda" => {
-                        (12, &[7, 8, 9, 10, 11])
-                    }
-                    "inkling_qkv_prep_cuda" => (21, &[12, 13, 14, 15, 16, 17, 18, 19, 20]),
-                    "inkling_qkv_prep_packed_cuda" => {
-                        (23, &[13, 14, 15, 16, 17, 18, 19, 20, 21, 22])
-                    }
-                    "inkling_swa_attn_cuda" => (14, &[10, 11, 12, 13]),
-                    "inkling_swa_attn_split_cuda" => (16, &[11, 12, 13, 14, 15]),
-                    "inkling_global_attn_split_cuda" => (15, &[11, 12, 13, 14]),
-                    "inkling_swa_prefill_bm5_split_cuda"
-                    | "inkling_swa_prefill_bm20_split_cuda"
-                    | "inkling_swa_prefill_bm20_split_fast_cuda"
-                    | "inkling_swa_prefill_bm20_tc_split_cuda" => (18, &[13, 14, 15, 16, 17]),
-                    "inkling_global_prefill_bm80_cuda"
-                    | "inkling_global_prefill_bm20_cuda"
-                    | "inkling_global_prefill_bm20_weighted_cuda"
-                    | "inkling_global_prefill_bm20_fast_cuda" => (17, &[13, 14, 15, 16]),
-                    "static_sconv4_cuda" => (11, &[7, 8, 9, 10]),
-                    "dynamic_sconv4_cuda" => (13, &[8, 9, 10, 11, 12]),
-                    "static_kv_sconv4_cuda" => (16, &[12, 13, 14, 15]),
-                    "static_kv_sconv4_par_cuda" => (12, &[10, 11]),
-                    "sconv4_advance_state_dual_cuda" => (8, &[6, 7]),
-                    "static_kv_sconv4_strided_vec8_cuda" => (17, &[12, 13, 14, 15, 16]),
-                    "static_kv_sconv4_strided_par_cuda" => (13, &[10, 11, 12]),
-                    "sconv4_advance_state_dual_strided_cuda" => (9, &[6, 7, 8]),
-                    "sconv4_advance_state_cuda" => (6, &[4, 5]),
-                    "static_sconv4_epilogue_64_cuda"
-                    | "static_sconv4_epilogue_cuda"
-                    | "static_sconv4_epilogue_vec8_cuda" => (14, &[9, 10, 11, 12, 13]),
-                    "static_sconv4_epilogue_par_cuda" | "static_sconv4_epilogue_par_vec4_cuda" => {
-                        (11, &[7, 8, 9, 10])
-                    }
-                    "static_sconv4_moe_epilogue_cuda" => (14, &[10, 11, 12, 13]),
-                    "static_sconv4_moe_epilogue_w16_cuda"
-                    | "static_sconv4_moe_epilogue_vec8_cuda"
-                    | "static_sconv4_moe_epilogue_tiled_cuda" => (16, &[10, 11, 12, 13, 14, 15]),
-                    "static_sconv4_moe_epilogue_par8_cuda" => (13, &[9, 10, 11, 12]),
-                    "sconv4_advance_state_moe_cuda" | "sconv4_advance_state_moe_vec8_cuda" => {
-                        (8, &[5, 6, 7])
-                    }
-                    "attn_residual_fast_v2_cuda"
-                    | "attn_residual_fast_v3_cuda"
-                    | "attn_residual_fast_vec4_cuda" => (9, &[4, 5, 6, 7, 8]),
-                    "attn_residual_rmsnorm_bf16_cuda"
-                    | "attn_residual_rmsnorm_bf16_v3_cuda"
-                    | "attn_residual_rmsnorm_vec4_cuda" => (11, &[5, 6, 7, 8, 9, 10]),
-                    "dual_rmsnorm_concat_bf16_cuda" | "dual_rmsnorm_concat_vec4_cuda" => {
-                        (6, &[3, 4, 5])
-                    }
-                    "batched_dual_rmsnorm_concat_bf16_cuda"
-                    | "batched_dual_rmsnorm_concat_vec4_cuda" => (8, &[3, 4, 5, 6, 7]),
-                    "message_gate_apply_fg_rmsnorm_bf16_cuda"
-                    | "message_gate_apply_fg_rmsnorm_vec4_cuda" => (11, &[5, 6, 7, 8, 9, 10]),
-                    "inkling_global_attn_merge_cuda" | "inkling_global_attn_merge_fast_cuda" => {
-                        (6, &[5])
-                    }
-                    "inkling_swa_prefill_bm5_cuda"
-                    | "inkling_swa_prefill_bm20_cuda"
-                    | "inkling_swa_prefill_bm20_tc_cuda" => (16, &[12, 13, 14, 15]),
-                    "dspark_pack_rnn_in_cuda" => (10, &[5, 6, 7, 8, 9]),
-                    "lm_topk_softcap_bf16_merge_cuda" => (9, &[6, 7, 8]),
-                    "lm_argmax_softcap_f32_split_cuda" | "lm_topk_softcap_f32_split_cuda" => {
-                        (6, &[3, 4, 5])
-                    }
-                    "loop_cd_logits_stats_split_f32_cuda" => (8, &[3, 4, 5, 6, 7]),
-                    "loop_cd_logits_apply_f32_cuda" => (12, &[5, 6, 7, 8, 9, 10, 11]),
-                    "dspark_add_bias_softcap_argmax_bf16_split_cuda" => (7, &[4, 5, 6]),
-                    "dspark_markov_head_argmax_split_cuda" => (10, &[5, 6, 7, 8, 9]),
-                    "lm_argmax_softcap_f32_merge_cuda" | "lm_argmax_softcap_bf16_merge_cuda" => {
-                        (7, &[4, 5, 6])
-                    }
-                    "message_gate_up_apply_tc_cuda" => (8, &[5, 6, 7]),
-                    "bf16_gemm_skinny_f32_cuda" => (6, &[3, 4, 5]),
-                    "bf16_gemm_kernel"
-                    | "router_gemm_bf16_cuda"
-                    | "bf16_gemm_tc_reg_bf16_cuda"
-                    | "bf16_gemm_tc_reg_f32_cuda" => (6, &[3, 4, 5]),
+                    "bf16_gemm_kernel" | "bf16_gemm_tc_reg_bf16_cuda" => (6, &[3, 4, 5]),
                     "bf16_gemm_tc_m8_n8_cuda"
                     | "bf16_gemm_tc_m8_n16_cuda"
                     | "bf16_gemm_tc_m8_n8_prepacked_cuda" => (7, &[3, 4, 5, 6]),

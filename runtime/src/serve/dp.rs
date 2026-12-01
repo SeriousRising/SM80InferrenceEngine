@@ -2,8 +2,7 @@
 //! prefix-affinity + least-loaded slot scheduling and strict request
 //! conservation matching `experiments/bend/LAWS.bend`.
 //!
-//! Each replica owns its own CUDA device, executor, optional DSpark drafter,
-//! tokenizer pair, scheduler, and prefix cache — zero cross-GPU communication.
+//! Each replica owns its engine, tokenizers, scheduler, and prefix cache.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -637,7 +636,6 @@ impl DpRouter {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -650,15 +648,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::serve::engine::{BatchedEngine, BatchedScheduler, FakeBatchBackend, ThinkingBudget};
+    use crate::serve::engine::{BatchedEngine, BatchedScheduler, FakeBatchBackend};
     use crate::serve::http::{ServeConfig, Server, WorkerHandle, spawn_worker_batched};
-    use crate::serve::inkling2;
-    use crate::serve::thinking;
-    use crate::serve::tokenizer::{
-        MOCK_EOS, MOCK_INKLING2_CONTENT_INVOKE_TOOL_JSON, MOCK_INKLING2_CONTENT_TEXT,
-        MOCK_INKLING2_CONTENT_THINKING, MOCK_INKLING2_END_MESSAGE, MOCK_INKLING2_END_SAMPLING,
-        MOCK_INKLING2_MESSAGE_MODEL, MockTokenizer, Tokenizer,
-    };
+
+    use crate::serve::tokenizer::{MOCK_EOS, MockTokenizer, Tokenizer};
 
     type HttpClient = Client<HttpConnector, Full<Bytes>>;
 
@@ -761,7 +754,7 @@ mod tests {
             spawn_mock_replica(16, 0, false, Duration::from_millis(2)),
         ];
         let config = ServeConfig {
-            model: "inkling-2-mini".to_owned(),
+            model: "test-model".to_owned(),
             max_batch: 16,
             max_queued: 64,
             ..ServeConfig::default()
@@ -786,7 +779,7 @@ mod tests {
             for i in 0..concurrency {
                 let body = Bytes::from(
                     json!({
-                        "model": "inkling-2-mini",
+                        "model": "test-model",
                         "messages": [{"role": "user", "content": format!("unique prompt c{concurrency}-req{i}-payload")}],
                         "temperature": 0,
                         "max_tokens": 6,
@@ -847,7 +840,7 @@ mod tests {
             spawn_mock_replica(2, 2, false, Duration::from_millis(25)),
         ];
         let config = ServeConfig {
-            model: "inkling-2-mini".to_owned(),
+            model: "test-model".to_owned(),
             max_batch: 2,
             max_queued: 8,
             ..ServeConfig::default()
@@ -865,7 +858,7 @@ mod tests {
         let make_req = |suffix: &str, max_tokens: usize| {
             Bytes::from(
                 json!({
-                    "model": "inkling-2-mini",
+                    "model": "test-model",
                     "messages": [
                         {"role": "system", "content": shared_system},
                         {"role": "user", "content": suffix}
@@ -937,7 +930,7 @@ mod tests {
             spawn_mock_replica(4, 2, true, Duration::from_millis(2)),
         ];
         let config = ServeConfig {
-            model: "inkling-2-mini".to_owned(),
+            model: "test-model".to_owned(),
             max_batch: 4,
             max_queued: 16,
             ..ServeConfig::default()
@@ -960,7 +953,7 @@ mod tests {
                 for idx in 0..2 {
                     let body = Bytes::from(
                         json!({
-                            "model": "inkling-2-mini",
+                            "model": "test-model",
                             "messages": [
                                 {"role": "system", "content": sys},
                                 {"role": "user", "content": format!("branch {idx} question")}
@@ -1026,7 +1019,7 @@ mod tests {
             spawn_mock_replica(2, 0, false, Duration::from_millis(30)),
         ];
         let config = ServeConfig {
-            model: "inkling-2-mini".to_owned(),
+            model: "test-model".to_owned(),
             max_batch: 2,
             max_queued: 4,
             ..ServeConfig::default()
@@ -1038,7 +1031,7 @@ mod tests {
 
         let body = Bytes::from(
             json!({
-                "model": "inkling-2-mini",
+                "model": "test-model",
                 "messages": [{"role": "user", "content": "stream then cancel"}],
                 "temperature": 0,
                 "max_tokens": 64,
@@ -1075,7 +1068,7 @@ mod tests {
             "/v1/chat/completions",
             Bytes::from(
                 json!({
-                    "model": "inkling-2-mini",
+                    "model": "test-model",
                     "messages": [{"role": "user", "content": "after cancel"}],
                     "temperature": 0,
                     "max_tokens": 4,
@@ -1086,172 +1079,6 @@ mod tests {
         )
         .await;
         assert_eq!(follow.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn dp2_inkling2_sse_thinking_content_tool_calls_budget_and_usage() {
-        let close = thinking::close_id(&mut MockTokenizer::inkling2()).unwrap();
-        let open = thinking::open_id_for(ReplyFormat::Inkling2, &mut MockTokenizer::inkling2())
-            .unwrap()
-            .unwrap();
-        let stop_ids = inkling2::stop_token_ids(&mut MockTokenizer::inkling2()).unwrap();
-
-        // Build a scripted Inkling-2 reply that emits:
-        // <|content_thinking|>0123456789<|end_message|>  (budget=5 forces <|end_message|> after "01234")
-        // <|message_model|><|content_text|>Checking weather.<|end_message|>
-        // <|message_model|><|content_invoke_tool_json|>{"name":"get_weather","arguments":{"city":"Tokyo"}}<|end_message|>
-        // <|end_sampling|>
-        let mut reply: Vec<Vec<i32>> = vec![vec![MOCK_INKLING2_CONTENT_THINKING]];
-        reply.extend("0123456789".bytes().map(|b| vec![i32::from(b)]));
-        reply.push(vec![MOCK_INKLING2_END_MESSAGE]);
-        reply.push(vec![MOCK_INKLING2_MESSAGE_MODEL]);
-        reply.push(vec![MOCK_INKLING2_CONTENT_TEXT]);
-        reply.extend("Checking.".bytes().map(|b| vec![i32::from(b)]));
-        reply.push(vec![MOCK_INKLING2_END_MESSAGE]);
-        reply.push(vec![MOCK_INKLING2_MESSAGE_MODEL]);
-        reply.push(vec![MOCK_INKLING2_CONTENT_INVOKE_TOOL_JSON]);
-        reply.extend(
-            r#"{"name":"get_weather","arguments":{"city":"Tokyo"}}"#
-                .bytes()
-                .map(|b| vec![i32::from(b)]),
-        );
-        reply.push(vec![MOCK_INKLING2_END_MESSAGE]);
-        reply.push(vec![MOCK_INKLING2_END_SAMPLING]);
-        let slices: Vec<&[i32]> = reply.iter().map(Vec::as_slice).collect();
-        let scripted_prompt = FakeBatchBackend::scripted_prompt(&slices);
-
-        let spawn_inkling_replica = |scripted: Vec<i64>, stop: Vec<i64>| {
-            spawn_worker_batched(move || {
-                let backend = FakeBatchBackend {
-                    slot_limit: 4,
-                    ..FakeBatchBackend::default()
-                };
-                let scheduler = BatchedScheduler::new(
-                    backend,
-                    4,
-                    4,
-                    crate::executor::DEFAULT_MAX_CONTEXT,
-                    stop,
-                )
-                .with_thinking_budget(Some(ThinkingBudget::with_open(5, open, close)));
-                let tokenizer = MockTokenizer {
-                    encoded: Some(scripted),
-                    ..MockTokenizer::inkling2()
-                };
-                Ok((
-                    Box::new(scheduler) as Box<dyn BatchedEngine>,
-                    Box::new(tokenizer) as Box<dyn Tokenizer + Send>,
-                    Box::new(MockTokenizer::inkling2()) as Box<dyn Tokenizer + Send>,
-                ))
-            })
-            .unwrap()
-        };
-
-        let workers = vec![
-            spawn_inkling_replica(scripted_prompt.clone(), stop_ids.clone()),
-            spawn_inkling_replica(scripted_prompt, stop_ids),
-        ];
-        let config = ServeConfig {
-            model: "inkling-2-mini".to_owned(),
-            max_batch: 4,
-            max_queued: 16,
-            reply_format: ReplyFormat::Inkling2,
-            ..ServeConfig::default()
-        };
-        let router = Arc::new(DpRouter::new(&workers, 4, config.max_queued).unwrap());
-        let server =
-            Server::start_dp("127.0.0.1:0".parse().unwrap(), config, Arc::clone(&router)).unwrap();
-        let addr = server.address;
-
-        // Send 2 distinct requests concurrently so both DP=2 replicas serve full Inkling-2 SSE.
-        let mut tasks = Vec::new();
-        for i in 0..2 {
-            let body = Bytes::from(
-                json!({
-                    "model": "inkling-2-mini",
-                    "messages": [{"role": "user", "content": format!("weather query #{i}")}],
-                    "tools": [{
-                        "type": "function",
-                        "function": {
-                            "name": "get_weather",
-                            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
-                        }
-                    }],
-                    "reasoning_effort": "high",
-                    "temperature": 0,
-                    "max_tokens": 128,
-                    "stream": true,
-                    "stream_options": {"include_usage": true},
-                })
-                .to_string(),
-            );
-            tasks.push(tokio::spawn(async move {
-                let resp = send_request(addr, Method::POST, "/v1/chat/completions", body).await;
-                assert_eq!(resp.status(), StatusCode::OK);
-                read_body_text(resp).await
-            }));
-        }
-
-        let mut seen_tool_names = HashSet::new();
-        for t in tasks {
-            let sse = t.await.unwrap();
-            let (chunks, done) = parse_sse_events(&sse);
-            assert!(done, "Inkling-2 SSE stream must end with [DONE]");
-
-            let mut reasoning = String::new();
-            let mut content = String::new();
-            let mut tool_calls = Vec::new();
-            let mut finish_reason = None;
-            let mut reasoning_tokens = None;
-
-            for chunk in &chunks {
-                if let Some(choice) = chunk["choices"].get(0) {
-                    if let Some(r) = choice["delta"]["reasoning_content"].as_str() {
-                        reasoning.push_str(r);
-                    }
-                    if let Some(c) = choice["delta"]["content"].as_str() {
-                        content.push_str(c);
-                    }
-                    if let Some(tcs) = choice["delta"]["tool_calls"].as_array() {
-                        tool_calls.extend(tcs.iter().cloned());
-                    }
-                    if let Some(fr) = choice["finish_reason"].as_str() {
-                        finish_reason = Some(fr.to_owned());
-                    }
-                }
-                if let Some(rt) =
-                    chunk["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64()
-                {
-                    reasoning_tokens = Some(rt);
-                }
-            }
-
-            // Budget=5 truncated thinking "0123456789" at exact token 5 -> "01234".
-            assert_eq!(reasoning, "01234");
-            assert_eq!(reasoning_tokens, Some(5));
-            assert!(
-                content.contains("Checking."),
-                "expected content text delta, got {content:?}"
-            );
-            assert_eq!(
-                tool_calls.len(),
-                1,
-                "expected 1 Inkling-2 JSON tool call: {tool_calls:?}"
-            );
-            assert_eq!(tool_calls[0]["function"]["name"], "get_weather");
-            let args: Value =
-                serde_json::from_str(tool_calls[0]["function"]["arguments"].as_str().unwrap())
-                    .unwrap();
-            assert_eq!(args["city"], "Tokyo");
-            seen_tool_names.insert(
-                tool_calls[0]["function"]["name"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            );
-            assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
-        }
-        assert!(seen_tool_names.contains("get_weather"));
     }
 
     #[test]

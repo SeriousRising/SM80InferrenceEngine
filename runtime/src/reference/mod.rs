@@ -1,4 +1,3 @@
-pub mod inkling2;
 pub mod npz;
 mod numeric;
 pub mod qsa;

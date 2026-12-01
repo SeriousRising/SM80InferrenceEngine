@@ -2418,7 +2418,7 @@ mod tests {
         assert_eq!(newly_hashed, 29);
         assert_eq!(verified.len(), 29);
 
-        // Second call (e.g. DP=2 Replica 1 or incremental DSpark merge) hashes 0 duplicates.
+        // Second call hashes 0 duplicates.
         assert_eq!(ht.preverify_device_ranges_into(&mut verified).unwrap(), 0);
 
         for desc in &device_descs {

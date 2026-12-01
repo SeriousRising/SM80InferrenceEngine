@@ -13,6 +13,155 @@ from tools import build_kernels, marlin_moe, marlin_moe_fast, test_marlin_moe_fa
 
 ROOT = Path(__file__).resolve().parents[1]
 
+CPP17_SHIM_HEADER = r'''
+#pragma once
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#define __device__
+#define __forceinline__ inline
+#define __shared__ static
+#define __restrict__ __restrict
+
+struct dim3_shim { int x, y, z; };
+struct int4 { int32_t x, y, z, w; };
+struct float2 { float x, y; };
+
+struct __nv_bfloat16 {
+  uint16_t raw;
+};
+
+struct __nv_bfloat162 {
+  __nv_bfloat16 x;
+  __nv_bfloat16 y;
+};
+
+using nv_bfloat16 = __nv_bfloat16;
+using nv_bfloat162 = __nv_bfloat162;
+
+static inline float __int_as_float(int32_t v) {
+  float f;
+  std::memcpy(&f, &v, sizeof(f));
+  return f;
+}
+
+static inline uint32_t __float_as_uint(float f) {
+  uint32_t v;
+  std::memcpy(&v, &f, sizeof(v));
+  return v;
+}
+
+static inline float __uint_as_float(uint32_t v) {
+  float f;
+  std::memcpy(&f, &v, sizeof(f));
+  return f;
+}
+
+static inline float __bfloat162float(__nv_bfloat16 h) {
+  uint32_t bits = static_cast<uint32_t>(h.raw) << 16;
+  return __uint_as_float(bits);
+}
+
+static inline __nv_bfloat16 __float2bfloat16_rn(float f) {
+  uint32_t bits = __float_as_uint(f);
+  uint32_t abs_bits = bits & 0x7fffffffu;
+  if (abs_bits > 0x7f800000u) {
+    return __nv_bfloat16{0x7fc0u};
+  }
+  if (abs_bits == 0x7f800000u) {
+    return __nv_bfloat16{static_cast<uint16_t>(bits >> 16)};
+  }
+  uint32_t rounding = 0x7fffu + ((bits >> 16) & 1u);
+  uint32_t rounded = (bits + rounding) >> 16;
+  return __nv_bfloat16{static_cast<uint16_t>(rounded)};
+}
+
+static inline float2 __bfloat1622float2(__nv_bfloat162 h2) {
+  return float2{__bfloat162float(h2.x), __bfloat162float(h2.y)};
+}
+
+static inline __nv_bfloat162 __halves2bfloat162(__nv_bfloat16 a, __nv_bfloat16 b) {
+  return __nv_bfloat162{a, b};
+}
+
+static inline __nv_bfloat162 __hmul2(__nv_bfloat162 a, __nv_bfloat162 b) {
+  return __nv_bfloat162{
+      __float2bfloat16_rn(__bfloat162float(a.x) * __bfloat162float(b.x)),
+      __float2bfloat16_rn(__bfloat162float(a.y) * __bfloat162float(b.y))};
+}
+
+class Cpp17Barrier {
+ public:
+  explicit Cpp17Barrier(int count) : threshold_(count), count_(count), generation_(0) {}
+  void arrive_and_wait() {
+    std::unique_lock<std::mutex> lock(mu_);
+    int gen = generation_;
+    if (--count_ == 0) {
+      ++generation_;
+      count_ = threshold_;
+      cv_.notify_all();
+    } else {
+      cv_.wait(lock, [this, gen] { return gen != generation_; });
+    }
+  }
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  int threshold_;
+  int count_;
+  int generation_;
+};
+
+thread_local dim3_shim threadIdx{0, 0, 0};
+thread_local dim3_shim blockIdx{0, 0, 0};
+dim3_shim blockDim{256, 1, 1};
+
+Cpp17Barrier* g_block_barrier = nullptr;
+static inline void __trap() { std::abort(); }
+static inline void __syncthreads() { g_block_barrier->arrive_and_wait(); }
+
+unsigned __match_any_sync(unsigned mask, int value);
+int __shfl_up_sync(unsigned mask, int value, int delta);
+static inline int __popc(unsigned x) { return __builtin_popcount(x); }
+static inline int __ffs(unsigned x) { return __builtin_ffs(x); }
+
+namespace marlin {
+static constexpr int div_ceil(int a, int b) { return (a + b - 1) / b; }
+}  // namespace marlin
+
+template <typename Fn>
+static void launch_grid(dim3_shim grid, dim3_shim block, Fn&& fn) {
+  assert(block.y == 1 && block.z == 1 && (block.x % 32 == 0) && block.x <= 1024);
+  blockDim = block;
+  Cpp17Barrier blk_bar(block.x);
+  g_block_barrier = &blk_bar;
+  for (int bz = 0; bz < grid.z; ++bz) {
+    for (int by = 0; by < grid.y; ++by) {
+      for (int bx = 0; bx < grid.x; ++bx) {
+        std::vector<std::thread> threads;
+        threads.reserve(block.x);
+        for (int tx = 0; tx < block.x; ++tx) {
+          threads.emplace_back([&, bx, by, bz, tx]() {
+            blockIdx = dim3_shim{bx, by, bz};
+            threadIdx = dim3_shim{tx, 0, 0};
+            fn();
+          });
+        }
+        for (auto& th : threads) th.join();
+      }
+    }
+  }
+}
+'''
+
 
 def simulate_part1_part2_coverage(
     parallel: int,
@@ -314,8 +463,6 @@ class MarlinMoeFastPackTest(unittest.TestCase):
         # with UNEQUAL gate/up global scales spanning the mtp.ref.qep ratio range (0.3665..3.5657).
         # Exercises all tile shapes (m8/m16/m32/m64, n64/n128/n256), standard half-split w13
         # (including tiles straddling prob_n/2), and fused SwiGLU.
-        from tests.test_inkling_moe_cuda_pack import CPP17_SHIM_HEADER, _extract_inkling_moe_source_for_host
-
         fast_template = (ROOT / "kernels/marlin_moe_fast/marlin_template.h").read_text()
         fast_write_result = fast_template.split("  auto write_result = ", 1)[1].split("\n  };", 1)[0]
         reducer = fast_template.split("  auto global_reduce_fp32 = ", 1)[1].split("\n  };", 1)[0]
@@ -334,7 +481,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
         )
         simulator = r'''
 #include "shim.hpp"
-#include "inkling.inc"
+#include "MARLIN_KERNEL_HEADER"
 #include <random>
 #ifndef __CUDA_ARCH__
 #define __expf(x) std::exp(x)
@@ -637,8 +784,8 @@ int main() {
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / "shim.hpp").write_text(CPP17_SHIM_HEADER)
-            (path / "inkling.inc").write_text(_extract_inkling_moe_source_for_host())
-            source = simulator.replace("SCALE_FACTOR_FN", scale_factor_fn)
+            source = simulator.replace("MARLIN_KERNEL_HEADER", str(ROOT / "kernels/marlin_moe_fast/kernel.h"))
+            source = source.replace("SCALE_FACTOR_FN", scale_factor_fn)
             source = source.replace("PROCESS_GLOBAL_FN", process_global_fn)
             source = source.replace("REDUCER", reducer + "\n  }")
             source = source.replace("STOCK_WRITE_RESULT", stock_write_result + "\n  }")

@@ -1,7 +1,6 @@
 mod abi;
 pub mod capture;
 pub mod compare;
-pub mod dspark;
 pub mod dump;
 pub mod e1;
 pub(crate) mod gdn_chunk_cuda;
@@ -10,7 +9,6 @@ pub mod generate;
 mod grid;
 pub(crate) mod hc_cuda;
 pub use hc_cuda::{HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, QwenHcCudaMode};
-pub mod inkling2;
 mod manifest;
 pub(crate) use manifest::StartupCubins;
 mod marlin;
@@ -1764,10 +1762,9 @@ pub struct ExecutorOptions {
     /// fits comfortably below All-21's `chunk=256` VRAM.
     pub qwen_slim_scratch: bool,
     /// Wave Q2a (`--qwen-skinny-bf16`): opt-in lossless skinny-M BF16 GEMM routing
-    /// (`off`, `scalar`, `tc-reg`, `auto`) using `inkling_ops_cuda`.
+    /// (`off`, `scalar`, `tc-reg`, `auto`).
     pub qwen_skinny_bf16: SkinnyBf16Mode,
-    /// `tools/build_kernels.py --set inkling_ops_cuda` output for `--qwen-skinny-bf16`.
-    /// Defaults to the sibling `inkling_ops_cuda` directory next to `--kernels`.
+    /// Required kernel pack directory for `--qwen-skinny-bf16`.
     pub qwen_skinny_bf16_kernels: Option<PathBuf>,
     /// Wave D7 / Q47 (`--qwen-fused-mlp-tc`): opt-in zero-global-split-K SM80
     /// Tensor-Core BF16 GEMM (`bf16_gemm_tc_m8`) for `fused_mlp` (`[1800, 2560]`
@@ -2637,7 +2634,6 @@ pub enum ExecutorError {
     SlotExhausted,
     DoubleRelease,
     InvalidRequest,
-    DSparkPoisoned,
     StepPending,
     NoStep,
     InvalidAcceptance {
@@ -2684,12 +2680,6 @@ impl fmt::Display for ExecutorError {
                 formatter,
                 "request handle is stale or belongs to another executor"
             ),
-            Self::DSparkPoisoned => {
-                write!(
-                    formatter,
-                    "DSpark drafter is poisoned after CUDA stream cleanup failed"
-                )
-            }
             Self::StepPending => write!(formatter, "request has an uncommitted step"),
             Self::NoStep => write!(formatter, "request has no step to commit"),
             Self::InvalidAcceptance { maximum } => {
@@ -7771,15 +7761,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             None
         };
         let skinny_gemm = if options.qwen_skinny_bf16.is_enabled() {
-            let directory = options.qwen_skinny_bf16_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("inkling_ops_cuda")
-            });
+            let directory = options.qwen_skinny_bf16_kernels.as_deref().ok_or_else(|| {
+                ExecutorError::Manifest(
+                    "--qwen-skinny-bf16 requires --qwen-skinny-bf16-kernels".to_owned(),
+                )
+            })?;
             Some(skinny_gemm::SkinnyGemmBackend::load(
                 ctx,
-                &directory,
+                directory,
                 options.qwen_skinny_bf16,
             )?)
         } else {

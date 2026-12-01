@@ -1035,23 +1035,17 @@ class QsaDecodeFastPackValidationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bk.extend_qsa_decode_fast(root / "out_col", bad_col)
 
-    def test_inkling2_cuda_sets_registered_and_dispatched(self) -> None:
+    def test_small_gemm_cuda_set_registered_and_dispatched(self) -> None:
         from unittest import mock
         from tools import build_kernels as bk
 
-        for set_name, mod_name, fn_name in (
-            ("small_gemm_cuda", "tools.small_gemm_cuda", "build_small_gemm_cuda"),
-            ("inkling_moe_cuda", "tools.inkling_moe_cuda", "build_inkling_moe_cuda"),
-            ("inkling_attn_cuda", "tools.inkling_attn_cuda", "build_inkling_attn_cuda"),
-            ("inkling_ops_cuda", "tools.inkling_ops_cuda", "build_inkling_ops_cuda"),
-        ):
-            self.assertIn(set_name, bk.KERNEL_SETS)
-            sentinel = {"kernels": [set_name]}
-            with mock.patch(f"{mod_name}.{fn_name}", return_value=sentinel) as mocked:
-                out = Path("/tmp/dummy-inkling-out")
-                res = bk.build(out, set_name)
-                self.assertEqual(res, sentinel)
-                mocked.assert_called_once_with(out)
+        self.assertIn("small_gemm_cuda", bk.KERNEL_SETS)
+        self.assertTrue({"inkling_moe_cuda", "inkling_attn_cuda", "inkling_ops_cuda"}.isdisjoint(bk.KERNEL_SETS))
+        sentinel = {"kernels": ["small_gemm_cuda"]}
+        with mock.patch("tools.small_gemm_cuda.build_small_gemm_cuda", return_value=sentinel) as mocked:
+            out = Path("/tmp/dummy-small-gemm-out")
+            self.assertEqual(bk.build(out, "small_gemm_cuda"), sentinel)
+            mocked.assert_called_once_with(out)
 
 
 if __name__ == "__main__":

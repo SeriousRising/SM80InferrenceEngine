@@ -196,47 +196,6 @@ const QWEN_REPLY_TAGS: [(&str, &str); 4] = [
     ("</tool_call>", "\u{fdd1}/tool_call>"),
 ];
 
-const INKLING2_DETECT_TOKENS: [&str; 3] = [
-    super::inkling2::RAW_CONTENT_MODEL_END_SAMPLING,
-    super::inkling2::RAW_CONTENT_THINKING,
-    super::inkling2::RAW_CONTENT_INVOKE_TOOL_JSON,
-];
-
-const INKLING2_REPLY_TAGS: [(&str, &str); 8] = [
-    (
-        super::inkling2::RAW_MESSAGE_MODEL,
-        super::inkling2::MESSAGE_MODEL,
-    ),
-    (
-        super::inkling2::RAW_CONTENT_THINKING,
-        super::inkling2::CONTENT_THINKING,
-    ),
-    (
-        super::inkling2::RAW_CONTENT_TEXT,
-        super::inkling2::CONTENT_TEXT,
-    ),
-    (
-        super::inkling2::RAW_CONTENT_INVOKE_TOOL_JSON,
-        super::inkling2::CONTENT_INVOKE_TOOL_JSON,
-    ),
-    (
-        super::inkling2::RAW_CONTENT_INVOKE_TOOL_TEXT,
-        super::inkling2::CONTENT_INVOKE_TOOL_TEXT,
-    ),
-    (
-        super::inkling2::RAW_CONTENT_TOOL_ERROR,
-        super::inkling2::CONTENT_TOOL_ERROR,
-    ),
-    (
-        super::inkling2::RAW_END_MESSAGE,
-        super::inkling2::END_MESSAGE,
-    ),
-    (
-        super::inkling2::RAW_CONTENT_MODEL_END_SAMPLING,
-        super::inkling2::CONTENT_MODEL_END_SAMPLING,
-    ),
-];
-
 #[derive(Clone, Copy, Debug, Default)]
 struct TokenEntry {
     offset: u32,
@@ -275,7 +234,6 @@ pub struct NativeByteLevelDetokenizer {
     reply_tags: Vec<(i32, &'static str)>,
     vocab_count: usize,
     added_count: usize,
-    inkling2: bool,
 }
 
 impl NativeByteLevelDetokenizer {
@@ -442,16 +400,8 @@ impl NativeByteLevelDetokenizer {
             added_vocab.insert(content.to_owned(), id_i32);
         }
 
-        let inkling2 = INKLING2_DETECT_TOKENS
-            .iter()
-            .all(|token| added_vocab.contains_key(*token));
-        let tag_defs: &[(&str, &str)] = if inkling2 {
-            &INKLING2_REPLY_TAGS
-        } else {
-            &QWEN_REPLY_TAGS
-        };
-        let mut reply_tags = Vec::with_capacity(tag_defs.len());
-        for &(raw, marked) in tag_defs {
+        let mut reply_tags = Vec::with_capacity(QWEN_REPLY_TAGS.len());
+        for (raw, marked) in QWEN_REPLY_TAGS {
             if let Some(&id) = added_vocab.get(raw) {
                 reply_tags.push((id, marked));
             }
@@ -463,7 +413,6 @@ impl NativeByteLevelDetokenizer {
             reply_tags,
             vocab_count: vocab.len(),
             added_count: added_tokens.len(),
-            inkling2,
         })
     }
 
@@ -499,10 +448,6 @@ impl NativeByteLevelDetokenizer {
 
     pub fn added_len(&self) -> usize {
         self.added_count
-    }
-
-    pub fn is_inkling2(&self) -> bool {
-        self.inkling2
     }
 
     #[inline]
@@ -904,14 +849,6 @@ impl NativeByteLevelTokenizer {
         else {
             return Err("missing Qwen3.8 chat template markers".to_owned());
         };
-        if INKLING2_DETECT_TOKENS
-            .iter()
-            .all(|token| added.contains_key(*token))
-        {
-            return Err(
-                "Inkling-2 markers are incompatible with native Qwen3.8 encoding".to_owned(),
-            );
-        }
         Ok(Self {
             bytes,
             merges,
@@ -1414,10 +1351,9 @@ impl NativeTokenizerModels {
         }).and_then(|decoder| match decoder {
             Ok(decoder) => {
                 eprintln!(
-                    "native byte-level detokenizer: on (vocab={}, added={}, inkling2={})",
+                    "native byte-level detokenizer: on (vocab={}, added={})",
                     decoder.vocab_len(),
                     decoder.added_len(),
-                    decoder.is_inkling2()
                 );
                 Some(Arc::new(decoder))
             }
@@ -1913,9 +1849,6 @@ pub struct MockTokenizer {
     /// Pre-programmed encode result; overrides the byte encoding.
     pub encoded: Option<Vec<i64>>,
     pub fail_encode: bool,
-    /// When true, acts as an Inkling-2 tokenizer (exposes Inkling-2 added
-    /// tokens in `token_ids` and marks Inkling-2 structural tags in `decode`).
-    pub inkling2: bool,
     /// Total ids passed to `decode` across calls (bounded-window checks).
     pub decoded_ids: usize,
     pub decode_calls: usize,
@@ -1935,84 +1868,12 @@ const MOCK_TAGS: [(i32, &str); 4] = [
     (263, "\u{fdd1}/tool_call>"),
 ];
 
-/// Mock Inkling-2 structural token ids (matching `inkling2.rs` markers).
-pub const MOCK_INKLING2_MESSAGE_MODEL: i32 = 270;
-pub const MOCK_INKLING2_CONTENT_THINKING: i32 = 271;
-pub const MOCK_INKLING2_CONTENT_TEXT: i32 = 272;
-pub const MOCK_INKLING2_CONTENT_INVOKE_TOOL_JSON: i32 = 273;
-pub const MOCK_INKLING2_CONTENT_INVOKE_TOOL_TEXT: i32 = 274;
-pub const MOCK_INKLING2_CONTENT_TOOL_ERROR: i32 = 275;
-pub const MOCK_INKLING2_END_MESSAGE: i32 = 276;
-pub const MOCK_INKLING2_END_SAMPLING: i32 = 277;
-pub const MOCK_INKLING2_EOT: i32 = 278;
-pub const MOCK_INKLING2_MESSAGE_USER: i32 = 279;
-pub const MOCK_INKLING2_MESSAGE_SYSTEM: i32 = 280;
-pub const MOCK_INKLING2_MESSAGE_TOOL: i32 = 281;
-pub const MOCK_INKLING2_CONTENT_IMAGE: i32 = 282;
-pub const MOCK_INKLING2_CONTENT_XML: i32 = 283;
-pub const MOCK_INKLING2_BEGIN_OF_TEXT: i32 = 284;
-
-const MOCK_INKLING2_TAGS: [(i32, &str); 8] = [
-    (MOCK_INKLING2_MESSAGE_MODEL, super::inkling2::MESSAGE_MODEL),
-    (
-        MOCK_INKLING2_CONTENT_THINKING,
-        super::inkling2::CONTENT_THINKING,
-    ),
-    (MOCK_INKLING2_CONTENT_TEXT, super::inkling2::CONTENT_TEXT),
-    (
-        MOCK_INKLING2_CONTENT_INVOKE_TOOL_JSON,
-        super::inkling2::CONTENT_INVOKE_TOOL_JSON,
-    ),
-    (
-        MOCK_INKLING2_CONTENT_INVOKE_TOOL_TEXT,
-        super::inkling2::CONTENT_INVOKE_TOOL_TEXT,
-    ),
-    (
-        MOCK_INKLING2_CONTENT_TOOL_ERROR,
-        super::inkling2::CONTENT_TOOL_ERROR,
-    ),
-    (MOCK_INKLING2_END_MESSAGE, super::inkling2::END_MESSAGE),
-    (
-        MOCK_INKLING2_END_SAMPLING,
-        super::inkling2::CONTENT_MODEL_END_SAMPLING,
-    ),
-];
-
-impl MockTokenizer {
-    pub fn inkling2() -> Self {
-        use super::inkling2;
-
-        let specials = MOCK_INKLING2_TAGS
-            .into_iter()
-            .map(|(id, marked)| (id, marked.replace(MARK, "<")))
-            .chain(
-                [
-                    (MOCK_INKLING2_EOT, inkling2::RAW_END_OF_TEXT),
-                    (MOCK_INKLING2_MESSAGE_USER, inkling2::RAW_MESSAGE_USER),
-                    (MOCK_INKLING2_MESSAGE_SYSTEM, inkling2::RAW_MESSAGE_SYSTEM),
-                    (MOCK_INKLING2_MESSAGE_TOOL, inkling2::RAW_MESSAGE_TOOL),
-                    (MOCK_INKLING2_CONTENT_IMAGE, inkling2::RAW_CONTENT_IMAGE),
-                    (MOCK_INKLING2_CONTENT_XML, inkling2::RAW_CONTENT_XML),
-                    (MOCK_INKLING2_BEGIN_OF_TEXT, inkling2::RAW_BEGIN_OF_TEXT),
-                ]
-                .map(|(id, raw)| (id, raw.to_owned())),
-            )
-            .collect();
-        Self {
-            specials,
-            inkling2: true,
-            ..Self::default()
-        }
-    }
-}
-
 impl Default for MockTokenizer {
     fn default() -> Self {
         Self {
             specials: HashMap::from([(MOCK_EOS, "<|im_end|>".to_owned())]),
             encoded: None,
             fail_encode: false,
-            inkling2: false,
             decoded_ids: 0,
             decode_calls: 0,
         }
@@ -2066,12 +1927,7 @@ impl Tokenizer for MockTokenizer {
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
         self.decode_calls += 1;
         self.decoded_ids += ids.len();
-        let active_tags: &[(i32, &str)] = if self.inkling2 {
-            &MOCK_INKLING2_TAGS
-        } else {
-            &MOCK_TAGS
-        };
-        let tag = |id: &i32| active_tags.iter().find(|(tag, _)| tag == id);
+        let tag = |id: &i32| MOCK_TAGS.iter().find(|(tag, _)| tag == id);
         let mut text = String::new();
         // Runs of byte ids around the tag tokens, as the helper decodes.
         for run in ids.split_inclusive(|id| tag(id).is_some()) {
@@ -2102,17 +1958,10 @@ impl Tokenizer for MockTokenizer {
         added: &str,
         plain: &[&str],
     ) -> Result<(Option<i64>, Vec<Vec<i64>>), TokenizerError> {
-        let tag = if self.inkling2 {
-            self.specials
-                .iter()
-                .find(|(_, raw)| raw.as_str() == added)
-                .map(|(id, _)| i64::from(*id))
-        } else {
-            MOCK_TAGS
-                .iter()
-                .find(|(_, marked)| marked.replace(MARK, "<") == added)
-                .map(|(id, _)| i64::from(*id))
-        };
+        let tag = MOCK_TAGS
+            .iter()
+            .find(|(_, marked)| marked.replace(MARK, "<") == added)
+            .map(|(id, _)| i64::from(*id));
         let ids = plain
             .iter()
             .map(|text| match *text {
@@ -2235,36 +2084,6 @@ pub fn mock_reply_ids(text: &str) -> Vec<i32> {
         rest = &rest[len..];
     }
     ids.push(MOCK_EOS);
-    ids
-}
-
-/// Token ids for a mock Inkling-2 reply string plus a trailing
-/// `<|content_model_end_sampling|>` EOS if not already present. Marked tags
-/// (`"\u{fdd1}|content_thinking|>"`, etc.) become their mock special token
-/// ids; anything else (including plain-text `"<|content_thinking|>"`) is
-/// spelled out in byte ids.
-pub fn mock_inkling2_reply_ids(text: &str) -> Vec<i32> {
-    let mut ids = Vec::new();
-    let mut rest = text;
-    while let Some(first) = rest.chars().next() {
-        let len = match MOCK_INKLING2_TAGS
-            .iter()
-            .find(|(_, tag)| rest.starts_with(tag))
-        {
-            Some((id, tag)) => {
-                ids.push(*id);
-                tag.len()
-            }
-            None => {
-                ids.extend(rest[..first.len_utf8()].bytes().map(i32::from));
-                first.len_utf8()
-            }
-        };
-        rest = &rest[len..];
-    }
-    if ids.last() != Some(&MOCK_INKLING2_END_SAMPLING) {
-        ids.push(MOCK_INKLING2_END_SAMPLING);
-    }
     ids
 }
 
@@ -2981,7 +2800,6 @@ for line in sys.stdin:
             &build_qwen_test_tokenizer_json().to_string(),
         )
         .unwrap();
-        assert!(!detok.is_inkling2());
         assert_eq!(detok.added_len(), 8);
 
         // Basic BPE tokens with space and newline.
@@ -3053,36 +2871,6 @@ for line in sys.stdin:
         assert!(detok.try_decode_marked(&[256, 307]).is_none());
         // Out-of-range id triggers clean fallback (`None`).
         assert!(detok.try_decode_marked(&[9999]).is_none());
-    }
-
-    #[test]
-    fn native_detokenizer_marks_inkling2_special_reply_tags() {
-        let json = json!({
-            "version": "1.0",
-            "normalizer": null,
-            "decoder": {"type": "ByteLevel", "add_prefix_space": false},
-            "model": {
-                "type": "BPE",
-                "vocab": { encode_gpt2_bytes(b"hi"): 0 }
-            },
-            "added_tokens": [
-                {"id": 10, "content": "<|message_model|>", "special": true},
-                {"id": 11, "content": "<|content_thinking|>", "special": true},
-                {"id": 12, "content": "<|content_text|>", "special": true},
-                {"id": 13, "content": "<|content_invoke_tool_json|>", "special": true},
-                {"id": 14, "content": "<|end_message|>", "special": true},
-                {"id": 15, "content": "<|content_model_end_sampling|>", "special": true},
-                {"id": 16, "content": "<|endoftext|>", "special": true}
-            ]
-        });
-        let detok = NativeByteLevelDetokenizer::from_json_str(&json.to_string()).unwrap();
-        assert!(detok.is_inkling2());
-        // Inkling-2 reply tags are special=true yet MUST still be emitted marked in decode_marked,
-        // while non-reply specials like <|endoftext|> are skipped.
-        assert_eq!(
-            detok.decode_marked(&[10, 11, 0, 14, 16, 15]).unwrap(),
-            "\u{fdd1}|message_model|>\u{fdd1}|content_thinking|>hi\u{fdd1}|end_message|>\u{fdd1}|content_model_end_sampling|>"
-        );
     }
 
     #[test]

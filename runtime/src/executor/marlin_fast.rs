@@ -510,7 +510,8 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         self.prefer_m32_n256 || self.forced_config.as_deref() == Some(M32_N256_KERNEL_NAMES[0])
     }
 
-    pub fn forced_moe_block_size(&self) -> Option<u32> {
+    #[cfg(test)]
+    fn forced_moe_block_size(&self) -> Option<u32> {
         let name = self.forced_config.as_ref()?;
         self.gemms
             .iter()
@@ -518,7 +519,8 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             .map(|cfg| cfg.spec.constexprs["MOE_BLOCK_SIZE"])
     }
 
-    pub fn select_for_experts(
+    #[cfg(test)]
+    fn select_for_experts(
         &self,
         prob_m: u32,
         prob_n: u32,
@@ -1303,7 +1305,7 @@ mod tests {
     fn expert_aware_tiles_respect_routing_and_the_prefill_grid_cap() {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
-        let valid = TempDir::new("inkling");
+        let valid = TempDir::new("expert-tiles");
         write_mock_pack(&valid.0);
         let mut backend = MarlinFastBackend::load(&ctx, &valid.0, None).unwrap();
         assert!(backend.has_m16_kernels());

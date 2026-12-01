@@ -1,7 +1,6 @@
 //! Opt-in SM80 skinny-M BF16 GEMM backend for Qwen 3.8 Flash Next (Wave Q2a).
 //!
-//! Reuses the verified zero-shared-memory, zero-split-K-reduce kernels already
-//! built in `inkling_ops_cuda` (`tools/build_kernels.py --set inkling_ops_cuda`):
+//! Expects these kernels in the directory passed to `--qwen-skinny-bf16-kernels`:
 //! - `bf16_gemm_skinny_bf16_cuda` (`M <= 8`, 4 warps/CTA, 4 N-cols/CTA):
 //!   saturates narrow-N shapes like `hc_down` (`N=336`), `in_proj_ba` (`N=96`),
 //!   and `router` (`N=512`).
@@ -112,13 +111,13 @@ impl<'ctx> SkinnyGemmBackend<'ctx> {
                 "SkinnyGemmBackend::load called with mode=Off".to_owned(),
             ));
         }
-        let manifest = KernelManifest::read_native(directory, "inkling_ops_cuda")?;
+        let manifest = KernelManifest::read_native(directory, "skinny BF16 GEMM")?;
         let mut by_name: HashMap<String, KernelSpec> = HashMap::new();
         for spec in manifest.kernels {
             if spec.name == SKINNY_SCALAR_KERNEL || spec.name == SKINNY_TC_REG_KERNEL {
                 if by_name.insert(spec.name.clone(), spec).is_some() {
                     return Err(ExecutorError::Manifest(
-                        "inkling_ops_cuda manifest has duplicate skinny BF16 GEMM entry".to_owned(),
+                        "skinny BF16 GEMM manifest has a duplicate kernel entry".to_owned(),
                     ));
                 }
             }
@@ -128,7 +127,7 @@ impl<'ctx> SkinnyGemmBackend<'ctx> {
         if mode.needs_scalar() {
             let spec = by_name.get(SKINNY_SCALAR_KERNEL).ok_or_else(|| {
                 ExecutorError::Manifest(format!(
-                    "inkling_ops_cuda kernel set is missing {SKINNY_SCALAR_KERNEL}; rebuild inkling_ops_cuda"
+                    "skinny BF16 GEMM kernel set is missing {SKINNY_SCALAR_KERNEL}"
                 ))
             })?;
             validate_spec(spec, SKINNY_SCALAR_CUBIN, 4, "(cdiv(N, 4), 1, 1)")?;
@@ -137,7 +136,7 @@ impl<'ctx> SkinnyGemmBackend<'ctx> {
         if mode.needs_tc_reg() {
             let spec = by_name.get(SKINNY_TC_REG_KERNEL).ok_or_else(|| {
                 ExecutorError::Manifest(format!(
-                    "inkling_ops_cuda kernel set is missing {SKINNY_TC_REG_KERNEL}; rebuild inkling_ops_cuda"
+                    "skinny BF16 GEMM kernel set is missing {SKINNY_TC_REG_KERNEL}"
                 ))
             })?;
             validate_spec(spec, SKINNY_TC_REG_CUBIN, 1, "(cdiv(N, 8), 1, 1)")?;

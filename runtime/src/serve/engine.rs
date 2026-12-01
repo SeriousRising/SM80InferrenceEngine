@@ -11,15 +11,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use serde_json::Value;
 
 use crate::cuda::{Context, CublasLtTuning};
-use crate::execution_package::{ExecutionPackage, ExecutionShape, PackageError, ValidatedPackage};
-use crate::executor::dspark::DSPARK_MAX_DRAFTS;
+use crate::execution_package::{ExecutionPackage, PackageError, ValidatedPackage};
 use crate::executor::generate::{
     BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpDraftStop, MtpPipelineFinish,
     PeerAccess, PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput,
     TwoRankGenerator, absorb_prefill, draft_with_async_prefetch_and_post_launch,
 };
-use crate::executor::inkling2::MAX_STEP_TOKENS_LIMIT as MAX_INKLING2_STEP_TOKENS;
-use crate::executor::inkling2::{Inkling2KernelDirs, MAX_SLOTS_LIMIT as INKLING2_MAX_SLOTS};
 use crate::executor::mtp::{
     Accepted, AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_BATCH,
     DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS, DEFAULT_ADAPTIVE_MTP_THRESHOLD, DraftNextInput, ForcedRows,
@@ -57,12 +54,6 @@ pub const DEFAULT_MTP_C1_DEEP_CONTEXT: usize = 32_768;
 /// Every engine flag shared by `sm80-generate` and `sm80-serve`.
 #[derive(Clone)]
 pub struct EngineConfig {
-    pub inkling_loop_cd_logits: bool,
-    pub inkling_loop_cd_omega: f32,
-    pub inkling_loop_cd_adaptive: bool,
-    pub inkling_loop_cd_non_thinking_only: bool,
-    pub inkling_loop_cd_preserve_control_tokens: bool,
-    inkling_loop_cd_cli: LoopCdCli,
     pub rank0_package: Option<PathBuf>,
     pub rank1_package: Option<PathBuf>,
     pub mtp_package: Option<PathBuf>,
@@ -89,18 +80,6 @@ pub struct EngineConfig {
     /// `c1` on `--mtp-c1-drafts`/`--mtp-c1-deep-drafts` and `batch 2..=3` on `--mtp`.
     /// Requires `--mtp` and `1 <= N <= mtp`; default `None` (off).
     pub mtp_batch_drafts: Option<usize>,
-    /// Single-GPU Inkling-2 target package (`--package PATH`, shape `inkling2_loop`).
-    pub package: Option<PathBuf>,
-    /// Optional Inkling-2 DSpark drafter package (`--dspark-package PATH`, shape `inkling2_dspark`).
-    pub dspark_package: Option<PathBuf>,
-    /// Optional Inkling-2 DSpark speculative draft width (`--dspark-drafts K`, `0..=7`).
-    pub dspark_drafts: Option<usize>,
-    /// Inkling-2 SM80 MoE CUDA kernel pack directory (`--inkling-moe-kernels DIR`).
-    pub inkling_moe_kernels: Option<PathBuf>,
-    /// Inkling-2 SM80 Attention CUDA kernel pack directory (`--inkling-attn-kernels DIR`).
-    pub inkling_attn_kernels: Option<PathBuf>,
-    /// Inkling-2 SM80 Ops CUDA kernel pack directory (`--inkling-ops-kernels DIR`).
-    pub inkling_ops_kernels: Option<PathBuf>,
     pub draft_vocab_file: Option<PathBuf>,
     pub draft_vocab_size: Option<usize>,
     pub pp_peer: PpPeerRequest,
@@ -186,71 +165,6 @@ pub struct EngineConfig {
     /// with 2-thread async speculative prefetching and parallel prefill `madvise`
     /// on rank 0 (default off).
     pub fast_ple_stage: bool,
-    /// `--inkling-full-graphs` (Unit IK3): expand `Inkling2Executor` CUDA graph buckets
-    /// from `[1, 4, 8]` to `1..=64` with 64-entry FIFO eviction (default off).
-    pub inkling_full_graphs: bool,
-    pub inkling_serve_graphs: bool,
-    /// `--inkling-marlin-l1` (Unit IK3): request exact shared memory (~29 KB) instead of
-    /// `max_per_cta` on stock NVFP4 Marlin MoE to reclaim SM80 L1 cache (default off).
-    pub inkling_marlin_l1: bool,
-    /// `--inkling-fused-proj` (Unit IK3): fuse attention `wq_r_sink_gate`, non-core SWA `wkv`,
-    /// controller `[forget; gain]`, and `static_sconv4` residual epilogues with `0 B` extra
-    /// weight/scratch VRAM (default off).
-    pub inkling_fused_proj: bool,
-    pub inkling_greedy_argmax: bool,
-    pub inkling_fast_mgate: bool,
-    pub inkling_fast_ops: bool,
-    pub inkling_fast_ops_v2: bool,
-    pub inkling_fast_moe_align: bool,
-    pub inkling_moe_m64: bool,
-    pub inkling_attnres_vec4: bool,
-    pub inkling_skinny_bf16_gemm: bool,
-    pub inkling_skinny_bf16_m4: bool,
-    pub inkling_skinny_bf16_tc_reg: bool,
-    pub inkling_skinny_bf16_tc_reg_m4: bool,
-    pub inkling_attnres_smallm: bool,
-    pub inkling_moe_sconv_par8: bool,
-    pub inkling_packed_qkv_prep: bool,
-    pub inkling_fast_sconv_v3: bool,
-    pub inkling_attnres_v3: bool,
-    pub inkling_prefill_bm20: bool,
-    pub inkling_bm20_multiwave: bool,
-    pub inkling_bm20_weighted: bool,
-    pub inkling_global_bm20_fast: bool,
-    pub inkling_swa_bm20_tc: bool,
-    pub inkling_swa_bm20_split_fast: bool,
-    pub inkling_fast_attn_merge: bool,
-    pub inkling_mgate_vec4: bool,
-    pub inkling_autotune_cublaslt: bool,
-    pub inkling_prefill_bm80: bool,
-    pub inkling_verify_bm5: bool,
-    pub inkling_moe_e128: bool,
-    pub inkling_moe_m16: bool,
-    pub inkling_moe_m32: bool,
-    pub inkling_moe_m32_n256: bool,
-    pub inkling_fast_router_gemm: bool,
-    pub inkling_fused_moe_sconv: bool,
-    pub inkling_fused_moe_sconv_v2: bool,
-    pub inkling_mxfp8_s3: bool,
-    pub inkling_moe_fused_swiglu: bool,
-    pub inkling_moe_fused_router: bool,
-    pub inkling_fast_router_m64: bool,
-    pub inkling_swa_splitk: bool,
-    pub inkling_swa_splitk_fast: bool,
-    pub inkling_batched_mgate: bool,
-    pub dspark_fast_draft: bool,
-    pub dspark_fused_head: bool,
-    /// `--inkling-prefill-bm5` uses five-query SWA and Global tiles for prefill.
-    pub inkling_prefill_bm5: bool,
-    /// `--inkling-prefill-last-logits` (Unit IK3): run `unembed + lm_topk_softcap` only on
-    /// sequence-final prefill rows instead of all `M=256` chunk rows (default off).
-    pub inkling_prefill_last_logits: bool,
-    /// `--dspark-cuda-graph` (Unit IK1): capture/replay CUDA graphs for `DSparkDrafter`'s
-    /// 3-layer block-8 backbone + `unembed_eff` base GEMM (default off).
-    pub dspark_cuda_graph: bool,
-    /// `--dspark-fold-cache DIR` (Unit IK1): SHA-256-verified disk cache directory for
-    /// FP64-folded `MarkovHead` weights (`<0.2 s` warm startup; default off).
-    pub dspark_fold_cache: Option<PathBuf>,
     qwen_hc_cuda_max_m_cli: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
@@ -268,12 +182,6 @@ impl Default for EngineConfig {
             mtp_c1_deep_drafts: None,
             mtp_c1_deep_context: None,
             mtp_batch_drafts: None,
-            package: None,
-            dspark_package: None,
-            dspark_drafts: None,
-            inkling_moe_kernels: None,
-            inkling_attn_kernels: None,
-            inkling_ops_kernels: None,
             draft_vocab_file: None,
             draft_vocab_size: None,
             pp_peer: PpPeerRequest::Auto,
@@ -318,63 +226,6 @@ impl Default for EngineConfig {
             mtp_tree_deep_sampled: false,
             mtp_tree_proposal_presence: false,
             fast_ple_stage: false,
-            inkling_full_graphs: false,
-            inkling_serve_graphs: false,
-            inkling_marlin_l1: false,
-            inkling_fused_proj: false,
-            inkling_loop_cd_logits: false,
-            inkling_loop_cd_omega: 0.0,
-            inkling_loop_cd_adaptive: true,
-            inkling_loop_cd_non_thinking_only: true,
-            inkling_loop_cd_preserve_control_tokens: true,
-            inkling_loop_cd_cli: LoopCdCli::default(),
-            inkling_greedy_argmax: false,
-            inkling_fast_mgate: false,
-            inkling_fast_ops: false,
-            inkling_fast_ops_v2: false,
-            inkling_fast_moe_align: false,
-            inkling_moe_m64: false,
-            inkling_attnres_vec4: false,
-            inkling_skinny_bf16_gemm: false,
-            inkling_skinny_bf16_m4: false,
-            inkling_skinny_bf16_tc_reg: false,
-            inkling_skinny_bf16_tc_reg_m4: false,
-            inkling_attnres_smallm: false,
-            inkling_moe_sconv_par8: false,
-            inkling_packed_qkv_prep: false,
-            inkling_fast_sconv_v3: false,
-            inkling_attnres_v3: false,
-            inkling_prefill_bm20: false,
-            inkling_bm20_multiwave: false,
-            inkling_bm20_weighted: false,
-            inkling_global_bm20_fast: false,
-            inkling_swa_bm20_tc: false,
-            inkling_swa_bm20_split_fast: false,
-            inkling_fast_attn_merge: false,
-            inkling_mgate_vec4: false,
-            inkling_autotune_cublaslt: false,
-            inkling_prefill_bm80: false,
-            inkling_verify_bm5: false,
-            inkling_moe_e128: false,
-            inkling_moe_m16: false,
-            inkling_moe_m32: false,
-            inkling_moe_m32_n256: false,
-            inkling_fast_router_gemm: false,
-            inkling_fused_moe_sconv: false,
-            inkling_fused_moe_sconv_v2: false,
-            inkling_mxfp8_s3: false,
-            inkling_moe_fused_swiglu: false,
-            inkling_moe_fused_router: false,
-            inkling_fast_router_m64: false,
-            inkling_swa_splitk: false,
-            inkling_swa_splitk_fast: false,
-            inkling_batched_mgate: false,
-            dspark_fast_draft: false,
-            dspark_fused_head: false,
-            inkling_prefill_bm5: false,
-            inkling_prefill_last_logits: false,
-            dspark_cuda_graph: false,
-            dspark_fold_cache: None,
             qwen_hc_cuda_max_m_cli: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
@@ -384,49 +235,6 @@ impl Default for EngineConfig {
 
 pub const ENGINE_USAGE: &str = "\
  --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
- --package FILE.qep [--dspark-package FILE.qep --dspark-drafts K]  single-GPU Inkling-2 target (inkling2_loop) + optional DSpark drafter (K in 0..=7)\n\
- --inkling-moe-kernels DIR --inkling-attn-kernels DIR --inkling-ops-kernels DIR  Inkling-2 SM80 CUDA kernel packs (default to siblings under --kernels)\n\
- --inkling-full-graphs        opt-in Inkling-2 CUDA graph buckets 1..=64 with 64-entry FIFO eviction (requires --cuda-graph; default off)\n\
- --inkling-marlin-l1          opt-in exact ~29 KB shared-memory request on stock NVFP4 Marlin MoE to reclaim SM80 L1 cache (default off)\n\
- --inkling-greedy-argmax      opt-in Inkling-2 greedy argmax kernels (default off)\n\
- --inkling-fast-mgate        opt-in Inkling-2 Tensor Core MessageGate, requires --inkling-fused-proj (default off)\n\
- --inkling-fused-proj         opt-in zero-VRAM fused Inkling-2 attention/MessageGate projections & static_sconv4 epilogues (default off)\n\
- --inkling-fast-ops          Use Wave 2 residual and convolution kernels (default off)\n\
- --inkling-fast-ops-v2       Use Wave 5 residual and convolution kernels (requires --inkling-fast-ops, default off)\n\
- --inkling-moe-m64          Use M64 Marlin MoE at 768 tokens or more (requires --marlin-moe-fast, default off)\n\
- --inkling-attnres-vec4     Use vec4 attention residual kernels above 64 tokens (default off)\n\
- --inkling-skinny-bf16-gemm Use skinny BF16 GEMM kernels for up to 8 rows (default off)\n\
- --inkling-skinny-bf16-m4 Cap scalar skinny BF16 GEMMs at 4 rows (requires --inkling-skinny-bf16-gemm, default off)\n\
- --inkling-skinny-bf16-tc-reg Use register-direct BF16 GEMMs through M=16 for dense N,K >= 256 (starts at M=5 with scalar, default off)\n\
- --inkling-skinny-bf16-tc-reg-m4 Start register-direct BF16 GEMMs at 4 rows (requires both scalar and register-direct flags, default off)\n\
- --inkling-attnres-smallm   Use 576-thread attention residual kernels for up to 64 tokens (default off)\n\
- --inkling-moe-sconv-par8   Fuse MoE reduction into parallel FIR during eager prefill (requires --inkling-fused-proj and --inkling-fast-ops, default off)\n\
- --inkling-fast-moe-align   Use fast MoE alignment and extend eligible fused routing to 64 tokens (default off)\n\
- --inkling-packed-qkv-prep  Prepare QKV directly from fused QRSG output (requires --inkling-fused-proj, default off)\n\
- --inkling-fast-sconv-v3    Use vectorized convolution epilogues and strided SWA KV (requires --inkling-fast-ops-v2 and --inkling-fused-proj, default off)\n\
- --inkling-loop-cd-logits     Enable Inkling-2 LoopCD logits during decode and verify (default off)\n\
- --inkling-loop-cd-omega N    Maximum contrast weight in 0..=2 (default 0.5 when enabled)\n\
- --inkling-loop-cd-adaptive | --inkling-loop-cd-fixed (default adaptive)\n\
- --inkling-loop-cd-non-thinking-only | --inkling-loop-cd-all-blocks (default non-thinking-only)\n\
- --inkling-loop-cd-preserve-control-tokens | --inkling-loop-cd-no-preserve-control-tokens (default preserve)\n\
- --inkling-swa-bm20-split-fast  Use the fast BM20 SWA Split-K kernel (requires --inkling-prefill-bm20, --inkling-swa-splitk-fast, and --inkling-bm20-multiwave, conflicts with --inkling-swa-bm20-tc, default off)\n\
- --inkling-global-bm20-fast  Use the fast weighted Global BM20 kernel (requires --inkling-prefill-bm20 and --inkling-bm20-weighted, conflicts with --inkling-prefill-bm80, default off)\n\
- --inkling-fast-router-m64   Use the eight-warp fused router for 9..=64-token steps with MOE_BLOCK_SIZE < 32 (requires --inkling-moe-fused-router and --inkling-fast-moe-align, conflicts with --marlin-moe-fast-config overrides forcing MOE_BLOCK_SIZE >= 32, default off)\n\
- --inkling-prefill-bm20      Use 20-query attention tiles for prefill (default off)\n\
- --inkling-prefill-bm80      Use BM20 SWA and BM80 Global prefill attention (default off)\n\
- --inkling-verify-bm5        Use 5-query attention tiles for speculative verification (default off)\n\
- --inkling-moe-e128          Select Marlin tiles for 128 experts (requires --marlin-moe-fast) (default off)\n\
- --inkling-moe-m16           Use 16-row MoE tiles for larger batches (requires --marlin-moe-fast) (default off)\n\
- --inkling-moe-fused-swiglu  Fuse SwiGLU into Marlin w13 (requires --marlin-moe-fast with auto tile selection) (default off)\n\
- --inkling-moe-fused-router  Fuse routing and alignment for eligible steps of up to 8 tokens (default off)\n\
- --inkling-swa-splitk        Use Split-K sliding-window attention on eligible decode and BM5 steps (default off)\n\
- --inkling-swa-splitk-fast   Enable fast BM20 SWA Split-K (requires --inkling-swa-splitk unless --inkling-swa-bm20-split-fast is set, default off)\n\
- --inkling-batched-mgate     Batch the Q/K/V MessageGate projections (requires --inkling-fast-ops-v2 and --inkling-fused-proj, default off)\n\
- --dspark-fast-draft         Use fused DSpark projections and device-resident greedy drafting (default off)\n\
- --inkling-prefill-bm5        opt-in SM80 BM_Q=5 query-tiled FlashAttention-2 Inkling-2 prefill kernels (default off)\n\
- --inkling-prefill-last-logits  opt-in sequence-final-only unembed + lm_topk during Inkling-2 prefill (default off)\n\
- --dspark-cuda-graph          opt-in CUDA graph capture/replay for DSpark 3-layer draft backbone (default off)\n\
- --dspark-fold-cache DIR      SHA-256-verified disk cache directory for FP64-folded DSpark MarkovHead weights (default off)\n\
  --device0 N --device1 N       CUDA ordinals (defaults 0 and 1)\n\
  --eos-id N                   the only end token (default: the checkpoint's eos ids and <|im_start|>)\n\
  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
@@ -482,23 +290,7 @@ pub const ENGINE_USAGE: &str = "\
  --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
  --pp-split S                 rank 0 runs layers 0..S-1, rank 1 runs S..47 + head (2..=47, default 24)\n\
  --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
- --prefill-chunk N            prompt tokens per step (default 5, max 4096 on Qwen or 1024 on Inkling-2)\n\
- --inkling-moe-m32         use M32 MoE tiles at 384+ tokens (requires --marlin-moe-fast; default off)\n\
- --inkling-moe-m32-n256    prefer N256 for M32 MoE tiles (requires --inkling-moe-m32; default off)\n\
- --inkling-bm20-multiwave  use multiwave BM20 attention splits (requires --inkling-prefill-bm20; default off)\n\
- --inkling-fast-router-gemm  use the dedicated BF16 router GEMM at M <= 16 (default off)\n\
- --inkling-fused-moe-sconv   use wide fused MoE sconv and vectorized MoE reduction (default off)\n\
- --inkling-bm20-weighted  use cost-weighted global BM20 splits (requires --inkling-prefill-bm20, default off)\n\
- --inkling-swa-bm20-tc  use Tensor Core SWA BM20 attention (requires --inkling-prefill-bm20, default off)\n\
- --inkling-fast-attn-merge  use the fast split attention merge (default off)\n\
- --inkling-mgate-vec4  use vectorized MessageGate normalization (requires --inkling-fast-ops, default off)\n\
- --inkling-autotune-cublaslt  tune Inkling-2 and DSpark GEMMs at startup (requires --gemm cublas, default off)\n\
- --inkling-fused-moe-sconv-v2  fuse MoE reduction and sconv with active --inkling-fused-proj (default off)\n\
- --inkling-attnres-v3     use staged AttnRes v3 (requires --inkling-fast-ops, default off)\n\
- --inkling-mxfp8-s3        use M8 N128 3-stage MXFP8 MoE kernels (default off)\n\
-                           takes precedence over --inkling-moe-e128 for M8 MXFP8\n\
- --inkling-serve-graphs    capture decode and uniform verify graphs (requires --cuda-graph; default off)\n\
- --dspark-fused-head       fuse the Markov projection and greedy argmax (requires --inkling-greedy-argmax; default off)\n\
+ --prefill-chunk N            prompt tokens per step (default 5, max 4096)\n\
  --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
  --pp-peer-double-buffer       double-buffer rank 0 overlapped prefill peer payload into dedicated peer_staging VRAM to hide PCIe P2P wait (requires --pp-overlap-prefill and --pp-peer auto|on; default off)\n\
  --pp-prefill-async-dma        Wave P2 opt-in dedicated GPU-1 async P2P DMA stream + 2-slot receive ring and async MTP embed H2D overlap during overlapped prefill (requires --pp-overlap-prefill, --pp-peer-double-buffer, and --pp-peer auto|on; ~75 MiB GPU 1 / 0 B GPU 0 when on, 0 B when off; default off)\n\
@@ -559,7 +351,7 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-skip-prefill-final-hc Wave P3 opt-in skipping wasted FinalHC mixer on non-final prefill chunks (preserving Rank-1 hc_combine for MTP target_multi) and slicing FinalHC to last rows on final prefill chunks (requires --qwen-prefill-last-logits; 0 B extra VRAM; default off)\n\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
  --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
- --qwen-skinny-bf16-kernels DIR  inkling_ops_cuda directory containing bf16_gemm_skinny/tc_reg cubins\n\
+ --qwen-skinny-bf16-kernels DIR  required pack directory for --qwen-skinny-bf16\n\
  --qwen-fused-mlp-tc          Wave D7 (Q47) opt-in zero-global-split-K SM80 Tensor-Core BF16 GEMM for fused_mlp ([1800, 2560] at M=1..8; requires --small-gemm fused and --gemm cublas; 0 B extra VRAM; default off)\n\
  --qwen-fused-shared-down     Wave V2A opt-in fused silu_and_mul+shared_down SM80 TC BF16 kernel for M=1..8 [2560, 640] (requires --gemm cublas; 0 B extra VRAM; default off)\n\
  --small-gemm-prepack-b       Wave V2A opt-in load-time tile-major MMA prepack of small_gemm_cuda BF16 weights into dedicated pre-accounted VRAM (requires --qwen-fused-mlp-tc or --qwen-fused-shared-down; default off)\n\
@@ -577,37 +369,6 @@ pub const ENGINE_USAGE: &str = "\
  --fast-native-detokenizer    Wave V5C opt-in in-process Rust ByteLevel detokenizer parsed once from checkpoint tokenizer.json (0 B extra VRAM; falls back cleanly to helper if unsupported; default off)\n\
  --fast-startup-parallel      Wave V5C opt-in multi-threaded single-pass startup: overlaps parallel PLE shard hashing with concurrent Rank 0 & Rank 1 single-pass upload+SHA-256 (100% verified; default off)\n\
  --fast-startup-single-pass   Wave V5C opt-in single-pass hash-during-upload for inline .qep tensors and 8-wide AVX2 batched 256 MiB ping-pong device upload (100% verified; default off)";
-
-#[derive(Clone, Debug, Default)]
-struct LoopCdCli {
-    omega: bool,
-    adaptive: Option<bool>,
-    non_thinking_only: Option<bool>,
-    preserve_control_tokens: Option<bool>,
-}
-
-impl LoopCdCli {
-    fn used(&self) -> bool {
-        self.omega
-            || self.adaptive.is_some()
-            || self.non_thinking_only.is_some()
-            || self.preserve_control_tokens.is_some()
-    }
-
-    fn mode(
-        selected: &mut Option<bool>,
-        argument: &str,
-        positive: &str,
-        negative: &str,
-    ) -> Result<bool, String> {
-        let value = argument == positive;
-        if selected.is_some_and(|previous| previous != value) {
-            return Err(format!("{positive} conflicts with {negative}"));
-        }
-        *selected = Some(value);
-        Ok(value)
-    }
-}
 
 impl EngineConfig {
     /// Consumes one engine flag (and its value, if any) from `args`.
@@ -745,110 +506,9 @@ impl EngineConfig {
             "--mtp-tree-single-graph" => self.mtp_tree_single_graph = true,
             "--mtp-tree-proposal-presence" => self.mtp_tree_proposal_presence = true,
             "--mtp-tree-deep-sampled" => self.mtp_tree_deep_sampled = true,
-            "--inkling-full-graphs" => self.inkling_full_graphs = true,
-            "--inkling-serve-graphs" => self.inkling_serve_graphs = true,
-            "--inkling-marlin-l1" => self.inkling_marlin_l1 = true,
-            "--inkling-fused-proj" => self.inkling_fused_proj = true,
-            "--inkling-loop-cd-logits" => {
-                self.inkling_loop_cd_logits = true;
-                if !self.inkling_loop_cd_cli.omega {
-                    self.inkling_loop_cd_omega = 0.5;
-                }
-            }
-            "--inkling-loop-cd-omega" => {
-                self.inkling_loop_cd_omega = args
-                    .next()
-                    .ok_or("--inkling-loop-cd-omega needs a value")?
-                    .parse()
-                    .map_err(|_| "--inkling-loop-cd-omega must be finite and in 0.0..=2.0")?;
-                if !(0.0..=2.0).contains(&self.inkling_loop_cd_omega) {
-                    return Err(
-                        "--inkling-loop-cd-omega must be finite and in 0.0..=2.0".to_owned()
-                    );
-                }
-                self.inkling_loop_cd_cli.omega = true;
-            }
-            "--inkling-loop-cd-adaptive" | "--inkling-loop-cd-fixed" => {
-                self.inkling_loop_cd_adaptive = LoopCdCli::mode(
-                    &mut self.inkling_loop_cd_cli.adaptive,
-                    argument,
-                    "--inkling-loop-cd-adaptive",
-                    "--inkling-loop-cd-fixed",
-                )?;
-            }
-            "--inkling-loop-cd-non-thinking-only" | "--inkling-loop-cd-all-blocks" => {
-                self.inkling_loop_cd_non_thinking_only = LoopCdCli::mode(
-                    &mut self.inkling_loop_cd_cli.non_thinking_only,
-                    argument,
-                    "--inkling-loop-cd-non-thinking-only",
-                    "--inkling-loop-cd-all-blocks",
-                )?;
-            }
-            "--inkling-loop-cd-preserve-control-tokens"
-            | "--inkling-loop-cd-no-preserve-control-tokens" => {
-                self.inkling_loop_cd_preserve_control_tokens = LoopCdCli::mode(
-                    &mut self.inkling_loop_cd_cli.preserve_control_tokens,
-                    argument,
-                    "--inkling-loop-cd-preserve-control-tokens",
-                    "--inkling-loop-cd-no-preserve-control-tokens",
-                )?;
-            }
-            "--inkling-greedy-argmax" => self.inkling_greedy_argmax = true,
-            "--inkling-fast-mgate" => self.inkling_fast_mgate = true,
-            "--inkling-fast-ops" => self.inkling_fast_ops = true,
-            "--inkling-fast-ops-v2" => self.inkling_fast_ops_v2 = true,
-            "--inkling-fast-moe-align" => self.inkling_fast_moe_align = true,
-            "--inkling-moe-m64" => self.inkling_moe_m64 = true,
-            "--inkling-attnres-vec4" => self.inkling_attnres_vec4 = true,
-            "--inkling-skinny-bf16-gemm" => self.inkling_skinny_bf16_gemm = true,
-            "--inkling-skinny-bf16-m4" => self.inkling_skinny_bf16_m4 = true,
-            "--inkling-skinny-bf16-tc-reg" => self.inkling_skinny_bf16_tc_reg = true,
-            "--inkling-skinny-bf16-tc-reg-m4" => self.inkling_skinny_bf16_tc_reg_m4 = true,
-            "--inkling-attnres-smallm" => self.inkling_attnres_smallm = true,
-            "--inkling-moe-sconv-par8" => self.inkling_moe_sconv_par8 = true,
-            "--inkling-packed-qkv-prep" => self.inkling_packed_qkv_prep = true,
-            "--inkling-fast-sconv-v3" => self.inkling_fast_sconv_v3 = true,
-            "--inkling-attnres-v3" => self.inkling_attnres_v3 = true,
-            "--inkling-prefill-bm20" => self.inkling_prefill_bm20 = true,
-            "--inkling-bm20-multiwave" => self.inkling_bm20_multiwave = true,
-            "--inkling-bm20-weighted" => self.inkling_bm20_weighted = true,
-            "--inkling-global-bm20-fast" => self.inkling_global_bm20_fast = true,
-            "--inkling-swa-bm20-tc" => self.inkling_swa_bm20_tc = true,
-            "--inkling-swa-bm20-split-fast" => self.inkling_swa_bm20_split_fast = true,
-            "--inkling-fast-attn-merge" => self.inkling_fast_attn_merge = true,
-            "--inkling-mgate-vec4" => self.inkling_mgate_vec4 = true,
-            "--inkling-autotune-cublaslt" => self.inkling_autotune_cublaslt = true,
-            "--inkling-prefill-bm80" => self.inkling_prefill_bm80 = true,
-            "--inkling-verify-bm5" => self.inkling_verify_bm5 = true,
-            "--inkling-moe-e128" => self.inkling_moe_e128 = true,
-            "--inkling-moe-m16" => self.inkling_moe_m16 = true,
-            "--inkling-moe-m32" => self.inkling_moe_m32 = true,
-            "--inkling-moe-m32-n256" => self.inkling_moe_m32_n256 = true,
-            "--inkling-fast-router-gemm" => self.inkling_fast_router_gemm = true,
-            "--inkling-fused-moe-sconv" => self.inkling_fused_moe_sconv = true,
-            "--inkling-fused-moe-sconv-v2" => self.inkling_fused_moe_sconv_v2 = true,
-            "--inkling-mxfp8-s3" => self.inkling_mxfp8_s3 = true,
-            "--inkling-moe-fused-swiglu" => self.inkling_moe_fused_swiglu = true,
-            "--inkling-moe-fused-router" => self.inkling_moe_fused_router = true,
-            "--inkling-fast-router-m64" => self.inkling_fast_router_m64 = true,
-            "--inkling-swa-splitk" => self.inkling_swa_splitk = true,
-            "--inkling-swa-splitk-fast" => self.inkling_swa_splitk_fast = true,
-            "--inkling-batched-mgate" => self.inkling_batched_mgate = true,
-            "--dspark-fast-draft" => self.dspark_fast_draft = true,
-            "--dspark-fused-head" => self.dspark_fused_head = true,
-            "--inkling-prefill-bm5" => self.inkling_prefill_bm5 = true,
-            "--inkling-prefill-last-logits" => self.inkling_prefill_last_logits = true,
-            "--dspark-cuda-graph" => self.dspark_cuda_graph = true,
             "--rank0-package"
             | "--rank1-package"
             | "--mtp-package"
-            | "--package"
-            | "--dspark-package"
-            | "--dspark-drafts"
-            | "--dspark-fold-cache"
-            | "--inkling-moe-kernels"
-            | "--inkling-attn-kernels"
-            | "--inkling-ops-kernels"
             | "--pp-peer"
             | "--pp-split"
             | "--prefill-dequant-cache-mib"
@@ -931,23 +591,6 @@ impl EngineConfig {
             "--rank0-package" => self.rank0_package = Some(PathBuf::from(value)),
             "--rank1-package" => self.rank1_package = Some(PathBuf::from(value)),
             "--mtp-package" => self.mtp_package = Some(PathBuf::from(value)),
-            "--package" => self.package = Some(PathBuf::from(value)),
-            "--dspark-package" => self.dspark_package = Some(PathBuf::from(value)),
-            "--dspark-drafts" => {
-                self.dspark_drafts = Some(
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|count| *count <= DSPARK_MAX_DRAFTS)
-                        .ok_or_else(|| {
-                            format!("--dspark-drafts must be in 0..={DSPARK_MAX_DRAFTS}")
-                        })?,
-                )
-            }
-            "--dspark-fold-cache" => self.dspark_fold_cache = Some(PathBuf::from(value)),
-            "--inkling-moe-kernels" => self.inkling_moe_kernels = Some(PathBuf::from(value)),
-            "--inkling-attn-kernels" => self.inkling_attn_kernels = Some(PathBuf::from(value)),
-            "--inkling-ops-kernels" => self.inkling_ops_kernels = Some(PathBuf::from(value)),
             "--pp-peer" => {
                 self.pp_peer = match value.as_str() {
                     "auto" => PpPeerRequest::Auto,
@@ -969,7 +612,7 @@ impl EngineConfig {
                     .map_err(|_| "--prefill-dequant-cache-mib requires a nonnegative integer")?
             }
             "--prefill-chunk" => {
-                let max_prefill = MAX_LARGE_STEP_TOKENS.max(MAX_INKLING2_STEP_TOKENS);
+                let max_prefill = MAX_LARGE_STEP_TOKENS;
                 self.prefill_chunk = value
                     .parse::<usize>()
                     .ok()
@@ -980,9 +623,7 @@ impl EngineConfig {
                 self.mtp = value
                     .parse::<usize>()
                     .ok()
-                    .filter(|count| {
-                        (1..=MAX_EXTENDED_DRAFTS.max(DSPARK_MAX_DRAFTS)).contains(count)
-                    })
+                    .filter(|count| (1..=MAX_EXTENDED_DRAFTS).contains(count))
                     .ok_or_else(|| format!("--mtp must be in 1..={MAX_EXTENDED_DRAFTS}"))?
             }
             "--mtp-c1-drafts" => {
@@ -1043,7 +684,7 @@ impl EngineConfig {
                     value
                         .parse::<usize>()
                         .ok()
-                        .filter(|k| (1..=MAX_EXTENDED_DRAFTS.max(DSPARK_MAX_DRAFTS)).contains(k))
+                        .filter(|k| (1..=MAX_EXTENDED_DRAFTS).contains(k))
                         .ok_or_else(|| {
                             format!(
                                 "--adaptive-mtp-min-drafts must be in 1..={MAX_EXTENDED_DRAFTS}"
@@ -1242,7 +883,7 @@ impl EngineConfig {
                     value
                         .parse()
                         .ok()
-                        .filter(|slots| (1..=INKLING2_MAX_SLOTS).contains(slots))
+                        .filter(|slots| (1..=MAX_REQUESTS).contains(slots))
                         .ok_or_else(|| format!("--slots must be in 1..={MAX_REQUESTS}"))?,
                 )
             }
@@ -1253,48 +894,20 @@ impl EngineConfig {
 
     /// Cross-flag checks both binaries share; resolves `--gemm`.
     pub fn finish(&mut self) -> Result<(), String> {
-        let inkling2 = self.is_inkling2();
         self.options.validate_int4_projections()?;
-        if inkling2
-            && (!self.options.int4_projections.is_empty()
-                || self.options.draft_head == DraftHead::W4a16)
-        {
-            return Err("W4A16 dense projections and draft heads require the Qwen executor".into());
-        }
-        let prefill_limit = if inkling2 {
-            MAX_INKLING2_STEP_TOKENS
-        } else {
-            MAX_LARGE_STEP_TOKENS
-        };
+        let prefill_limit = MAX_LARGE_STEP_TOKENS;
         if !(1..=prefill_limit).contains(&self.prefill_chunk) {
             return Err(format!("--prefill-chunk must be in 1..={prefill_limit}"));
         }
-        if self.package.is_some() && self.rank0_package.is_some() {
-            return Err("--package cannot be combined with --rank0-package".to_owned());
-        }
-        if self.package.is_some() && self.rank1_package.is_some() {
-            return Err(
-                "--package (single-GPU Inkling-2) cannot be combined with --rank1-package"
-                    .to_owned(),
-            );
-        }
-        if self.dspark_package.is_some() && self.mtp_package.is_some() {
-            return Err("--dspark-package cannot be combined with --mtp-package".to_owned());
-        }
-        if self.dspark_drafts.is_some() && self.mtp > 0 {
-            return Err("--dspark-drafts cannot be combined with --mtp".to_owned());
-        }
-        if !inkling2
-            && let Some(slots) = self.options.slots
+        if let Some(slots) = self.options.slots
             && slots > MAX_REQUESTS
         {
             return Err(format!("--slots must be in 1..={MAX_REQUESTS}"));
         }
-        if !inkling2 && self.mtp > MAX_EXTENDED_DRAFTS {
+        if self.mtp > MAX_EXTENDED_DRAFTS {
             return Err(format!("--mtp must be in 1..={MAX_EXTENDED_DRAFTS}"));
         }
-        if !inkling2
-            && let Some(min_drafts) = self.adaptive_mtp_min_drafts
+        if let Some(min_drafts) = self.adaptive_mtp_min_drafts
             && min_drafts > MAX_EXTENDED_DRAFTS
         {
             return Err(format!(
@@ -1302,11 +915,6 @@ impl EngineConfig {
             ));
         }
         if let Some(c1) = self.mtp_c1_drafts {
-            if inkling2 {
-                return Err(
-                    "--mtp-c1-drafts is only supported on Qwen 3.8 (not Inkling-2)".to_owned(),
-                );
-            }
             if self.mtp == 0 {
                 return Err("--mtp-c1-drafts requires --mtp".to_owned());
             }
@@ -1317,12 +925,6 @@ impl EngineConfig {
             }
         }
         if self.mtp_c1_adaptive_ema {
-            if inkling2 {
-                return Err(
-                    "--mtp-c1-adaptive-ema is only supported on Qwen 3.8 (not Inkling-2)"
-                        .to_owned(),
-                );
-            }
             if self.mtp_c1_drafts.is_none_or(|c1| c1 < 6) {
                 return Err("--mtp-c1-adaptive-ema requires --mtp-c1-drafts 6 or more".to_owned());
             }
@@ -1336,11 +938,6 @@ impl EngineConfig {
             return Err("--mtp-c1-deep-context must be 1 or more".to_owned());
         }
         if let Some(deep) = self.mtp_c1_deep_drafts {
-            if inkling2 {
-                return Err(
-                    "--mtp-c1-deep-drafts is only supported on Qwen 3.8 (not Inkling-2)".to_owned(),
-                );
-            }
             if self.mtp == 0 {
                 return Err("--mtp-c1-deep-drafts requires --mtp".to_owned());
             }
@@ -1359,11 +956,6 @@ impl EngineConfig {
             }
         }
         if let Some(batch_d) = self.mtp_batch_drafts {
-            if inkling2 {
-                return Err(
-                    "--mtp-batch-drafts is only supported on Qwen 3.8 (not Inkling-2)".to_owned(),
-                );
-            }
             if self.mtp == 0 {
                 return Err("--mtp-batch-drafts requires --mtp".to_owned());
             }
@@ -1385,8 +977,7 @@ impl EngineConfig {
         if self.options.save_cublaslt_tuning.is_some() && !self.options.cublaslt_autotune_startup {
             return Err("--save-cublaslt-tuning requires --cublaslt-autotune-startup".to_owned());
         }
-        if !inkling2
-            && self.options.cublaslt_autotune_startup
+        if self.options.cublaslt_autotune_startup
             && matches!(self.options.gemm, GemmBackend::Triton)
         {
             return Err(
@@ -1394,8 +985,7 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if !inkling2
-            && self.options.cublaslt_tuning.is_some()
+        if self.options.cublaslt_tuning.is_some()
             && matches!(self.options.gemm, GemmBackend::Triton)
         {
             return Err(
@@ -1403,8 +993,7 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if !inkling2
-            && matches!(self.options.moe_backend, MoeBackend::Triton)
+        if matches!(self.options.moe_backend, MoeBackend::Triton)
             && self.options.marlin_kernels.is_some()
         {
             return Err(
@@ -1417,302 +1006,15 @@ impl EngineConfig {
         if !self.options.marlin_moe_fast && self.options.marlin_moe_fast_config.is_some() {
             return Err("--marlin-moe-fast-config requires --marlin-moe-fast".to_owned());
         }
-        if !inkling2
-            && self.options.marlin_moe_fast
-            && matches!(self.options.moe_backend, MoeBackend::Triton)
-        {
+        if self.options.marlin_moe_fast && matches!(self.options.moe_backend, MoeBackend::Triton) {
             return Err(
                 "--marlin-moe-fast requires --moe-backend marlin or marlin-hybrid".to_owned(),
             );
         }
-        if self.options.marlin_moe_fast && self.inkling_marlin_l1 {
-            return Err(
-                "--inkling-marlin-l1 cannot be combined with --marlin-moe-fast (Marlin fast kernels already use exact shared memory)"
-                    .to_owned(),
-            );
-        }
-        if self.inkling_prefill_bm5 && self.inkling_prefill_bm80 {
-            return Err(
-                "--inkling-prefill-bm5 and --inkling-prefill-bm80 are mutually exclusive"
-                    .to_owned(),
-            );
-        }
-        if self.inkling_fast_ops_v2 && !self.inkling_fast_ops {
-            return Err("--inkling-fast-ops-v2 requires --inkling-fast-ops".to_owned());
-        }
-        if self.inkling_packed_qkv_prep && !self.inkling_fused_proj {
-            return Err("--inkling-packed-qkv-prep requires --inkling-fused-proj".to_owned());
-        }
-        if self.inkling_fast_sconv_v3 && !(self.inkling_fast_ops_v2 && self.inkling_fused_proj) {
-            return Err(
-                "--inkling-fast-sconv-v3 requires --inkling-fast-ops-v2 and --inkling-fused-proj"
-                    .to_owned(),
-            );
-        }
-        if self.inkling_swa_splitk_fast
-            && !(self.inkling_swa_splitk || self.inkling_swa_bm20_split_fast)
-        {
-            return Err("--inkling-swa-splitk-fast requires --inkling-swa-splitk".to_owned());
-        }
-        if self.inkling_batched_mgate && !(self.inkling_fast_ops_v2 && self.inkling_fused_proj) {
-            return Err(
-                "--inkling-batched-mgate requires --inkling-fast-ops-v2 and --inkling-fused-proj"
-                    .to_owned(),
-            );
-        }
-        if self.inkling_prefill_bm5 && self.inkling_prefill_bm20 {
-            return Err(
-                "--inkling-prefill-bm5 and --inkling-prefill-bm20 are mutually exclusive"
-                    .to_owned(),
-            );
-        }
-        if self.prefill_chunk <= 1 {
-            for (enabled, flag) in [
-                (self.inkling_prefill_bm5, "--inkling-prefill-bm5"),
-                (self.inkling_prefill_bm20, "--inkling-prefill-bm20"),
-                (self.inkling_prefill_bm80, "--inkling-prefill-bm80"),
-            ] {
-                if enabled {
-                    return Err(format!("{flag} requires --prefill-chunk greater than 1"));
-                }
-            }
-        }
-        if self.inkling_moe_m16
-            && self
-                .options
-                .marlin_moe_fast_config
-                .as_deref()
-                .is_some_and(|name| name.starts_with("marlin_nvfp4_fast_m8_"))
-        {
-            return Err(
-                "--inkling-moe-m16 cannot be combined with an M8 --marlin-moe-fast-config"
-                    .to_owned(),
-            );
-        }
-        let fast_config = self.options.marlin_moe_fast_config.as_deref();
-        if self.inkling_moe_m32
-            && fast_config.is_some_and(|name| {
-                name.starts_with("marlin_nvfp4_fast_m8_")
-                    || name.starts_with("marlin_nvfp4_fast_m16_")
-            })
-        {
-            return Err(
-                "--inkling-moe-m32 conflicts with an M8/M16 --marlin-moe-fast-config".to_owned(),
-            );
-        }
-        if !inkling2 && fast_config.is_some_and(|name| name.starts_with("marlin_nvfp4_fast_m32_")) {
-            return Err(
-                "an M32 --marlin-moe-fast-config requires an Inkling-2 package (--package)"
-                    .to_owned(),
-            );
-        }
-        for (enabled, flag) in [
-            (self.inkling_moe_e128, "--inkling-moe-e128"),
-            (self.inkling_moe_m16, "--inkling-moe-m16"),
-            (self.inkling_moe_m32, "--inkling-moe-m32"),
-            (self.inkling_moe_m64, "--inkling-moe-m64"),
-            (self.inkling_moe_fused_swiglu, "--inkling-moe-fused-swiglu"),
-        ] {
-            if enabled && !self.options.marlin_moe_fast {
-                return Err(format!("{flag} requires --marlin-moe-fast"));
-            }
-        }
-        if self.inkling_moe_fused_swiglu
-            && self
-                .options
-                .marlin_moe_fast_config
-                .as_deref()
-                .is_some_and(|name| name != "auto")
-        {
-            return Err(
-                "--inkling-moe-fused-swiglu requires --marlin-moe-fast-config auto".to_owned(),
-            );
-        }
-        if self.inkling_full_graphs && !self.options.cuda_graph {
-            return Err("--inkling-full-graphs requires --cuda-graph".to_owned());
-        }
-        if self.inkling_serve_graphs && !self.options.cuda_graph {
-            return Err("--inkling-serve-graphs requires --cuda-graph".to_owned());
-        }
-        if self.inkling_serve_graphs && self.inkling_full_graphs {
-            return Err(
-                "--inkling-serve-graphs and --inkling-full-graphs are mutually exclusive"
-                    .to_owned(),
-            );
-        }
-        if self.dspark_fused_head {
-            if !self.inkling_greedy_argmax {
-                return Err("--dspark-fused-head requires --inkling-greedy-argmax".to_owned());
-            }
-            if self.effective_dspark_drafts() == 0 || self.inkling2_dspark_package().is_none() {
-                return Err(
-                    "--dspark-fused-head requires a DSpark package and a positive draft count"
-                        .to_owned(),
-                );
-            }
-        }
-        if self.dspark_cuda_graph && self.options.kernel_timing {
-            return Err(
-                "--dspark-cuda-graph needs graph steps; drop --kernel-timing or --dspark-cuda-graph"
-                    .to_owned(),
-            );
-        }
-        if self.inkling_fast_mgate && !self.inkling_fused_proj {
-            return Err("--inkling-fast-mgate requires --inkling-fused-proj".to_owned());
-        }
-        let has_inkling_opt_flag = self.inkling_loop_cd_logits
-            || self.inkling_loop_cd_cli.used()
-            || self.inkling_full_graphs
-            || self.inkling_serve_graphs
-            || self.inkling_marlin_l1
-            || self.inkling_fused_proj
-            || self.inkling_greedy_argmax
-            || self.inkling_fast_mgate
-            || self.inkling_fast_ops
-            || self.inkling_fast_ops_v2
-            || self.inkling_fast_moe_align
-            || self.inkling_moe_m64
-            || self.inkling_attnres_vec4
-            || self.inkling_skinny_bf16_gemm
-            || self.inkling_skinny_bf16_m4
-            || self.inkling_skinny_bf16_tc_reg
-            || self.inkling_skinny_bf16_tc_reg_m4
-            || self.inkling_attnres_smallm
-            || self.inkling_moe_sconv_par8
-            || self.inkling_packed_qkv_prep
-            || self.inkling_fast_sconv_v3
-            || self.inkling_attnres_v3
-            || self.inkling_prefill_bm20
-            || self.inkling_bm20_multiwave
-            || self.inkling_bm20_weighted
-            || self.inkling_global_bm20_fast
-            || self.inkling_swa_bm20_tc
-            || self.inkling_swa_bm20_split_fast
-            || self.inkling_fast_attn_merge
-            || self.inkling_mgate_vec4
-            || self.inkling_autotune_cublaslt
-            || self.inkling_prefill_bm80
-            || self.inkling_verify_bm5
-            || self.inkling_moe_e128
-            || self.inkling_moe_m16
-            || self.inkling_moe_m32
-            || self.inkling_moe_m32_n256
-            || self.inkling_fast_router_gemm
-            || self.inkling_fused_moe_sconv
-            || self.inkling_fused_moe_sconv_v2
-            || self.inkling_mxfp8_s3
-            || self.inkling_moe_fused_swiglu
-            || self.inkling_moe_fused_router
-            || self.inkling_fast_router_m64
-            || self.inkling_swa_splitk
-            || self.inkling_swa_splitk_fast
-            || self.inkling_batched_mgate
-            || self.dspark_fast_draft
-            || self.dspark_fused_head
-            || self.inkling_prefill_bm5
-            || self.inkling_prefill_last_logits
-            || self.dspark_cuda_graph
-            || self.dspark_fold_cache.is_some();
-        if !inkling2 && has_inkling_opt_flag {
-            return Err(
-                "--inkling-* and --dspark-* flags require an Inkling-2 package (--package)"
-                    .to_owned(),
-            );
-        }
-        if self.inkling_loop_cd_logits || self.inkling_loop_cd_cli.used() {
-            let target = self.inkling2_target_package();
-            if target.is_none_or(|path| {
-                super::inkling2_engine::peek_package_shape(path)
-                    .is_ok_and(|shape| !matches!(shape, ExecutionShape::Inkling2Loop(_)))
-            }) {
-                return Err("--inkling-loop-cd-* flags require an Inkling-2 package".to_owned());
-            }
-        }
-        if self.inkling_loop_cd_cli.used() && !self.inkling_loop_cd_logits {
-            return Err("LoopCD option flags require --inkling-loop-cd-logits".to_owned());
-        }
-        if self.inkling_moe_sconv_par8 && !self.inkling_fused_proj {
-            return Err("--inkling-moe-sconv-par8 requires --inkling-fused-proj".to_owned());
-        }
-        if self.inkling_moe_sconv_par8 && !self.inkling_fast_ops {
-            return Err("--inkling-moe-sconv-par8 requires --inkling-fast-ops".to_owned());
-        }
-        if self.inkling_moe_m32_n256 && !self.inkling_moe_m32 {
-            return Err("--inkling-moe-m32-n256 requires --inkling-moe-m32".to_owned());
-        }
-        if self.inkling_bm20_multiwave && !self.inkling_prefill_bm20 {
-            return Err("--inkling-bm20-multiwave requires --inkling-prefill-bm20".to_owned());
-        }
-        for (requested, requirement_met, message) in [
-            (
-                self.inkling_skinny_bf16_m4,
-                self.inkling_skinny_bf16_gemm,
-                "--inkling-skinny-bf16-m4 requires --inkling-skinny-bf16-gemm",
-            ),
-            (
-                self.inkling_skinny_bf16_tc_reg_m4,
-                self.inkling_skinny_bf16_gemm && self.inkling_skinny_bf16_tc_reg,
-                "--inkling-skinny-bf16-tc-reg-m4 requires --inkling-skinny-bf16-gemm and --inkling-skinny-bf16-tc-reg",
-            ),
-            (
-                self.inkling_swa_bm20_split_fast,
-                self.inkling_prefill_bm20
-                    && self.inkling_swa_splitk_fast
-                    && self.inkling_bm20_multiwave,
-                "--inkling-swa-bm20-split-fast requires --inkling-prefill-bm20, --inkling-swa-splitk-fast, and --inkling-bm20-multiwave",
-            ),
-            (
-                self.inkling_global_bm20_fast,
-                !self.inkling_prefill_bm80,
-                "--inkling-global-bm20-fast conflicts with --inkling-prefill-bm80",
-            ),
-            (
-                self.inkling_global_bm20_fast,
-                self.inkling_prefill_bm20 && self.inkling_bm20_weighted,
-                "--inkling-global-bm20-fast requires --inkling-prefill-bm20 and --inkling-bm20-weighted",
-            ),
-            (
-                self.inkling_fast_router_m64,
-                self.inkling_moe_fused_router && self.inkling_fast_moe_align,
-                "--inkling-fast-router-m64 requires --inkling-moe-fused-router and --inkling-fast-moe-align",
-            ),
-            (
-                self.inkling_swa_bm20_split_fast,
-                !self.inkling_swa_bm20_tc,
-                "--inkling-swa-bm20-split-fast conflicts with --inkling-swa-bm20-tc",
-            ),
-            (
-                self.inkling_bm20_weighted,
-                self.inkling_prefill_bm20,
-                "--inkling-bm20-weighted requires --inkling-prefill-bm20",
-            ),
-            (
-                self.inkling_swa_bm20_tc,
-                self.inkling_prefill_bm20,
-                "--inkling-swa-bm20-tc requires --inkling-prefill-bm20",
-            ),
-            (
-                self.inkling_mgate_vec4,
-                self.inkling_fast_ops,
-                "--inkling-mgate-vec4 requires --inkling-fast-ops",
-            ),
-            (
-                self.inkling_autotune_cublaslt,
-                matches!(self.options.gemm, GemmBackend::Cublas { .. }),
-                "--inkling-autotune-cublaslt requires --gemm cublas",
-            ),
-        ] {
-            if requested && !requirement_met {
-                return Err(message.to_owned());
-            }
-        }
-        if self.inkling_attnres_v3 && !self.inkling_fast_ops {
-            return Err("--inkling-attnres-v3 requires --inkling-fast-ops".to_owned());
-        }
         if self.prefill_chunk > MAX_STEP_TOKENS {
             self.options.max_step_tokens = Some(self.prefill_chunk.max(MAX_STEP_TOKENS));
         }
-        if !inkling2 && self.prefill_chunk > 256 {
+        if self.prefill_chunk > 256 {
             // Auto-enable slim generation scratch above chunk=256 so Qwen 512/1024 chunks
             // fit comfortably below All-21's chunk=256 VRAM footprint.
             self.options.qwen_slim_scratch = true;
@@ -1745,12 +1047,6 @@ impl EngineConfig {
             );
         }
         if self.options.qwen_moe_fused_swiglu {
-            if inkling2 {
-                return Err(
-                    "--qwen-moe-fused-swiglu is for Qwen packages (use --inkling-moe-fused-swiglu for Inkling-2)"
-                        .to_owned(),
-                );
-            }
             if !matches!(self.options.moe_backend, MoeBackend::Marlin) {
                 return Err("--qwen-moe-fused-swiglu requires --moe-backend marlin".to_owned());
             }
@@ -1769,33 +1065,21 @@ impl EngineConfig {
             }
         }
         if self.options.qwen_moe_m8_grid4 {
-            if inkling2 {
-                return Err("--qwen-moe-m8-grid4 is for Qwen packages".to_owned());
-            }
             if !self.options.marlin_moe_fast {
                 return Err("--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned());
             }
         }
         if self.options.qwen_moe_m32_grid3 {
-            if inkling2 {
-                return Err("--qwen-moe-m32-grid3 is for Qwen packages".to_owned());
-            }
             if !self.options.marlin_moe_fast {
                 return Err("--qwen-moe-m32-grid3 requires --marlin-moe-fast".to_owned());
             }
         }
         if self.options.mtp_prefill_cache_only {
-            if inkling2 {
-                return Err("--mtp-prefill-cache-only is for Qwen packages".to_owned());
-            }
             if self.mtp == 0 {
                 return Err("--mtp-prefill-cache-only requires --mtp".to_owned());
             }
         }
         if self.options.qwen_moe_m8_dp {
-            if inkling2 {
-                return Err("--qwen-moe-m8-dp is for Qwen packages".to_owned());
-            }
             if !self.options.marlin_moe_fast {
                 return Err("--qwen-moe-m8-dp requires --marlin-moe-fast".to_owned());
             }
@@ -1809,9 +1093,6 @@ impl EngineConfig {
             }
         }
         if self.options.qwen_moe_w2_dp {
-            if inkling2 {
-                return Err("--qwen-moe-w2-dp is for Qwen packages".to_owned());
-            }
             if !self.options.marlin_moe_fast {
                 return Err("--qwen-moe-w2-dp requires --marlin-moe-fast".to_owned());
             }
@@ -2007,6 +1288,11 @@ impl EngineConfig {
         {
             return Err("--qwen-skinny-bf16 requires --gemm cublas".to_owned());
         }
+        if self.options.qwen_skinny_bf16.is_enabled()
+            && self.options.qwen_skinny_bf16_kernels.is_none()
+        {
+            return Err("--qwen-skinny-bf16 requires --qwen-skinny-bf16-kernels".to_owned());
+        }
         if !self.options.qwen_skinny_bf16.is_enabled()
             && self.options.qwen_skinny_bf16_kernels.is_some()
         {
@@ -2023,9 +1309,6 @@ impl EngineConfig {
             );
         }
         if self.options.qwen_fused_mlp_tc {
-            if inkling2 {
-                return Err("--qwen-fused-mlp-tc is for Qwen packages".to_owned());
-            }
             if self.options.small_gemm != SmallGemm::Fused {
                 return Err("--qwen-fused-mlp-tc requires --small-gemm fused".to_owned());
             }
@@ -2052,9 +1335,6 @@ impl EngineConfig {
             }
         }
         if self.options.qwen_fused_shared_down {
-            if inkling2 {
-                return Err("--qwen-fused-shared-down is for Qwen packages".to_owned());
-            }
             if !matches!(self.options.gemm, GemmBackend::Cublas { .. }) {
                 return Err("--qwen-fused-shared-down requires --gemm cublas".to_owned());
             }
@@ -2086,9 +1366,6 @@ impl EngineConfig {
             );
         }
         if self.options.qwen_small_bf16_tc {
-            if inkling2 {
-                return Err("--qwen-small-bf16-tc is for Qwen packages".to_owned());
-            }
             if !matches!(self.options.gemm, GemmBackend::Cublas { .. }) {
                 return Err("--qwen-small-bf16-tc requires --gemm cublas".to_owned());
             }
@@ -2279,35 +1556,13 @@ impl EngineConfig {
         {
             return Err("--gdn-chunk-cuda-kernels requires --gdn-kernels cuda-chunk".to_owned());
         }
-        let drafts = self.effective_drafts();
-        if inkling2 {
-            let dspark_pkg = self.inkling2_dspark_package();
-            if self.inkling_verify_bm5 && (dspark_pkg.is_none() || drafts == 0) {
-                return Err(
-                    "--inkling-verify-bm5 requires a DSpark package and a positive draft count"
-                        .to_owned(),
-                );
-            }
-            if drafts > 0 && dspark_pkg.is_none() {
-                return Err(
-                    "--dspark-drafts / --mtp needs --dspark-package (or --mtp-package)".to_owned(),
-                );
-            }
-            if drafts == 0 && dspark_pkg.is_some() {
-                return Err(
-                    "--dspark-package without --dspark-drafts (1..=7) or --mtp would never run"
-                        .to_owned(),
-                );
-            }
-        } else {
-            if self.mtp > 0 && self.mtp_package.is_none() {
-                return Err(
-                    "--mtp needs --mtp-package (tools/export_package.py --mtp-package)".to_owned(),
-                );
-            }
-            if self.mtp == 0 && self.mtp_package.is_some() {
-                return Err("--mtp-package without --mtp would never run".to_owned());
-            }
+        if self.mtp > 0 && self.mtp_package.is_none() {
+            return Err(
+                "--mtp needs --mtp-package (tools/export_package.py --mtp-package)".to_owned(),
+            );
+        }
+        if self.mtp == 0 && self.mtp_package.is_some() {
+            return Err("--mtp-package without --mtp would never run".to_owned());
         }
         if !self.adaptive_mtp && self.adaptive_mtp_threshold.is_some() {
             return Err("--adaptive-mtp-threshold requires --adaptive-mtp".to_owned());
@@ -2334,9 +1589,6 @@ impl EngineConfig {
             return Err("--mtp-tree-deep-sampled requires --mtp-tree".to_owned());
         }
         if self.mtp_tree {
-            if inkling2 {
-                return Err("--mtp-tree is not supported for Inkling2/DSpark".to_owned());
-            }
             if self.mtp == 0 {
                 return Err("--mtp-tree requires --mtp".to_owned());
             }
@@ -2371,9 +1623,7 @@ impl EngineConfig {
             .unwrap_or(DEFAULT_ADAPTIVE_MTP_MIN_BATCH);
         // When `min_batch > 1`, adaptive early-exit never runs at `c1` (`batch == 1`),
         // so `--mtp-c1-drafts` is unconstrained by `--adaptive-mtp` / `--adaptive-mtp-min-drafts`.
-        let min_active_drafts = if inkling2 {
-            drafts
-        } else if self.mtp == 0 {
+        let min_active_drafts = if self.mtp == 0 {
             0
         } else if adaptive_min_batch > 1 {
             self.mtp.min(self.mtp_batch_drafts.unwrap_or(self.mtp))
@@ -2383,12 +1633,8 @@ impl EngineConfig {
                 .min(self.mtp_c1_deep_drafts.unwrap_or(self.mtp))
                 .min(self.mtp_batch_drafts.unwrap_or(self.mtp))
         };
-        if self.adaptive_mtp && drafts < 2 {
-            return Err(if inkling2 {
-                "--adaptive-mtp requires --dspark-drafts / --mtp 2 or more".to_owned()
-            } else {
-                "--adaptive-mtp requires --mtp 2 or more".to_owned()
-            });
+        if self.adaptive_mtp && self.mtp < 2 {
+            return Err("--adaptive-mtp requires --mtp 2 or more".to_owned());
         }
         if self.adaptive_mtp && min_active_drafts < 2 {
             return Err(if self.mtp_batch_drafts.is_some_and(|d| d < 2) {
@@ -2411,7 +1657,7 @@ impl EngineConfig {
         {
             return Err("--moe-align warp requires a Marlin MoE backend".to_owned());
         }
-        if !inkling2 && self.mtp == 0 && self.options.draft_head != DraftHead::Bf16 {
+        if self.mtp == 0 && self.options.draft_head != DraftHead::Bf16 {
             return Err(format!(
                 "--draft-head {} requires --mtp",
                 self.options.draft_head.as_str()
@@ -2420,23 +1666,8 @@ impl EngineConfig {
         if self.draft_vocab_size.is_some() && self.draft_vocab_file.is_none() {
             return Err("--draft-vocab-size requires --draft-vocab".to_owned());
         }
-        if !inkling2
-            && self.draft_vocab_file.is_some()
-            && self.options.draft_head == DraftHead::Bf16
-        {
+        if self.draft_vocab_file.is_some() && self.options.draft_head == DraftHead::Bf16 {
             return Err("--draft-vocab requires --draft-head w8a16 or w4a16".to_owned());
-        }
-        if inkling2 && self.draft_vocab_file.is_some() && drafts == 0 {
-            return Err("--draft-vocab requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
-        }
-        if self.dspark_fast_draft && drafts == 0 {
-            return Err("--dspark-fast-draft requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
-        }
-        if self.dspark_cuda_graph && drafts == 0 {
-            return Err("--dspark-cuda-graph requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
-        }
-        if self.dspark_fold_cache.is_some() && drafts == 0 {
-            return Err("--dspark-fold-cache requires --dspark-drafts 1..=7 (or --mtp)".to_owned());
         }
         if !self.options.fast_draft_sampling && self.options.topk_cuda_kernels.is_some() {
             return Err("--topk-cuda-kernels requires --fast-draft-sampling".to_owned());
@@ -2451,9 +1682,6 @@ impl EngineConfig {
             return Err("--fast-batch-topk requires --fast-draft-sampling".to_owned());
         }
         if self.options.mtp_batch_fast {
-            if inkling2 {
-                return Err("--mtp-batch-fast is not supported for Inkling2/DSpark".to_owned());
-            }
             if self.mtp == 0 {
                 return Err("--mtp-batch-fast requires --mtp".to_owned());
             }
@@ -2465,9 +1693,6 @@ impl EngineConfig {
             }
         }
         if self.options.mtp_fc_w8a16 {
-            if inkling2 {
-                return Err("--mtp-fc-w8a16 is not supported for Inkling2/DSpark".to_owned());
-            }
             if self.mtp == 0 {
                 return Err("--mtp-fc-w8a16 requires --mtp".to_owned());
             }
@@ -2476,9 +1701,6 @@ impl EngineConfig {
             }
         }
         if self.options.mtp_fc_overlap {
-            if inkling2 {
-                return Err("--mtp-fc-overlap is not supported for Inkling2/DSpark".to_owned());
-            }
             if self.mtp == 0 {
                 return Err("--mtp-fc-overlap requires --mtp".to_owned());
             }
@@ -2493,9 +1715,6 @@ impl EngineConfig {
             return Err("--mtp-reuse-qsa-selection requires --mtp-single-graph".to_owned());
         }
         if self.options.mtp_single_graph {
-            if inkling2 {
-                return Err("--mtp-single-graph is not supported for Inkling2/DSpark".to_owned());
-            }
             if self.mtp < 2 {
                 return Err("--mtp-single-graph requires --mtp 2 or more".to_owned());
             }
@@ -2572,8 +1791,7 @@ impl EngineConfig {
         self.options.fast_ple_stage = fast_ple_stage;
         // Wave Q27: keep `max_decode_tokens == None` (5 tokens, 0 B extra VRAM) unless
         // Qwen MTP explicitly asks for > 4 drafts via `--mtp 5..=7` or `--mtp-c1-drafts 5..=7`.
-        if !inkling2
-            && (self.max_mtp_drafts() > MAX_DRAFTS || self.mtp_tree)
+        if (self.max_mtp_drafts() > MAX_DRAFTS || self.mtp_tree)
             && self.options.max_decode_tokens.is_none()
         {
             let target = self
@@ -2585,68 +1803,13 @@ impl EngineConfig {
         // Wave Q27 VRAM optimization: when `--mtp <= 4` and (`--mtp-c1-drafts > 4` or `--mtp-tree`),
         // only solo (`batch == 1`) requests ever run `> 5` decode tokens, so share
         // the extra `max_decode_tokens - 5` GDN recurrent rows across slots.
-        if !inkling2
-            && self.mtp > 0
+        if self.mtp > 0
             && self.mtp <= MAX_DRAFTS
             && (self.mtp_c1_drafts.is_some_and(|d| d > MAX_DRAFTS) || self.mtp_tree)
         {
             self.options.c1_shared_recurrent_k8 = true;
         }
         Ok(())
-    }
-
-    /// Returns `true` when this configuration targets a single-GPU `Inkling2Loop` model.
-    ///
-    /// Triggered by `--package`, any `--dspark-*` / `--inkling-*-kernels` flag, or a lone
-    /// `--rank0-package` (without `--rank1-package`) whose package header declares
-    /// `ExecutionShape::Inkling2Loop`.
-    pub fn is_inkling2(&self) -> bool {
-        if self.package.is_some()
-            || self.dspark_package.is_some()
-            || self.dspark_drafts.is_some()
-            || self.inkling_moe_kernels.is_some()
-            || self.inkling_attn_kernels.is_some()
-            || self.inkling_ops_kernels.is_some()
-        {
-            return true;
-        }
-        if let (Some(path), None) = (self.rank0_package.as_deref(), self.rank1_package.as_deref())
-            && matches!(
-                super::inkling2_engine::peek_package_shape(path),
-                Ok(ExecutionShape::Inkling2Loop(_))
-            )
-        {
-            return true;
-        }
-        false
-    }
-
-    pub fn inkling2_target_package(&self) -> Option<&Path> {
-        self.package.as_deref().or_else(|| {
-            self.rank1_package
-                .is_none()
-                .then_some(self.rank0_package.as_deref())
-                .flatten()
-        })
-    }
-
-    pub fn inkling2_dspark_package(&self) -> Option<&Path> {
-        self.dspark_package
-            .as_deref()
-            .or(self.mtp_package.as_deref())
-    }
-
-    pub fn effective_dspark_drafts(&self) -> usize {
-        self.dspark_drafts.unwrap_or(self.mtp)
-    }
-
-    /// Effective speculative draft count (`0..=7` for both Inkling-2 and Qwen).
-    pub fn effective_drafts(&self) -> usize {
-        if self.is_inkling2() {
-            self.effective_dspark_drafts()
-        } else {
-            self.mtp
-        }
     }
 
     /// Maximum Qwen MTP draft count across all concurrencies (`max(--mtp, --mtp-c1-drafts)`).
@@ -2673,70 +1836,6 @@ impl EngineConfig {
             .unwrap_or(DEFAULT_MTP_C1_DEEP_CONTEXT)
     }
 
-    pub fn cublaslt_library(&self) -> Option<&Path> {
-        self.cublaslt.as_deref()
-    }
-
-    /// Resolves the SM80 CUDA kernel directories required by `Inkling2Executor`.
-    pub fn inkling2_kernel_dirs(&self) -> Result<Inkling2KernelDirs, String> {
-        let mut dirs = match self.kernels.as_deref() {
-            Some(root) => Inkling2KernelDirs::from_root(root),
-            None => Inkling2KernelDirs {
-                marlin_moe: self.options.marlin_kernels.clone().ok_or_else(|| {
-                    "Inkling-2 requires --kernels DIR or --marlin-kernels DIR".to_owned()
-                })?,
-                marlin_moe_fast: self.options.marlin_moe_fast_kernels.clone(),
-                marlin_moe_fast_config: self.options.marlin_moe_fast_config.clone(),
-                inkling_moe_cuda: self.inkling_moe_kernels.clone().ok_or_else(|| {
-                    "Inkling-2 requires --kernels DIR or --inkling-moe-kernels DIR".to_owned()
-                })?,
-                inkling_attn_cuda: self.inkling_attn_kernels.clone().ok_or_else(|| {
-                    "Inkling-2 requires --kernels DIR or --inkling-attn-kernels DIR".to_owned()
-                })?,
-                inkling_ops_cuda: self.inkling_ops_kernels.clone().ok_or_else(|| {
-                    "Inkling-2 requires --kernels DIR or --inkling-ops-kernels DIR".to_owned()
-                })?,
-            },
-        };
-        if let Some(marlin) = &self.options.marlin_kernels {
-            dirs.marlin_moe = marlin.clone();
-        }
-        if self.options.marlin_moe_fast {
-            if let Some(fast) = &self.options.marlin_moe_fast_kernels {
-                dirs.marlin_moe_fast = Some(fast.clone());
-            } else if dirs.marlin_moe_fast.is_none() {
-                dirs.marlin_moe_fast = dirs
-                    .marlin_moe
-                    .parent()
-                    .map(|parent| parent.join("marlin_moe_fast"));
-            }
-            if let Some(cfg) = &self.options.marlin_moe_fast_config {
-                dirs.marlin_moe_fast_config = Some(cfg.clone());
-            }
-        } else {
-            dirs.marlin_moe_fast = None;
-            dirs.marlin_moe_fast_config = None;
-        }
-        if let Some(moe) = &self.inkling_moe_kernels {
-            dirs.inkling_moe_cuda = moe.clone();
-        }
-        if let Some(attn) = &self.inkling_attn_kernels {
-            dirs.inkling_attn_cuda = attn.clone();
-        }
-        if let Some(ops) = &self.inkling_ops_kernels {
-            dirs.inkling_ops_cuda = ops.clone();
-        }
-        Ok(dirs)
-    }
-
-    pub fn require_inkling2_packages(&self) -> Result<(&Path, Inkling2KernelDirs), String> {
-        let target = self.inkling2_target_package().ok_or_else(|| {
-            "--package FILE.qep (or --rank0-package FILE.qep) is required for Inkling-2".to_owned()
-        })?;
-        let dirs = self.inkling2_kernel_dirs()?;
-        Ok((target, dirs))
-    }
-
     pub fn require_packages(&self) -> Result<(&Path, &Path, &Path), String> {
         Ok((
             self.rank0_package
@@ -2749,32 +1848,6 @@ impl EngineConfig {
                 .as_deref()
                 .ok_or_else(|| "--kernels is required".to_owned())?,
         ))
-    }
-
-    pub fn resolve_inkling_loop_cd_tokens(
-        &self,
-        tokenizer: &mut dyn super::Tokenizer,
-    ) -> Result<(Option<super::inkling2::Inkling2TokenIds>, Vec<i32>), String> {
-        use super::inkling2::{Inkling2TokenIds, control_token_ids};
-
-        let control_ids =
-            if self.inkling_loop_cd_logits && self.inkling_loop_cd_preserve_control_tokens {
-                control_token_ids(tokenizer).map_err(|error| {
-                    format!("LoopCD control-token preservation requires tokenizer IDs: {error}")
-                })?
-            } else {
-                Vec::new()
-            };
-        let ids = if self.inkling_loop_cd_logits && self.inkling_loop_cd_non_thinking_only {
-            Some(
-                Inkling2TokenIds::resolve_strict(tokenizer).map_err(|error| {
-                    format!("LoopCD non-thinking-only mode requires tokenizer IDs: {error}")
-                })?,
-            )
-        } else {
-            None
-        };
-        Ok((ids, control_ids))
     }
 
     pub fn tokenizer_command(&self) -> Result<TokenizerCommand, String> {
@@ -2897,9 +1970,7 @@ pub fn im_start_id(tokenizer_config: &Value) -> Option<i64> {
     added_token_id(tokenizer_config, "<|im_start|>")
 }
 
-/// End ids from the checkpoint configs plus `<|im_start|>` (Qwen) or Inkling-2
-/// stop tokens (`<|content_model_end_sampling|>`, `<|endoftext|>`, `<|message_user|>`),
-/// or exactly the `--eos-id` override.
+/// End ids from the checkpoint plus <|im_start|>, or the --eos-id override.
 pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
     if let Some(id) = config.eos_id {
         return Ok(vec![id]);
@@ -2920,30 +1991,6 @@ pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
     let tok_cfg = std::fs::read(checkpoint.join("tokenizer_config.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let inkling2 = config.is_inkling2()
-        || super::inkling2_engine::is_inkling2_checkpoint_dir(checkpoint)
-        || tok_cfg.as_ref().is_some_and(|tok| {
-            added_token_id(tok, super::inkling2::RAW_CONTENT_MODEL_END_SAMPLING).is_some()
-        });
-    if inkling2 {
-        if let Some(tok) = &tok_cfg {
-            for marker in [
-                super::inkling2::RAW_CONTENT_MODEL_END_SAMPLING,
-                super::inkling2::RAW_END_OF_TEXT,
-                super::inkling2::RAW_MESSAGE_USER,
-            ] {
-                if let Some(id) = added_token_id(tok, marker)
-                    && !ids.contains(&id)
-                {
-                    ids.push(id);
-                }
-            }
-        }
-        if ids.is_empty() {
-            return Err("checkpoint configs have no eos_token_id; use --eos-id".into());
-        }
-        return Ok(ids);
-    }
     if ids.is_empty() {
         return Err("checkpoint configs have no eos_token_id; use --eos-id".into());
     }
@@ -7365,7 +6412,7 @@ impl<'ctx> BatchedMtpBackend<'ctx> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThinkBudgetState {
     Off,
-    /// Inkling-2: waiting for `<|content_thinking|>` before counting budget tokens.
+    /// Waiting for an explicit reasoning opener before counting budget tokens.
     WaitingForOpen {
         budget: ThinkingBudget,
     },
@@ -7467,15 +6514,10 @@ fn header_forced_rows(ids: &HeaderIds, reply: &[i32], drafts: &[i32]) -> ForcedR
     forced
 }
 
-/// Maximum reasoning-exit token IDs tracked inline by [`ThinkingBudget`]
-/// (Qwen has 1; Inkling-2 has 7 structural exit markers).
+/// Maximum reasoning-exit token IDs tracked inline by [`ThinkingBudget`].
 pub const MAX_THINK_EXIT_IDS: usize = 8;
 
-/// `--thinking-budget N`: N, the close token id (`</think>` or `<|end_message|>`),
-/// an optional explicit open token id (`Some(<|content_thinking|>)` for Inkling-2,
-/// `None` for Qwen where `<think>\n` is already in the prompt), and the full set
-/// of token IDs that exit reasoning (e.g. Inkling-2's `<|content_text|>` and tool
-/// markers in addition to `<|end_message|>`).
+/// A reply-token cap with a forced close token and optional explicit opener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThinkingBudget {
     pub tokens: usize,
@@ -7513,10 +6555,6 @@ impl ThinkingBudget {
         budget.add_exits(&[close]);
         budget.add_exits(exits);
         budget
-    }
-
-    pub fn inkling2(tokens: usize, close: i32, ids: &super::inkling2::Inkling2TokenIds) -> Self {
-        Self::with_open_and_exits(tokens, ids.content_thinking, close, ids.exit_ids())
     }
 
     pub fn add_exits(&mut self, exits: &[i32]) {
@@ -10931,25 +9969,6 @@ mod tests {
     }
 
     #[test]
-    fn engine_accepts_bm80_with_or_without_explicit_bm20() {
-        for bm20 in [false, true] {
-            let mut config = EngineConfig {
-                package: Some(PathBuf::from("inkling2.qep")),
-                inkling_prefill_bm20: bm20,
-                ..EngineConfig::default()
-            };
-            assert!(
-                config
-                    .apply("--inkling-prefill-bm80", &mut std::iter::empty())
-                    .unwrap()
-            );
-            config.finish().unwrap();
-            assert!(config.inkling_prefill_bm80);
-            assert_eq!(config.inkling_prefill_bm20, bm20);
-        }
-    }
-
-    #[test]
     fn sched_request_rejects_illegal_phase_transitions() {
         let mut request = SchedRequest::new(1, (), vec![11, 12], 4, None);
         assert!(request.complete_prefill(99, Vec::new(), false).is_err());
@@ -11163,36 +10182,7 @@ mod tests {
     }
 
     #[test]
-    fn wave10_flags_are_listed_and_require_an_inkling_package() {
-        for (flag, prerequisites) in [
-            ("--inkling-fast-moe-align", &[][..]),
-            ("--inkling-packed-qkv-prep", &["--inkling-fused-proj"][..]),
-            (
-                "--inkling-fast-sconv-v3",
-                &[
-                    "--inkling-fast-ops",
-                    "--inkling-fast-ops-v2",
-                    "--inkling-fused-proj",
-                ][..],
-            ),
-        ] {
-            assert!(ENGINE_USAGE.contains(flag));
-            let mut config = EngineConfig::default();
-            let mut unused = std::iter::empty();
-            for flag in [flag].into_iter().chain(prerequisites.iter().copied()) {
-                assert!(config.apply(flag, &mut unused).unwrap());
-            }
-            assert!(
-                config
-                    .finish()
-                    .unwrap_err()
-                    .contains("require an Inkling-2")
-            );
-        }
-    }
-
-    #[test]
-    fn wave7_and_wave8_flags_require_inkling_and_validate_prefill_chunk() {
+    fn qwen_prefill_chunk_1024_enables_slim_scratch() {
         let parse = |flags: &[&str]| {
             let mut config = EngineConfig::default();
             let mut args = flags.iter().map(|flag| (*flag).to_owned());
@@ -11201,70 +10191,6 @@ mod tests {
             }
             config.finish().map(|()| config)
         };
-        let default = parse(&[]).unwrap();
-        assert!(!default.inkling_moe_m32_n256);
-        assert!(!default.inkling_bm20_multiwave);
-        assert!(!default.inkling_fast_router_gemm);
-        assert!(!default.inkling_fused_moe_sconv);
-        assert!(!default.inkling_bm20_weighted);
-        assert!(!default.inkling_fused_moe_sconv_v2);
-        assert!(!default.inkling_attnres_v3);
-        for flag in [
-            "--inkling-moe-m32-n256",
-            "--inkling-bm20-multiwave",
-            "--inkling-fast-router-gemm",
-            "--inkling-fused-moe-sconv",
-            "--inkling-bm20-weighted",
-            "--inkling-fused-moe-sconv-v2",
-            "--inkling-attnres-v3",
-        ] {
-            assert!(ENGINE_USAGE.contains(flag));
-            assert!(
-                parse(&[flag])
-                    .err()
-                    .unwrap()
-                    .contains("require an Inkling-2")
-            );
-        }
-        for (flag, prerequisite) in [
-            ("--inkling-moe-m32-n256", "--inkling-moe-m32"),
-            ("--inkling-bm20-multiwave", "--inkling-prefill-bm20"),
-            ("--inkling-bm20-weighted", "--inkling-prefill-bm20"),
-            ("--inkling-attnres-v3", "--inkling-fast-ops"),
-        ] {
-            assert_eq!(
-                parse(&["--package", "inkling.qep", flag]).err().unwrap(),
-                format!("{flag} requires {prerequisite}")
-            );
-        }
-        let wave7 = parse(&[
-            "--package",
-            "inkling.qep",
-            "--prefill-chunk",
-            "1024",
-            "--marlin-moe-fast",
-            "--moe-backend",
-            "marlin",
-            "--inkling-moe-m32",
-            "--inkling-moe-m32-n256",
-            "--inkling-prefill-bm20",
-            "--inkling-bm20-multiwave",
-            "--inkling-fast-router-gemm",
-            "--inkling-fused-moe-sconv",
-        ])
-        .unwrap();
-        assert_eq!(wave7.prefill_chunk, 1024);
-        assert_eq!(wave7.options.max_step_tokens, Some(1024));
-        assert!(wave7.inkling_moe_m32_n256);
-        assert!(wave7.inkling_bm20_multiwave);
-        assert!(wave7.inkling_fast_router_gemm);
-        assert!(wave7.inkling_fused_moe_sconv);
-        assert_eq!(
-            parse(&["--package", "inkling.qep", "--prefill-chunk", "1025"])
-                .err()
-                .unwrap(),
-            "--prefill-chunk must be in 1..=1024"
-        );
         let qwen_1024 = parse(&["--prefill-chunk", "1024"]).unwrap();
         assert_eq!(qwen_1024.prefill_chunk, 1024);
         assert_eq!(qwen_1024.options.max_step_tokens, Some(1024));
@@ -11356,7 +10282,7 @@ mod tests {
             "--qwen-skinny-bf16",
             "auto",
             "--qwen-skinny-bf16-kernels",
-            "/tmp/inkling_ops_cuda",
+            "/tmp/skinny-bf16",
             "--int8-projections",
             "gdn_out,shared",
             "--int8-projections-replace",
@@ -11501,7 +10427,7 @@ mod tests {
         assert!(!drafter_opts.qwen_moe_fused_swiglu);
 
         // Wave Q13: --qwen-moe-fused-swiglu defaults off, requires marlin + marlin-moe-fast + auto,
-        // rejects Inkling-2 packages, and propagates to MTP drafter options.
+        // and propagates to MTP drafter options.
         let q13 = parse(&[
             "--moe-backend",
             "marlin",
@@ -11555,17 +10481,6 @@ mod tests {
                 .unwrap()
                 .contains("--marlin-moe-fast")
         );
-        assert!(
-            parse(&[
-                "--package",
-                "/tmp/inkling2.qep",
-                "--marlin-moe-fast",
-                "--qwen-moe-m8-grid4",
-            ])
-            .err()
-            .unwrap()
-            .contains("--qwen-moe-m8-grid4 is for Qwen packages")
-        );
         // Wave D1 (Q41): --qwen-moe-m8-dp defaults off, requires --marlin-moe-fast + Qwen + auto,
         // and propagates to MTP drafter options (for M=1 MTP Layer 48 t32_n64).
         assert!(!q13.options.qwen_moe_m8_dp);
@@ -11587,17 +10502,6 @@ mod tests {
                 .err()
                 .unwrap()
                 .contains("--marlin-moe-fast")
-        );
-        assert!(
-            parse(&[
-                "--package",
-                "/tmp/inkling2.qep",
-                "--marlin-moe-fast",
-                "--qwen-moe-m8-dp",
-            ])
-            .err()
-            .unwrap()
-            .contains("--qwen-moe-m8-dp is for Qwen packages")
         );
         assert!(
             parse(&[
@@ -11648,28 +10552,6 @@ mod tests {
             .unwrap()
             .contains("--marlin-moe-fast-config auto")
         );
-        let mut inkling_cfg = EngineConfig::default();
-        for flag in [
-            "--package",
-            "inkling2.qep",
-            "--marlin-moe-fast",
-            "--qwen-moe-fused-swiglu",
-        ] {
-            let mut empty = std::iter::empty::<String>();
-            if flag == "--package" {
-                let mut val = std::iter::once("inkling2.qep".to_owned());
-                inkling_cfg.apply(flag, &mut val).unwrap();
-            } else if flag != "inkling2.qep" {
-                inkling_cfg.apply(flag, &mut empty).unwrap();
-            }
-        }
-        assert!(
-            inkling_cfg
-                .finish()
-                .err()
-                .unwrap()
-                .contains("--inkling-moe-fused-swiglu")
-        );
         assert_eq!(
             drafter_opts.qwen_hc_cuda_kernels,
             Some(PathBuf::from("/tmp/hc_cuda"))
@@ -11677,6 +10559,12 @@ mod tests {
         assert_eq!(drafter_opts.qwen_hc_cuda_max_m, 12);
         assert_eq!(drafter_opts.gdn_kernels, GdnKernels::CudaChunk);
         assert!(parse(&["--qwen-skinny-bf16", "auto"]).is_err());
+        assert_eq!(
+            parse(&["--gemm", "cublas", "--qwen-skinny-bf16", "auto"])
+                .err()
+                .unwrap(),
+            "--qwen-skinny-bf16 requires --qwen-skinny-bf16-kernels"
+        );
         assert!(parse(&["--qwen-skinny-bf16-kernels", "/tmp/x"]).is_err());
         // Wave D7 (Q47): --qwen-fused-mlp-tc & --small-gemm-cuda-kernels.
         assert!(!default.options.qwen_fused_mlp_tc);
@@ -11781,7 +10669,7 @@ mod tests {
     }
 
     #[test]
-    fn wave6_flags_are_opt_in_and_prefill_limit_depends_on_package() {
+    fn qwen_prefill_chunk_bounds_and_automatic_slim_scratch() {
         let parse = |flags: &[&str]| {
             let mut config = EngineConfig::default();
             let mut args = flags.iter().map(|flag| (*flag).to_owned());
@@ -11791,10 +10679,6 @@ mod tests {
             config.finish().map(|()| config)
         };
         let default = parse(&[]).unwrap();
-        assert!(!default.inkling_moe_m32);
-        assert!(!default.inkling_mxfp8_s3);
-        assert!(!default.inkling_serve_graphs);
-        assert!(!default.dspark_fused_head);
         assert!(!default.options.qwen_slim_scratch);
         for m in ["257", "512", "1024", "1536", "2048", "3072", "4096"] {
             let parsed = parse(&["--prefill-chunk", m]).unwrap();
@@ -11804,13 +10688,6 @@ mod tests {
         assert_eq!(
             parse(&["--prefill-chunk", "4097"]).err().unwrap(),
             "--prefill-chunk must be in 1..=4096"
-        );
-        // Inkling-2 stays capped at 1024 even after Qwen's Wave Q15 4096 raise.
-        assert_eq!(
-            parse(&["--package", "inkling.qep", "--prefill-chunk", "1025"])
-                .err()
-                .unwrap(),
-            "--prefill-chunk must be in 1..=1024"
         );
         let qwen_q15 = parse(&[
             "--prefill-chunk",
@@ -11896,114 +10773,6 @@ mod tests {
         let qwen_256 = parse(&["--prefill-chunk", "256"]).unwrap();
         assert_eq!(qwen_256.options.max_step_tokens, Some(256));
         assert!(!qwen_256.options.qwen_slim_scratch);
-        let wave6 = parse(&[
-            "--package",
-            "inkling.qep",
-            "--prefill-chunk",
-            "512",
-            "--marlin-moe-fast",
-            "--moe-backend",
-            "marlin",
-            "--inkling-moe-m32",
-            "--inkling-mxfp8-s3",
-            "--cuda-graph",
-            "--inkling-serve-graphs",
-            "--dspark-package",
-            "dspark.qep",
-            "--dspark-drafts",
-            "3",
-            "--inkling-greedy-argmax",
-            "--dspark-fused-head",
-        ])
-        .unwrap();
-        assert_eq!(wave6.prefill_chunk, 512);
-        assert!(
-            wave6.inkling_moe_m32
-                && wave6.inkling_mxfp8_s3
-                && wave6.inkling_serve_graphs
-                && wave6.dspark_fused_head
-        );
-        assert!(
-            parse(&["--package", "inkling.qep", "--inkling-moe-m32"])
-                .err()
-                .unwrap()
-                .contains("requires --marlin-moe-fast")
-        );
-        for tile in [
-            "marlin_nvfp4_fast_m8_k64_n128_t128_s3",
-            "marlin_nvfp4_fast_m16_k64_n128_t128_s3",
-        ] {
-            assert!(
-                parse(&[
-                    "--package",
-                    "inkling.qep",
-                    "--marlin-moe-fast",
-                    "--inkling-moe-m32",
-                    "--marlin-moe-fast-config",
-                    tile
-                ])
-                .err()
-                .unwrap()
-                .contains("conflicts with an M8/M16")
-            );
-        }
-        assert!(
-            parse(&["--inkling-mxfp8-s3"])
-                .err()
-                .unwrap()
-                .contains("require an Inkling-2")
-        );
-        assert!(
-            parse(&["--package", "inkling.qep", "--inkling-serve-graphs"])
-                .err()
-                .unwrap()
-                .contains("requires --cuda-graph")
-        );
-        assert!(
-            parse(&[
-                "--package",
-                "inkling.qep",
-                "--cuda-graph",
-                "--inkling-serve-graphs",
-                "--inkling-full-graphs",
-            ])
-            .err()
-            .unwrap()
-            .contains("mutually exclusive")
-        );
-        assert!(
-            parse(&["--package", "inkling.qep", "--dspark-fused-head"])
-                .err()
-                .unwrap()
-                .contains("requires --inkling-greedy-argmax")
-        );
-    }
-
-    #[test]
-    fn dspark_fused_head_requires_an_enabled_drafter() {
-        for extra in [
-            &[][..],
-            &["--dspark-drafts", "3"][..],
-            &["--dspark-package", "dspark.qep", "--dspark-drafts", "0"][..],
-        ] {
-            let mut config = EngineConfig::default();
-            let mut args = [
-                "--package",
-                "inkling.qep",
-                "--inkling-greedy-argmax",
-                "--dspark-fused-head",
-            ]
-            .into_iter()
-            .chain(extra.iter().copied())
-            .map(str::to_owned);
-            while let Some(flag) = args.next() {
-                assert!(config.apply(&flag, &mut args).unwrap(), "{flag}");
-            }
-            assert_eq!(
-                config.finish().unwrap_err(),
-                "--dspark-fused-head requires a DSpark package and a positive draft count"
-            );
-        }
     }
 
     #[test]
@@ -18016,7 +16785,7 @@ mod tests {
         );
         assert_eq!(forced_rows(None, None, &both, &[]), []);
 
-        // Inkling-2 WaitingForOpen + MTP drafts: budget starts counting only after `open`.
+        // WaitingForOpen + MTP drafts: budget starts counting only after `open`.
         const THINK_OPEN: i32 = 42;
         let ink_budget = ThinkingBudget::with_open(2, THINK_OPEN, THINK_CLOSE);
         let waiting = DecodingState {
@@ -19685,19 +18454,6 @@ mod tests {
         );
         assert!(
             parse_cfg(&[
-                "--package",
-                "ink.qep",
-                "--dspark-package",
-                "ds.qep",
-                "--mtp",
-                "4",
-                "--mtp-c1-drafts",
-                "6",
-            ])
-            .is_err()
-        );
-        assert!(
-            parse_cfg(&[
                 "--mtp",
                 "4",
                 "--mtp-c1-drafts",
@@ -19788,113 +18544,6 @@ mod tests {
                 lens.iter().any(|row| row.iter().all(|&k| k == 4)),
                 "must drop to 4 drafts when c2 is active (pipeline={pipeline}): {lens:?}"
             );
-        }
-    }
-
-    #[test]
-    fn inkling2_thinking_budget_exits_on_content_text_and_preserves_full_abc_answer() {
-        use super::super::inkling2::Inkling2TokenIds;
-        use super::super::tokenizer::{
-            MOCK_INKLING2_CONTENT_TEXT, MOCK_INKLING2_CONTENT_THINKING, MOCK_INKLING2_END_MESSAGE,
-            MOCK_INKLING2_END_SAMPLING, MockTokenizer,
-        };
-
-        let ids = Inkling2TokenIds::resolve(&mut MockTokenizer::inkling2()).unwrap();
-        let budget = ThinkingBudget::inkling2(3, MOCK_INKLING2_END_MESSAGE, &ids);
-        assert!(budget.is_exit(MOCK_INKLING2_END_MESSAGE));
-        assert!(budget.is_exit(MOCK_INKLING2_CONTENT_TEXT));
-
-        // 1) Speculative simulation: Open with 1 reasoning token followed by content_text + ABC
-        //    must NOT force END_MESSAGE onto 'B'.
-        let open_state = DecodingState {
-            generated: 2,
-            last_token: i32::from(b'X'),
-            drafts: Vec::new(),
-            reply: vec![MOCK_INKLING2_CONTENT_THINKING, i32::from(b'X')],
-            think_budget: ThinkBudgetState::Open { budget, counted: 1 },
-        };
-        assert_eq!(
-            budget_forced_row(
-                budget,
-                &open_state,
-                &[
-                    MOCK_INKLING2_CONTENT_TEXT,
-                    i32::from(b'A'),
-                    i32::from(b'B'),
-                    i32::from(b'C'),
-                ],
-            ),
-            None,
-            "content_text inside drafts exits reasoning before budget=3 fires"
-        );
-        // Speculative WaitingForOpen: content_thinking + 1 reasoning + content_text + AB -> no force.
-        let waiting_state = DecodingState {
-            generated: 0,
-            last_token: 1,
-            drafts: Vec::new(),
-            reply: Vec::new(),
-            think_budget: ThinkBudgetState::WaitingForOpen { budget },
-        };
-        assert_eq!(
-            budget_forced_row(
-                budget,
-                &waiting_state,
-                &[
-                    MOCK_INKLING2_CONTENT_THINKING,
-                    i32::from(b'X'),
-                    MOCK_INKLING2_CONTENT_TEXT,
-                    i32::from(b'A'),
-                    i32::from(b'B'),
-                ],
-            ),
-            None,
-            "content_text inside WaitingForOpen drafts exits reasoning cleanly"
-        );
-
-        // 2) End-to-end scheduler (both plain decode and MTP=4): budget=3 with 1 reasoning token
-        //    + content_text + "ABC" + end_message must emit the entire "ABC" answer intact.
-        let expected = vec![
-            MOCK_INKLING2_CONTENT_THINKING,
-            i32::from(b'X'),
-            MOCK_INKLING2_CONTENT_TEXT,
-            i32::from(b'A'),
-            i32::from(b'B'),
-            i32::from(b'C'),
-            MOCK_INKLING2_END_MESSAGE,
-            MOCK_INKLING2_END_SAMPLING,
-        ];
-        let reply_steps: Vec<&[i32]> = expected.iter().map(std::slice::from_ref).collect();
-        let prompt = FakeBatchBackend::scripted_prompt(&reply_steps);
-
-        for mtp in [0, 4] {
-            let mut scheduler = BatchedScheduler::new(
-                FakeBatchBackend {
-                    eos_token: MOCK_INKLING2_END_SAMPLING,
-                    mtp,
-                    ..FakeBatchBackend::default()
-                },
-                2,
-                4,
-                128,
-                vec![i64::from(MOCK_INKLING2_END_SAMPLING)],
-            )
-            .with_thinking_budget(Some(budget));
-            scheduler
-                .submit_request(GroupMember {
-                    id: 1,
-                    prompt_ids: prompt.clone(),
-                    max_tokens: 32,
-                    sampling: Sampling::GREEDY,
-                    thinking: true,
-                })
-                .unwrap();
-            let mut outputs = std::collections::HashMap::new();
-            run_to_idle(&mut scheduler, &mut outputs);
-            assert_eq!(
-                outputs[&1].0, expected,
-                "full ABC answer must remain intact after content_text exit (mtp={mtp})"
-            );
-            assert_eq!(scheduler.thinking_budget_closes(), 0);
         }
     }
 
@@ -20517,21 +19166,6 @@ mod tests {
         .unwrap();
         assert!(err.contains("cannot be combined"), "{err}");
 
-        // Rejected on Inkling-2.
-        let err = parse_cfg(&[
-            "--package",
-            "inkling.qep",
-            "--dspark-package",
-            "dspark.qep",
-            "--dspark-drafts",
-            "4",
-            "--mtp-c1-deep-drafts",
-            "2",
-        ])
-        .err()
-        .unwrap();
-        assert!(err.contains("Inkling-2"), "{err}");
-
         // Interacts cleanly with --adaptive-mtp: min_batch=1 rejects deep=1; min_batch=2 allows it.
         let err = parse_cfg(&[
             "--mtp",
@@ -21009,7 +19643,7 @@ mod tests {
         assert!(mtp_drafter_options(&p4a, None, None, true).mtp_batch_fast);
         assert!(!mtp_drafter_options(&p4a, None, None, false).mtp_batch_fast);
 
-        // --mtp-batch-drafts validation: requires --mtp >= 1, must be in 1..=mtp, rejects Inkling-2,
+        // --mtp-batch-drafts validation: requires --mtp >= 1, must be in 1..=mtp,
         // and enforces --adaptive-mtp min_drafts compatibility.
         assert!(apply_all(&["--mtp-batch-drafts", "3"]).is_err());
         assert!(
@@ -21031,17 +19665,6 @@ mod tests {
                 "mtp.qep",
                 "--mtp-batch-drafts",
                 "5"
-            ])
-            .is_err()
-        );
-        assert!(
-            apply_all(&[
-                "--package",
-                "inkling2.qep",
-                "--dspark-drafts",
-                "4",
-                "--mtp-batch-drafts",
-                "3"
             ])
             .is_err()
         );

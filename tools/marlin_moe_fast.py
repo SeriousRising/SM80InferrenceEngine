@@ -6,12 +6,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 from typing import Any
-
-from tools.inkling_moe_cuda import parse_ptxas_v
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "marlin_moe_fast"
@@ -225,6 +224,35 @@ def manifest_for_digest(
         "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-q13",
         "kernels": kernels,
     }
+
+
+def parse_ptxas_v(stderr_text: str) -> dict[str, dict[str, int]]:
+    """Parse `ptxas --verbose` register, smem, and spill stats keyed by entry symbol."""
+    stats: dict[str, dict[str, int]] = {}
+    current: str | None = None
+    for line in stderr_text.splitlines():
+        m_entry = re.search(r"Compiling entry function '([^']+)'", line)
+        if m_entry:
+            current = m_entry.group(1)
+            stats.setdefault(current, {})
+            continue
+        if current is None:
+            continue
+        m_spill = re.search(
+            r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads",
+            line,
+        )
+        if m_spill:
+            stats[current]["stack_frame_bytes"] = int(m_spill.group(1))
+            stats[current]["spill_stores_bytes"] = int(m_spill.group(2))
+            stats[current]["spill_loads_bytes"] = int(m_spill.group(3))
+            continue
+        m_regs = re.search(r"Used\s+(\d+)\s+registers", line)
+        if m_regs:
+            stats[current]["registers"] = int(m_regs.group(1))
+            m_smem = re.search(r"(\d+)\s+bytes smem", line)
+            stats[current]["smem_bytes"] = int(m_smem.group(1)) if m_smem else 0
+    return stats
 
 
 def compile_cubin(nvcc: str, source: Path, output: Path) -> dict[str, dict[str, int]]:

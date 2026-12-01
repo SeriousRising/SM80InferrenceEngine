@@ -18,7 +18,6 @@
 
 use serde_json::Value;
 
-use super::inkling2::Inkling2ReplyStream;
 use super::tokenizer::unmark;
 use super::tool_calls::{Piece, ToolCall, ToolCallStream};
 
@@ -27,16 +26,12 @@ use super::tool_calls::{Piece, ToolCall, ToolCallStream};
 pub enum ReplyFormat {
     #[default]
     Qwen,
-    Inkling2,
 }
 
 /// The `</think>` token as decoded.
 pub const CLOSE: &str = "\u{fdd1}/think>";
 
-/// The id of the real thinking-close token as `tokenizer` has it
-/// (`--thinking-budget`). For Qwen checkpoints this is `</think>`; for
-/// Inkling-2 checkpoints it is `<|end_message|>`. The error names what
-/// is missing.
+/// The tokenizer ID for `</think>`, used by `--thinking-budget`.
 pub fn close_id(tokenizer: &mut dyn super::tokenizer::Tokenizer) -> Result<i32, String> {
     let (close, _) = tokenizer
         .token_ids("</think>", &[])
@@ -44,53 +39,7 @@ pub fn close_id(tokenizer: &mut dyn super::tokenizer::Tokenizer) -> Result<i32, 
     if let Some(id) = close.and_then(|id| i32::try_from(id).ok()) {
         return Ok(id);
     }
-    if super::inkling2::is_inkling2_tokenizer(tokenizer) {
-        return close_id_for(ReplyFormat::Inkling2, tokenizer);
-    }
     Err("the tokenizer has no </think> token".to_owned())
-}
-
-/// The id of the thinking-open token when a format requires an explicit opener
-/// inside the reply before `--thinking-budget` starts counting (Inkling-2 emits
-/// `<|content_thinking|>` inside the reply; Qwen already opened `<think>\n` in
-/// the prompt, so its open id is `None`).
-pub fn open_id_for(
-    format: ReplyFormat,
-    tokenizer: &mut dyn super::tokenizer::Tokenizer,
-) -> Result<Option<i32>, String> {
-    match format {
-        ReplyFormat::Qwen => Ok(None),
-        ReplyFormat::Inkling2 => {
-            let (open, _) = tokenizer
-                .token_ids(super::inkling2::RAW_CONTENT_THINKING, &[])
-                .map_err(|error| error.to_string())?;
-            open.and_then(|id| i32::try_from(id).ok())
-                .map(Some)
-                .ok_or_else(|| {
-                    format!(
-                        "the tokenizer has no {} token",
-                        super::inkling2::RAW_CONTENT_THINKING
-                    )
-                })
-        }
-    }
-}
-
-/// The id of the thinking-close token for an explicit [`ReplyFormat`].
-pub fn close_id_for(
-    format: ReplyFormat,
-    tokenizer: &mut dyn super::tokenizer::Tokenizer,
-) -> Result<i32, String> {
-    let token = match format {
-        ReplyFormat::Qwen => "</think>",
-        ReplyFormat::Inkling2 => super::inkling2::RAW_END_MESSAGE,
-    };
-    let (close, _) = tokenizer
-        .token_ids(token, &[])
-        .map_err(|error| error.to_string())?;
-    close
-        .and_then(|id| i32::try_from(id).ok())
-        .ok_or_else(|| format!("the tokenizer has no {token} token"))
 }
 
 /// Splits a thinking reply at its first `</think>` token. Both sides
@@ -172,94 +121,58 @@ pub enum Part {
     Call(ToolCall),
 }
 
-enum ReplyInner {
-    Qwen {
-        think: Option<ThinkSplit>,
-        tools: Option<ToolCallStream>,
-    },
-    Inkling2(Inkling2ReplyStream),
-}
-
 /// A reply in pieces as what the client is sent: reasoning up to
 /// `</think>` for a Qwen thinking request, then content, with the tool
-/// calls of a request that declared tools taken out of the content; or
-/// typed Inkling-2 blocks when created with [`ReplyFormat::Inkling2`].
+/// calls of a request that declared tools taken out of the content.
 /// What comes out is unmarked: a tag token that split nothing is its text.
 pub struct ReplyStream {
-    inner: ReplyInner,
+    think: Option<ThinkSplit>,
+    tools: Option<ToolCallStream>,
 }
 
 impl ReplyStream {
     pub fn new(thinking: bool, tools: Vec<Value>) -> Self {
-        Self::new_with_format(ReplyFormat::Qwen, thinking, tools)
-    }
-
-    pub fn new_with_format(format: ReplyFormat, thinking: bool, tools: Vec<Value>) -> Self {
-        let inner = match format {
-            ReplyFormat::Qwen => ReplyInner::Qwen {
-                think: thinking.then(ThinkSplit::default),
-                tools: (!tools.is_empty()).then(|| ToolCallStream::new(tools)),
-            },
-            ReplyFormat::Inkling2 => ReplyInner::Inkling2(Inkling2ReplyStream::new(tools)),
-        };
-        Self { inner }
-    }
-
-    pub fn format(&self) -> ReplyFormat {
-        match &self.inner {
-            ReplyInner::Qwen { .. } => ReplyFormat::Qwen,
-            ReplyInner::Inkling2(_) => ReplyFormat::Inkling2,
+        Self {
+            think: thinking.then(ThinkSplit::default),
+            tools: (!tools.is_empty()).then(|| ToolCallStream::new(tools)),
         }
     }
 
     pub fn push(&mut self, text: &str) -> Vec<Part> {
-        match &mut self.inner {
-            ReplyInner::Qwen { think, tools } => {
-                let (reasoning, answer) = match think {
-                    Some(think) => think.push(text),
-                    None => (String::new(), text.to_owned()),
-                };
-                let mut parts = Vec::new();
-                if !reasoning.is_empty() {
-                    parts.push(Part::Reasoning(unmark(reasoning)));
-                }
-                match tools {
-                    Some(tools) => parts.extend(tools.push(&answer).into_iter().map(Part::from)),
-                    None if answer.is_empty() => {}
-                    None => parts.push(Part::Content(unmark(answer))),
-                }
-                parts
-            }
-            ReplyInner::Inkling2(stream) => stream.push(text),
+        let Self { think, tools } = self;
+        let (reasoning, answer) = match think {
+            Some(think) => think.push(text),
+            None => (String::new(), text.to_owned()),
+        };
+        let mut parts = Vec::new();
+        if !reasoning.is_empty() {
+            parts.push(Part::Reasoning(unmark(reasoning)));
         }
+        match tools {
+            Some(tools) => parts.extend(tools.push(&answer).into_iter().map(Part::from)),
+            None if answer.is_empty() => {}
+            None => parts.push(Part::Content(unmark(answer))),
+        }
+        parts
     }
 
     /// The reply ended: whatever is still held comes out.
     pub fn finish(&mut self) -> Vec<Part> {
-        match &mut self.inner {
-            ReplyInner::Qwen { think, tools } => {
-                let mut parts = Vec::new();
-                let reasoning = think.as_mut().map(ThinkSplit::finish);
-                if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
-                    parts.push(Part::Reasoning(unmark(reasoning)));
-                }
-                if let Some(tools) = tools {
-                    parts.extend(tools.finish().into_iter().map(Part::from));
-                }
-                parts
-            }
-            ReplyInner::Inkling2(stream) => stream.finish(),
+        let Self { think, tools } = self;
+        let mut parts = Vec::new();
+        let reasoning = think.as_mut().map(ThinkSplit::finish);
+        if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
+            parts.push(Part::Reasoning(unmark(reasoning)));
         }
+        if let Some(tools) = tools {
+            parts.extend(tools.finish().into_iter().map(Part::from));
+        }
+        parts
     }
 
-    /// Whether new text is answer: always, unless a thinking reply has
-    /// not closed its reasoning yet (or Inkling-2 is currently inside a
-    /// `<|content_thinking|>` block).
+    /// Whether new text is answer content.
     pub fn answering(&self) -> bool {
-        match &self.inner {
-            ReplyInner::Qwen { think, .. } => think.as_ref().is_none_or(ThinkSplit::answering),
-            ReplyInner::Inkling2(stream) => stream.answering(),
-        }
+        self.think.as_ref().is_none_or(ThinkSplit::answering)
     }
 }
 
@@ -649,19 +562,8 @@ mod tests {
 
     #[test]
     fn close_id_is_the_tokenizers_added_token_or_an_error() {
-        use crate::serve::tokenizer::{
-            MOCK_INKLING2_END_MESSAGE, MockTokenizer, Tokenizer, TokenizerError,
-        };
+        use crate::serve::tokenizer::{MockTokenizer, Tokenizer, TokenizerError};
         assert_eq!(close_id(&mut MockTokenizer::default()), Ok(261));
-        assert_eq!(
-            close_id(&mut MockTokenizer::inkling2()),
-            Ok(MOCK_INKLING2_END_MESSAGE)
-        );
-        assert_eq!(
-            close_id_for(ReplyFormat::Inkling2, &mut MockTokenizer::inkling2()),
-            Ok(MOCK_INKLING2_END_MESSAGE)
-        );
-        assert!(close_id_for(ReplyFormat::Inkling2, &mut MockTokenizer::default()).is_err());
         /// A tokenizer that keeps the default `token_ids`.
         struct Old;
         impl Tokenizer for Old {
@@ -678,35 +580,5 @@ mod tests {
             }
         }
         assert!(close_id(&mut Old).is_err());
-    }
-
-    #[test]
-    fn reply_stream_selects_inkling2_format() {
-        use crate::serve::inkling2;
-        let mut stream = ReplyStream::new_with_format(ReplyFormat::Inkling2, true, tools());
-        assert_eq!(stream.format(), ReplyFormat::Inkling2);
-        let input = format!(
-            "{}think{}{}text{}{}{{\"name\":\"f\",\"args\":{{\"s\":\"ok\"}}}}{}{}",
-            inkling2::CONTENT_THINKING,
-            inkling2::END_MESSAGE,
-            inkling2::CONTENT_TEXT,
-            inkling2::END_MESSAGE,
-            inkling2::CONTENT_INVOKE_TOOL_JSON,
-            inkling2::END_MESSAGE,
-            inkling2::CONTENT_MODEL_END_SAMPLING,
-        );
-        let mut parts = stream.push(&input);
-        parts.extend(stream.finish());
-        assert_eq!(
-            parts,
-            vec![
-                Part::Reasoning("think".to_owned()),
-                Part::Content("text".to_owned()),
-                Part::Call(ToolCall {
-                    name: "f".to_owned(),
-                    arguments: r#"{"s":"ok"}"#.to_owned(),
-                }),
-            ]
-        );
     }
 }
