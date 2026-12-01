@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hy4.cuh"
+#include "fidelity_router.cuh"
 #include <cuda_fp8.h>
 
 using namespace hy4;
@@ -93,40 +94,64 @@ __device__ __forceinline__ void dot(const bf* x, W weights, int n0, bool single,
   __syncthreads();
 }
 
-// Router weights and the eager router inputs are FP32 for this linear. BF16 checkpoint
-// operands are exact in FP64; the wider sum removes the long WMMA accumulator's drift.
-__device__ __forceinline__ void router_tile(const bf* x, const bf* w, float* out, int col) {
-  int tid = threadIdx.x, lane = tid % 16;
+// A half warp owns one expert. Its lanes either evaluate dot4 or one 192-term
+// MKL panel apiece. Include the full logical M when a ticket spans microchunks.
+__device__ __forceinline__ void router_tile(const bf* x, const bf* w, float* out, int col, int mode) {
+  namespace route = hy4_fidelity_router;
+  const int tid = threadIdx.x, lane = tid % 16;
   for (int c = tid / 16; c < tile; c += threads / 16) {
     const bf* row = w + (col + c) * hidden;
-    double sum = 0.;
-    for (int k = 2 * lane; k < hidden; k += 32) {
-      float2 a = bf_pair(x, k), b = bf_pair(row, k);
-      sum += double(a.x) * b.x + double(a.y) * b.y;
+    auto product = [&](int k) { return route::mul(float(x[k]), float(row[k])); };
+    const float part = route::partial(product, mode, lane);
+    float total = 0.f;
+    if (mode == route::panels) {
+      #pragma unroll
+      for (int j = 0; j < hidden / route::panel; ++j)
+        total = route::add(total, __shfl_sync(0xffffffff, part, j, 16));
+    } else {
+      const float pair = route::add(part, __shfl_xor_sync(0xffffffff, part, 2, 16));
+      total = route::add(pair, __shfl_xor_sync(0xffffffff, pair, 1, 16));
     }
-    for (int step = 8; step; step /= 2)
-      sum += __shfl_xor_sync(0xffffffff, sum, step, 16);
-    if (!lane) out[col + c] = __double2float_rn(sum);
+    if (lane == 0) out[col + c] = total;
   }
 }
 }
 
 extern "C" __global__ void hy4_fidelity_input(
     const bf* x, const bf* pre, const bf* sh_gate, const bf* sh_up, const bf* router,
-    bf* pre_out, bf* gate_out, bf* up_out, float* logits, int single, int router_only) {
+    bf* pre_out, bf* gate_out, bf* up_out, float* logits, int logical_rows, int router_only) {
   __shared__ float scratch[3 * tile], result[tile];
   const int row = blockIdx.y, column = blockIdx.x * tile + (router_only ? 3 * latent : 0);
   x += row * hidden;
   if (column >= 3 * latent) {
-    router_tile(x, router, logits + row * experts, column - 3 * latent);
+    namespace route = hy4_fidelity_router;
+    const int mode = logical_rows == 1 ? route::singleton : logical_rows <= 3 ? route::small : route::panels;
+    router_tile(x, router, logits + row * experts, column - 3 * latent, mode);
     return;
   }
   int p = column / latent, col = column % latent;
   const bf* w = p == 0 ? pre : p == 1 ? sh_gate : sh_up;
   bf* out = p == 0 ? pre_out : p == 1 ? gate_out : up_out;
-  dot<hidden>(x, Dense{w, hidden}, col, single != 0, scratch, result);
+  dot<hidden>(x, Dense{w, hidden}, col, logical_rows == 1, scratch, result);
   if (threadIdx.x < tile)
     out[row * latent + col + threadIdx.x] = __float2bfloat16_rn(result[threadIdx.x]);
+}
+
+extern "C" __global__ void hy4_fidelity_route(
+    const float* logits, const float* bias, int* ids, float* weights) {
+  namespace route = hy4_fidelity_router;
+  __shared__ float probs[experts], biased[experts];
+  __shared__ int order[experts];
+  const int row = blockIdx.x;
+  for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+    const float prob = route::sigmoid(logits[row * experts + e]);
+    probs[e] = prob;
+    biased[e] = route::add(prob, bias[e]);
+    order[e] = e;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0)
+    route::finish(order, biased, probs, ids + row * route::top, weights + row * route::top);
 }
 
 extern "C" __global__ void hy4_fidelity_counts(

@@ -34,9 +34,48 @@ class Dispatch(unittest.TestCase):
         self.assertTrue(data["dry_run"])
         self.assertEqual(data["entries"], sorted(ABI))
 
+    def test_serial_replay_dry_run_needs_no_fixture_or_device(self):
+        cli = Path(__file__).resolve().parents[1] / "tools/test_hy4_mla_q1.py"
+        out = subprocess.check_output([sys.executable, "-I", str(cli), "--strict-q1",
+                                      "--case", "page_boundary", "--fixture", "/missing"], text=True)
+        self.assertEqual(json.loads(out)["cases"], ["page_boundary"])
+        self.assertTrue(json.loads(out)["dry_run"])
+
 
 @unittest.skipUnless(np is not None, "NumPy required for CPU parity fixtures")
 class Numerics(unittest.TestCase):
+    def test_in_place_host_kernel_cannot_mutate_the_frozen_upload_source(self):
+        import ctypes
+        from tools.test_hy4_mla_fidelity import Host
+
+        host = object.__new__(Host)
+        host.np, host.arrays = np, []
+        source = np.array([0x3f80, 0x4000], dtype=np.uint16)
+        address = host.write(source, "u2")
+        ctypes.c_uint16.from_address(address).value = 0
+        np.testing.assert_array_equal(host.read(address, (2,), "u2"), [0, 0x4000])
+        np.testing.assert_array_equal(source, [0x3f80, 0x4000])
+
+    def test_independent_q1_sparse_slots_and_exactness_at_the_cutoff(self):
+        from tools.test_hy4_mla_q1 import bits_result, token_slots
+
+        for pos, first in [(2047, 0), (2048, 1), (2055, 2)]:
+            groups = np.arange(first, first + 512, dtype=np.int32)
+            slots = token_slots(pos, groups)
+            np.testing.assert_array_equal(slots, np.arange(4 * first, pos + 1))
+        with self.assertRaises(ValueError):
+            token_slots(2055, np.arange(512, dtype=np.int32))  # Missing the query's own group.
+        groups = np.arange(2, 514, dtype=np.int32)
+        groups[1] = groups[0]
+        with self.assertRaises(ValueError):
+            token_slots(2055, groups)
+        np.testing.assert_array_equal(token_slots(515, None), np.arange(4, 516))
+
+        changed = bits_result(np.array([0x3f81, 0x8000], "u2"), np.array([0x3f80, 0], "u2"))
+        self.assertEqual((changed["bit_mismatches"], changed["max_ordered_ulp"], changed["over_1ulp"]),
+                         (2, 1, 0))
+        self.assertFalse(changed["exact"])
+
     @unittest.skipUnless(shutil.which("c++"), "requires a C++ compiler for ordered host replay")
     def test_ordered_phase_and_single_vs_batched_kv_expansion(self):
         from tools.test_hy4_mla_fidelity import Host

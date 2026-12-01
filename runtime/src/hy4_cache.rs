@@ -1012,6 +1012,7 @@ impl CacheStore {
         let (a, flight) = self.flight(ticket)?;
         Ok(TargetPlan {
             ticket,
+            kind: flight.kind,
             past: self.view(a),
             rows: &flight.rows,
         })
@@ -1315,6 +1316,7 @@ impl Committed<'_> {
 
 pub struct TargetPlan<'a> {
     ticket: Ticket,
+    kind: StepKind,
     past: Committed<'a>,
     rows: &'a [TargetRow],
 }
@@ -1322,6 +1324,10 @@ pub struct TargetPlan<'a> {
 impl TargetPlan<'_> {
     pub fn ticket(&self) -> Ticket {
         self.ticket
+    }
+    /// True for tickets from [`CacheStore::begin_verify`], including an anchor with zero drafts.
+    pub fn is_verification(&self) -> bool {
+        self.kind == StepKind::Verify
     }
     pub fn layout(&self) -> &CacheLayout {
         self.past.layout

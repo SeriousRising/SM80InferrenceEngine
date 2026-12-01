@@ -2,6 +2,8 @@
 //! store alone commits its accepted prefix, including partially filled index groups.
 
 use super::RankDevice;
+#[cfg(test)]
+mod q1_tests;
 use crate::cuda::{CudaError, DeviceBuffer, KernelArg};
 use crate::hy4_cache::{
     Buffer, GROUP, INDEX_BYTES, IndexedPages, KV_BYTES, PAGE, SELECTED_GROUPS, Slot, Span,
@@ -76,7 +78,7 @@ fn slice(span: Span, start: usize, bytes: usize) -> Result<Span, String> {
     })
 }
 
-fn visible_tokens(indexed: bool, position: usize) -> usize {
+pub(super) fn visible_tokens(indexed: bool, position: usize) -> usize {
     if indexed {
         (position / GROUP).min(SELECTED_GROUPS - 1) * GROUP + position % GROUP + 1
     } else {
@@ -98,6 +100,20 @@ pub(super) struct Attention<'ctx> {
 }
 
 impl<'ctx> Attention<'ctx> {
+    /// Scalar attention retains these operands for short fresh queries that skip DSA scoring.
+    /// The expansion belongs to the final query, which can see the whole short input.
+    #[cfg(test)]
+    pub(super) fn last_compact_operands(&self) -> [&DeviceBuffer<'ctx, u16>; 4] {
+        [&self.residual, &self.scratch, &self.expanded, &self.q]
+    }
+
+    #[cfg(test)]
+    pub(super) fn rotate_fresh_queries(&self, dev: &RankDevice<'ctx>,
+        q: &DeviceBuffer<'ctx, u16>, rows: usize, heads: usize) -> Result<(), String> {
+        self.phases(dev, heads == 32, 0, 1, rows)?;
+        self.rotate(dev, q, rows, heads, WIDTH as i32)
+    }
+
     pub(super) fn workspace_bytes(max_rows: usize) -> Result<usize, String> {
         if max_rows == 0 || max_rows > 1_048_576 {
             return Err("invalid attention chunk length".into());
@@ -117,7 +133,10 @@ impl<'ctx> Attention<'ctx> {
         host.as_mut_slice()
             .map_err(cuda)?
             .copy_from_slice(&INV_BITS.map(f32::from_bits));
-        dev.stream.copy_from_host(&host, &inv).map_err(cuda)?;
+        crate::hy4_startup::h2d("h2d_existing_sync", inv.byte_len(), || {
+            dev.stream.copy_from_host(&host, &inv)
+        })
+        .map_err(cuda)?;
         Ok(Self {
             max_rows,
             page_table: vec![None; dev.layout.slots()],
@@ -255,6 +274,7 @@ impl<'ctx> Attention<'ctx> {
         base: &str,
         pages: Span,
         tiled: bool,
+        direct_q1: bool,
     ) -> Result<Span, String> {
         let rows = plan.rows().len();
         let past = plan.past().len();
@@ -358,10 +378,35 @@ impl<'ctx> Attention<'ctx> {
             } else {
                 let stride = i32::try_from(physical.pooled_stride / INDEX_BYTES as u64)
                     .map_err(|_| "invalid pooled page stride")?;
-                // grid.y is bounded by CUDA. Prefix page addressing always uses the original ticket.
-                for start in (0..rows).step_by(65535) {
-                    let count = (rows - start).min(65535);
+                // Direct Q1 scores one query at a time. Both scorers address committed
+                // and freshly pooled groups relative to the original ticket's cut.
+                let max_queries = if direct_q1 { 1 } else { 65535 };
+                for start in (0..rows).step_by(max_queries) {
+                    let count = (rows - start).min(max_queries);
                     let output = slice(span, start * total_groups * 4, count * total_groups * 4)?;
+                    let operands = [
+                        self.scratch.as_arg_at(start * 16 * 128).map_err(cuda)?,
+                        self.residual.as_arg_at(start * 16).map_err(cuda)?,
+                        dev.cache_arg(physical.pooled)?,
+                        dev.cache_arg(pages)?,
+                        match new {
+                            Some(s) => dev.cache_arg(s)?,
+                            None => 0u64.into(),
+                        },
+                        dev.cache_arg(output)?,
+                    ];
+                    if direct_q1 {
+                        super::direct_q1::scores(
+                            dev,
+                            operands,
+                            past,
+                            past + start,
+                            total_groups,
+                            stride,
+                        )?;
+                        continue;
+                    }
+                    let [query, head_weights, pooled, page_ids, fresh, destination] = operands;
                     dev.launch(
                         if dev.fidelity() {
                             "hy4_fidelity_index_scores"
@@ -370,15 +415,12 @@ impl<'ctx> Attention<'ctx> {
                         },
                         [total_groups.div_ceil(4) as u32, count as u32, 1],
                         &[
-                            self.scratch.as_arg_at(start * 16 * 128).map_err(cuda)?,
-                            self.residual.as_arg_at(start * 16).map_err(cuda)?,
-                            dev.cache_arg(physical.pooled)?,
-                            dev.cache_arg(pages)?,
-                            match new {
-                                Some(s) => dev.cache_arg(s)?,
-                                None => 0u64.into(),
-                            },
-                            dev.cache_arg(output)?,
+                            query,
+                            head_weights,
+                            pooled,
+                            page_ids,
+                            fresh,
+                            destination,
                             (past as i32).into(),
                             (total_groups as i32).into(),
                             stride.into(),
@@ -419,7 +461,9 @@ impl<'ctx> Attention<'ctx> {
         let layer_pages = plan.layout().indexed_pages(layer);
         let indexed = layer_pages.is_some();
         let heads = if indexed { 32 } else { 64 };
-        let tiled = dev.experimental_prefill() && !dev.fidelity() && rows > 1;
+        let independent_q1 = dev.independent_q1();
+        let tiled = !independent_q1 && dev.tiled_rows(rows);
+        let direct_q1 = dev.strict_q1() && (rows == 1 || independent_q1);
         if staged.rank != dev.rank
             || rows == 0
             || rows > self.max_rows
@@ -484,7 +528,8 @@ impl<'ctx> Attention<'ctx> {
         )?;
         let (history, stride, pages, selected) = if let Some(physical) = layer_pages {
             let ids = self.page_ids(dev, plan)?;
-            let group_ids = self.index(dev, layer, physical, plan, x, &name, ids, tiled)?;
+            let group_ids =
+                self.index(dev, layer, physical, plan, x, &name, ids, tiled, direct_q1)?;
             let stride = i32::try_from(physical.kv_stride / KV_BYTES as u64)
                 .map_err(|_| "invalid KV page stride")?;
             (physical.kv, stride, Some(ids), Some(group_ids))
@@ -535,7 +580,7 @@ impl<'ctx> Attention<'ctx> {
                             None => 0u64.into(),
                         },
                         dev.cache_arg(staged)?,
-                        g,
+                        g.clone(),
                         self.gathered.as_arg(),
                         (past as i32).into(),
                         (q as i32).into(),
@@ -546,7 +591,13 @@ impl<'ctx> Attention<'ctx> {
                 // The compact scratch is chronological and already includes just the causal own-group tail.
                 let offset = q * heads * WIDTH;
                 if dev.fidelity() {
-                    let context = ((past + rows) as i32).into();
+                    // The ticket keeps its original cache cut. Only the logical matmul
+                    // shapes change when each staged position represents a serial decode.
+                    let (query_rows, context_rows) = if independent_q1 {
+                        (1, past + q + 1)
+                    } else {
+                        (rows, past + rows)
+                    };
                     dev.launch(
                         "hy4_fidelity_expand_kv",
                         [n as u32, heads as u32, 1],
@@ -554,9 +605,28 @@ impl<'ctx> Attention<'ctx> {
                             self.gathered.as_arg(),
                             kv_b.as_arg(),
                             self.expanded.as_arg(),
-                            context,
+                            (context_rows as i32).into(),
                         ],
                     )?;
+                    if direct_q1 {
+                        let query = self.q.as_arg_at(offset).map_err(cuda)?;
+                        super::direct_q1::attention(
+                            dev,
+                            [
+                                query.clone(),
+                                self.gathered.as_arg(),
+                                self.expanded.as_arg(),
+                                g,
+                                sinks.as_arg(),
+                                self.scratch.as_arg_at(offset).map_err(cuda)?,
+                                query,
+                            ],
+                            heads,
+                            n,
+                            context_rows,
+                        )?;
+                        continue;
+                    }
                     dev.launch(
                         "hy4_fidelity_eager",
                         [1, heads as u32, 1],
@@ -568,8 +638,8 @@ impl<'ctx> Attention<'ctx> {
                             self.scratch.as_arg_at(offset).map_err(cuda)?,
                             self.q.as_arg_at(offset).map_err(cuda)?,
                             (n as i32).into(),
-                            (rows as i32).into(),
-                            ((past + rows) as i32).into(),
+                            (query_rows as i32).into(),
+                            (context_rows as i32).into(),
                         ],
                     )?;
                     continue;

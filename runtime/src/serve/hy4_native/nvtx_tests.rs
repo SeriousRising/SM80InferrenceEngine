@@ -202,6 +202,70 @@ fn exact_prefix_hit_without_jsonl_labels_only_the_restored_rank1_head() {
 }
 
 #[test]
+fn paired_serial_ranges_identify_each_actual_one_row_target_forward() {
+    use config::VerificationPolicy::SerialQ1;
+    use std::collections::{BTreeMap, BTreeSet};
+    let instance = "serial-pair-ranges";
+    let (path, trace) = trace_file(instance, true);
+    let (mut engine, audit) =
+        scheduler_with_policy("B", 0, SerialQ1, Some(trace), ranges(instance, 16));
+    {
+        let mut a = audit.lock().unwrap();
+        a.draft_matches = Some([0, 5]);
+        a.draft_filler = 71;
+    }
+    let members = [(41, 2), (89, 7)]
+        .into_iter()
+        .enumerate()
+        .map(|(slot, (input, budget))| GroupMember {
+            id: 40 + slot as u64,
+            prompt_ids: vec![input],
+            max_tokens: budget,
+            sampling: Sampling::GREEDY,
+            thinking: false,
+        })
+        .collect();
+    engine.submit_group(members, &[]).unwrap();
+    let (_, rec) = capture(|| finish(&mut engine));
+    assert_eq!(rec.max_depth, 1);
+    let records = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let traces: Vec<Value> = records
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let mut ranks = BTreeMap::<(usize, usize), BTreeSet<usize>>::new();
+    for (kind, rank, slot, raw) in rec.submissions {
+        let range = label(raw.as_ref().unwrap());
+        let work = &range["work"][0];
+        if work[2] != "verify" {
+            assert!(range.get("target_forward_index").is_none());
+            assert!(range.get("target_forward_rows").is_none());
+            continue;
+        }
+        let record = traces.iter().find(|r| r["response_id"] == work[0]).unwrap();
+        let round = &record["rounds"][work[1].as_u64().unwrap() as usize];
+        assert_eq!(work[1], 0);
+        assert_eq!(range["group_id"], round["group_timing"]["group_id"]);
+        assert!(range["group_id"].is_string());
+        let index = range["target_forward_index"].as_u64().unwrap() as usize;
+        assert_eq!(range["target_forward_rows"], 1);
+        assert_eq!(round["target_forward_rows"][index], 1);
+        assert_eq!(range["rank"], rank);
+        if matches!(kind, "layers" | "head") {
+            let slot = slot.unwrap();
+            assert_eq!(record["residency"]["slot"], slot);
+            ranks.entry((slot, index)).or_default().insert(rank);
+        }
+    }
+    let expected: BTreeMap<_, _> = [(0, 1), (1, 6)]
+        .into_iter()
+        .flat_map(|(slot, calls)| (0..calls).map(move |i| ((slot, i), BTreeSet::from([0, 1]))))
+        .collect();
+    assert_eq!(ranks, expected);
+}
+
+#[test]
 fn disabled_dispatch_and_unrelated_threads_have_no_range_and_errors_pop() {
     let (mut baseline, _) = scheduler(0, true);
     let (_, off) = capture(|| {
@@ -225,11 +289,22 @@ fn disabled_dispatch_and_unrelated_threads_have_no_range_and_errors_pop() {
             audit,
             words: HashMap::new(),
             draft: false,
+            tracing: false,
+            routes: vec![],
         };
         let (slot, _) = store.open(&mut target, 0, &[]).unwrap();
         let mut trace = ranges("threads", 16);
         trace.attach(slot, 70);
-        let work = trace.work(slot, Phase::Verify, None).unwrap();
+        let work = trace
+            .work(
+                slot,
+                Phase::Verify {
+                    forward_index: 0,
+                    rows: 1,
+                },
+                None,
+            )
+            .unwrap();
         let _range = work.enter(0);
         let (_, foreign) = std::thread::spawn(|| capture(|| submission("unrelated", 0, None)))
             .join()

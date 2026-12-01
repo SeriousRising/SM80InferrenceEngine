@@ -58,7 +58,103 @@ fn every_rejection_and_full_accept_commit_exact_input_prefix() {
             checked.committed_inputs,
             [&[8][..], &[1, 2, 3, 4, 5][..accepted]].concat()
         );
+        let mut serial = SlotSampler::new(Sampling::GREEDY, 10);
+        for (index, &token) in checked.emitted.iter().enumerate() {
+            let at = 10 + index as u64;
+            let input = checked.committed_inputs[index] as i32;
+            assert_eq!(
+                draft
+                    .verify_q1(index, &rows[index], &serial, at, input)
+                    .unwrap(),
+                (token, index < accepted),
+            );
+            serial.commit(&[i64::from(input)], at);
+        }
     }
+}
+
+#[test]
+fn q1_uses_original_q_and_counts_each_committed_input_once() {
+    let scores = [1.5, 1., 1.25, 0.75];
+    let rows: [_; SLOTS + 1] =
+        std::array::from_fn(|_| HeadCandidates::from_dense(&scores).unwrap());
+    let q = HeadCandidates::from_dense(&[0.8, 1.4, 0.7, 0.2]).unwrap();
+    let (mut accept, mut reject, mut bonus, mut different_from_plain) = (0, 0, 0, 0);
+    let mut history_changed_a_draw = false;
+    for seed in 0..256 {
+        let s = Sampling {
+            temperature: 0.9,
+            top_k: VOCAB as u32,
+            frequency_penalty: 0.7,
+            seed,
+            ..Sampling::GREEDY
+        };
+        let start = 13usize;
+        let proposals = std::array::from_fn(|i| q.propose(&s, (start + i + 1) as u64));
+        let block = DraftBlock::test_proposals(start, 3, proposals, s);
+        let initial = || {
+            let mut sampler = SlotSampler::new(s, 11);
+            sampler.commit(&[0, 3, 0], 10); // First 0 is in the prompt.
+            sampler
+        };
+        let prior = initial();
+        let expected = block.verify(&rows, &prior, |_| false).unwrap();
+        let mut serial = initial();
+        for (i, &expected_token) in expected.emitted.iter().enumerate() {
+            let at = (start + i) as u64;
+            let input = block.target_inputs()[i] as i32;
+            let (token, matched) = block.verify_q1(i, &rows[i], &serial, at, input).unwrap();
+            assert_eq!((token, matched), (expected_token, i < expected.accepted));
+            if i == SLOTS {
+                assert_eq!(token, rows[i].sample(&serial, at + 1, &[input]));
+                bonus += 1;
+            } else if matched {
+                accept += 1;
+                different_from_plain +=
+                    usize::from(token != rows[i].sample(&serial, at + 1, &[input]));
+            } else {
+                reject += 1;
+            }
+            if i > 0 {
+                history_changed_a_draw |=
+                    block.verify_q1(i, &rows[i], &prior, at, input).unwrap().0 != token;
+            }
+            serial.commit(&[i64::from(input)], at);
+        }
+    }
+    assert!(
+        accept > 0 && reject > 0 && bonus > 0 && different_from_plain > 0 && history_changed_a_draw
+    );
+}
+
+#[test]
+fn q1_checks_index_absolute_position_input_and_sampler() {
+    let block = DraftBlock::test_greedy(29, 7, [1, 2, 3, 4, 5]);
+    let row = row(5);
+    let sampler = SlotSampler::new(Sampling::GREEDY, 29);
+    for (i, at, input) in [
+        (6, 35, 5),
+        (0, 28, 7),
+        (1, 29, 1),
+        (0, 29, 1),
+        (2, 31, 1),
+        (5, 34, 4),
+    ] {
+        assert!(block.verify_q1(i, &row, &sampler, at, input).is_err());
+    }
+    let changed = SlotSampler::new(
+        Sampling {
+            seed: 1,
+            ..Sampling::GREEDY
+        },
+        29,
+    );
+    assert!(block.verify_q1(0, &row, &changed, 29, 7).is_err());
+    // A bonus can repeat the last proposal ID without accepting another draft.
+    assert_eq!(
+        block.verify_q1(5, &row, &sampler, 34, 5).unwrap(),
+        (5, false)
+    );
 }
 
 #[test]

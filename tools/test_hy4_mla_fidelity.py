@@ -53,7 +53,10 @@ class Host:
     def write(self, arr, dtype):
         from tools._cuda_test_common import f32_to_bf16_bits_np
         data = f32_to_bf16_bits_np(arr) if dtype == "bf16" else arr
-        return self.keep(self.np.ascontiguousarray(data, dtype="<u2" if dtype == "bf16" else dtype))
+        # A device upload owns its bytes. In-place kernels must never rewrite the
+        # host fixture that supplies the next serial call.
+        return self.keep(self.np.array(data, dtype="<u2" if dtype == "bf16" else dtype,
+                                       order="C", copy=True))
 
     def read(self, ptr, shape, dtype):
         from tools._cuda_test_common import bf16_bits_to_f32_np

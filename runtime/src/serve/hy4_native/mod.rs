@@ -8,16 +8,19 @@ pub(super) use trace::response_id;
 mod tests;
 
 use super::engine::{BatchedEngine, BatchedScheduler, check_context, mtp_context_reserve};
-use super::http::{MAX_BODY_BYTES, fit_max_tokens, spawn_worker_batched_with_contexts};
+use super::http::{
+    MAX_BODY_BYTES, WorkerHandle, fit_max_tokens, spawn_worker_batched_with_contexts,
+};
 use super::openai::parse_chat_request_with_format;
 use super::{Hy4Tokenizer, Server, Tokenizer};
-use crate::execution_package::ExecutionPackage;
+use crate::execution_package::hy4::ReferencePackage;
 use crate::executor::hy4::{DEFAULT_SPLIT, EOS};
 use crate::executor::hy4_resident::{HeadRows, ResidentTarget};
 use crate::executor::sample::Sampling;
 use crate::host_tensors::MappedFile;
 use crate::hy4_cache::{CacheIo, CacheLayout, CacheStore, Committed, CopyOp, TargetPlan, Ticket};
 use crate::hy4_dfly::{DflyKernelPack, DflyModel, DraftBlock, ResidentDfly, SLOTS};
+use crate::hy4_startup::{self as startup, Observer, Receipt};
 use backend::{Backend, Target, validate_ids};
 use config::Options;
 use serde_json::{Value, json};
@@ -40,8 +43,12 @@ impl Target for Device<'_> {
         &mut self,
         plan: &TargetPlan<'_>,
         head: HeadRows,
+        independent_q1: bool,
         enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<Vec<f32>, String> {
+        if independent_q1 {
+            return self.target.forward_independent_q1_scoped(plan, head, enter);
+        }
         self.target.forward_scoped(plan, head, enter)
     }
     fn forward_pair<G>(
@@ -49,8 +56,12 @@ impl Target for Device<'_> {
         a: &TargetPlan<'_>,
         b: &TargetPlan<'_>,
         head: HeadRows,
+        independent_q1: bool,
         enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<[Vec<f32>; 2], String> {
+        if independent_q1 {
+            return self.target.forward_independent_q1_pair_scoped(a, b, head, enter);
+        }
         self.target.forward_pair_scoped(a, b, head, enter)
     }
     fn copy_scoped<G>(
@@ -158,7 +169,62 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         println!("{}", config::USAGE);
         return Ok(());
     }
-    let mut options = Options::parse(args)?;
+    let options = Options::parse(args)?;
+    let receipt = options.startup_trace.as_deref().map(|path| {
+        let epoch = trace::process_id()?;
+        let source = |s: &crate::executor::hy4_resident::RankSource| {
+            json!({"path":s.package, "manifest_sha256":s.manifest_sha256})
+        };
+        Receipt::create(path, json!({
+            "entry_point":"sm80-serve hy4", "execute":options.execute,
+            "checkpoint_revision":"f9eac06cf022cfd3dc2e8ed423922466b2adcd87",
+            "tokenizer_revision":"d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
+            "process_epoch":epoch, "instance_id":options.serve.hy4_instance_id.as_ref().unwrap_or(&epoch),
+            "profile":options.profile.name, "max_context":options.profile.context,
+            "slots":options.profile.slots, "max_batch":options.profile.batch, "devices":options.devices,
+            "arithmetic":options.arithmetic(), "prefill_chunk":options.prefill_chunk,
+            "verification_policy":options.verification.name(), "tiled_prefill":options.tiled_prefill,
+            "nvtx":options.nvtx, "round_trace":options.trace.is_some(), "trace_experts":options.experts,
+            "strict_q1":options.strict_q1, "direct_q1_pack":config::direct_q1_pins(options.strict_q1),
+            "ordered_prefill":options.ordered_prefill, "ordered_prefill_pack":config::ordered_prefill_pins(options.ordered_prefill),
+            "prefix_cache_entries":options.prefixes, "pipeline":options.pipeline,
+            "checkpoint_dir":options.resident.as_ref().map(|c| &c.checkpoint),
+            "packs":options.resident.as_ref().map(|c| &c.packs),
+            "rank_packages":options.resident.as_ref().map(|c| c.ranks.each_ref().map(source)),
+            "dfly2":options.draft.as_ref().map(|d| json!({"rank":1,"package":source(&d.source),
+                "cubin":d.cubin,"cubin_sha256":d.cubin_sha256,"arithmetic":d.arithmetic()})),
+            "tokenizer_dir":options.tokenizer,
+        }))
+    }).transpose()?;
+    let result = start(options, receipt.as_ref().map(|r| r.observer.clone()));
+    if let Some(receipt) = receipt {
+        let (outcome, detail) = match &result {
+            Ok(Some((server, _))) => (
+                "listener_ready",
+                json!({"address":server.address.to_string()}),
+            ),
+            Ok(None) => ("dry_run", Value::Null),
+            Err(e) => ("failed", json!({"error":e})),
+        };
+        if let Err(e) = receipt.finish(outcome, detail) {
+            if let Err(startup_error) = &result {
+                return Err(format!("{startup_error} (writing startup receipt: {e})"));
+            }
+            return Err(e);
+        }
+    }
+    let Some(_running) = result? else {
+        return Ok(());
+    };
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+fn start(
+    mut options: Options,
+    observer: Option<Observer>,
+) -> Result<Option<(Server, WorkerHandle)>, String> {
+    let _scope = observer.as_ref().map(|o| o.enter("service"));
     let nvtx = options.nvtx.then(nvtx::Nvtx::load).transpose()?;
     let arithmetic = options.arithmetic();
     let draft_arithmetic = options.draft.as_ref().map(config::DraftConfig::arithmetic);
@@ -172,12 +238,12 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         .map(|config| config.memory_plan(&layout, [74, 74]))
         .transpose()?;
     let (draft_memory, draft_pack) = if let Some(draft) = &options.draft {
+        let _scope = startup::scope("dfly2");
+        let _time = startup::span("dfly_preflight");
         let source = &draft.source;
         let mapped = MappedFile::open(&source.package).map_err(|e| e.to_string())?;
-        let checked =
-            ExecutionPackage::parse_with_manifest_sha256(mapped.bytes(), &source.manifest_sha256)
-                .and_then(ExecutionPackage::validate)
-                .map_err(|e| e.to_string())?;
+        let checked = ReferencePackage::validate_package(mapped.bytes(), &source.manifest_sha256)
+            .map_err(|e| e.to_string())?;
         let footprint = DflyModel::memory_plan(&checked)?;
         let pack = DflyKernelPack::open(&draft.cubin, &draft.cubin_sha256)?;
         (Some(footprint), Some(pack))
@@ -196,7 +262,10 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
     let mut tokenizer = options
         .tokenizer
         .as_deref()
-        .map(Hy4Tokenizer::load)
+        .map(|dir| {
+            let _scope = startup::scope("tokenizer");
+            startup::timed("tokenizer_load", || Hy4Tokenizer::load(dir))
+        })
         .transpose()?;
     let request = match (&options.request, &mut tokenizer) {
         (Some(path), Some(tok)) => Some(validate_request(&options, tok, path)?),
@@ -207,7 +276,12 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         "profile":p.name, "max_context":p.context,"slots":p.slots,"max_batch":p.batch,
         "pp_split":DEFAULT_SPLIT,"devices":options.devices,"prefill_chunk":options.prefill_chunk,
         "experimental_tiled_prefill":options.tiled_prefill,"arithmetic":arithmetic,
+        "strict_q1":options.strict_q1,"direct_q1_pack":config::direct_q1_pins(options.strict_q1),
+        "experimental_ordered_prefill":options.ordered_prefill,"ordered_prefill_pack":config::ordered_prefill_pins(options.ordered_prefill),
         "dfly2_arithmetic":draft_arithmetic,
+        "verification_policy":options.verification.name(),
+        "max_target_forwards_per_verify_round":if options.verification == config::VerificationPolicy::SerialQ1 { SLOTS+1 } else { 1 },
+        "max_rows_per_verify_forward":if matches!(options.verification, config::VerificationPolicy::Batch | config::VerificationPolicy::IndependentQ1) { SLOTS+1 } else { 1 },
         "target_math":crate::executor::hy4_resident::MATH_VERSION,
         "prefix_cache_entries":options.prefixes,"cache_arena_bytes_per_rank":layout.device_bytes(),
         "target_manifests_checked":memory.is_some(),
@@ -235,7 +309,7 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
     }
     println!("{plan}");
     if !options.execute {
-        return Ok(());
+        return Ok(None);
     }
     let instance = match options.serve.hy4_instance_id.take() {
         Some(id) => id,
@@ -244,23 +318,32 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
     options.serve.hy4_instance_id = Some(instance.clone());
     let config = options.resident.ok_or("missing target packages")?;
     let tokenizer = tokenizer.ok_or("missing pinned tokenizer")?;
+    let handshake = startup::span("worker_start_through_ready_handshake");
     let worker = spawn_worker_batched_with_contexts(false, move |contexts| {
-        let ctx = contexts.sm80_pair(options.devices)?;
-        let target = ResidentTarget::load_with_draft(ctx, &config, &layout, draft_bytes)?;
+        let _worker = observer.as_ref().map(|o| o.enter("worker"));
+        let ctx = startup::timed("cuda_context_pair", || contexts.sm80_pair(options.devices))?;
+        let target = startup::timed("resident_target_load", || {
+            ResidentTarget::load_with_draft(ctx, &config, &layout, draft_bytes)
+        })?;
         let draft = if let Some(draft) = options.draft {
+            let _scope = startup::scope("dfly2");
+            let _time = startup::span("dfly_load");
             let source = &draft.source;
-            let model =
-                DflyModel::load(&source.package, &source.manifest_sha256, &config.checkpoint)?;
+            let model = startup::timed("dfly_model_open", || {
+                DflyModel::load(&source.package, &source.manifest_sha256, &config.checkpoint)
+            })?;
             let (ctx1, stream, _, _, _) = target.rank1_device();
-            Some(ResidentDfly::load_with_backend(
-                &model,
-                ctx1,
-                stream,
-                draft_pack
-                    .as_ref()
-                    .ok_or("missing verified DFly2 kernel pack")?,
-                draft.backend(),
-            )?)
+            Some(startup::timed("dfly_resident_load", || {
+                ResidentDfly::load_with_backend(
+                    &model,
+                    ctx1,
+                    stream,
+                    draft_pack
+                        .as_ref()
+                        .ok_or("missing verified DFly2 kernel pack")?,
+                    draft.backend(),
+                )
+            })?)
         } else {
             None
         };
@@ -275,6 +358,8 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
                     instance.clone(),
                     options.experts,
                     options.tiled_prefill,
+                    options.ordered_prefill,
+                    options.strict_q1,
                     arithmetic,
                     draft_arithmetic,
                 )
@@ -288,20 +373,30 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
                 cache,
                 options.prefixes,
                 options.pipeline,
+                options.verification,
                 trace,
                 ranges,
             );
             scheduler(backend, p, options.prefill_chunk)
         } else {
-            let backend =
-                Backend::new(device, cache, options.prefixes, options.pipeline, trace, ());
+            let backend = Backend::new(
+                device,
+                cache,
+                options.prefixes,
+                options.pipeline,
+                options.verification,
+                trace,
+                (),
+            );
             scheduler(backend, p, options.prefill_chunk)
         };
         Ok((engine, Box::new(tokenizer.clone()), Box::new(tokenizer)))
     })?;
-    let server =
-        Server::start(options.listen, options.serve, &worker).map_err(|e| e.to_string())?;
+    drop(handshake);
+    let server = startup::timed("listener_bind_and_spawn", || {
+        Server::start(options.listen, options.serve, &worker)
+    })
+    .map_err(|e| e.to_string())?;
     println!("Hy4 resident worker listening on http://{}", server.address);
-    std::future::pending::<()>().await;
-    Ok(())
+    Ok(Some((server, worker)))
 }

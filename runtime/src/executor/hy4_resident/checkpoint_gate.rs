@@ -12,6 +12,9 @@ use crate::executor::{
 use crate::hy4_cache::Span;
 use serde_json::json;
 
+#[path = "direct_q1_entry_gate.rs"]
+mod direct_entry;
+
 #[path = "qualification_suite.rs"]
 mod suite;
 
@@ -73,7 +76,12 @@ pub(super) fn fidelity() -> Result<bool, String> {
     flag("HY4_RESIDENT_FIDELITY")
 }
 pub(super) fn mode() -> Result<MathMode, String> {
-    MathMode::select(tiled_prefill()?, fidelity()?)
+    MathMode::select(
+        tiled_prefill()?,
+        fidelity()?,
+        flag("HY4_RESIDENT_ORDERED_PREFILL")?,
+        flag("HY4_RESIDENT_STRICT_Q1")?,
+    )
 }
 
 fn ordered(value: f32) -> i32 {
@@ -279,7 +287,7 @@ impl Expected<'_> {
             DEFAULT_SPLIT - 1,
             &rank.graph.scratch.streams,
         )?;
-        let logits = target.rank1::<false, _>(plan, which, |_, _| ())?;
+        let logits = target.rank1::<false, _>(plan, which, |_, _| (), |_, _, _| Ok(()))?;
         let rank = &target.ranks[1];
         self.boundary(plan, &rank.dev, LAYERS - 1, &rank.graph.scratch.streams)?;
         Ok(logits)
@@ -328,6 +336,8 @@ fn rank_config_and_devices() -> Result<(ResidentConfig, [Context; 2]), String> {
         packs: env_string("PACKS")?.into(),
         cublaslt: env::var_os("HY4_RESIDENT_CUBLASLT").map(Into::into),
         experimental_prefill,
+        experimental_ordered_prefill: flag("HY4_RESIDENT_ORDERED_PREFILL")?,
+        strict_q1: flag("HY4_RESIDENT_STRICT_Q1")?,
         fidelity: fidelity()?,
     };
     config.inspect()?;
@@ -339,7 +349,11 @@ fn rank_config_and_devices() -> Result<(ResidentConfig, [Context; 2]), String> {
     let b = Context::new(b.trim().parse::<i32>().map_err(err)?).map_err(err)?;
     println!(
         "{}",
-        json!({"math_version":MATH_VERSION,"target_math":if config.fidelity{"ordered-fidelity"}else{"native"},
+        json!({"math_version":MATH_VERSION,"target_math":if config.math_mode()?.ordered(){"ordered-fidelity"}else{"native"},
+        "experimental_ordered_prefill":config.experimental_ordered_prefill,"strict_q1":config.strict_q1,
+        "direct_q1_manifest_sha256":config.strict_q1.then_some(DIRECT_Q1_MANIFEST_SHA256),"direct_q1_cubin_sha256":config.strict_q1.then_some(DIRECT_Q1_CUBIN_SHA256),
+        "ordered_prefill_manifest_sha256":config.experimental_ordered_prefill.then_some(ORDERED_PREFILL_MANIFEST_SHA256),
+        "ordered_prefill_cubin_sha256":config.experimental_ordered_prefill.then_some(ORDERED_PREFILL_CUBIN_SHA256),
         "experimental_tiled_prefill":config.experimental_prefill,"rank_manifest_sha256":config.ranks.each_ref().map(|r|&r.manifest_sha256)})
     );
     Ok((config, [a, b]))
@@ -673,6 +687,35 @@ fn retained_replay(
     store.retain(target, slot).map_err(err)?;
     let (other, hit) = store.open(target, 0, &ids).map_err(err)?;
     assert_eq!(hit, prefix_rows);
+    // An identical complete query keeps every expert subbatch shape equal. This
+    // directly checks the physical prefix restore before comparing alternative futures.
+    let a = store
+        .begin_verify(target, slot, 42, &[99, 17])
+        .map_err(err)?;
+    let b = store
+        .begin_verify(target, other, 42, &[99, 17])
+        .map_err(err)?;
+    let [original, restored] = target.forward_pair(
+        &store.target(a).map_err(err)?,
+        &store.target(b).map_err(err)?,
+        HeadRows::All,
+    )?;
+    let different = original
+        .iter()
+        .zip(&restored)
+        .filter(|(l, r)| l.to_bits() != r.to_bits())
+        .count();
+    if original.len() != 3 * VOCAB || restored.len() != original.len() {
+        return Err("bad retained exact-query head extent".into());
+    }
+    let matched_failures = usize::from(different != 0);
+    println!(
+        "{}",
+        json!({"phase":format!("retained.{prefix_rows}"),"stage":"matched_query_after_prefix_restore",
+        "compared_rows":3,"input_tokens":[42,99,17],"comparison":"bitwise_fp32","compared_logits":original.len(),"different_logits":different})
+    );
+    store.discard(a).map_err(err)?;
+    store.discard(b).map_err(err)?;
     let left = store
         .begin_verify(target, slot, 42, &[99, 17])
         .map_err(err)?;
@@ -686,7 +729,7 @@ fn retained_replay(
     )?;
     failures += usize::from(
         compare(
-            &format!("retained.{prefix_rows}::same_causal_rows_before_rejection"),
+            &format!("retained.{prefix_rows}.changed_future_control::shared_rows_before_rejection"),
             &la[..2 * VOCAB],
             &lb[..2 * VOCAB],
             VOCAB,
@@ -716,15 +759,15 @@ fn retained_replay(
         )
         .map_err(err)?;
     assert_eq!(c.end, prefix_rows + 1);
-    // Repeat the original three-row projection and head geometry. This compares
-    // the cached correction independently of the backend's GEMV/GEMM reduction order.
+    // Same total query size, different operands and potentially different per-expert
+    // subbatch sizes. Keep these historical shape controls distinct from exact restore.
     let replay = store
         .begin_verify(target, other, 99, &[73, 11])
         .map_err(err)?;
     let corrected = target.forward(&store.target(replay).map_err(err)?, HeadRows::All)?;
     failures += usize::from(
         compare(
-            &format!("retained.{prefix_rows}::correction_replay"),
+            &format!("retained.{prefix_rows}.changed_future_control::correction_replay"),
             &corrected[..VOCAB],
             &la[VOCAB..2 * VOCAB],
             VOCAB,
@@ -751,7 +794,7 @@ fn retained_replay(
     )?;
     failures += usize::from(
         compare(
-            &format!("retained.{prefix_rows}::post_rollback_logits"),
+            &format!("retained.{prefix_rows}.changed_future_control::post_rollback_logits"),
             &la,
             &lb,
             VOCAB,
@@ -774,10 +817,10 @@ fn retained_replay(
     }
     println!(
         "{}",
-        json!({"gate":"long_prefix_cache_replay","restored_rows":hit,"committed_rows":prefix_rows+3,"math_version":MATH_VERSION})
+        json!({"gate":"long_prefix_cache_replay","restored_rows":hit,"committed_rows":prefix_rows+3,"matched_query_failures":matched_failures,"changed_future_control_failures":failures,"math_version":MATH_VERSION})
     );
     store.cancel(slot).map_err(err)?;
     store.cancel(other).map_err(err)?;
     target.drain()?;
-    Ok(failures)
+    Ok(matched_failures + failures)
 }

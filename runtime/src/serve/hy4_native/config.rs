@@ -18,6 +18,8 @@ The default prints a checked allocation plan without opening CUDA or a socket.
                               (default for A and B); --no-pp-pipeline dispatches each slot serially
 --prefill-chunk N             maximum input rows per prefill step (default 64)
 --hy4-tiled-prefill           use the experimental SM80 prefill pack (default off)
+--hy4-strict-q1               use experimental direct-Q1 scoring and attention on the ordered backbone (default off)
+--hy4-ordered-prefill         use the W8-pinned multirow scorer and attention with ordered target arithmetic (default off)
 --hy4-fidelity                use ordered target arithmetic (default off, incompatible with tiled prefill)
 --prefix-cache N              retain up to N prompt cuts (default 0)
 --rank0-package FILE --rank0-manifest-sha256 HEX
@@ -34,7 +36,11 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --cublaslt FILE               optional cuBLASLt library
 --tokenizer-dir DIR           pinned tokenizer.json, tokenizer_config.json and chat_template.jinja
 --dfly-k 0|5                  target-only or five draft tokens (defaults from the supplied artifacts)
+--hy4-verify MODE             k5 verification: batch (default) uses one multirow target call;
+                              serial-q1 issues up to six one-row calls against committed cache;
+                              independent-q1 uses one experimental ordered multirow ticket
 --round-trace FILE            create a request-linked JSONL trace at a new path
+--startup-trace FILE          create a JSONL receipt for startup host timings and authenticated file passes
 --hy4-nvtx                    emit per-request CUDA launch ranges for Nsight (requires libnvToolsExt.so.1)
 --trace-experts               record actual MoE routing during verification (requires --round-trace)
 --instance-id ID              override the Linux boot ID/PID/start-time instance key
@@ -117,22 +123,45 @@ impl Package {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VerificationPolicy {
+    PlainQ1,
+    Batch,
+    SerialQ1,
+    IndependentQ1,
+}
+
+impl VerificationPolicy {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PlainQ1 => "plain-q1",
+            Self::Batch => "batch",
+            Self::SerialQ1 => "serial-q1",
+            Self::IndependentQ1 => "independent-q1",
+        }
+    }
+}
+
 pub(super) struct Options {
     pub profile: Profile,
     pub prefill_chunk: usize,
     pub tiled_prefill: bool,
+    pub ordered_prefill: bool,
+    pub strict_q1: bool,
     pub fidelity: bool,
     pub prefixes: usize,
     pub pipeline: bool,
     pub devices: [i32; 2],
     pub resident: Option<ResidentConfig>,
     pub draft: Option<DraftConfig>,
+    pub verification: VerificationPolicy,
     pub tokenizer: Option<PathBuf>,
     pub request: Option<PathBuf>,
     pub listen: SocketAddr,
     pub serve: ServeConfig,
     pub execute: bool,
     pub trace: Option<PathBuf>,
+    pub startup_trace: Option<PathBuf>,
     pub nvtx: bool,
     pub experts: bool,
 }
@@ -161,6 +190,20 @@ impl DraftConfig {
     }
 }
 
+pub(super) fn ordered_prefill_pins(enabled: bool) -> Option<serde_json::Value> {
+    use crate::executor::hy4_resident::{
+        ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256,
+    };
+    enabled.then(|| serde_json::json!({"pack":"prefill_faithful",
+        "manifest_sha256":ORDERED_PREFILL_MANIFEST_SHA256,"cubin_sha256":ORDERED_PREFILL_CUBIN_SHA256}))
+}
+
+pub(super) fn direct_q1_pins(enabled: bool) -> Option<serde_json::Value> {
+    use crate::executor::hy4_resident::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
+    enabled.then(|| serde_json::json!({"pack":"direct_q1",
+        "manifest_sha256":DIRECT_Q1_MANIFEST_SHA256,"cubin_sha256":DIRECT_Q1_CUBIN_SHA256}))
+}
+
 impl Options {
     pub fn arithmetic(&self) -> &'static str {
         if self.fidelity {
@@ -173,12 +216,15 @@ impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
         let mut profile = None;
         let mut trace = None;
+        let mut startup_trace = None;
         let mut nvtx = false;
         let mut experts = false;
         let (mut context, mut slots, mut batch) = (None, None, None);
         let mut split = DEFAULT_SPLIT;
         let mut prefill_chunk = 64;
         let mut tiled_prefill = false;
+        let mut ordered_prefill = false;
+        let mut strict_q1 = false;
         let mut fidelity = false;
         let mut prefixes = 0;
         let mut pipeline = None;
@@ -187,6 +233,7 @@ impl Options {
         let (mut draft, mut draft_cubin, mut draft_count) = (Package::default(), None, None);
         let mut draft_cubin_sha256 = None;
         let mut draft_tensor_core = None;
+        let mut verification = None;
         let (mut checkpoint, mut packs, mut cublaslt) = (None, None, None);
         let (mut tokenizer, mut request) = (None, None);
         let mut listen = SocketAddr::from(([127, 0, 0, 1], 18431));
@@ -212,6 +259,8 @@ impl Options {
             let number = |s: String| s.parse::<usize>().map_err(|_| format!("invalid {flag}"));
             match flag.as_str() {
                 "--hy4-tiled-prefill" => tiled_prefill = true,
+                "--hy4-ordered-prefill" => ordered_prefill = true,
+                "--hy4-strict-q1" => strict_q1 = true,
                 "--hy4-fidelity" => fidelity = true,
                 "--profile" => {
                     let name = value()?;
@@ -254,6 +303,7 @@ impl Options {
                     });
                 }
                 "--round-trace" => trace = Some(PathBuf::from(value()?)),
+                "--startup-trace" => startup_trace = Some(PathBuf::from(value()?)),
                 "--hy4-nvtx" => nvtx = true,
                 "--trace-experts" => experts = true,
                 "--instance-id" => {
@@ -264,6 +314,14 @@ impl Options {
                     serve.hy4_instance_id = Some(id);
                 }
                 "--dfly-k" | "--mtp" => draft_count = Some(number(value()?)?),
+                "--hy4-verify" => {
+                    verification = Some(match value()?.as_str() {
+                        "batch" => VerificationPolicy::Batch,
+                        "serial-q1" => VerificationPolicy::SerialQ1,
+                        "independent-q1" => VerificationPolicy::IndependentQ1,
+                        _ => return Err("--hy4-verify requires batch, serial-q1 or independent-q1".into()),
+                    });
+                }
                 "--checkpoint-dir" => checkpoint = Some(PathBuf::from(value()?)),
                 "--packs" | "--kernels" => packs = Some(PathBuf::from(value()?)),
                 "--cublaslt" => cublaslt = Some(PathBuf::from(value()?)),
@@ -325,6 +383,11 @@ impl Options {
             ));
         }
         let pipeline = pipeline.unwrap_or(profile.batch > 1);
+        if ordered_prefill && tiled_prefill {
+            return Err("--hy4-ordered-prefill conflicts with --hy4-tiled-prefill".into());
+        }
+        if strict_q1 && tiled_prefill { return Err("--hy4-strict-q1 conflicts with --hy4-tiled-prefill".into()); }
+        fidelity |= ordered_prefill || strict_q1;
         if fidelity && tiled_prefill {
             return Err(
                 "--hy4-fidelity and --hy4-tiled-prefill select incompatible target arithmetic"
@@ -359,6 +422,9 @@ impl Options {
         if experts && trace.is_none() {
             return Err("--trace-experts requires --round-trace".into());
         }
+        if startup_trace.is_some() && startup_trace == trace {
+            return Err("--startup-trace and --round-trace need separate output files".into());
+        }
         let [left, right] = sources;
         let draft = match (draft.path, draft.digest, draft_cubin, draft_cubin_sha256) {
             (None, None, None, None) if draft_count.is_none_or(|n| n == 0) && draft_tensor_core.is_none() => None,
@@ -368,6 +434,14 @@ impl Options {
                 Some(DraftConfig { source: RankSource { package, manifest_sha256 }, cubin, cubin_sha256: cubin_sha256.to_ascii_lowercase(), tensor_core: draft_tensor_core.unwrap_or(false) }),
             _ => return Err("DFly2 requires its package, --dfly2-manifest-sha256, SM80 cubin and --dfly2-cubin-sha256, with --dfly-k 5 if specified".into()),
         };
+        let verification = match (draft.is_some(), verification) {
+            (true, policy) => policy.unwrap_or(VerificationPolicy::Batch),
+            (false, None) => VerificationPolicy::PlainQ1,
+            (false, Some(_)) => return Err("--hy4-verify requires the k5 DFly2 proposer".into()),
+        };
+        if verification == VerificationPolicy::IndependentQ1 && !fidelity {
+            return Err("independent-q1 requires ordered target arithmetic (--hy4-fidelity or --hy4-ordered-prefill)".into());
+        }
         let resident = match (left.source(0)?, right.source(1)?) {
             (Some(left), Some(right)) => Some(ResidentConfig {
                 ranks: [left, right],
@@ -375,6 +449,8 @@ impl Options {
                 packs: packs.unwrap_or_default(),
                 cublaslt,
                 experimental_prefill: tiled_prefill,
+                experimental_ordered_prefill: ordered_prefill,
+                strict_q1,
                 fidelity,
             }),
             (None, None) if !execute => None,
@@ -391,18 +467,22 @@ impl Options {
             profile,
             prefill_chunk,
             tiled_prefill,
+            ordered_prefill,
+            strict_q1,
             fidelity,
             prefixes,
             pipeline,
             devices,
             resident,
             draft,
+            verification,
             tokenizer,
             request,
             listen,
             serve,
             execute,
             trace,
+            startup_trace,
             nvtx,
             experts,
         })

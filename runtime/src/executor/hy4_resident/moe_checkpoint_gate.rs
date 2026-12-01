@@ -5,7 +5,10 @@ use crate::{
     host_tensors::MappedFile,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, env, fs::File};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+};
 
 fn readback<'c, T: Element>(
     stream: &Stream<'c>,
@@ -91,17 +94,34 @@ impl Case<'_> {
         }
         println!(
             "{}",
-            json!({"math":self.mode,"M":self.rows,"scope":scope,"stage":stage,
+            json!({"layer":self.data["layer"],"tokens":self.data["tokens"],"math":self.mode,"M":self.rows,"scope":scope,"stage":stage,
             "elements":actual.len(),"different":different,"bit_differences":bit_differences,
             "signed_zero_differences":signed_zero_differences,"max_abs":max_abs,"max_bf16_ulp":max_ulp,
             "over_one_bf16_ulp":over_one,"out_of_tolerance":outside,"first_failure":first_bad,"worst_ulp":worst})
         );
         self.passed &= outside == 0;
+        if self.mode == "fidelity" && matches!(stage, "logits" | "weights") {
+            self.passed &= bit_differences == 0;
+        }
     }
 
     fn compare_bf(&mut self, scope: &str, name: &str, data: &[u16]) -> Checked<()> {
         let actual: Vec<_> = data.iter().copied().map(bf16_to_f32).collect();
-        let expected: Vec<_> = self.bf(name)?.into_iter().map(bf16_to_f32).collect();
+        let words = self.bf(name)?;
+        if name == "output" && self.data["ffn_post"].is_array() {
+            let patch: Vec<_> = data
+                .iter()
+                .zip(&words)
+                .enumerate()
+                .filter_map(|(i, (&a, &b))| (a != b).then_some((i, a)))
+                .collect();
+            println!(
+                "{}",
+                json!({"layer":self.data["layer"],"tokens":self.data["tokens"],
+                "math":self.mode,"scope":scope,"output_bf16_patch":patch})
+            );
+        }
+        let expected: Vec<_> = words.into_iter().map(bf16_to_f32).collect();
         self.compare(scope, name, &actual, &expected, f32::INFINITY);
         Ok(())
     }
@@ -209,7 +229,7 @@ fn verify_packing<'c>(
     }
     println!(
         "{}",
-        json!({"projection":name,"experts_checked":experts.len(),"e2m1_checked":experts.len()*L*L,
+        json!({"layer":layer,"projection":name,"experts_checked":experts.len(),"e2m1_checked":experts.len()*L*L,
         "e4m3_checked":experts.len()*SCALE_BYTES,"subnormal_scales":subnormals,"expert_global_scales":scale2,
         "e2m1_mismatches":codes_bad,"e4m3_mismatches":scales_bad,"global_mismatches":globals_bad})
     );
@@ -246,7 +266,7 @@ fn check_case<'c>(
     upload(stream, &zero, &vec![0; rows * L])?;
     upload(stream, &x, &case.bf("input")?)?;
     let mut values = vec![];
-    moe.forward_observed(
+    moe.forward_observed::<false>(
         stream,
         kernels,
         &mut ws,
@@ -259,11 +279,12 @@ fn check_case<'c>(
         },
     )?;
     let ids = readback(stream, &ws.ids, 0, rows * TOP)?;
+    let native_weights = readback(stream, &ws.weights, 0, rows * TOP)?;
     let expected_ids: Vec<i32> = serde_json::from_value(data["ids"].clone())?;
     case.passed &= ids == expected_ids;
     println!(
         "{}",
-        json!({"math":mode,"M":rows,"expert_ids_match":case.passed,"actual_ids":ids,"expected_ids":expected_ids})
+        json!({"layer":data["layer"],"tokens":data["tokens"],"math":mode,"M":rows,"expert_ids_match":case.passed,"actual_ids":ids,"expected_ids":expected_ids})
     );
     for (name, dev, atol) in [
         ("logits", &ws.logits, f32::INFINITY),
@@ -297,7 +318,7 @@ fn check_case<'c>(
     upload(stream, &ws.logits, &expected_logits)?;
     kernels.launch(
         stream,
-        Op::Route,
+        kernels.route_op(),
         [rows as u32, 1, 1],
         &[
             ws.logits.as_arg(),
@@ -307,14 +328,70 @@ fn check_case<'c>(
         ],
     )?;
     let isolated_ids = readback(stream, &ws.ids, 0, rows * TOP)?;
+    let isolated_weights = readback(stream, &ws.weights, 0, rows * TOP)?;
     case.passed &= isolated_ids == expected_ids;
     case.compare(
         "eager_operands",
         "weights",
-        &readback(stream, &ws.weights, 0, rows * TOP)?,
+        &isolated_weights,
         &expected_weights,
         5e-7,
     );
+    if ids == expected_ids && isolated_ids == expected_ids && data["ffn_post"].is_array() {
+        println!(
+            "{}",
+            json!({"layer":data["layer"],"tokens":data["tokens"],"math":mode,
+            "native_weights":native_weights,"native_weights_with_eager_logits":isolated_weights})
+        );
+        // Freeze all down and shared activations. Vary only the routing weights, then
+        // run the serving reductions/projections through combine_output_norm. Report the
+        // counterfactuals separately from the qualification stages.
+        upload(stream, &ws.up, &case.bf("routed_down")?)?;
+        upload(stream, &ws.shared_gate, &case.bf("shared_act")?)?;
+        for (scope, weights) in [
+            ("native_weights_on_eager_down", &native_weights),
+            ("native_top16_on_eager_logits_and_down", &isolated_weights),
+            ("eager_weights_on_eager_down", &expected_weights),
+        ] {
+            let mut diagnostic = Case {
+                data,
+                rows,
+                mode,
+                passed: true,
+            };
+            upload(stream, &ws.weights, weights)?;
+            kernels.launch(
+                stream,
+                Op::Reduce,
+                [(rows * L / 256) as u32, 1, 1],
+                &[
+                    ws.up.as_arg(),
+                    ws.weights.as_arg(),
+                    ws.pre.as_arg(),
+                    (rows as i32).into(),
+                ],
+            )?;
+            diagnostic.check_buffer(stream, scope, "weighted_reduce", &ws.pre)?;
+            moe.output_projections(
+                stream,
+                kernels,
+                &ws.pre,
+                &ws.shared_gate,
+                &out,
+                0,
+                rows,
+                rows == 1,
+            )?;
+            diagnostic.check_buffer(stream, scope, "joined", &out)?;
+            kernels.launch(
+                stream,
+                Op::Norm,
+                [rows as u32, 1, 1],
+                &[out.as_arg(), moe.norm.as_arg(), out.as_arg()],
+            )?;
+            diagnostic.check_buffer(stream, scope, "output", &out)?;
+        }
+    }
     if ids == expected_ids && isolated_ids == expected_ids {
         upload(stream, &ws.pre, &case.bf("pre")?)?;
         moe.gate
@@ -375,7 +452,10 @@ fn check_case<'c>(
         &[out.as_arg(), moe.norm.as_arg(), out.as_arg()],
     )?;
     case.check_buffer(stream, "eager_operands", "output", &out)?;
-    println!("{}", json!({"math":mode,"M":rows,"passed":case.passed}));
+    println!(
+        "{}",
+        json!({"layer":data["layer"],"tokens":data["tokens"],"math":mode,"M":rows,"passed":case.passed})
+    );
     Ok(case.passed)
 }
 
@@ -383,15 +463,27 @@ fn check_case<'c>(
 #[ignore = "requires the authenticated checkpoint package, CPU eager cases, and an explicitly selected SM80 device"]
 fn matches_eager_routed_layer_on_device() -> Checked<()> {
     let paths = env::var_os("HY4_MOE_CASE").ok_or("expected HY4_MOE_CASE")?;
-    let cases = env::split_paths(&paths)
-        .map(|path| -> Checked<Value> { Ok(serde_json::from_reader(File::open(path)?)?) })
-        .collect::<Checked<Vec<_>>>()?;
-    let layer = cases
-        .first()
-        .and_then(|case| case["layer"].as_u64())
-        .ok_or("missing MoE layer")? as usize;
-    let mut experts = BTreeSet::new();
-    for data in &cases {
+    let paths: Vec<_> = env::split_paths(&paths).collect();
+    let pins = env::var("HY4_MOE_CASE_SHA256").ok();
+    let pins: Vec<_> = pins
+        .as_deref()
+        .map(|p| p.split(':').collect())
+        .unwrap_or_default();
+    if !pins.is_empty() && pins.len() != paths.len() {
+        return Err("expected one HY4_MOE_CASE_SHA256 digest per case".into());
+    }
+    let mut cases = BTreeMap::<usize, Vec<Value>>::new();
+    for (n, path) in paths.iter().enumerate() {
+        let bytes = std::fs::read(path)?;
+        let hash = crate::execution_package::sha256(&bytes).hex();
+        if !pins.is_empty() && pins[n] != hash {
+            return Err(format!("MoE case SHA-256 mismatch for {}", path.display()).into());
+        }
+        let data: Value = serde_json::from_slice(&bytes)?;
+        let layer = data["layer"].as_u64().ok_or("missing MoE layer")? as usize;
+        if !(1..=41).contains(&layer) {
+            return Err("invalid routed layer in MoE case".into());
+        }
         assert_eq!(
             data["checkpoint"],
             "f9eac06cf022cfd3dc2e8ed423922466b2adcd87"
@@ -400,10 +492,12 @@ fn matches_eager_routed_layer_on_device() -> Checked<()> {
             data["transformers"],
             "0522432a32b2e89b0020fe28e8ffed350992b561"
         );
-        assert_eq!(data["layer"], layer);
-        let ids: Vec<usize> = serde_json::from_value(data["ids"].clone())?;
-        assert!(ids.iter().all(|e| *e < E));
-        experts.extend(ids);
+        println!(
+            "{}",
+            json!({"phase":"case_preflight","layer":layer,"tokens":data["tokens"],"sha256":hash,
+            "archive_sha256":data["archive_sha256"],"weight_provenance":data["weight_provenance"]})
+        );
+        cases.entry(layer).or_default().push(data);
     }
     let choice = env::var("HY4_MOE_MATH").unwrap_or_else(|_| "fidelity".into());
     let modes: &[bool] = match choice.as_str() {
@@ -418,19 +512,29 @@ fn matches_eager_routed_layer_on_device() -> Checked<()> {
     let pack = env::var("HY4_MOE_PACK")?;
     let ordinal: i32 = env::var("HY4_MOE_DEVICE")?.parse()?;
     let file = MappedFile::open(Path::new(&package_path))?;
-    let source = ReferencePackage::open(file.bytes(), &digest, Path::new(&checkpoint))?;
+    let layers: Vec<_> = cases.keys().copied().collect();
+    let source =
+        ReferencePackage::open_for_layers(file.bytes(), &digest, Path::new(&checkpoint), &layers)?;
     let ctx = Context::new(ordinal)?;
     let stream = ctx.stream()?;
     let mut kernels = MoeKernels::load_for_math(&ctx, Path::new(&pack), modes.contains(&true))?;
-    let moe = MoeLayer::load(&ctx, &stream, &kernels, &source, layer)?;
     let mut passed = true;
-    for (name, proj) in [("gate", &moe.gate), ("up", &moe.up), ("down", &moe.down)] {
-        passed &= verify_packing(&stream, &source, layer, name, proj, &experts)?;
-    }
-    for &fidelity in modes {
-        kernels.fidelity = fidelity;
-        for data in &cases {
-            passed &= check_case(&ctx, &stream, &kernels, &moe, data)?;
+    for (layer, group) in cases {
+        let moe = MoeLayer::load(&ctx, &stream, &kernels, &source, layer)?;
+        let mut experts = BTreeSet::new();
+        for data in &group {
+            let ids: Vec<usize> = serde_json::from_value(data["ids"].clone())?;
+            assert!(ids.iter().all(|e| *e < E));
+            experts.extend(ids);
+        }
+        for (name, proj) in [("gate", &moe.gate), ("up", &moe.up), ("down", &moe.down)] {
+            passed &= verify_packing(&stream, &source, layer, name, proj, &experts)?;
+        }
+        for &fidelity in modes {
+            kernels.fidelity = fidelity;
+            for data in &group {
+                passed &= check_case(&ctx, &stream, &kernels, &moe, data)?;
+            }
         }
     }
     assert!(passed, "resident MoE checkpoint parity failed");

@@ -2,6 +2,7 @@
 """Build and audit native Hy4 SM80 target and draft kernels without opening a CUDA device."""
 
 import argparse
+from functools import partial
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ from kernels.hy4_fp8_marlin.build import build_hy4_fp8_marlin
 from kernels.hy4_mla_cuda.pack import build as build_attention
 from kernels.hy4_mla_cuda.pack import build_fidelity as build_ordered_attention
 from kernels.hy4_prefill_cuda.pack import build as build_prefill
+from kernels.hy4_prefill_cuda.direct_pack import build as build_direct_q1
 from tools._cuda_test_common import parse_ptxas_v
 from tools.test_hy4_engram_fidelity import build as build_ordered_engram
 from tools.test_hy4_engram_ihc import build as build_engram
@@ -189,6 +191,9 @@ def main():
     parser.add_argument("--audit", action="store_true", help="audit existing manifests and cubins")
     parser.add_argument("--prefill", action="store_true", help="include the optional tiled prefill pack")
     parser.add_argument("--fidelity", action="store_true", help="include the ordered Engram and attention packs")
+    parser.add_argument("--strict-q1", action="store_true", help="include the separately pinned ordered direct-Q1 pack")
+    parser.add_argument("--ordered-prefill", action="store_true",
+                        help="include ordered target packs and the W8-pinned multirow release")
     parser.add_argument("--dfly2", action="store_true", help="include the draft cubin and ordered PTX assembly")
     parser.add_argument("--json", type=Path, help="also save the audit receipt")
     args = parser.parse_args()
@@ -202,8 +207,12 @@ def main():
         parser.error("the audit requires cuobjdump and compilation requires nvcc")
     results = {}
     packs = dict(PACKS)
-    if args.fidelity:
+    if args.fidelity or args.ordered_prefill or args.strict_q1:
         packs.update(engram_fidelity=build_ordered_engram, mla_fidelity=build_ordered_attention)
+    if args.strict_q1:
+        packs["direct_q1"] = build_direct_q1
+    if args.ordered_prefill:
+        packs["prefill_faithful"] = partial(build_prefill, faithful=True)
     if args.prefill:
         packs["prefill"] = build_prefill
     for name, builder in packs.items():
@@ -211,6 +220,12 @@ def main():
         if args.build:
             builder(directory, nvcc)
         results[name] = audit(directory, cuobjdump)
+        if name == "direct_q1" and results[name]["manifest_sha256"] != "ba437643fad95e6630e56db6be961e503792f6ea82c911cf1512caedbc71a3f3":
+            raise ValueError("strict direct-Q1 build differs from the pinned SM80 image")
+        if name == "prefill_faithful":
+            expected = "47afb7a6eaf8cb9b4c72a85e3042271fc1056ba32374b11860109ed5e2161771"
+            if hashlib.sha256((directory / "manifest.json").read_bytes()).hexdigest() != expected:
+                raise ValueError("ordered prefill build differs from the W8 release; use CUDA 12.9.86")
     receipt = {"format": "hy4-target-kernel-audit/v1", "packs": results}
     if args.dfly2:
         directory = args.out / "dfly2"

@@ -7,6 +7,7 @@ pub mod fake_worker;
 pub mod host_tensors;
 pub mod hy4_cache;
 pub mod hy4_engram;
+mod hy4_startup;
 pub mod ple;
 pub mod policy;
 pub mod reference;

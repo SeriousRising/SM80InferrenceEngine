@@ -1,13 +1,18 @@
 //! Checkpoint-native 22/20 PP2 Hy4 target. Each launch advances one store-issued
 //! causal block. The caller commits accepted inputs only after the launch drains.
 mod attention;
+mod direct_q1;
 mod device;
+mod independent_q1;
 mod kernels;
 mod layer;
 mod moe;
 mod prefill;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "../../hy4_startup/resident_tests.rs"]
+mod startup_probe;
 
 use super::hy4::{DEFAULT_SPLIT, HIDDEN, LAYERS, STREAMS, VOCAB};
 use crate::cuda::{Blas, Context, DeviceBuffer, PinnedBuffer, Stream};
@@ -17,6 +22,7 @@ use crate::execution_package::{
 };
 use crate::host_tensors::{HostTensorRef, HostTensors, MappedFile};
 use crate::hy4_cache::{CacheIo, CacheLayout, Committed, CopyOp, TargetPlan, Ticket};
+use crate::hy4_startup as startup;
 use attention::Attention;
 use device::{RankDevice, Weights, alloc, err};
 use kernels::Kernels;
@@ -29,6 +35,8 @@ use std::sync::Arc;
 
 /// Native BF16 execution with checkpoint FP32 IndexPool normalization gains.
 pub const MATH_VERSION: &str = "hy4-serving-v1";
+pub use direct_q1::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
+pub use prefill::{ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256};
 
 /// FP32 bit patterns for the 32 indexed text RoPE frequencies shared with DFly.
 pub(crate) fn indexed_inverse_frequencies() -> &'static [u32] {
@@ -59,6 +67,10 @@ pub struct ResidentConfig {
     pub cublaslt: Option<PathBuf>,
     /// Explicitly enable the optional tiled attention and IndexPool prefill pack.
     pub experimental_prefill: bool,
+    /// Use the W8-pinned scorer and attention for multirow blocks with the ordered backbone.
+    pub experimental_ordered_prefill: bool,
+    /// Select the strict single-query scorer and attention for true Q1 calls.
+    pub strict_q1: bool,
     /// Select ordered CUDA arithmetic for comparison against the pinned production reference.
     pub fidelity: bool,
 }
@@ -68,18 +80,39 @@ pub(super) enum MathMode {
     Native,
     Tiled,
     Fidelity,
+    OrderedPrefill,
+    StrictQ1,
+    OrderedPrefillStrictQ1,
 }
 
 impl MathMode {
-    fn select(tiled: bool, fidelity: bool) -> Result<Self, String> {
-        match (tiled, fidelity) {
-            (false, false) => Ok(Self::Native),
-            (true, false) => Ok(Self::Tiled),
-            (false, true) => Ok(Self::Fidelity),
-            (true, true) => {
+    fn select(tiled: bool, fidelity: bool, ordered_prefill: bool, strict_q1: bool) -> Result<Self, String> {
+        if strict_q1 {
+            if tiled { return Err("strict Q1 conflicts with original tiled prefill".into()); }
+            return Ok(if ordered_prefill { Self::OrderedPrefillStrictQ1 } else { Self::StrictQ1 });
+        }
+        match (tiled, fidelity, ordered_prefill) {
+            (true, _, true) => {
+                Err("the two experimental prefill packs are mutually exclusive".into())
+            }
+            (false, _, true) => Ok(Self::OrderedPrefill),
+            (false, false, false) => Ok(Self::Native),
+            (true, false, false) => Ok(Self::Tiled),
+            (false, true, false) => Ok(Self::Fidelity),
+            (true, true, false) => {
                 Err("tiled prefill and ordered fidelity cannot be selected together".into())
             }
         }
+    }
+
+    fn ordered(self) -> bool {
+        matches!(self, Self::Fidelity | Self::OrderedPrefill | Self::StrictQ1 | Self::OrderedPrefillStrictQ1)
+    }
+
+    fn strict_q1(self) -> bool { matches!(self, Self::StrictQ1 | Self::OrderedPrefillStrictQ1) }
+
+    fn tiled_rows(self, rows: usize) -> bool {
+        rows > 1 && matches!(self, Self::Tiled | Self::OrderedPrefill | Self::OrderedPrefillStrictQ1)
     }
 }
 
@@ -115,10 +148,19 @@ fn weights_for_rank(manifest: &Manifest, rank: usize) -> Result<u64, String> {
 }
 
 impl ResidentConfig {
+    fn math_mode(&self) -> Result<MathMode, String> {
+        MathMode::select(
+            self.experimental_prefill,
+            self.fidelity,
+            self.experimental_ordered_prefill,
+            self.strict_q1,
+        )
+    }
+
     /// Authenticates exported package manifests and validates the pinned shape and placement.
     /// Returns native device-weight bytes per rank. No CUDA, pack or checkpoint I/O occurs.
     pub fn inspect(&self) -> Result<[u64; 2], String> {
-        MathMode::select(self.experimental_prefill, self.fidelity)?;
+        self.math_mode()?;
         let mut bytes = [0; 2];
         for (rank, source) in self.ranks.iter().enumerate() {
             let mapped = MappedFile::open(&source.package).map_err(err)?;
@@ -202,14 +244,7 @@ fn memory(
     let weights = native + (routed * MoeLayer::DEVICE_BYTES) as u64;
     let cache = layout.device_bytes()[rank];
     let head = if rank == 1 {
-        rows.min(HEAD_TILE)
-            * (HIDDEN * 2
-                + VOCAB * 4
-                + if mode == MathMode::Fidelity {
-                    HIDDEN * 4
-                } else {
-                    0
-                })
+        rows.min(HEAD_TILE) * (HIDDEN * 2 + VOCAB * 4 + if mode.ordered() { HIDDEN * 4 } else { 0 })
     } else {
         0
     };
@@ -243,16 +278,14 @@ impl ResidentConfig {
         layout: &CacheLayout,
         sms: [usize; 2],
     ) -> Result<[RankMemory; 2], String> {
-        let mode = MathMode::select(self.experimental_prefill, self.fidelity)?;
+        let mode = self.math_mode()?;
         let plan = |rank: usize| -> Result<RankMemory, String> {
+            let _scope = startup::scope(["rank0", "rank1"][rank]);
             let source = &self.ranks[rank];
             let mapped = MappedFile::open(&source.package).map_err(err)?;
-            let package = ExecutionPackage::parse_with_manifest_sha256(
-                mapped.bytes(),
-                &source.manifest_sha256,
-            )
-            .and_then(ExecutionPackage::validate)
-            .map_err(err)?;
+            let package =
+                ReferencePackage::validate_package(mapped.bytes(), &source.manifest_sha256)
+                    .map_err(err)?;
             memory(package.manifest(), rank, layout, sms[rank], mode)
         };
         Ok([plan(0)?, plan(1)?])
@@ -273,12 +306,14 @@ impl<'c> Rank<'c> {
         plan: RankMemory,
         draft_bytes: u64,
     ) -> Result<(Self, Arc<HostTensors>), String> {
+        let _scope = startup::scope(["rank0", "rank1"][rank]);
+        let _load = startup::span("rank_load");
         let source = &config.ranks[rank];
         let file = MappedFile::open(&source.package).map_err(err)?;
         let package =
             ReferencePackage::open(file.bytes(), &source.manifest_sha256, &config.checkpoint)
                 .map_err(err)?;
-        let mode = MathMode::select(config.experimental_prefill, config.fidelity)?;
+        let mode = config.math_mode()?;
         plan.check_free(ctx, rank, draft_bytes)?;
         let result = Self::from_source(
             ctx,
@@ -305,17 +340,22 @@ impl<'c> Rank<'c> {
         blas: Blas<'c>,
     ) -> Result<Self, String> {
         let stream = ctx.stream().map_err(err)?;
+        let modules = startup::span("target_modules_load");
         let kernels = Kernels::load(ctx, packs, mode)?;
-        let moe = if mode == MathMode::Fidelity {
+        let moe = if mode.ordered() {
             MoeKernels::load_for_math(ctx, &packs.join("moe"), true)?
         } else {
             MoeKernels::load(ctx, &packs.join("moe"))?
         };
-        let weights = Weights::load(ctx, &stream, source)?;
+        drop(modules);
+        let uploads = startup::span("target_weights_load");
+        let weights = Weights::load(ctx, &stream, source, &span)?;
         let mut routed = std::collections::BTreeMap::new();
         for layer in span.clone().filter(|i| *i != 0) {
             routed.insert(layer, MoeLayer::load(ctx, &stream, &moe, source, layer)?);
         }
+        drop(uploads);
+        let _setup = startup::span("rank_graph_workspace_setup");
         let dev = RankDevice::new(ctx, stream, rank, layout, weights, kernels, blas)?;
         let graph = Graph::new(
             &dev,
@@ -444,16 +484,32 @@ impl<'c> Head<'c> {
             if let Some(ordered) = &dev.ordered {
                 let wide = self.wide.as_ref().ok_or("missing ordered head input")?;
                 ordered.widen(&dev.stream, &self.input, wide, m * HIDDEN)?;
-                ordered.head_rows(
-                    &dev.stream,
-                    wide,
-                    &self.weight,
-                    &self.logits,
-                    m,
-                    VOCAB,
-                    HIDDEN,
-                    rows,
-                )?;
+                if dev.independent_q1() && m > 1 {
+                    for row in 0..m {
+                        ordered.head_rows(
+                            &dev.stream,
+                            &wide.view(row * HIDDEN, HIDDEN).map_err(err)?,
+                            &self.weight,
+                            &self.logits.view(row * VOCAB, VOCAB).map_err(err)?,
+                            1,
+                            VOCAB,
+                            HIDDEN,
+                            1,
+                        )?;
+                    }
+                } else {
+                    let logical = if dev.independent_q1() { 1 } else { rows };
+                    ordered.head_rows(
+                        &dev.stream,
+                        wide,
+                        &self.weight,
+                        &self.logits,
+                        m,
+                        VOCAB,
+                        HIDDEN,
+                        logical,
+                    )?;
+                }
             } else {
                 dev.blas
                     .gemm_bf16_to_f32(
@@ -783,13 +839,14 @@ impl<'c> ResidentTarget<'c> {
 
     /// Runs rank 0 and delivers its four BF16 streams into rank 1's activation buffer.
     pub fn run_rank0(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
-        self.rank0_scoped(plan, |_, _| ())
+        self.rank0_scoped(plan, |_, _| (), |_, _, _| Ok(()))
     }
 
     fn rank0_scoped<G>(
         &mut self,
         plan: &TargetPlan<'_>,
         mut enter: impl FnMut(Ticket, usize) -> G,
+        observe: impl FnMut(&RankDevice<'c>, usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
     ) -> Result<(), String> {
         self.validate(plan)?;
         if self.pending.is_some() {
@@ -798,7 +855,7 @@ impl<'c> ResidentTarget<'c> {
         self.start_trace(&[plan.ticket()]);
         let layers = {
             let _scope = enter(plan.ticket(), 0);
-            self.rank_layers(0, plan, |_, _, _| Ok(()))
+            self.rank_layers(0, plan, observe)
         };
         let result = layers.and_then(|()| self.transfer(plan.rows().len()));
         self.drained(result)?;
@@ -811,7 +868,7 @@ impl<'c> ResidentTarget<'c> {
         plan: &TargetPlan<'_>,
         which: HeadRows,
     ) -> Result<Vec<f32>, String> {
-        self.rank1::<true, _>(plan, which, |_, _| ())
+        self.rank1::<true, _>(plan, which, |_, _| (), |_, _, _| Ok(()))
     }
 
     fn rank1<const CHECK_FINITE: bool, G>(
@@ -819,6 +876,7 @@ impl<'c> ResidentTarget<'c> {
         plan: &TargetPlan<'_>,
         which: HeadRows,
         mut enter: impl FnMut(Ticket, usize) -> G,
+        observe: impl FnMut(&RankDevice<'c>, usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
     ) -> Result<Vec<f32>, String> {
         self.validate(plan)?;
         if self.pending != Some(plan.ticket()) {
@@ -827,7 +885,7 @@ impl<'c> ResidentTarget<'c> {
         self.pending = None;
         let result = {
             let _scope = enter(plan.ticket(), 1);
-            self.rank_layers(1, plan, |_, _, _| Ok(()))
+            self.rank_layers(1, plan, observe)
                 .and_then(|()| self.logits::<CHECK_FINITE>(plan, which))
         };
         self.drained(result)
@@ -852,10 +910,20 @@ impl<'c> ResidentTarget<'c> {
         &mut self,
         plan: &TargetPlan<'_>,
         which: HeadRows,
-        mut enter: impl FnMut(Ticket, usize) -> G,
+        enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<Vec<f32>, String> {
-        self.rank0_scoped(plan, &mut enter)?;
-        self.rank1::<true, _>(plan, which, enter)
+        self.forward_observed::<true, _>(plan, which, enter, |_, _, _| Ok(()))
+    }
+
+    fn forward_observed<const CHECK_FINITE: bool, G>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        which: HeadRows,
+        mut enter: impl FnMut(Ticket, usize) -> G,
+        mut observe: impl FnMut(&RankDevice<'c>, usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
+    ) -> Result<Vec<f32>, String> {
+        self.rank0_scoped(plan, &mut enter, &mut observe)?;
+        self.rank1::<CHECK_FINITE, _>(plan, which, enter, observe)
     }
 
     /// Run independent causal blocks A/B. While B's rank 0 computes, A's rank 1

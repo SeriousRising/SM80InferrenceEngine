@@ -89,17 +89,28 @@ impl HeadCandidates {
     }
 
     pub fn sample(&self, sampler: &SlotSampler, position: u64, inputs: &[i32]) -> i32 {
+        self.verify_draw(sampler, position, inputs, None).0
+    }
+
+    fn verify_draw(
+        &self,
+        sampler: &SlotSampler,
+        position: u64,
+        inputs: &[i32],
+        draft: Option<&Proposal>,
+    ) -> (i32, bool) {
         let start = position
             .checked_sub(inputs.len() as u64)
             .expect("ancestors precede sampled position");
-        sample::verify_dense(
+        let token = sample::verify_dense(
             &self.logits,
             self.argmax,
             sampler.sampling(),
             position,
             |id| sampler.count_with_ancestor_prefix(id, start, inputs),
-            None,
-        )
+            draft,
+        );
+        (token, draft.is_some_and(|d| d.token == token))
     }
 }
 
@@ -162,15 +173,26 @@ impl DraftBlock {
         tokens: [i32; SLOTS],
         sampling: Sampling,
     ) -> Self {
+        let proposals = std::array::from_fn(|i| Proposal {
+            position: (anchor_position + i + 1) as u64,
+            token: tokens[i],
+            q: vec![(tokens[i], 1.)],
+        });
+        Self::test_proposals(anchor_position, anchor, proposals, sampling)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_proposals(
+        anchor_position: usize,
+        anchor: i32,
+        proposals: [Proposal; SLOTS],
+        sampling: Sampling,
+    ) -> Self {
         Self {
             anchor_position,
             anchor,
+            proposals,
             sampling,
-            proposals: std::array::from_fn(|i| Proposal {
-                position: (anchor_position + i + 1) as u64,
-                token: tokens[i],
-                q: vec![(tokens[i], 1.)],
-            }),
         }
     }
 
@@ -186,6 +208,33 @@ impl DraftBlock {
                 self.proposals[i - 1].token
             })
         })
+    }
+
+    /// Verify a one-input target forward at absolute input position `at`.
+    /// The caller has committed earlier inputs to the sampler. After committing
+    /// this target row to the cache, commit only `input` to the sampler.
+    /// A matched proposal may continue the block. A correction or bonus ends it.
+    pub fn verify_q1(
+        &self,
+        index: usize,
+        row: &HeadCandidates,
+        sampler: &SlotSampler,
+        at: u64,
+        input: i32,
+    ) -> Result<(i32, bool), String> {
+        if sampler.sampling() != &self.sampling {
+            return Err("DFly Q1 sampling parameters differ from the proposal".into());
+        }
+        if index > SLOTS || at.checked_sub(self.anchor_position as u64) != Some(index as u64) {
+            return Err("invalid DFly Q1 row index or absolute input position".into());
+        }
+        if self.target_inputs()[index] != i64::from(input) {
+            return Err("DFly Q1 input differs from the proposed prefix".into());
+        }
+        let position = at
+            .checked_add(1)
+            .ok_or("DFly Q1 output position overflow")?;
+        Ok(row.verify_draw(sampler, position, &[input], self.proposals.get(index)))
     }
 
     /// Row zero predicts draft zero after feeding the anchor. Row five predicts
@@ -204,17 +253,13 @@ impl DraftBlock {
         let mut ancestors = vec![self.anchor];
         let at = self.anchor_position as u64;
         for (i, row) in rows.iter().enumerate() {
-            let draft = self.proposals.get(i);
-            let token = sample::verify_dense(
-                &row.logits,
-                row.argmax(),
-                &self.sampling,
+            let (token, matched) = row.verify_draw(
+                sampler,
                 at + i as u64 + 1,
-                |id| sampler.count_with_ancestor_prefix(id, at, &ancestors),
-                draft,
+                &ancestors,
+                self.proposals.get(i),
             );
             emitted.push(token);
-            let matched = draft.is_some_and(|d| d.token == token);
             accepted += usize::from(matched);
             if !matched || is_stop(token) {
                 break;

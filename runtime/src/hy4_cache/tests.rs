@@ -1040,6 +1040,39 @@ fn geometry_matches_pinned_checkpoint_config() {
 }
 
 #[test]
+fn verification_kind_follows_the_ticket_even_when_prefill_rows_match() {
+    let mut cache = store(128, 2, 0, VERIFY_ROWS);
+    let mut io = Cpu::default();
+    let (prompt_slot, _) = cache.open(&mut io, 0, &[]).unwrap();
+    prefill(&mut cache, &mut io, prompt_slot, &[7]);
+    let verify_slot = cache.fork(&mut io, prompt_slot).unwrap();
+    let tokens = [31, 32, 33, 34, 35, 36];
+    for len in 1..=VERIFY_ROWS {
+        let prompt = cache
+            .begin_prefill(&mut io, prompt_slot, &tokens[..len])
+            .unwrap();
+        let verify = cache
+            .begin_verify(&mut io, verify_slot, tokens[0], &tokens[1..len])
+            .unwrap();
+        let p = cache.target(prompt).unwrap();
+        let v = cache.target(verify).unwrap();
+        assert_eq!(p.rows(), v.rows());
+        assert!(!p.is_verification());
+        assert!(v.is_verification());
+        if len == VERIFY_ROWS {
+            assert_eq!(
+                cache.cancel(verify_slot).unwrap(),
+                Cancellation::AwaitCompletion(verify)
+            );
+            assert!(matches!(cache.target(verify), Err(CacheError::Cancelled)));
+            assert!(!cache.target(prompt).unwrap().is_verification());
+        }
+        cache.discard(verify).unwrap();
+        cache.discard(prompt).unwrap();
+    }
+}
+
+#[test]
 fn draft_reads_and_rank_handoffs_are_bound_to_the_slot_and_ticket() {
     let mut a = store(128, 1, 0, 1);
     let mut b = store(128, 1, 0, 1);

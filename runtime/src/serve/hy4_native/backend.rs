@@ -1,7 +1,8 @@
 use super::super::engine::{BatchBackend, BatchPrefillInput, BatchPrefillOutcome, MtpRoundOutcome};
 use super::super::openai::ApiError;
+use super::config::VerificationPolicy;
 use super::nvtx::{Phase, Profiling, RankRanges};
-use super::trace::{RequestTrace, RoundTiming, Trace, group_id};
+use super::trace::{RequestTrace, Trace};
 use crate::executor::generate::MtpDraftStop;
 use crate::executor::hy4::{EOS, VOCAB};
 use crate::executor::hy4_resident::HeadRows;
@@ -12,7 +13,8 @@ use crate::hy4_cache::{
     TargetPlan, Ticket,
 };
 use crate::hy4_dfly::{DraftBlock, HeadCandidates, SLOTS};
-use std::time::Instant;
+#[path = "verification.rs"]
+mod verification;
 
 /// Each operation returns after both ranks have finished using the cache ticket, including on error.
 pub(super) trait Target: CacheIo {
@@ -20,6 +22,7 @@ pub(super) trait Target: CacheIo {
         &mut self,
         plan: &TargetPlan<'_>,
         head: HeadRows,
+        independent_q1: bool,
         enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<Vec<f32>, String>;
     fn forward_pair<G>(
@@ -27,6 +30,7 @@ pub(super) trait Target: CacheIo {
         a: &TargetPlan<'_>,
         b: &TargetPlan<'_>,
         head: HeadRows,
+        independent_q1: bool,
         enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<[Vec<f32>; 2], String>;
     fn copy_scoped<G>(
@@ -74,19 +78,6 @@ struct Input<'a> {
     drafts: Option<(&'a [i32], usize)>,
 }
 
-enum Verify {
-    Plain { forced: Option<i32> },
-    Speculative { remaining: usize },
-}
-
-struct Round<W> {
-    ticket: Ticket,
-    inputs: Vec<i64>,
-    at: u64,
-    verify: Verify,
-    work: W,
-}
-
 pub(super) struct Backend<T, P = ()> {
     target: T,
     cache: CacheStore,
@@ -96,6 +87,7 @@ pub(super) struct Backend<T, P = ()> {
     profiling: P,
     group: u64,
     pipeline: bool,
+    verification: VerificationPolicy,
     commit_attempts: u64,
     poisoned: bool,
 }
@@ -132,6 +124,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         cache: CacheStore,
         prefixes: usize,
         pipeline: bool,
+        verification: VerificationPolicy,
         trace: Option<Trace>,
         profiling: P,
     ) -> Self {
@@ -145,6 +138,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             profiling,
             group: 0,
             pipeline,
+            verification,
             commit_attempts: 0,
             poisoned: false,
         }
@@ -286,7 +280,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             };
             let logits = self
                 .target
-                .forward(&plan, rows, |_, rank| work.enter(rank))?;
+                .forward(&plan, rows, false, |_, rank| work.enter(rank))?;
             let token = match next {
                 // The scheduler discards the intermediate prediction. The next input is known.
                 Some(id) => id as i32,
@@ -417,319 +411,6 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         }
         Ok((anchor, drafts))
     }
-
-    fn begin_round(
-        &mut self,
-        input: &Input<'_>,
-        group: Option<u64>,
-    ) -> Result<Round<P::Work>, ApiError> {
-        let Input {
-            slot,
-            anchor,
-            forced,
-            drafts,
-        } = *input;
-        let at = self.cache.committed(slot).map_err(internal)?.len() as u64;
-        let (inputs, verify) = if let Some((drafts, remaining)) = drafts {
-            if !forced.is_empty() {
-                return Err(internal("unexpected forced row in a Hy4 DFly2 round"));
-            }
-            let block = self
-                .session(slot)
-                .draft
-                .as_ref()
-                .ok_or_else(|| internal("missing DFly2 proposal"))?;
-            let inputs = block.target_inputs();
-            if inputs[0] != anchor
-                || drafts.len() != SLOTS
-                || !drafts
-                    .iter()
-                    .zip(&inputs[1..])
-                    .all(|(&a, &b)| i64::from(a) == b)
-            {
-                return Err(internal(
-                    "DFly2 proposal does not belong to this target anchor",
-                ));
-            }
-            // Predict EOS or a visual placeholder from its predecessor, without consuming it speculatively.
-            let feedable = inputs
-                .iter()
-                .skip(1)
-                .position(|&id| matches!(id, EOS | 120120 | 120124))
-                .map_or(inputs.len(), |i| i + 1);
-            let width = remaining.min(feedable);
-            if width == 0 {
-                return Err(internal(
-                    "DFly2 verification needs a remaining output token",
-                ));
-            }
-            (inputs[..width].to_vec(), Verify::Speculative { remaining })
-        } else {
-            let forced = match forced {
-                [] => None,
-                &[(0, token)] => Some(token),
-                _ => return Err(internal("plain decode accepts at most one forced row")),
-            };
-            (vec![anchor], Verify::Plain { forced })
-        };
-        let proposals: Vec<_> = inputs[1..].iter().map(|&t| t as u32).collect();
-        let work = self
-            .profiling
-            .work(slot, Phase::Verify, group)
-            .map_err(internal)?;
-        let ticket = self
-            .cache
-            .begin_verify(
-                &mut ScopedCopies(&mut self.target, &work),
-                slot,
-                anchor as u32,
-                &proposals,
-            )
-            .map_err(internal)?;
-        Ok(Round {
-            ticket,
-            inputs,
-            at,
-            verify,
-            work,
-        })
-    }
-
-    fn finish_round(
-        &mut self,
-        round: Round<P::Work>,
-        logits: Vec<f32>,
-        group: Option<u64>,
-    ) -> Result<(MtpRoundOutcome, usize), ApiError> {
-        let Round {
-            ticket,
-            inputs,
-            at,
-            verify,
-            work,
-        } = round;
-        let slot = ticket.slot();
-        let result = (|| {
-            if logits.len() != inputs.len() * VOCAB {
-                return Err("wrong number of verification head rows".into());
-            }
-            let sampler = &self.session(slot).sampler;
-            let (emitted, consumed, replaced, redraft, matched_drafts) = match verify {
-                Verify::Plain { forced } => {
-                    let sampled = head(&logits)?.sample(sampler, at + 1, &[inputs[0] as i32]);
-                    let token = forced.unwrap_or(sampled);
-                    (
-                        vec![token],
-                        1,
-                        forced
-                            .filter(|&t| t != sampled)
-                            .map(|_| (0, sampled))
-                            .into_iter()
-                            .collect(),
-                        false,
-                        0,
-                    )
-                }
-                Verify::Speculative { remaining } => {
-                    let block = self
-                        .session(slot)
-                        .draft
-                        .as_ref()
-                        .ok_or("missing verified DFly2 proposal")?;
-                    let rows = logits
-                        .chunks(VOCAB)
-                        .map(head)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let verified = block.verify(&rows, sampler, |token| i64::from(token) == EOS)?;
-                    let more = verified.emitted.len() < remaining;
-                    (
-                        verified.emitted,
-                        verified.committed_inputs.len(),
-                        Vec::new(),
-                        more,
-                        verified.accepted,
-                    )
-                }
-            };
-            let next = *emitted.last().ok_or("empty target decision")?;
-            // On acceptance at EOS or the cap the last emitted token is still pending.
-            let accepted = consumed - 1;
-            let outcome = MtpRoundOutcome {
-                emitted,
-                accepted,
-                next_drafts: Vec::new(),
-                replaced,
-            };
-            Ok((
-                Decision::Verify {
-                    accepted_drafts: accepted,
-                    next_anchor: next as u32,
-                },
-                (
-                    consumed,
-                    next,
-                    redraft && i64::from(next) != EOS,
-                    outcome,
-                    matched_drafts,
-                ),
-            ))
-        })();
-        let (consumed, next, redraft, mut outcome, matched_drafts) =
-            self.settle(ticket, result, &work)?;
-        let session = self.session_mut(slot);
-        session.draft = None;
-        session.sampler.commit(&inputs[..consumed], at);
-        if redraft {
-            outcome.next_drafts = self.propose(slot, next, Phase::NextProposal, group)?;
-        }
-        Ok((outcome, matched_drafts))
-    }
-
-    fn rounds(&mut self, inputs: &[Input<'_>]) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        self.batch(inputs.iter().map(|i| i.slot), |backend| {
-            backend.run_rounds(inputs)
-        })
-    }
-
-    fn run_rounds(&mut self, inputs: &[Input<'_>]) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        let mut output = Vec::with_capacity(inputs.len());
-        for pair in inputs.chunks(if self.pipeline { 2 } else { 1 }) {
-            let timing = self.trace.as_ref().map(|_| Instant::now());
-            let group = (pair.len() == 2 && (P::Work::ENABLED || timing.is_some())).then(|| {
-                self.group += 1;
-                self.group
-            });
-            let experts_enabled = self.trace.as_ref().is_some_and(|trace| trace.experts);
-            let output_start = output.len();
-            let mut widths = [0; 2];
-            let mut matched_drafts = [0; 2];
-            let mut experts = [None, None];
-            let a = self.begin_round(&pair[0], group)?;
-            widths[0] = a.inputs.len();
-            if let Some(second) = pair.get(1) {
-                let b = match self.begin_round(second, group) {
-                    Ok(round) => round,
-                    Err(err) => {
-                        self.cache.discard(a.ticket).map_err(internal)?;
-                        return Err(err);
-                    }
-                };
-                widths[1] = b.inputs.len();
-                if experts_enabled {
-                    self.target.set_routing_trace(true);
-                }
-                let result = (|| {
-                    let left = self.cache.target(a.ticket).map_err(|e| e.to_string())?;
-                    let right = self.cache.target(b.ticket).map_err(|e| e.to_string())?;
-                    self.target
-                        .forward_pair(&left, &right, HeadRows::All, |ticket, rank| {
-                            if !P::Work::ENABLED {
-                                None
-                            } else if ticket == a.ticket {
-                                Some(a.work.enter(rank))
-                            } else if ticket == b.ticket {
-                                Some(b.work.enter(rank))
-                            } else {
-                                None
-                            }
-                        })
-                })();
-                if experts_enabled {
-                    experts = [
-                        self.target.take_routing_trace(a.ticket),
-                        self.target.take_routing_trace(b.ticket),
-                    ];
-                    self.target.set_routing_trace(false);
-                }
-                match result {
-                    Ok([left, right]) => {
-                        let (left, left_matched) = match self.finish_round(a, left, group) {
-                            Ok(outcome) => outcome,
-                            Err(error) => {
-                                self.cache.discard(b.ticket).map_err(internal)?;
-                                return Err(error);
-                            }
-                        };
-                        let (right, right_matched) = self.finish_round(b, right, group)?;
-                        matched_drafts = [left_matched, right_matched];
-                        output.extend([left, right]);
-                    }
-                    Err(err) => {
-                        let left = self.cache.discard(a.ticket);
-                        let right = self.cache.discard(b.ticket);
-                        left.and(right).map_err(internal)?;
-                        return Err(internal(err));
-                    }
-                }
-            } else {
-                if experts_enabled {
-                    self.target.set_routing_trace(true);
-                }
-                let result = self
-                    .cache
-                    .target(a.ticket)
-                    .map_err(|e| e.to_string())
-                    .and_then(|plan| {
-                        self.target
-                            .forward(&plan, HeadRows::All, |_, rank| a.work.enter(rank))
-                    });
-                if experts_enabled {
-                    experts[0] = self.target.take_routing_trace(a.ticket);
-                    self.target.set_routing_trace(false);
-                }
-                match result {
-                    Ok(logits) => {
-                        let (outcome, matched) = self.finish_round(a, logits, group)?;
-                        matched_drafts[0] = matched;
-                        output.push(outcome);
-                    }
-                    Err(err) => {
-                        self.cache.discard(a.ticket).map_err(internal)?;
-                        return Err(internal(err));
-                    }
-                }
-            }
-            if let Some(started) = timing {
-                let ms = started.elapsed().as_secs_f64() * 1e3;
-                let timing = if let Some(group) = group {
-                    let ids: Vec<_> = pair
-                        .iter()
-                        .filter_map(|r| {
-                            self.session(r.slot)
-                                .trace
-                                .as_ref()
-                                .map(|t| t.response_id.clone())
-                        })
-                        .collect();
-                    let trace = self.trace.as_ref().expect("enabled trace");
-                    RoundTiming::Paired(
-                        serde_json::json!({"group_id":group_id(&trace.instance, group),
-                        "response_ids":ids,"elapsed_ms":ms,"expert_batch":"separate"}),
-                    )
-                } else {
-                    RoundTiming::Single(ms)
-                };
-                for (i, input) in pair.iter().enumerate() {
-                    if let Some(record) = self.session_mut(input.slot).trace.as_mut() {
-                        record.round(
-                            widths[i],
-                            input.drafts.map_or(&[][..], |(d, _)| d),
-                            matched_drafts[i],
-                            &output[output_start + i],
-                            &timing,
-                            experts[i].take(),
-                        );
-                    }
-                }
-            }
-        }
-        if P::Work::ENABLED {
-            for input in inputs {
-                self.profiling.advance(input.slot);
-            }
-        }
-        Ok(output)
-    }
 }
 
 impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
@@ -760,9 +441,9 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
         let record = self.session_mut(slot).trace.take();
         let k = self.draft_count();
         let logged = match (self.trace.as_mut(), record) {
-            (Some(trace), Some(record)) => {
-                trace.finish(record, k, P::Work::ENABLED).map_err(internal)
-            }
+            (Some(trace), Some(record)) => trace
+                .finish(record, k, self.verification, P::Work::ENABLED)
+                .map_err(internal),
             _ => Ok(()),
         };
         let released = self.release(slot);

@@ -363,6 +363,7 @@ impl Context {
         let bytes = byte_len::<T>(len)?;
         let pointer = self.inner.driver.memory_allocate(bytes)?;
         Ok(DeviceBuffer {
+            address: pointer,
             allocation: Rc::new(Allocation {
                 context: Rc::clone(&self.inner),
                 driver: Rc::clone(&self.inner.driver),
@@ -513,6 +514,7 @@ impl Drop for HostAllocation {
 }
 
 pub struct DeviceBuffer<'ctx, T: Element> {
+    address: ffi::DevicePointer,
     allocation: Rc<Allocation>,
     len: usize,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
@@ -533,7 +535,7 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
     }
 
     pub(crate) fn raw_address(&self) -> u64 {
-        self.allocation.pointer.get()
+        self.address
     }
 
     /// Another handle to the same allocation (reference-counted; the device
@@ -541,11 +543,39 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
     /// loads and another on the same context reads, e.g. the shared lm_head.
     pub fn share(&self) -> Self {
         Self {
+            address: self.address,
             allocation: Rc::clone(&self.allocation),
             len: self.len,
             brand: PhantomData,
             element: PhantomData,
         }
+    }
+
+    /// A bounded, nonempty element range in the same device allocation.
+    /// Kernels and copies retain the original allocation until their stream completes.
+    pub fn view(&self, first: usize, len: usize) -> Result<Self> {
+        let end = first
+            .checked_add(len)
+            .ok_or(CudaError::SizeOverflow("device view"))?;
+        if len == 0 || end > self.len {
+            return Err(CudaError::InvalidLength {
+                what: "device view",
+                expected: self.len,
+                actual: end,
+            });
+        }
+        let bytes = first
+            .checked_mul(size_of::<T>())
+            .ok_or(CudaError::SizeOverflow("device view"))?;
+        let address = self
+            .address
+            .checked_add(bytes as u64)
+            .ok_or(CudaError::SizeOverflow("device pointer"))?;
+        Ok(Self {
+            address,
+            len,
+            ..self.share()
+        })
     }
 
     pub(crate) fn is_unique(&self) -> bool {
@@ -569,9 +599,7 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
             .checked_mul(std::mem::size_of::<T>())
             .ok_or(CudaError::SizeOverflow("device buffer offset"))?;
         let pointer = self
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add(byte_offset as u64)
             .ok_or(CudaError::SizeOverflow("device pointer"))?;
         Ok(KernelArg {
@@ -586,7 +614,7 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
 
     #[cfg(test)]
     pub(crate) fn address(&self) -> u64 {
-        self.allocation.pointer.get()
+        self.raw_address()
     }
 
     pub fn free(self) -> Result<()> {
@@ -1390,9 +1418,7 @@ impl<'ctx> Stream<'ctx> {
             return Err(CudaError::HostInFlight);
         }
         let destination_pointer = destination
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
             .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
         self.inner.context.driver.copy_host_to_device(
@@ -1432,7 +1458,7 @@ impl<'ctx> Stream<'ctx> {
             .checked_mul(std::mem::size_of::<T>())
             .ok_or(CudaError::SizeOverflow("host prefix copy"))?;
         self.inner.context.driver.copy_host_to_device(
-            destination.allocation.pointer.get(),
+            destination.raw_address(),
             source.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
             bytes,
             self.inner.handle.get(),
@@ -1489,9 +1515,7 @@ impl<'ctx> Stream<'ctx> {
             .ok_or(CudaError::SizeOverflow("pinned source pointer"))?
             as *mut std::ffi::c_void;
         let destination_pointer = destination
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add(destination_byte_offset as u64)
             .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
         self.inner.context.driver.copy_host_to_device(
@@ -1530,7 +1554,7 @@ impl<'ctx> Stream<'ctx> {
             .ok_or(CudaError::SizeOverflow("pinned source pointer"))?
             as *mut std::ffi::c_void;
         self.inner.context.driver.copy_host_to_device(
-            destination.allocation.pointer.get(),
+            destination.raw_address(),
             source_pointer,
             destination.byte_len(),
             self.inner.handle.get(),
@@ -1603,9 +1627,7 @@ impl<'ctx> Stream<'ctx> {
             return Err(CudaError::HostInFlight);
         }
         let source_pointer = source
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add((source_offset * std::mem::size_of::<T>()) as u64)
             .ok_or(CudaError::SizeOverflow("device source pointer"))?;
         let bytes = len
@@ -1643,7 +1665,7 @@ impl<'ctx> Stream<'ctx> {
             return Err(CudaError::HostInFlight);
         }
         let host_pointer = host.allocation.allocation.pointer.get() as *mut std::ffi::c_void;
-        let device_pointer = device.allocation.pointer.get();
+        let device_pointer = device.raw_address();
         if to_device {
             self.inner.context.driver.copy_host_to_device(
                 device_pointer,
@@ -1696,15 +1718,11 @@ impl<'ctx> Stream<'ctx> {
             .checked_mul(std::mem::size_of::<T>())
             .ok_or(CudaError::SizeOverflow("device copy"))?;
         let source_pointer = source
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add((source_offset * std::mem::size_of::<T>()) as u64)
             .ok_or(CudaError::SizeOverflow("device source pointer"))?;
         let destination_pointer = destination
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
             .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
         self.inner.context.driver.copy_device_to_device(
@@ -1810,15 +1828,11 @@ impl<'ctx> Stream<'ctx> {
             .checked_mul(width)
             .ok_or(CudaError::SizeOverflow("peer copy"))?;
         let source_pointer = source
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add((source_offset * width) as u64)
             .ok_or(CudaError::SizeOverflow("peer source pointer"))?;
         let destination_pointer = destination
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add((destination_offset * width) as u64)
             .ok_or(CudaError::SizeOverflow("peer destination pointer"))?;
         self.inner.context.driver.copy_peer(
@@ -1860,9 +1874,7 @@ impl<'ctx> Stream<'ctx> {
             .checked_mul(std::mem::size_of::<T>())
             .ok_or(CudaError::SizeOverflow("peer copy"))?;
         let destination_pointer = destination
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
             .ok_or(CudaError::SizeOverflow("peer destination pointer"))?;
         self.inner.context.driver.copy_peer(
@@ -1918,15 +1930,11 @@ impl<'ctx> Stream<'ctx> {
         }
         let width = std::mem::size_of::<T>();
         let source_pointer = source
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add((source_offset * width) as u64)
             .ok_or(CudaError::SizeOverflow("device source pointer"))?;
         let destination_pointer = destination
-            .allocation
-            .pointer
-            .get()
+            .raw_address()
             .checked_add((destination_offset * width) as u64)
             .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
         self.inner.context.driver.copy_device_to_device_2d(

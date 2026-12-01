@@ -9,6 +9,50 @@ fn context() -> Context {
 }
 
 #[test]
+fn device_views_keep_the_owner_and_bound_kernel_and_copy_offsets() {
+    let ctx = context();
+    let stream = ctx.stream().unwrap();
+    let owner = ctx.allocate::<u16>(24).unwrap();
+    let base = owner.raw_address();
+    let view = owner.view(5, 12).unwrap();
+    let nested = view.share().view(2, 4).unwrap();
+    assert_eq!(nested.raw_address(), base + 14);
+    assert_eq!(nested.byte_len(), 8);
+    assert!(owner.view(3, 0).is_err());
+    assert!(view.view(9, 4).is_err());
+    assert!(view.view(usize::MAX, 1).is_err());
+    assert!(nested.as_arg_at(4).is_err());
+    assert!(stream.copy_device_bytes(&owner, 12, &nested, 0, 6).is_err());
+    let mut data = ctx.allocate_pinned::<u16>(4).unwrap();
+    data.as_mut_slice()
+        .unwrap()
+        .copy_from_slice(&[23, 41, 59, 79]);
+    stream.copy_from_host(&data, &nested).unwrap();
+    assert_eq!(mock::uploads().last().unwrap().destination, base + 14);
+    owner.free().unwrap();
+    let read = ctx.allocate_pinned::<u16>(4).unwrap();
+    mock::queue_download_contents(
+        base + 14,
+        data.as_slice()
+            .unwrap()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+    );
+    stream.copy_to_host_range_len(&view, 2, &read, 4).unwrap();
+    assert_eq!(read.as_slice().unwrap(), &[23, 41, 59, 79]);
+    drop(view);
+    drop(nested);
+    assert_eq!(
+        mock::calls()
+            .iter()
+            .filter(|&&v| v == Operation::MemoryFree)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn peer_access_probe_and_prefix_copy_go_through_the_driver() {
     let context = context();
     // The mock has two devices; a device cannot peer with itself.
@@ -1034,6 +1078,7 @@ mod blas {
         assert!(blas_mock::calls().is_empty());
 
         let y = DeviceBuffer::<u16> {
+            address: workspace.raw_address(),
             allocation: workspace.allocation.clone(),
             len: workspace.byte_len() / size_of::<u16>(),
             brand: std::marker::PhantomData,
@@ -1139,17 +1184,14 @@ mod blas {
         let stream = context.stream().unwrap();
         let blas = blas(&context);
         let Buffers { x, w, y, workspace } = buffers(&context, 1, 8, 8);
-        let base = workspace.raw_address();
-        let misaligned = base + 256 + 16;
+        let workspace = workspace.view(16, WORKSPACE - 16).unwrap();
+        assert_ne!(workspace.raw_address() % 256, 0);
         let gemm = |stride_x| {
-            workspace.allocation.pointer.set(misaligned);
-            let result = blas.gemm_bf16_strided_batched(
+            blas.gemm_bf16_strided_batched(
                 &stream, &workspace, &x, &w, &y, 0, 0, 0, 1, 8, 8, 1, 0, stride_x, 8,
-            );
-            workspace.allocation.pointer.set(base);
-            result
+            )
         };
-        blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 1, 0, 8, 8)
+        blas.preplan_bf16_strided_batched(workspace.byte_len(), 1, 8, 8, 1, 0, 8, 8)
             .unwrap();
         blas_mock::clear_calls();
         assert!(matches!(
@@ -1160,7 +1202,7 @@ mod blas {
         ));
         assert!(blas_mock::calls().is_empty());
         blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 0)]);
-        blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 1, 0, 0, 8)
+        blas.preplan_bf16_strided_batched(workspace.byte_len(), 1, 8, 8, 1, 0, 0, 8)
             .unwrap();
         blas_mock::clear_calls();
         gemm(0).unwrap();

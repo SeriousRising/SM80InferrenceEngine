@@ -1,7 +1,34 @@
 //! Optional multi-query SM80 path over the cache store's immutable ticket.
 use super::RankDevice;
 use crate::cuda::DeviceBuffer;
+use crate::executor::manifest::KernelManifest;
 use crate::hy4_cache::{Buffer, GROUP, INDEX_BYTES, KV_BYTES, PAGE, Span, TargetPlan};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+pub const ORDERED_PREFILL_MANIFEST_SHA256: &str =
+    "47afb7a6eaf8cb9b4c72a85e3042271fc1056ba32374b11860109ed5e2161771";
+pub const ORDERED_PREFILL_CUBIN_SHA256: &str =
+    "d315dbef2bc46385ad65000f26b45296dc2b7e8f35dcdad0afc309cbc3df4d1f";
+pub(super) const ORDERED_PACK: &str = "prefill_faithful";
+
+/// The original tiled and ordered releases export the same three ABIs.
+/// Authenticate the bytes passed to the parser; its image digests are verified before load.
+pub(super) fn pinned_manifest(dir: &Path, expected: &str) -> Result<KernelManifest, String> {
+    let path = dir.join("manifest.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let hash: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if hash != expected {
+        return Err(format!(
+            "{} SHA-256 {hash}, expected {expected}",
+            path.display()
+        ));
+    }
+    KernelManifest::parse_any(&text).map_err(super::device::err)
+}
 
 const INDEX_SCORES: &str = "hy4_prefill_index_scores";
 const SWA: &str = "hy4_prefill_swa";

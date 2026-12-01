@@ -4,12 +4,64 @@
 //! (audited by default). The `whole` list names equal-shape cases. Each optional
 //! `rollback` item names a prefix and continuation case and may name separate
 //! verify_reference and replay_reference captures with the matching full token history.
+//! Entries in scheduled_rollback must provide authenticated per-lane HF call schedules
+//! and one-row terminal references. Each no_spec case compares discarded work against
+//! an untouched slot before and after identical ordinary prefill on both.
 //! Optional `retained_prefix_rows` selects page-aligned replay lengths such as 128 and 512.
+//! Each `normal_decode` names a prefill and subsequent single-token reference snapshots. It
+//! compares only the vocabulary row that the normal last-only prefill and decode calls emit.
 use super::*;
 use crate::executor::hy4::Boundary;
 use crate::hy4_cache::Slot;
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+// Normal profile geometry. This paired qualification submits two requests at a time and uses
+// one more slot for a fork. Max active requests and prefill query rows are independent.
+#[derive(Debug, PartialEq, Eq)]
+struct Geometry {
+    profile: &'static str,
+    context: usize,
+    slots: usize,
+    max_active: usize,
+    prefill_rows: usize,
+}
+impl Geometry {
+    fn select(profile: &str) -> Result<Self, String> {
+        let (profile,context,slots,max_active)=match profile {
+            "A"=>("A",262144,5,3), "B"=>("B",16384,16,16),
+            _=>return Err("paired qualification supports normal profile A or B; use single-slot serving for 1M".into()),
+        };
+        Ok(Self {
+            profile,
+            context,
+            slots,
+            max_active,
+            prefill_rows: 64,
+        })
+    }
+    fn from_env() -> Result<Self, String> {
+        match env::var("HY4_RESIDENT_SUITE_PROFILE") {
+            Ok(v) => Self::select(&v),
+            Err(env::VarError::NotPresent) => Self::select("B"),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+#[test]
+fn suite_uses_independent_profile_dispatch_and_prefill_limits() {
+    let a = Geometry::select("A").unwrap();
+    let b = Geometry::select("B").unwrap();
+    assert_eq!(
+        (a.context, a.slots, a.max_active, a.prefill_rows),
+        (262144, 5, 3, 64)
+    );
+    assert_eq!(
+        (b.context, b.slots, b.max_active, b.prefill_rows),
+        (16384, 16, 16, 64)
+    );
+    assert!(Geometry::select("1M").is_err());
+}
 
 struct Case {
     path: PathBuf,
@@ -53,17 +105,27 @@ impl Case {
     }
 }
 
+#[path = "scheduled_qualification.rs"]
+mod scheduled;
+#[path = "q1_gate.rs"]
+mod q1_gate;
+#[path = "normal_decode_gate.rs"]
+mod normal_decode;
+
 struct Rollback {
     prefix: String,
     continuation: String,
-    verify_reference: String,
-    replay_reference: String,
+    verify_reference: [String; 2],
+    replay_reference: [String; 2],
+    terminal_reference: Option<[String; 3]>,
 }
 
 struct Suite {
     cases: BTreeMap<String, Case>,
     whole: Vec<String>,
     rollback: Vec<Rollback>,
+    no_spec: Vec<scheduled::NoSpec>,
+    decode: Vec<normal_decode::Decode>,
     retained: Vec<usize>,
 }
 
@@ -72,6 +134,25 @@ fn string(value: &Value) -> Result<&str, String> {
         .as_str()
         .filter(|v| !v.is_empty())
         .ok_or_else(|| "expected a nonempty suite string".into())
+}
+
+fn references<const N: usize>(
+    value: &Value,
+    named: &impl Fn(&Value) -> Result<String, String>,
+) -> Result<[String; N], String> {
+    if value.is_string() {
+        let name = named(value)?;
+        return Ok(std::array::from_fn(|_| name.clone()));
+    }
+    let names = value
+        .as_array()
+        .ok_or("expected a capture name or per-lane array")?
+        .iter()
+        .map(named)
+        .collect::<Result<Vec<_>, _>>()?;
+    names
+        .try_into()
+        .map_err(|_| format!("expected {N} ordered per-lane capture names"))
 }
 
 impl Suite {
@@ -107,23 +188,53 @@ impl Suite {
         };
         let whole = json["whole"]
             .as_array()
-            .filter(|v| !v.is_empty())
-            .ok_or("suite requires whole cases")?
+            .ok_or("suite requires a whole-case array")?
             .iter()
             .map(named)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        let decode = match json.get("normal_decode") {
+            Some(v) => v.as_array().ok_or("normal_decode must be an array")?
+                .iter().map(|d| normal_decode::Decode::parse(d, named)).collect::<Result<Vec<_>, _>>()?,
+            None => Vec::new(),
+        };
+        if whole.is_empty() && decode.is_empty() {
+            return Err("suite requires a whole or normal decode case".into());
+        }
         let mut rollback = Vec::new();
-        if let Some(items) = json.get("rollback") {
-            for v in items.as_array().ok_or("rollback must be an array")? {
-                rollback.push(Rollback {
+        for key in ["rollback", "scheduled_rollback"] {
+            if let Some(items) = json.get(key) {
+                for v in items.as_array().ok_or("rollback phases must be an array")? {
+                    let scheduled = key == "scheduled_rollback";
+                    let strand = |field: &str| -> Result<[String; 2], String> {
+                        let value = if scheduled {
+                            v.get(field)
+                                .ok_or_else(|| format!("scheduled_rollback requires {field}"))?
+                        } else {
+                            v.get(field).unwrap_or(&v["continuation"])
+                        };
+                        references(value, &named)
+                    };
+                    rollback.push(Rollback {
+                        prefix: named(&v["prefix"])?,
+                        continuation: named(&v["continuation"])?,
+                        verify_reference: strand("verify_reference")?,
+                        replay_reference: strand("replay_reference")?,
+                        terminal_reference: if scheduled {
+                            Some(references(&v["terminal_reference"], &named)?)
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
+        }
+        let mut no_spec = Vec::new();
+        if let Some(items) = json.get("no_spec") {
+            for v in items.as_array().ok_or("no_spec must be an array")? {
+                no_spec.push(scheduled::NoSpec {
                     prefix: named(&v["prefix"])?,
-                    continuation: named(&v["continuation"])?,
-                    verify_reference: named(
-                        v.get("verify_reference").unwrap_or(&v["continuation"]),
-                    )?,
-                    replay_reference: named(
-                        v.get("replay_reference").unwrap_or(&v["continuation"]),
-                    )?,
+                    reference: named(&v["reference"])?,
+                    terminal_reference: named(&v["terminal_reference"])?,
                 });
             }
         }
@@ -145,15 +256,78 @@ impl Suite {
             cases,
             whole,
             rollback,
+            no_spec,
+            decode,
             retained,
         })
     }
 
     fn preflight(&self) -> Result<(), String> {
+        let mut layers: std::collections::BTreeSet<&str> =
+            self.whole.iter().map(String::as_str).collect();
+        for r in &self.rollback {
+            layers.insert(&r.prefix);
+            layers.extend(
+                r.verify_reference
+                    .iter()
+                    .chain(r.replay_reference.iter())
+                    .map(String::as_str),
+            );
+        }
+        for n in &self.no_spec {
+            layers.insert(&n.prefix);
+            layers.insert(&n.reference);
+        }
+        let decode: std::collections::BTreeSet<_> = self.decode.iter().flat_map(|d| d.names()).collect();
+        layers.extend(decode.iter().map(|n| n.as_str()));
+        let terminal: std::collections::BTreeSet<_> = self
+            .rollback
+            .iter()
+            .filter_map(|r| r.terminal_reference.as_ref())
+            .flatten()
+            .chain(self.no_spec.iter().map(|c| &c.terminal_reference))
+            .chain(decode.iter().copied())
+            .collect();
         let mut ids = BTreeMap::new();
+        let mut last_ids = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
         for (name, case) in &self.cases {
             let oracle = case.open()?;
-            for next in 1..=LAYERS {
+            if decode.contains(name) {
+                if oracle.checked.trust() != CaptureTrust::Audited {
+                    return Err(format!("normal decode {name} requires an audited reference"));
+                }
+                let logits = oracle.boundary.output_f32("target.logits").ok_or("missing normal decode logits")?.1;
+                let last = &logits[(oracle.ids.len()-1)*VOCAB..];
+                if last.len() != VOCAB || last.iter().any(|v| !v.is_finite()) {
+                    return Err(format!("normal decode {name} lacks a finite terminal head"));
+                }
+                last_ids.insert(name.clone(),greedy(last) as u32);
+            }
+            if terminal.contains(name) {
+                for layer in crate::hy4_cache::DFLY_LAYERS {
+                    if ["latent", "rope"].iter().any(|part| {
+                        oracle
+                            .boundary
+                            .output_f32(&format!("history.{layer}.{part}"))
+                            .is_none()
+                    }) || oracle
+                        .boundary
+                        .output_i64(&format!("history.{layer}.selected"))
+                        .is_none()
+                    {
+                        return Err(format!(
+                            "scheduled terminal {name} lacks its independently captured layer-{layer} history"
+                        ));
+                    }
+                }
+            }
+            let layer_count = if layers.contains(name.as_str()) {
+                LAYERS
+            } else {
+                0
+            };
+            for next in 1..=layer_count {
                 if oracle.checked.streams(next)?.is_none() {
                     return Err(format!(
                         "suite capture {name} missing global layer {}",
@@ -162,13 +336,22 @@ impl Suite {
                 }
             }
             let (weight_provenance, evidence_sha256) = oracle.checked.weight_evidence();
+            let meta = oracle.checked.metadata()?;
+            let cpu = scheduled::cpu(&meta)?;
+            if self.whole.contains(name) && meta.get("schedule_schema").is_some() {
+                scheduled::whole(&meta, &oracle.ids)?;
+            }
             println!(
                 "{}",
                 json!({"phase":"capture_preflight","capture":name,"path":case.path,"sha256":oracle.checked.sha256(),
                 "trust":oracle.checked.trust().name(),"weight_provenance":weight_provenance,"embedded_evidence_sha256":evidence_sha256,
-                "source":"independent_reference","math_version":MATH_VERSION,"token_ids":oracle.ids,"layers":LAYERS})
+                "source":"independent_reference","math_version":MATH_VERSION,"token_ids":oracle.ids,"checked_layer_streams":layer_count,
+                "cpu_name":cpu["cpu_name"],"aten_isa":cpu["aten_isa"],"intraop_threads":cpu["intraop_threads"],"torch_version":cpu["torch_version"],
+                "schedule_schema":meta["schedule_schema"],"schedule_case":meta["schedule_case"],"schedule_terminal_head":meta["schedule_terminal_head"],
+                "schedule_calls":meta.get("schedule_calls").and_then(Value::as_str).map(serde_json::from_str::<Value>).transpose().map_err(err)?})
             );
             ids.insert(name, oracle.ids);
+            metadata.insert(name.clone(), meta);
         }
         for r in &self.rollback {
             let prefix = &ids[&r.prefix];
@@ -176,11 +359,32 @@ impl Suite {
             if !full.starts_with(prefix)
                 || full.len() < prefix.len() + 2
                 || full.len() > crate::hy4_cache::VERIFY_ROWS
-                || ids[&r.verify_reference] != *full
-                || ids[&r.replay_reference] != *full
+                || r.verify_reference
+                    .iter()
+                    .chain(&r.replay_reference)
+                    .chain(r.terminal_reference.iter().flatten())
+                    .any(|name| ids[name] != *full)
             {
-                return Err("rollback requires matching token histories, at least two continuation tokens and at most six total rows".into());
+                return Err("rollback requires matching captures, two continuation tokens and at most six total rows".into());
             }
+            if r.terminal_reference.is_some() {
+                scheduled::rollback_references(r, prefix, full, &metadata)?;
+            }
+        }
+        for n in &self.no_spec {
+            let prefix = &ids[&n.prefix];
+            let full = &ids[&n.reference];
+            if !full.starts_with(prefix)
+                || full.len() != prefix.len() + 2
+                || full.len() > crate::hy4_cache::VERIFY_ROWS
+                || ids[&n.terminal_reference] != *full
+            {
+                return Err("no_spec requires two continuation tokens after its matching prefix and a matching terminal head".into());
+            }
+            scheduled::clean_references(n, prefix, full, &metadata)?;
+        }
+        for d in &self.decode {
+            d.preflight(&ids,&metadata,&last_ids)?;
         }
         Ok(())
     }
@@ -190,8 +394,8 @@ struct Phase<'a> {
     name: String,
     oracle: &'a Oracle,
     failures: usize,
-    first_layer: BTreeMap<usize, usize>,
-    first_nonidentical: BTreeMap<usize, usize>,
+    first_layer: Option<usize>,
+    first_nonidentical: Option<usize>,
 }
 
 impl Phase<'_> {
@@ -223,7 +427,7 @@ impl Phase<'_> {
         dev: &RankDevice<'c>,
         layer: usize,
         streams: &DeviceBuffer<'c, u16>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<f32>, String> {
         let (first, n) = self.count(plan)?;
         let want = self
             .oracle
@@ -238,9 +442,7 @@ impl Phase<'_> {
             .zip(reference)
             .any(|(a, b)| a.to_bits() != b.to_bits())
         {
-            self.first_nonidentical
-                .entry(plan.slot_index())
-                .or_insert(layer);
+            self.first_nonidentical.get_or_insert(layer);
         }
         let label = format!(
             "{}::slot.{}.rank.{}.layer.{layer}.streams",
@@ -250,9 +452,9 @@ impl Phase<'_> {
         );
         if compare(&label, &got, reference, w, first).is_err() {
             self.failures += 1;
-            self.first_layer.entry(plan.slot_index()).or_insert(layer);
+            self.first_layer.get_or_insert(layer);
         }
-        Ok(())
+        Ok(got)
     }
 
     fn outputs(
@@ -260,7 +462,7 @@ impl Phase<'_> {
         target: &ResidentTarget<'_>,
         plan: &TargetPlan<'_>,
         logits: &[f32],
-    ) -> Result<(), String> {
+    ) -> Result<Vec<f32>, String> {
         let (first, n) = self.count(plan)?;
         let hidden = read_hidden(target, plan.write_hidden())?;
         for (key, values, width) in [
@@ -285,52 +487,84 @@ impl Phase<'_> {
                 .is_err(),
             );
         }
-        Ok(())
+        Ok(hidden)
     }
+}
+
+#[derive(Default)]
+struct FailedStages {
+    reference: usize,
+    bitwise: usize,
 }
 
 fn pair(
     target: &mut ResidentTarget<'_>,
     store: &CacheStore,
     tickets: [Ticket; 2],
-    oracle: &Oracle,
+    oracles: [&Oracle; 2],
     name: &str,
-) -> Result<usize, String> {
+    bitwise: bool,
+) -> Result<FailedStages, String> {
     let [a, b] = tickets;
-    let a = store.target(a).map_err(err)?;
-    let b = store.target(b).map_err(err)?;
-    let mut phase = Phase {
+    let plans = [store.target(a).map_err(err)?, store.target(b).map_err(err)?];
+    let mut phases = oracles.map(|oracle| Phase {
         name: name.into(),
         oracle,
         failures: 0,
-        first_layer: BTreeMap::new(),
-        first_nonidentical: BTreeMap::new(),
-    };
-    for plan in [&a, &b] {
-        let (first, count) = phase.count(plan)?;
+        first_layer: None,
+        first_nonidentical: None,
+    });
+    for (p, phase) in plans.iter().zip(&phases) {
+        let (first, count) = phase.count(p)?;
         println!(
             "{}",
-            json!({"phase":name,"stage":"begin","slot":plan.slot_index(),"reference_sha256":oracle.checked.sha256(),
-            "trust":oracle.checked.trust().name(),"reference_rows":oracle.ids.len(),"past_rows":first,"query_rows":plan.rows().len(),
-            "compared_rows":count,"input_tokens":plan.rows().iter().map(|r|r.token).collect::<Vec<_>>()})
+            json!({"phase":name,"stage":"begin","slot":p.slot_index(),"reference_sha256":phase.oracle.checked.sha256(),
+            "trust":phase.oracle.checked.trust().name(),"reference_rows":phase.oracle.ids.len(),"past_rows":first,"query_rows":p.rows().len(),
+            "compared_rows":count,"input_tokens":p.rows().iter().map(|r|r.token).collect::<Vec<_>>()})
         );
     }
+    let mut exact = scheduled::Bitwise::new(bitwise);
     let out = target.forward_pair_observed::<false, _>(
-        &a,
-        &b,
+        &plans[0],
+        &plans[1],
         HeadRows::All,
         |_, _| (),
-        |p, d, i, v| phase.layer(p, d, i, v),
+        |p, d, i, v| {
+            let lane = usize::from(p.ticket() != a);
+            let got = phases[lane].layer(p, d, i, v)?;
+            exact.layer(name, lane, i, &got)
+        },
     )?;
-    phase.outputs(target, &a, &out[0])?;
-    phase.outputs(target, &b, &out[1])?;
-    println!(
-        "{}",
-        json!({"phase":name,"stage":"summary","compared_layers_per_lane":LAYERS,
-        "first_nonidentical_layer_by_slot":phase.first_nonidentical,
-        "first_layer_over_tolerance_by_slot":phase.first_layer,"failed_stage_count":phase.failures})
-    );
-    Ok(phase.failures)
+    let h0 = phases[0].outputs(target, &plans[0], &out[0])?;
+    let h1 = phases[1].outputs(target, &plans[1], &out[1])?;
+    let mut failures = FailedStages {
+        reference: 0,
+        bitwise: exact.finish(name, &h0, &h1, &out)?,
+    };
+    for (p, phase) in plans.iter().zip(phases) {
+        failures.reference += phase.failures;
+        println!(
+            "{}",
+            json!({"phase":name,"stage":"lane_summary","slot":p.slot_index(),"compared_layers":LAYERS,
+            "first_nonidentical_layer":phase.first_nonidentical,
+            "first_layer_over_tolerance":phase.first_layer,"failed_stage_count":phase.failures})
+        );
+    }
+    Ok(failures)
+}
+
+fn with_pair<T>(
+    suite: &Suite,
+    names: &[String; 2],
+    run: impl FnOnce([&Oracle; 2]) -> Result<T, String>,
+) -> Result<T, String> {
+    let a = suite.cases[&names[0]].open()?;
+    if names[0] == names[1] {
+        run([&a, &a])
+    } else {
+        let b = suite.cases[&names[1]].open()?;
+        run([&a, &b])
+    }
 }
 
 fn fresh_two(target: &mut ResidentTarget<'_>, store: &mut CacheStore) -> Result<[Slot; 2], String> {
@@ -355,27 +589,32 @@ fn prefills(
             .begin_prefill(target, slots[1], &oracle.ids)
             .map_err(err)?,
     ];
-    let failures = pair(target, store, tickets, oracle, name)?;
+    let failures = pair(target, store, tickets, [oracle, oracle], name, false)?.reference;
     for t in tickets {
         store.finish(target, t, Decision::Prefill).map_err(err)?;
     }
     Ok(failures)
 }
 
-// Pad discarded suffixes to the same logical projection and vocabulary-head M as the reference.
+// The W7 replay keeps its original logical query size even when only one input will commit.
+fn padded(ids: &[u32], start: usize, noise: u32) -> Vec<u32> {
+    let mut rows = ids[start..].to_vec();
+    rows.resize(ids.len(), noise);
+    rows
+}
+
 fn verification(
     target: &mut ResidentTarget<'_>,
     store: &mut CacheStore,
     slots: [Slot; 2],
-    oracle: &Oracle,
+    oracles: [&Oracle; 2],
     start: usize,
     name: &str,
 ) -> Result<([Ticket; 2], usize), String> {
-    let suffix = &oracle.ids[start..];
+    let oracle = oracles[0];
     let begin =
         |target: &mut ResidentTarget<'_>, store: &mut CacheStore, slot: Slot, noise: u32| {
-            let mut rows = suffix.to_vec();
-            rows.resize(oracle.ids.len(), noise);
+            let rows = padded(&oracle.ids, start, noise);
             store
                 .begin_verify(target, slot, rows[0], &rows[1..])
                 .map_err(err)
@@ -384,7 +623,10 @@ fn verification(
         begin(target, store, slots[0], 71)?,
         begin(target, store, slots[1], 89)?,
     ];
-    Ok((tickets, pair(target, store, tickets, oracle, name)?))
+    Ok((
+        tickets,
+        pair(target, store, tickets, oracles, name, false)?.reference,
+    ))
 }
 
 fn rollback(
@@ -394,21 +636,28 @@ fn rollback(
     r: &Rollback,
 ) -> Result<usize, String> {
     let slots = fresh_two(target, store)?;
-    let tag = format!("rollback.{}.{}", r.prefix, r.continuation);
+    let kind = if r.terminal_reference.is_some() {
+        "scheduled_rollback"
+    } else {
+        "full_sequence_shape_control"
+    };
+    let tag = format!("{kind}.{}.{}", r.prefix, r.continuation);
     let prefix = suite.cases[&r.prefix].open()?;
     let start = prefix.ids.len();
     let mut failures = prefills(target, store, slots, &prefix, &format!("{tag}.prefill"))?;
     drop(prefix);
-    let verify = suite.cases[&r.verify_reference].open()?;
-    let full = verify.ids.len();
-    let (tickets, errors) = verification(
-        target,
-        store,
-        slots,
-        &verify,
-        start,
-        &format!("{tag}.verify"),
-    )?;
+    let (tickets, errors, ids) = with_pair(suite, &r.verify_reference, |oracles| {
+        let (tickets, errors) = verification(
+            target,
+            store,
+            slots,
+            oracles,
+            start,
+            &format!("{tag}.verify"),
+        )?;
+        Ok((tickets, errors, oracles[0].ids.clone()))
+    })?;
+    let full = ids.len();
     failures += errors;
     store
         .finish(
@@ -426,23 +675,23 @@ fn rollback(
             tickets[1],
             Decision::Verify {
                 accepted_drafts: 0,
-                next_anchor: verify.ids[start + 1],
+                next_anchor: ids[start + 1],
             },
         )
         .map_err(err)?;
-    drop(verify);
     // The original left slot is the fully accepted control. Replay the right slot and its
     // independently copied fork, then compare the retained hidden/head in all three slots.
     let fork = store.fork(target, slots[1]).map_err(err)?;
-    let replay = suite.cases[&r.replay_reference].open()?;
-    let (tickets, errors) = verification(
-        target,
-        store,
-        [slots[1], fork],
-        &replay,
-        start + 1,
-        &format!("{tag}.correction"),
-    )?;
+    let (tickets, errors) = with_pair(suite, &r.replay_reference, |oracles| {
+        verification(
+            target,
+            store,
+            [slots[1], fork],
+            oracles,
+            start + 1,
+            &format!("{tag}.correction"),
+        )
+    })?;
     failures += errors;
     for t in tickets {
         store
@@ -467,7 +716,11 @@ fn rollback(
             past.hidden().ok_or("committed terminal hidden missing")?,
         )?;
         let logits = target.cached_head::<false>(&past)?;
-        if let Some((h, l)) = &control {
+        if let Some(reference) = &r.terminal_reference {
+            let expected = suite.cases[&reference[lane]].open()?;
+            failures += scheduled::published_history(target, &past, &expected, &tag, lane)?;
+            failures += scheduled::terminal(&tag, lane, &expected, &hidden, &logits)?;
+        } else if let Some((h, l)) = &control {
             for (label, got, want, width) in [
                 ("hidden", &hidden, h, HIDDEN),
                 ("logits", &logits, l, VOCAB),
@@ -516,9 +769,15 @@ fn resident_target_qualification_suite() -> Result<(), String> {
     let mut packs = BTreeMap::new();
     for pack in ["fp8", "engram_ihc", "mla", "moe"]
         .into_iter()
-        .chain(config.fidelity.then_some("mla_fidelity"))
-        .chain(config.fidelity.then_some("engram_fidelity"))
+        .chain(config.math_mode()?.ordered().then_some("mla_fidelity"))
+        .chain(config.math_mode()?.ordered().then_some("engram_fidelity"))
         .chain(config.experimental_prefill.then_some("prefill"))
+        .chain(config.strict_q1.then_some(direct_q1::PACK))
+        .chain(
+            config
+                .experimental_ordered_prefill
+                .then_some(prefill::ORDERED_PACK),
+        )
     {
         packs.insert(
             pack,
@@ -531,19 +790,40 @@ fn resident_target_qualification_suite() -> Result<(), String> {
         "lib_test_sha256":digest(&env::current_exe().map_err(err)?)?,"kernel_manifest_sha256":packs,
         "rank_manifest_sha256":config.ranks.each_ref().map(|r|&r.manifest_sha256),"math_version":MATH_VERSION})
     );
-    let layout =
-        CacheLayout::new(16384, 16, usize::from(!suite.retained.is_empty()), 64).map_err(err)?;
+    let paired = !suite.whole.is_empty() || !suite.rollback.is_empty()
+        || !suite.no_spec.is_empty() || !suite.retained.is_empty();
+    let geometry = if env::var("HY4_RESIDENT_SUITE_PROFILE").as_deref() == Ok("1M") && !paired {
+        Geometry { profile:"1M", context:1_048_576, slots:1, max_active:1, prefill_rows:64 }
+    } else { Geometry::from_env()? };
+    let prefixes = usize::from(!suite.retained.is_empty());
+    let layout = CacheLayout::new(
+        geometry.context,
+        geometry.slots,
+        prefixes,
+        geometry.prefill_rows,
+    )
+    .map_err(err)?;
+    let [before_a, before_b] = [&a, &b].map(Context::memory_info);
+    let before = [before_a.map_err(err)?, before_b.map_err(err)?];
+    println!(
+        "{}",
+        json!({"phase":"profile","profile":geometry.profile,"max_context":geometry.context,
+        "physical_slots":geometry.slots,"normal_profile_max_active_requests":geometry.max_active,
+        "prefill_chunk_rows":geometry.prefill_rows,"paired_forward_requests":if paired {2} else {0},"prefix_banks":prefixes,
+        "planned_cache_bytes":layout.device_bytes(),"before_load_free_total_bytes":before})
+    );
     let mut target = ResidentTarget::load([&a, &b], &config, &layout)?;
     let mut store = CacheStore::new(layout, target.cache_bytes()).map_err(err)?;
     println!(
         "{}",
-        json!({"phase":"loaded","target_loads":1,"cache_bytes":target.cache_bytes()})
+        json!({"phase":"loaded","target_loads":1,"profile":geometry.profile,"cache_bytes":target.cache_bytes(),
+            "after_load_free_total_bytes":[a.memory_info().map_err(err)?,b.memory_info().map_err(err)?]})
     );
-    let mut failures = 0;
+    let mut whole_failures = 0;
     for name in &suite.whole {
         let oracle = suite.cases[name].open()?;
         let slots = fresh_two(&mut target, &mut store)?;
-        failures += prefills(
+        whole_failures += prefills(
             &mut target,
             &mut store,
             slots,
@@ -554,16 +834,49 @@ fn resident_target_qualification_suite() -> Result<(), String> {
             store.cancel(s).map_err(err)?;
         }
     }
+    let mut full_sequence_shape_control = 0;
+    let mut scheduled_rollback = 0;
     for r in &suite.rollback {
-        failures += rollback(&mut target, &mut store, &suite, r)?;
+        let n = rollback(&mut target, &mut store, &suite, r)?;
+        if r.terminal_reference.is_some() {
+            scheduled_rollback += n;
+        } else {
+            full_sequence_shape_control += n;
+        }
     }
+    let mut no_spec = FailedStages::default();
+    for n in &suite.no_spec {
+        let checked = scheduled::clean(&mut target, &mut store, &suite, n)?;
+        no_spec.bitwise += checked.bitwise;
+        no_spec.reference += checked.reference;
+    }
+    let mut retained = 0;
     for &n in &suite.retained {
-        failures += retained_replay(&mut target, &mut store, n)?;
+        retained += retained_replay(&mut target, &mut store, n)?;
+    }
+    let mut decode = 0;
+    for d in &suite.decode {
+        decode += d.run(&mut target,&mut store,&suite.cases)?;
     }
     target.drain()?;
+    let failures = whole_failures
+        + full_sequence_shape_control
+        + scheduled_rollback
+        + no_spec.bitwise
+        + no_spec.reference
+        + decode
+        + retained;
     println!(
         "{}",
-        json!({"phase":"suite_summary","failed_stage_count":failures,"target_loads":1})
+        json!({"phase":"suite_summary","failed_stage_count":failures,"target_loads":1,
+        "whole_shape_failed_stages":whole_failures,"whole_shape_cases":suite.whole.len(),
+        "normal_decode_cases":suite.decode.len(),"normal_decode_failed_stages":decode,
+        "full_sequence_shape_control_failed_stages":full_sequence_shape_control,
+        "full_sequence_shape_control_cases":suite.rollback.iter().filter(|r| r.terminal_reference.is_none()).count(),
+        "scheduled_rollback_failed_stages":scheduled_rollback,
+        "scheduled_rollback_cases":suite.rollback.iter().filter(|r| r.terminal_reference.is_some()).count(),
+        "no_spec_bitwise_failed_stages":no_spec.bitwise,"no_spec_independent_reference_failed_stages":no_spec.reference,
+        "no_spec_cases":suite.no_spec.len(),"retained_prefix_failed_stages":retained,"retained_prefix_cases":suite.retained.len()})
     );
     if failures > 0 {
         Err(format!(

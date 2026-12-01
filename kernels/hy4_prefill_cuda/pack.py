@@ -24,12 +24,21 @@ ABI = {
 }
 
 
-def build(out, nvcc):
+def abi(trace=False):
+    if not trace:
+        return ABI
+    return {name: (grid, signature + (" raw_dots:*fp32" if name.endswith("scores") else
+            " expansion:*bf16 scaled:*bf16 probability:*bf16 ungated:*bf16 sigmoid_out:*bf16"))
+            for name, (grid, signature) in ABI.items()}
+
+
+def build(out, nvcc, *, faithful=False, trace=False):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out) as directory:
         image = Path(directory) / "prefill.cubin"
-        proc = subprocess.run([nvcc, "-std=c++17", "-O3", "-arch=sm_80", "-Xptxas=-v", "--cubin",
+        flags = (["-DHY4_PREFILL_FAITHFUL"] if faithful else []) + (["-DHY4_PREFILL_TRACE"] if trace else [])
+        proc = subprocess.run([nvcc, *flags, "-std=c++17", "-O3", "-arch=sm_80", "-Xptxas=-v", "--cubin",
                                str(SOURCE), "-o", str(image)], text=True, capture_output=True)
         if proc.returncode:
             raise RuntimeError(proc.stdout + proc.stderr)
@@ -40,7 +49,7 @@ def build(out, nvcc):
         digest = hashlib.sha256(image.read_bytes()).hexdigest()
         name = f"prefill-{digest[:16]}.cubin"
         entries = []
-        for symbol, (grid, signature) in ABI.items():
+        for symbol, (grid, signature) in abi(trace).items():
             args = [dict(zip(("name", "type"), arg.split(":"), strict=True)) for arg in signature.split()]
             entries.append(dict(name=symbol, entry_symbol=symbol, cubin=name, sha256=digest,
                                 num_warps=4, shared_memory_bytes=0, hidden_arguments=[],
@@ -54,7 +63,7 @@ def build(out, nvcc):
     return manifest
 
 
-def audit(out, nvcc):
+def audit(out, nvcc, *, trace=False):
     from tools.build_hy4_kernels import audit as audit_pack
 
     compiler = Path(shutil.which(nvcc) or nvcc).resolve()
@@ -80,8 +89,9 @@ def audit(out, nvcc):
         actual = sorted(tuple(int(part, 16) for part in field) for field in fields)
         offset = 0
         widths = []
-        for i, field in enumerate(ABI[symbol][1].split()):
+        for i, field in enumerate(abi(trace)[symbol][1].split()):
             size = 8 if field.split(":")[1].startswith("*") else 4
+            offset = (offset + size - 1) // size * size
             widths.append((i, offset, size))
             offset += size
         if actual != widths:

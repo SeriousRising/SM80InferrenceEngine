@@ -1,3 +1,4 @@
+use super::config::VerificationPolicy;
 use crate::executor::hy4_resident::MATH_VERSION;
 use crate::executor::sample::Sampling;
 use crate::hy4_dfly::sampling_widths;
@@ -47,6 +48,8 @@ pub(super) struct Trace {
     pub instance: String,
     pub experts: bool,
     tiled_prefill: bool,
+    ordered_prefill: bool,
+    strict_q1: bool,
     arithmetic: &'static str,
     draft_arithmetic: Option<&'static str>,
     start: Instant,
@@ -70,12 +73,20 @@ pub(super) enum RoundTiming {
     Paired(Value),
 }
 
+pub(super) struct ForwardTrace {
+    pub rows: usize,
+    pub experts: Option<Vec<Vec<u16>>>,
+}
+
 impl Trace {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         path: &Path,
         instance: String,
         experts: bool,
         tiled_prefill: bool,
+        ordered_prefill: bool,
+        strict_q1: bool,
         arithmetic: &'static str,
         draft_arithmetic: Option<&'static str>,
     ) -> Result<Self, String> {
@@ -86,6 +97,8 @@ impl Trace {
             instance,
             experts,
             tiled_prefill,
+            ordered_prefill,
+            strict_q1,
             arithmetic,
             draft_arithmetic,
             start: Instant::now(),
@@ -124,6 +137,7 @@ impl Trace {
         &mut self,
         request: RequestTrace,
         k: usize,
+        verification: VerificationPolicy,
         nvtx_enabled: bool,
     ) -> Result<(), String> {
         let (first, start_ns) = request.prefill.ok_or("missing trace prefill boundary")?;
@@ -131,7 +145,10 @@ impl Trace {
             "target_math":MATH_VERSION,"checkpoint_revision":"f9eac06cf022cfd3dc2e8ed423922466b2adcd87",
             "seed":request.sampling.seed, "sampling":sampling_parameters(&request.sampling,request.proposed),
             "prompt_ids_sha256":request.prompt_hash,"k":k,"tiled_prefill":self.tiled_prefill,
+            "strict_q1":self.strict_q1,"direct_q1_pack":super::config::direct_q1_pins(self.strict_q1),
+            "ordered_prefill":self.ordered_prefill,"ordered_prefill_pack":super::config::ordered_prefill_pins(self.ordered_prefill),
             "arithmetic":self.arithmetic,"dfly2_arithmetic":self.draft_arithmetic,
+            "verification_policy":verification.name(),
             "prefill_output_ids":[first],"prefill_proposal_count":request.prefill_proposal_count,
             "output_ids":request.outputs,"expert_scope":"request","rounds":request.rounds,
             "routing_capture_in_timing":self.experts,"timing_scope":"wall from prepare through commit and next proposal, including enabled capture",
@@ -153,24 +170,48 @@ impl RequestTrace {
 
     pub fn round(
         &mut self,
-        width: usize,
+        policy: VerificationPolicy,
+        forwards: &[ForwardTrace],
         drafts: &[i32],
         accepted: usize,
         outcome: &MtpRoundOutcome,
         timing: &RoundTiming,
-        experts: Option<Vec<Vec<u16>>>,
+        capture_experts: bool,
     ) {
         let index = self.rounds.len();
         let (ms, group) = match timing {
             RoundTiming::Single(elapsed) => (Some(elapsed), None),
             RoundTiming::Paired(group) => (None, Some(group)),
         };
+        let widths: Vec<_> = forwards.iter().map(|f| f.rows).collect();
         let mut round = json!({"index":index,"round_id":format!("{}/{}",self.response_id,index),
-            "verify_rows":width,"proposed_ids":drafts,"accepted":accepted,"emitted_ids":outcome.emitted,
+            "verification_policy":policy.name(),"target_forward_count":widths.len(),"target_forward_rows":widths,
+            "verify_rows":widths.iter().sum::<usize>(),"proposed_ids":drafts,"accepted":accepted,"emitted_ids":outcome.emitted,
             "next_proposal_count":outcome.next_drafts.len(),
             "elapsed_ms":ms,"group_timing":group});
-        if let Some(experts) = experts {
-            round["expert_ids_by_layer"] = json!(experts);
+        if capture_experts {
+            let steps: Vec<_> = forwards.iter().map(|f| f.experts.as_ref()).collect();
+            round["target_forward_expert_ids_by_layer"] = json!(steps);
+            // The existing round field is the union over this request's actual forwards.
+            if let Some(layers) = steps.first().and_then(|v| *v)
+                && steps
+                    .iter()
+                    .all(|step| step.is_some_and(|v| v.len() == layers.len()))
+            {
+                let union: Vec<_> = (0..layers.len())
+                    .map(|i| {
+                        let mut ids: Vec<_> = steps
+                            .iter()
+                            .flatten()
+                            .flat_map(|step| step[i].iter().copied())
+                            .collect();
+                        ids.sort_unstable();
+                        ids.dedup();
+                        ids
+                    })
+                    .collect();
+                round["expert_ids_by_layer"] = json!(union);
+            }
         }
         self.rounds.push(round);
         self.outputs.extend_from_slice(&outcome.emitted);

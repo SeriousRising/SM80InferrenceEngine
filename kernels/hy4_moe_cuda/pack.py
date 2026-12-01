@@ -11,7 +11,9 @@ def args(signature):
 ABI = {
     "hy4_fidelity_input": ("fidelity", 4, 0, "(B,M,1)",
         args("x:*bf16 pre:*bf16 shared_gate:*bf16 shared_up:*bf16 router:*bf16 "
-             "latent_x:*bf16 gate:*bf16 up:*bf16 logits:*fp32 single:i32 router_only:i32")),
+             "latent_x:*bf16 gate:*bf16 up:*bf16 logits:*fp32 logical_rows:i32 router_only:i32")),
+    "hy4_fidelity_route": ("fidelity", 4, 0, "(M,1,1)",
+        args("logits:*fp32 bias:*fp32 ids:*i32 weights:*fp32")),
     "hy4_fidelity_counts": ("fidelity", 4, 0, "(1,1,1)",
         args("ids:*i32 counts:*i32 pairs:i32 append:i32")),
     "hy4_fidelity_expert": ("fidelity", 4, 0, "(48,M,1)",

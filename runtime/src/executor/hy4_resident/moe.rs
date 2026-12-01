@@ -11,6 +11,7 @@ use crate::cuda::{
 use crate::execution_package::{DType, Layout, hy4::ReferencePackage};
 use crate::executor::manifest::{KernelManifest, KernelSpec, verify_cubins};
 use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
+use crate::hy4_startup as startup;
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::HashMap, error::Error, os::unix::fs::FileExt, path::Path};
 
@@ -42,10 +43,11 @@ enum Op {
     FidelityCounts,
     FidelityExpert,
     FidelityOutput,
+    FidelityRoute,
 }
 
 impl Op {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Input,
         Self::Route,
         Self::Align,
@@ -60,6 +62,7 @@ impl Op {
         Self::FidelityCounts,
         Self::FidelityExpert,
         Self::FidelityOutput,
+        Self::FidelityRoute,
     ];
     fn abi(self) -> (&'static str, u32, u32, &'static str) {
         match self {
@@ -67,7 +70,13 @@ impl Op {
                 "hy4_fidelity_input",
                 128,
                 0,
-                "x:*bf16 pre:*bf16 shared_gate:*bf16 shared_up:*bf16 router:*bf16 latent_x:*bf16 gate:*bf16 up:*bf16 logits:*fp32 single:i32 router_only:i32",
+                "x:*bf16 pre:*bf16 shared_gate:*bf16 shared_up:*bf16 router:*bf16 latent_x:*bf16 gate:*bf16 up:*bf16 logits:*fp32 logical_rows:i32 router_only:i32",
+            ),
+            Self::FidelityRoute => (
+                "hy4_fidelity_route",
+                128,
+                0,
+                "logits:*fp32 bias:*fp32 ids:*i32 weights:*fp32",
             ),
             Self::FidelityCounts => (
                 "hy4_fidelity_counts",
@@ -150,7 +159,7 @@ impl Op {
         }
     }
 
-    fn validate(self, spec: &KernelSpec) -> Result<(), String> {
+    fn validate(self, spec: &KernelSpec, legacy_pack: bool) -> Result<(), String> {
         let (name, threads, smem, args) = self.abi();
         let actual = spec
             .arguments
@@ -158,7 +167,14 @@ impl Op {
             .map(|a| (a.name.as_str(), a.argument_type.as_str()));
         let expected = args
             .split_ascii_whitespace()
-            .map(|a| a.split_once(':').unwrap());
+            .map(|a| a.split_once(':').unwrap())
+            .map(|(name, ty)| {
+                if legacy_pack && matches!(self, Self::FidelityInput) && name == "logical_rows" {
+                    ("single", ty)
+                } else {
+                    (name, ty)
+                }
+            });
         if spec.name != name
             || spec.entry_symbol != name
             || spec.num_warps != threads / 32
@@ -221,7 +237,12 @@ impl<'ctx> MoeKernels<'ctx> {
             .map(|s| (s.name.as_str(), s))
             .collect();
         let fast_count = Op::FidelityInput as usize;
-        let entries = if specs.len() == fast_count && !fidelity {
+        // Fast dispatch can use the original ten-entry and pre-correction fourteen-entry
+        // packs. Fidelity dispatch requires the corrected FP32 router and its input ABI.
+        let legacy_pack = specs.len() == Op::FidelityRoute as usize && !fidelity;
+        let entries = if legacy_pack {
+            &Op::ALL[..Op::FidelityRoute as usize]
+        } else if specs.len() == fast_count && !fidelity {
             &Op::ALL[..fast_count]
         } else {
             &Op::ALL[..]
@@ -239,7 +260,7 @@ impl<'ctx> MoeKernels<'ctx> {
         for &op in entries {
             let name = op.abi().0;
             let spec = *specs.get(name).ok_or_else(|| format!("missing {name}"))?;
-            op.validate(spec)?;
+            op.validate(spec, legacy_pack)?;
             if !fidelity && op as usize >= fast_count {
                 continue;
             }
@@ -266,6 +287,14 @@ impl<'ctx> MoeKernels<'ctx> {
             grid: sms * if two_fit { 2 } else { 1 },
             fidelity,
         })
+    }
+
+    fn route_op(&self) -> Op {
+        if self.fidelity {
+            Op::FidelityRoute
+        } else {
+            Op::Route
+        }
     }
 
     fn launch(
@@ -353,6 +382,7 @@ impl<'a> Plane<'a> {
     }
 
     fn read(&self, offset: usize, dst: &mut [u8], hash: &mut Sha256) -> Checked<()> {
+        let _time = startup::span("moe_plane_read_sha");
         self.source
             .file
             .read_exact_at(dst, self.source.offset + offset as u64)?;
@@ -368,8 +398,7 @@ fn checked_bytes<'p>(
     layout: Layout,
     shape: &[usize],
 ) -> Checked<Cow<'p, [u8]>> {
-    let (ty, dims, storage, bytes) = source
-        .tensor(name)?
+    let (ty, dims, storage, bytes) = startup::timed("moe_tensor_read_sha", || source.tensor(name))?
         .ok_or_else(|| format!("missing {name}"))?;
     if ty != dtype
         || storage != layout
@@ -379,6 +408,13 @@ fn checked_bytes<'p>(
             .eq(shape.iter().copied())
     {
         return Err(format!("invalid shape or encoding for {name}").into());
+    }
+    if startup::enabled()
+        && let Some((_, ranges)) = source.host_tensors().device(name)
+    {
+        for range in ranges {
+            startup::verified("moe_tensor_pread_sha", range.path, range.byte_length as u64);
+        }
     }
     Ok(bytes)
 }
@@ -405,9 +441,11 @@ impl<'ctx> Loader<'_, 'ctx> {
             return Err(format!("invalid width for {name}").into());
         }
         self.staging.as_mut_slice()?[..bytes.len()].copy_from_slice(&bytes);
-        self.stream
-            .copy_from_host_bytes_async(&self.staging, 0, &buf)?;
-        self.stream.synchronize()?;
+        startup::h2d("h2d_enqueue", buf.byte_len(), || {
+            self.stream
+                .copy_from_host_bytes_async(&self.staging, 0, &buf)
+        })?;
+        startup::timed("existing_stream_sync", || self.stream.synchronize())?;
         Ok(buf)
     }
 
@@ -443,9 +481,10 @@ impl<'ctx> Loader<'_, 'ctx> {
             dst[..4].copy_from_slice(src);
             dst[4..].copy_from_slice(src);
         }
-        self.stream
-            .copy_from_host_bytes_async(&self.staging, 0, &g)?;
-        self.stream.synchronize()?;
+        startup::h2d("h2d_enqueue", g.byte_len(), || {
+            self.stream.copy_from_host_bytes_async(&self.staging, 0, &g)
+        })?;
+        startup::timed("existing_stream_sync", || self.stream.synchronize())?;
         let mut weight_hash = Sha256::new();
         let mut scale_hash = Sha256::new();
         let codes_len = LOAD_EXPERTS * CODE_BYTES;
@@ -454,7 +493,10 @@ impl<'ctx> Loader<'_, 'ctx> {
             let (raw_w, raw_s) = self.staging.as_mut_slice()?.split_at_mut(codes_len);
             weights.read(first * CODE_BYTES, raw_w, &mut weight_hash)?;
             scales.read(first * SCALE_BYTES, raw_s, &mut scale_hash)?;
-            self.stream.copy_from_host_async(&self.staging, &self.raw)?;
+            startup::h2d("h2d_enqueue", self.raw.byte_len(), || {
+                self.stream.copy_from_host_async(&self.staging, &self.raw)
+            })?;
+            let repack = startup::span("moe_pack_and_scale_enqueue");
             self.kernels.launch(
                 self.stream,
                 Op::Pack,
@@ -479,12 +521,21 @@ impl<'ctx> Loader<'_, 'ctx> {
                     ((L / 16) as i32).into(),
                 ],
             )?;
-            self.stream.synchronize()?;
+            drop(repack);
+            startup::repack_submitted(codes_len, self.raw.byte_len() - codes_len);
+            startup::timed("existing_repack_stream_sync", || self.stream.synchronize())?;
         }
         if weight_hash.finalize()[..] != weights.digest
             || scale_hash.finalize()[..] != scales.digest
         {
             return Err(format!("Hy4 expert weight or scale SHA-256 mismatch for {prefix}").into());
+        }
+        for p in [&weights, &scales] {
+            startup::verified(
+                "moe_plane_pread_sha",
+                p.source.path,
+                p.source.byte_length as u64,
+            );
         }
         drop_device_range_page_cache(&weights.source);
         drop_device_range_page_cache(&scales.source);
@@ -618,6 +669,19 @@ fn align_capacity(pairs: usize) -> usize {
 }
 
 impl<'ctx> MoeWorkspace<'ctx> {
+    /// Per-row top-16 IDs (ascending), corresponding FP32 weights and all router logits.
+    /// Only the final microchunk's active rows are defined after a successful dispatch.
+    #[cfg(test)]
+    pub(super) fn last_routes(
+        &self,
+    ) -> (
+        &DeviceBuffer<'ctx, i32>,
+        &DeviceBuffer<'ctx, f32>,
+        &DeviceBuffer<'ctx, f32>,
+    ) {
+        (&self.ids, &self.weights, &self.logits)
+    }
+
     pub(super) fn device_bytes(max_rows: usize, sms: usize) -> usize {
         let m = max_rows.min(MAX_CHUNK);
         let pairs = m * TOP;
@@ -638,7 +702,9 @@ impl<'ctx> MoeWorkspace<'ctx> {
             let locks = ctx.allocate(ctas)?;
             // CUDA allocations have unspecified initial contents. Split-K barriers start at zero.
             let zero = ctx.allocate_pinned::<i32>(ctas)?;
-            ctx.stream()?.copy_from_host(&zero, &locks)?;
+            startup::h2d("h2d_existing_sync", locks.byte_len(), || {
+                ctx.stream()?.copy_from_host(&zero, &locks)
+            })?;
             Ok(Self {
                 max_rows,
                 pre: ctx.allocate(m * L)?,
@@ -798,7 +864,7 @@ impl<'ctx> MoeLayer<'ctx> {
         x: &DeviceBuffer<'ctx, u16>,
         first: usize,
         m: usize,
-        single: bool,
+        logical_rows: usize,
         router_only: bool,
     ) -> Checked<()> {
         let r = m as u32;
@@ -807,7 +873,7 @@ impl<'ctx> MoeLayer<'ctx> {
             (
                 Op::FidelityInput,
                 [(columns / 32) as u32, r, 1],
-                i32::from(single),
+                i32::try_from(logical_rows)?,
             )
         } else {
             (Op::Input, [320, r.div_ceil(16), 1], m as i32)
@@ -833,7 +899,7 @@ impl<'ctx> MoeLayer<'ctx> {
         )?;
         kernels.launch(
             stream,
-            Op::Route,
+            kernels.route_op(),
             [r, 1, 1],
             &[
                 ws.logits.as_arg(),
@@ -892,7 +958,29 @@ impl<'ctx> MoeLayer<'ctx> {
         out: &DeviceBuffer<'ctx, u16>,
         rows: usize,
     ) -> Result<(), String> {
-        self.forward_observed(
+        self.forward_observed::<false>(
+            stream,
+            kernels,
+            workspace,
+            x,
+            out,
+            rows,
+            |_, _, _, _| Ok(()),
+        )
+    }
+
+    // Each verification row has its own one-token router and expert cohort. The ticket
+    // still owns a single workspace event and, if requested, the union of all row routes.
+    pub(super) fn forward_independent_q1(
+        &self,
+        stream: &Stream<'ctx>,
+        kernels: &MoeKernels<'ctx>,
+        workspace: &mut MoeWorkspace<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.forward_observed::<true>(
             stream,
             kernels,
             workspace,
@@ -905,7 +993,7 @@ impl<'ctx> MoeLayer<'ctx> {
 
     // The normal path monomorphizes the empty observer away. The real checkpoint gate reads
     // operands here, before the next projection reuses their device allocation.
-    fn forward_observed(
+    fn forward_observed<const INDEPENDENT_Q1: bool>(
         &self,
         stream: &Stream<'ctx>,
         kernels: &MoeKernels<'ctx>,
@@ -921,23 +1009,43 @@ impl<'ctx> MoeLayer<'ctx> {
         }
         let mut forward = || -> Checked<()> {
             stream.wait_sync_event(&workspace.complete)?;
-            let single = rows == 1;
-            let pre_count = kernels.fidelity && rows > MAX_CHUNK;
+            let logical_rows = if INDEPENDENT_Q1 { 1 } else { rows };
+            let chunk_rows = logical_rows.min(MAX_CHUNK);
+            let single = logical_rows == 1;
+            let pre_count = kernels.fidelity && logical_rows > MAX_CHUNK;
             if pre_count {
                 // Microchunk boundaries must not turn a multi-hit expert into a singleton.
                 // Count the whole batch using only router logits/IDs before reusing scratch.
                 for offset in (0..rows).step_by(MAX_CHUNK) {
                     let m = (rows - offset).min(MAX_CHUNK);
-                    self.project_and_route(stream, kernels, workspace, x, offset, m, false, true)?;
+                    self.project_and_route(stream, kernels, workspace, x, offset, m, rows, true)?;
                     workspace.count_routes(stream, kernels, m * TOP, offset != 0)?;
                 }
             }
-            for offset in (0..rows).step_by(MAX_CHUNK) {
-                let m = (rows - offset).min(MAX_CHUNK);
+            for offset in (0..rows).step_by(chunk_rows) {
+                let m = (rows - offset).min(chunk_rows);
                 let pairs = m * TOP;
                 let width = m * L;
-                let idx = offset * H;
-                self.project_and_route(stream, kernels, workspace, x, offset, m, single, false)?;
+                let views = if INDEPENDENT_Q1 {
+                    Some((x.view(offset * H, H)?, out.view(offset * H, H)?))
+                } else {
+                    None
+                };
+                let (input, output, first) = match &views {
+                    Some((input, output)) => (input, output, 0),
+                    None => (x, out, offset),
+                };
+                let idx = first * H;
+                self.project_and_route(
+                    stream,
+                    kernels,
+                    workspace,
+                    input,
+                    first,
+                    m,
+                    logical_rows,
+                    false,
+                )?;
                 workspace.collect_routes(stream, pairs)?;
                 let ws = &*workspace;
                 observe("pre", &ws.pre, 0, width)?;
@@ -1000,19 +1108,23 @@ impl<'ctx> MoeLayer<'ctx> {
                     kernels,
                     &ws.pre,
                     &ws.shared_gate,
-                    out,
+                    output,
                     idx,
                     m,
                     single,
                 )?;
-                observe("joined", out, idx, m * H)?;
+                observe("joined", output, idx, m * H)?;
                 kernels.launch(
                     stream,
                     Op::Norm,
                     [m as u32, 1, 1],
-                    &[out.as_arg_at(idx)?, self.norm.as_arg(), out.as_arg_at(idx)?],
+                    &[
+                        output.as_arg_at(idx)?,
+                        self.norm.as_arg(),
+                        output.as_arg_at(idx)?,
+                    ],
                 )?;
-                observe("output", out, idx, m * H)?;
+                observe("output", output, idx, m * H)?;
             }
             stream.record_sync_event(&workspace.complete)?;
             Ok(())
@@ -1047,6 +1159,11 @@ mod tests {
         let fidelity = MoeKernels::load_for_math(&ctx, root, true).unwrap();
         assert!(fidelity.fidelity);
         assert_eq!(fidelity.funcs.len(), Op::ALL.len());
+        if let Some(control) = std::env::var_os("HY4_MOE_CONTROL_PACK") {
+            let control = Path::new(&control);
+            assert_eq!(MoeKernels::load(&ctx, control).unwrap().funcs.len(), 10);
+            assert!(MoeKernels::load_for_math(&ctx, control, true).is_err());
+        }
 
         let legacy = TempDir::new("hy4-moe-marlin-pack");
         let mut manifest: serde_json::Value =
@@ -1101,6 +1218,87 @@ mod tests {
     }
 
     #[test]
+    fn independent_q1_uses_singleton_rows_and_traces_one_ticket_union() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let layer = mock_layer(&ctx);
+        let mut kernels = mock_kernels(&ctx);
+        kernels.fidelity = true;
+        let mut ws = MoeWorkspace::new(&ctx, 97).unwrap();
+        let x = ctx.allocate(97 * H).unwrap();
+        let out = ctx.allocate(97 * H).unwrap();
+        for rows in [1, 2, 3, 97] {
+            mock::clear_launches();
+            layer
+                .forward_independent_q1(&stream, &kernels, &mut ws, &x, &out, rows)
+                .unwrap();
+            let records = mock::launches();
+            for (name, arg, base) in [
+                ("hy4_fidelity_input", 0, x.raw_address()),
+                ("hy4_fidelity_output", 4, out.raw_address()),
+            ] {
+                let launches: Vec<_> = records.iter().filter(|r| r.name == name).collect();
+                assert_eq!(launches.len(), rows);
+                for (row, launch) in launches.iter().enumerate() {
+                    assert_eq!(launch.grid[1], 1);
+                    assert_eq!(launch.arguments[arg], base + (row * H * 2) as u64);
+                    assert_eq!(launch.arguments[if arg == 0 { 9 } else { 5 }], 1);
+                }
+            }
+            let counts: Vec<_> = records
+                .iter()
+                .filter(|r| r.name == "hy4_fidelity_counts")
+                .collect();
+            assert_eq!(counts.len(), rows);
+            assert!(counts.iter().all(|r| r.arguments[2..] == [TOP as u64, 0]));
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| r.name == "hy4_fidelity_route")
+                    .count(),
+                rows
+            );
+        }
+        assert!(mock::downloads().is_empty());
+        ws.set_routing_trace(true);
+        let ptr = ws.ids.raw_address();
+        let queue = |id: i32| {
+            mock::queue_download_contents(
+                ptr,
+                [id; TOP].into_iter().flat_map(i32::to_ne_bytes).collect(),
+            );
+        };
+        for id in [430, 17, 430] {
+            queue(id);
+        }
+        layer
+            .forward_independent_q1(&stream, &kernels, &mut ws, &x, &out, 3)
+            .unwrap();
+        assert_eq!(mock::downloads(), [TOP * 4; 3]);
+        assert_eq!(ws.take_routing_union(), [17, 430]);
+        queue(37);
+        queue(512);
+        assert!(
+            layer
+                .forward_independent_q1(&stream, &kernels, &mut ws, &x, &out, 2)
+                .is_err()
+        );
+        assert!(ws.take_routing_union().is_empty());
+        queue(8);
+        layer
+            .forward_independent_q1(&stream, &kernels, &mut ws, &x, &out, 1)
+            .unwrap();
+        assert_eq!(ws.take_routing_union(), [8]);
+        assert!(
+            layer
+                .forward_independent_q1(&stream, &kernels, &mut ws, &x, &out, 98)
+                .is_err()
+        );
+        assert!(ws.take_routing_union().is_empty());
+    }
+
+    #[test]
     fn fidelity_counts_the_logical_batch_before_microchunked_expert_dispatch() {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
@@ -1111,7 +1309,7 @@ mod tests {
         let mut ws = MoeWorkspace::new(&ctx, 97).unwrap();
         let x = ctx.allocate(97 * H).unwrap();
         let out = ctx.allocate(97 * H).unwrap();
-        for rows in [1, 6, 96, 97] {
+        for rows in [1, 2, 3, 4, 6, 96, 97] {
             mock::clear_launches();
             layer
                 .forward(&stream, &kernels, &mut ws, &x, &out, rows)
@@ -1139,7 +1337,7 @@ mod tests {
                     names,
                     [
                         "hy4_fidelity_input",
-                        "hy4_router_top16",
+                        "hy4_fidelity_route",
                         "hy4_fidelity_counts"
                     ]
                     .repeat(2)
@@ -1147,6 +1345,9 @@ mod tests {
             }
             inputs.extend(chunks.iter().map(|&m| [((3 * L + E) / 32) as u32, m, 1]));
             assert_eq!(grids("hy4_fidelity_input"), inputs);
+            for launch in records.iter().filter(|l| l.name == "hy4_fidelity_input") {
+                assert_eq!(launch.arguments[9] as u32, rows as u32);
+            }
             assert_eq!(grids("hy4_fidelity_counts"), vec![[1, 1, 1]; chunks.len()]);
             let expert_grids: Vec<_> = chunks
                 .iter()

@@ -58,6 +58,7 @@ impl StartupCubins {
 
 pub(super) fn cubin_image(path: &Path) -> Result<CubinImage, ExecutorError> {
     let read = || {
+        let _time = crate::hy4_startup::span("kernel_image_read_sha");
         let bytes = std::fs::read(path).map_err(|source| ExecutorError::Io {
             path: path.to_owned(),
             source,
@@ -88,6 +89,12 @@ pub(super) fn cubin_image(path: &Path) -> Result<CubinImage, ExecutorError> {
     })
 }
 
+pub(super) fn credit_uncached_cubin(path: &Path, size: usize) {
+    if crate::hy4_startup::enabled() && STARTUP_CUBINS.with_borrow(Option::is_none) {
+        crate::hy4_startup::verified("kernel_image_read_sha", path, size as u64);
+    }
+}
+
 pub(super) fn verify_cubins<'a>(
     directory: &Path,
     specs: impl IntoIterator<Item = &'a KernelSpec>,
@@ -100,6 +107,11 @@ pub(super) fn verify_cubins<'a>(
         }
         if images[&spec.cubin].1 != spec.sha256 {
             return Err(ExecutorError::KernelHashMismatch(spec.name.clone()));
+        }
+    }
+    if crate::hy4_startup::enabled() {
+        for (name, (bytes, _)) in &images {
+            credit_uncached_cubin(&directory.join(name), bytes.len());
         }
     }
     Ok(images)

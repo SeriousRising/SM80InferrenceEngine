@@ -1,6 +1,10 @@
 #include "../hy4_mla_cuda/hy4.cuh"
 #include <mma.h>
 #include <climits>
+#include "trace.cuh"
+#ifdef HY4_PREFILL_FAITHFUL
+#include "faithful_math.cuh"
+#endif
 
 namespace {
 using namespace hy4;
@@ -139,7 +143,7 @@ template<bool indexed>
 __device__ __forceinline__ void attend(
     AttentionTile& s, const bf16* query, const bf16* old, const int* pages,
     const bf16* staged, const int* selected, const bf16* kv_b, const float* sinks,
-    const bf16* gate, bf16* output, int past, int rows, int stride) {
+    const bf16* gate, bf16* output, int past, int rows, int stride ATT_TRACE_ARGS) {
     constexpr int heads = indexed ? 32 : 64;
     constexpr int slices = value / (warps * tile);
     int q0 = blockIdx.x * tile, h = blockIdx.y, size = min(tile, rows - q0);
@@ -188,6 +192,28 @@ __device__ __forceinline__ void attend(
             }
             __syncthreads();
             softmax_tile<indexed>(s, first_query, pass == 1);
+#ifdef HY4_PREFILL_TRACE
+            if (pass == 1) {
+                int end = past+rows;
+                for (int i = threadIdx.x; i < tile*expanded; i += threads) {
+                    int j = i/expanded, d = i%expanded, pos = s.slot[j];
+                    if (pos >= 0)
+                        expansion[((size_t(blockIdx.x)*end+pos)*heads+h)*expanded+d] =
+                            s.kv[j][d < nope ? d : d+rope];
+                }
+                for (int i = threadIdx.x; i < size*tile; i += threads) {
+                    int r = i/tile, j = i%tile, pos = s.slot[j], position = first_query+r;
+                    bool valid = pos >= 0 && pos <= position;
+                    if constexpr (indexed) valid &= (s.members[j] & (1 << r)) != 0;
+                    else valid &= pos > position-window;
+                    if (valid) {
+                        size_t dest = (size_t(q0+r)*heads+h)*end+pos;
+                        scaled[dest] = rounded(fp(rounded(s.score[r][j]))*.0625f);
+                        probability[dest] = s.p[r][j];
+                    }
+                }
+            }
+#endif
             if (pass == 1) {
                 A p;
                 wmma::load_matrix_sync(p, &s.p[0][0], tile);
@@ -209,30 +235,40 @@ __device__ __forceinline__ void attend(
             size_t dest = base + (i / tile) * heads * width + (j * warps + warp) * tile + i % tile;
             bf16 sigmoid = rounded(1.0f / (1.0f + expf(-fp(gate[dest]))));
             output[dest] = rounded(fp(rounded(s.warp_out[warp][i])) * fp(sigmoid));
+#ifdef HY4_PREFILL_TRACE
+            ungated[dest] = rounded(s.warp_out[warp][i]);
+            sigmoid_out[dest] = sigmoid;
+#endif
         }
         __syncwarp();
     }
 }
+#ifdef HY4_PREFILL_FAITHFUL
+#include "faithful.cuh"
+#define PREFILL_ATTEND ordered_attention
+#else
+#define PREFILL_ATTEND attend
+#endif
 }  // namespace
 
 extern "C" __global__ void hy4_prefill_swa(
     const bf16* query, const bf16* old, const bf16* staged, const bf16* kv_b,
-    const float* sinks, const bf16* gate, bf16* output, int past, int rows) {
+    const float* sinks, const bf16* gate, bf16* output, int past, int rows ATT_TRACE_ARGS) {
     __shared__ AttentionTile s;
-    attend<false>(s, query, old, nullptr, staged, nullptr, kv_b, sinks, gate, output, past, rows, 0);
+    PREFILL_ATTEND<false>(s, query, old, nullptr, staged, nullptr, kv_b, sinks, gate, output, past, rows, 0 ATT_TRACE_INPUT);
 }
 
 extern "C" __global__ void hy4_prefill_dsa(
     const bf16* query, const bf16* old, const int* pages, const bf16* staged,
     const int* selected, const bf16* kv_b, const float* sinks, const bf16* gate,
-    bf16* output, int past, int rows, int page_stride_rows) {
+    bf16* output, int past, int rows, int page_stride_rows ATT_TRACE_ARGS) {
     __shared__ AttentionTile s;
-    attend<true>(s, query, old, pages, staged, selected, kv_b, sinks, gate, output, past, rows, page_stride_rows);
+    PREFILL_ATTEND<true>(s, query, old, pages, staged, selected, kv_b, sinks, gate, output, past, rows, page_stride_rows ATT_TRACE_INPUT);
 }
 
 extern "C" __global__ void hy4_prefill_index_scores(
     const bf16* query, const bf16* head_weights, const bf16* pooled, const int* pages,
-    const bf16* newly_pooled, float* scores, int past, int rows, int groups, int page_stride_groups) {
+    const bf16* newly_pooled, float* scores, int past, int rows, int groups, int page_stride_groups IDX_TRACE_ARGS) {
     __shared__ __align__(32) bf16 keys[tile][index_dim];
     __shared__ __align__(32) float result[warps][tile * tile];
     int g0 = blockIdx.y * tile, q0 = blockIdx.x * warps;
@@ -254,18 +290,40 @@ extern "C" __global__ void hy4_prefill_index_scores(
     if (q >= rows) return;
     int own = (past + q) / pool, g = g0 + lane;
     if (g0 < own) {
+#ifdef HY4_PREFILL_FAITHFUL
+        for (int j = 0; j < tile; j += 8) {
+            Fragment dots = ordered_dots<index_dim, false>(query + size_t(q)*index_heads*index_dim,
+                                                index_dim, &keys[j][0], index_dim);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                result[warp][(lane/4 + 8*(i/2))*tile+j+2*(lane%4)+(i&1)] = dots.x[i];
+        }
+#else
         Acc c;
         dots<index_dim>(query + size_t(q) * index_heads * index_dim, index_dim, &keys[0][0], index_dim, c);
         wmma::store_matrix_sync(result[warp], c, tile, wmma::mem_row_major);
+#endif
         __syncwarp();
     }
     if (lane < tile && g < groups) {
         float score = -CUDART_INF_F;
         if (g < own) {
             score = 0.0f;
+#ifdef HY4_PREFILL_FAITHFUL
+            float four = 0.f;
+            bool peel = ordered::peel_column(q, groups, g);
+#endif
             for (int h = 0; h < index_heads; ++h) {
                 float w = fp(head_weights[size_t(q) * index_heads + h]) * 0.02209708691207961f;
-                score = fmaf(w, fmaxf(0.0f, result[warp][h * tile + lane]), score);
+                float dot = result[warp][h * tile + lane];
+#ifdef HY4_PREFILL_TRACE
+                raw_dots[(size_t(q)*index_heads+h)*groups+g] = dot;
+#endif
+#ifdef HY4_PREFILL_FAITHFUL
+                score = ordered::add_head(score, four, __fmul_rn(w, fmaxf(0.f, dot)), h, peel);
+#else
+                score = fmaf(w, fmaxf(0.0f, dot), score);
+#endif
             }
         }
         scores[size_t(q) * groups + g] = score;

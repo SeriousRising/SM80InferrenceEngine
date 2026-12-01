@@ -50,10 +50,17 @@ fn upload<'c, T: Element>(
         .map_err(err)?;
     for (i, chunk) in raw.chunks(pinned.byte_len()).enumerate() {
         pinned.as_mut_bytes().map_err(err)?[..chunk.len()].copy_from_slice(chunk);
-        stream
-            .copy_from_host_subrange_async(&pinned, 0, &buf, i * pinned.len(), chunk.len() / width)
-            .map_err(err)?;
-        stream.synchronize().map_err(err)?;
+        crate::hy4_startup::h2d("h2d_enqueue", chunk.len(), || {
+            stream.copy_from_host_subrange_async(
+                &pinned,
+                0,
+                &buf,
+                i * pinned.len(),
+                chunk.len() / width,
+            )
+        })
+        .map_err(err)?;
+        crate::hy4_startup::timed("existing_stream_sync", || stream.synchronize()).map_err(err)?;
     }
     Ok(buf)
 }

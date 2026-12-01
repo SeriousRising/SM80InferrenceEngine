@@ -54,6 +54,7 @@ struct Model {
 }
 
 fn pinned(dir: &Path, file: &str, sha256: &str) -> Result<Vec<u8>, String> {
+    let _time = crate::hy4_startup::span("tokenizer_file_read_sha");
     let path = dir.join(file);
     let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let actual: String = Sha256::digest(&bytes)
@@ -66,6 +67,7 @@ fn pinned(dir: &Path, file: &str, sha256: &str) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
+    crate::hy4_startup::verified("tokenizer_read_sha", &path, bytes.len() as u64);
     Ok(bytes)
 }
 

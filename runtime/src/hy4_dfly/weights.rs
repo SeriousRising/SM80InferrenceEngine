@@ -1,8 +1,9 @@
 use super::super::weights::{Matrix, MatrixData};
 use super::{HIDDEN, VOCAB};
-use crate::execution_package::hy4::Part;
-use crate::execution_package::{DType, ExecutionPackage, ExecutionShape, sha256};
+use crate::execution_package::hy4::{Part, ReferencePackage};
+use crate::execution_package::{DType, ExecutionShape, sha256};
 use crate::host_tensors::MappedFile;
+use crate::hy4_startup as startup;
 use crate::reference::decode_bf16;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -37,8 +38,7 @@ impl DraftWeights {
         let open =
             |path: &Path| MappedFile::open(path).map_err(|e| format!("{}: {e}", path.display()));
         let manifest = open(package)?;
-        let package = ExecutionPackage::parse_with_manifest_sha256(manifest.bytes(), digest)
-            .and_then(ExecutionPackage::validate)
+        let package = ReferencePackage::validate_package(manifest.bytes(), digest)
             .map_err(|e| e.to_string())?;
         let m = package.manifest();
         if !matches!(m.shape, ExecutionShape::Hy4Flash(s) if s.part == Part::Dfly2) {
@@ -47,13 +47,15 @@ impl DraftWeights {
         let [source] = m.model.checkpoint_shards.as_slice() else {
             return Err("expected the single Hy4 DFly2 checkpoint shard".into());
         };
-        let shard = open(&checkpoint.join(&source.name))?;
+        let path = checkpoint.join(&source.name);
+        let shard = open(&path)?;
         // The complete-shard pin authenticates the two shared matrices, which
         // belong to the target rank packages and have no entries in the draft package.
         let bytes = shard.bytes();
-        if sha256(bytes) != source.sha256 {
+        if startup::timed("dfly_shard_mmap_sha", || sha256(bytes)) != source.sha256 {
             return Err(format!("Hy4 checkpoint SHA-256 mismatch: {}", source.name));
         }
+        startup::verified("dfly_whole_shard_mmap_sha", &path, bytes.len() as u64);
         let mut fields = BTreeMap::new();
         for desc in &m.device_tensors {
             let [r] = desc.ranges.as_slice() else {
@@ -68,9 +70,12 @@ impl DraftWeights {
             let data = bytes
                 .get(range.clone())
                 .ok_or("draft tensor outside checkpoint")?;
-            if r.file != source.name || sha256(data) != r.sha256 {
+            if r.file != source.name
+                || startup::timed("dfly_range_mmap_sha", || sha256(data)) != r.sha256
+            {
                 return Err(format!("invalid pinned source for {}", desc.name));
             }
+            startup::verified("dfly_range_mmap_sha", &path, data.len() as u64);
             let key = desc
                 .name
                 .strip_prefix("model.dfly_layers.")

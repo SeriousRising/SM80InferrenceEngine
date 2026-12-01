@@ -2,7 +2,7 @@
 //! CUDA stores scalar widths/offsets in KPARAM_INFO. The detached image hash binds
 //! the pointee types and other source-level semantics that ELF does not distinguish.
 use crate::executor::grid::Grid;
-use crate::executor::manifest::{KernelManifest, cubin_image};
+use crate::executor::manifest::{KernelManifest, credit_uncached_cubin, cubin_image};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -36,7 +36,9 @@ impl DflyKernelPack {
             KernelManifest::read_native(cubin.parent().unwrap_or(Path::new(".")), "DFly2")
                 .map_err(|e| e.to_string())?;
         let (image, digest) = cubin_image(cubin).map_err(|e| e.to_string())?;
-        Self::validate(filename, image, digest, expected_image_sha256, &manifest)
+        let pack = Self::validate(filename, image, digest, expected_image_sha256, &manifest)?;
+        credit_uncached_cubin(cubin, pack.image.len());
+        Ok(pack)
     }
 
     fn validate(

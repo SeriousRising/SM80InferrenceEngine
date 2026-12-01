@@ -5,6 +5,7 @@ use super::{
     PackageError, Sha256, TensorProvenance, TensorWithHost, ValidatedPackage, sha256,
 };
 use crate::host_tensors::{HostTensorError, HostTensors};
+use crate::hy4_startup as startup;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU64;
@@ -367,13 +368,11 @@ pub struct ReferencePackage<'a> {
 }
 
 impl<'a> ReferencePackage<'a> {
-    /// Verify the detached manifest digest, inline weights, host mappings and *all* device
-    /// ranges before returning. External checkpoint files must stay immutable while in use.
-    pub fn open(
+    pub(crate) fn validate_package(
         bytes: &'a [u8],
         manifest_sha256: &str,
-        checkpoint: &Path,
-    ) -> Result<Self, HostTensorError> {
+    ) -> Result<ValidatedPackage<'a>, HostTensorError> {
+        let _time = startup::span("qep_manifest_and_inline_sha");
         let parsed = ExecutionPackage::parse_with_manifest_sha256(bytes, manifest_sha256)
             .map_err(HostTensorError::Package)?;
         if !matches!(parsed.manifest().shape, ExecutionShape::Hy4Flash(_)) {
@@ -381,11 +380,103 @@ impl<'a> ReferencePackage<'a> {
                 "expected a Hy4 reference package",
             )));
         }
+        let header_bytes = parsed.header_bytes;
         let package = parsed.validate().map_err(HostTensorError::Package)?;
+        if startup::enabled() {
+            let source = Path::new(manifest_sha256);
+            startup::verified("qep_manifest_mmap_sha", source, header_bytes as u64);
+            for tensor in &package.manifest().tensors {
+                startup::verified("qep_inline_mmap_sha", source, tensor.byte_length);
+            }
+        }
+        Ok(package)
+    }
+
+    /// Verify the detached manifest digest, inline weights, host mappings and *all* device
+    /// ranges before returning. External checkpoint files must stay immutable while in use.
+    pub fn open(
+        bytes: &'a [u8],
+        manifest_sha256: &str,
+        checkpoint: &Path,
+    ) -> Result<Self, HostTensorError> {
+        let package = Self::validate_package(bytes, manifest_sha256)?;
         let m = package.manifest();
-        let external =
-            HostTensors::open_with_device(&m.host_tensors, &m.device_tensors, checkpoint)?;
-        verify_device_ranges(&external, &m.device_tensors)?;
+        let external = startup::timed("host_map_open_verify", || {
+            HostTensors::open_with_device(&m.host_tensors, &m.device_tensors, checkpoint)
+        })?;
+        if startup::enabled() {
+            for t in &m.host_tensors {
+                startup::verified("host_mmap_sha", &checkpoint.join(&t.file), t.byte_length);
+            }
+        }
+        startup::timed("device_preverify_read_sha", || {
+            verify_device_ranges(&external, &m.device_tensors)
+        })?;
+        if startup::enabled() {
+            // The preverification worker pool reads each distinct extent once.
+            let mut seen = BTreeSet::new();
+            for r in m.device_tensors.iter().flat_map(|t| &t.ranges) {
+                if seen.insert((&r.file, r.offset, r.byte_length)) {
+                    startup::verified(
+                        "device_preverify_pread_sha",
+                        &checkpoint.join(&r.file),
+                        r.byte_length,
+                    );
+                }
+            }
+        }
+        Ok(Self {
+            package,
+            external: Arc::new(external),
+        })
+    }
+
+    /// Diagnostic replay of complete target layers. Validate the original detached package,
+    /// then open and hash only the external ranges of those layers. The manifest remains the
+    /// original authenticated manifest. Shared embedding/head and unselected layers are absent
+    /// from the external tensor map.
+    #[cfg(test)]
+    pub(crate) fn open_for_layers(
+        bytes: &'a [u8],
+        manifest_sha256: &str,
+        checkpoint: &Path,
+        layers: &[usize],
+    ) -> Result<Self, HostTensorError> {
+        let package = Self::validate_package(bytes, manifest_sha256)?;
+        let m = package.manifest();
+        let ExecutionShape::Hy4Flash(shape) = &m.shape else {
+            unreachable!("validated Hy4 package");
+        };
+        let span = shape.first_layer as usize..=shape.last_layer as usize;
+        // Both target package forms carry the same native layer tensors. Validation
+        // above also authenticates the optional inline W8 head when it is present.
+        if shape.part == Part::Dfly2
+            || layers.is_empty()
+            || !layers.iter().all(|layer| span.contains(layer))
+        {
+            return Err(HostTensorError::Package(invalid(
+                "expected native target layers inside the authenticated package span",
+            )));
+        }
+        let prefixes: Vec<_> = layers
+            .iter()
+            .map(|layer| format!("model.layers.{layer}."))
+            .collect();
+        let include = |name: &str| prefixes.iter().any(|prefix| name.starts_with(prefix));
+        let host: Vec<_> = m
+            .host_tensors
+            .iter()
+            .filter(|t| include(&t.name))
+            .cloned()
+            .collect();
+        let device: Vec<_> = m
+            .device_tensors
+            .iter()
+            .filter(|t| include(&t.name))
+            .cloned()
+            .collect();
+        let external = HostTensors::open_with_device(&host, &device, checkpoint)?;
+        verify_device_ranges(&external, &device)?;
         Ok(Self {
             package,
             external: Arc::new(external),
@@ -411,6 +502,48 @@ impl<'a> ReferencePackage<'a> {
 mod tests {
     use super::*;
     use crate::execution_package::DeviceRangeDescriptor;
+
+    #[test]
+    #[ignore = "requires an authenticated native PP0 package including trained layers 4 and 8"]
+    fn opens_only_the_selected_ranges_of_the_trained_pp0() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let bytes = std::fs::read(std::env::var("HY4_MOE_PACKAGE")?)?;
+        let digest = std::env::var("HY4_MOE_MANIFEST_SHA256")?;
+        let root = std::path::PathBuf::from(std::env::var("HY4_MOE_CHECKPOINT")?);
+        assert!(ReferencePackage::open_for_layers(&bytes, &"0".repeat(64), &root, &[4]).is_err());
+        for layers in [&[][..], &[42][..]] {
+            assert!(ReferencePackage::open_for_layers(&bytes, &digest, &root, layers).is_err());
+        }
+        let source = ReferencePackage::open_for_layers(&bytes, &digest, &root, &[4, 8])?;
+        let selected =
+            |name: &str| name.starts_with("model.layers.4.") || name.starts_with("model.layers.8.");
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for t in &source.manifest().device_tensors {
+            let present = source.host_tensors().device(&t.name).is_some();
+            assert_eq!(present, selected(&t.name), "{}", t.name);
+            if present {
+                count += 1;
+                bytes += t.ranges.iter().map(|r| r.byte_length).sum::<u64>();
+            }
+        }
+        for t in &source.manifest().host_tensors {
+            assert_eq!(
+                source.host_tensors().get(&t.name).is_some(),
+                selected(&t.name),
+                "{}",
+                t.name
+            );
+        }
+        for layer in [4, 8] {
+            let gate = format!("model.layers.{layer}.mlp.gate.weight");
+            assert!(source.host_tensors().device(&gate).is_some());
+        }
+        println!(
+            "verified {count} selected device tensor ranges ({bytes} bytes) in PP0 manifest {digest}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn preverification_compares_the_disk_digest_with_each_expected_range_digest() {

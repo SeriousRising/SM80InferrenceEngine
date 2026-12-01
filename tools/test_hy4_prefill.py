@@ -31,7 +31,13 @@ def sha(path):
 def validate(data, name):
     import numpy as np
 
-    past, rows, h = (SYNTHETIC[name][:3] if name in SYNTHETIC else (0, 1, 32 if name == "real_l25_bos" else 64))
+    from hy4_prefill_cuda.fixture import TRAINED
+    if name in TRAINED:
+        past, rows, h = TRAINED[name]
+    elif name in SYNTHETIC:
+        past, rows, h = SYNTHETIC[name][:3]
+    else:
+        past, rows, h = 0, 1, 32 if name == "real_l25_bos" else 64
     end = past + rows
     shapes = dict(q=(rows, h, 256), gate=(rows, h, 256), kv=(end, 576), w=(h, 448, 512),
                   sinks=(h,), expected=(rows, h, 256))
@@ -40,7 +46,7 @@ def validate(data, name):
         shapes["pinned_mask"] = (rows, (end + 7) // 8)
     if h == 32 and end > 2048:
         shapes.update(iq=(rows, 16, 128), pooled=(end // 4, 128), head=(rows, 16), scores=(rows, end // 4))
-    if name.startswith("real_"):
+    if name.startswith("real_") or name in TRAINED:
         shapes["archived"] = shapes["expected"]
     if set(data) != set(shapes):
         raise ValueError(f"{name} fixture fields differ: {set(data) ^ set(shapes)}")
@@ -125,12 +131,17 @@ def main():
     mode.add_argument("--build", action="store_true", help="compile and inspect native SM80 code offline")
     mode.add_argument("--cpu", action="store_true", help="freeze the reference cases with the pinned CPU environment")
     mode.add_argument("--execute", action="store_true", help="compare the frozen cases and scalar kernels on SM80")
+    parser.add_argument("--faithful", action="store_true", help="select the separate v2 candidate and stage traces")
+    parser.add_argument("--original-pack", type=Path, default=PRIVATE/"native-packs-12.9/prefill")
+    parser.add_argument("--baseline-fixture", type=Path, default=PRIVATE/"prefill/fixture.npz")
+    parser.add_argument("--baseline-receipt", type=Path, default=PRIVATE/"parity-20261201T224043Z/tiled-prefill.json")
+    parser.add_argument("--short-reference", type=Path, default=REF/"production-bf16-repeated.safetensors")
     parser.add_argument("--nvcc", default=os.environ.get("NVCC", "nvcc"))
-    parser.add_argument("--pack", type=Path, default=PRIVATE / "prefill")
+    parser.add_argument("--pack", type=Path)
     parser.add_argument("--mla-pack", type=Path, default=PRIVATE / "mla")
     parser.add_argument("--checkpoint", type=Path, default=REF / "checkpoint")
     parser.add_argument("--reference", type=Path, default=REF / "production-bf16.safetensors")
-    parser.add_argument("--fixture", type=Path, default=PRIVATE / "prefill/fixture.npz")
+    parser.add_argument("--fixture", type=Path)
     parser.add_argument("--fixture-sha256", help="verify the complete portable fixture before device execution")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--json", type=Path, help="write the complete resource or numerical receipt")
@@ -138,6 +149,10 @@ def main():
     if not (args.build or args.cpu or args.execute):
         print("Dry run. Choose --build, --cpu or --execute.")
         return 0
+    if args.pack is None:
+        args.pack = PRIVATE / ("prefill-faithful/pack" if args.faithful else "prefill")
+    if args.fixture is None:
+        args.fixture = PRIVATE / ("prefill-faithful/fixture.npz" if args.faithful else "prefill/fixture.npz")
     if args.cpu:
         # Load HF with normal site-packages resolution before exposing the repo's kernels package.
         os.environ["USE_HUB_KERNELS"] = "NO"
@@ -146,12 +161,24 @@ def main():
     if args.build:
         from hy4_prefill_cuda.pack import audit, build
         import subprocess
-        build(args.pack, args.nvcc)
+        if args.faithful and args.pack.resolve() == args.original_pack.resolve():
+            parser.error("the faithful candidate requires its own pack directory")
+        build(args.pack, args.nvcc, faithful=args.faithful)
         result = dict(mode="build", passed=True, device_executed=False,
                       compiler=subprocess.check_output([args.nvcc, "--version"], text=True).strip(),
                       **audit(args.pack, args.nvcc))
+        if args.faithful:
+            result["traces"] = {}
+            for variant in ("original","faithful"):
+                output = args.pack / ("trace-" + variant)
+                build(output, args.nvcc, faithful=variant=="faithful", trace=True)
+                result["traces"][variant] = audit(output, args.nvcc, trace=True)
     else:
-        result = freeze(args) if args.cpu else execute(args)
+        if args.faithful:
+            from hy4_prefill_cuda import faithful_suite as suite
+            result = (suite.freeze if args.cpu else suite.execute)(args, NAMES, validate)
+        else:
+            result = freeze(args) if args.cpu else execute(args)
         result["fixture_sha256"] = sha(args.fixture)
         result["passed"] = all(c["passed"] for v in result["cases"].values() for c in v["checks"].values())
     receipt = json.dumps(result, indent=2, allow_nan=False) + "\n"

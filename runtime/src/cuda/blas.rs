@@ -523,10 +523,10 @@ impl<'ctx> Blas<'ctx> {
         self.library.matmul(
             self.handle,
             plan,
-            w.allocation.pointer.get(),
-            x.allocation.pointer.get(),
-            y.allocation.pointer.get(),
-            workspace.allocation.pointer.get(),
+            w.raw_address(),
+            x.raw_address(),
+            y.raw_address(),
+            workspace.raw_address(),
             workspace.byte_len(),
             stream.inner.handle.get(),
         )?;
@@ -1093,8 +1093,8 @@ impl<'ctx> Blas<'ctx> {
             plan,
             w_addr,
             x_addr,
-            y.allocation.pointer.get(),
-            workspace.allocation.pointer.get(),
+            y.raw_address(),
+            workspace.raw_address(),
             workspace.byte_len(),
             stream.inner.handle.get(),
         )?;
@@ -1578,10 +1578,10 @@ impl<'ctx> Blas<'ctx> {
         warmup: usize,
         iters: usize,
     ) -> Result<(Candidate, AutotuneRecord)> {
-        let x_ptr = x.allocation.pointer.get();
-        let w_ptr = w.allocation.pointer.get();
-        let y_ptr = y.allocation.pointer.get();
-        let ws_ptr = workspace.allocation.pointer.get();
+        let x_ptr = x.raw_address();
+        let w_ptr = w.raw_address();
+        let y_ptr = y.raw_address();
+        let ws_ptr = workspace.raw_address();
         let ws_bytes = workspace.byte_len();
         let stream_handle = stream.inner.handle.get();
         let retain_buffers = || {

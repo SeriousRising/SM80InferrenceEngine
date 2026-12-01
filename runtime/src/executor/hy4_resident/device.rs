@@ -1,17 +1,20 @@
 //! Device resources shared by the layer, Engram and attention operators.
 use super::super::TensorBuffer;
-use super::MathMode;
 use super::kernels::Kernels;
 use crate::cuda::{Blas, Context, DeviceBuffer, Element, KernelArg, Stream};
 use crate::execution_package::{DType, hy4::ReferencePackage};
 use crate::executor::hy4::OrderedDevice;
 use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
 use crate::hy4_cache::{CacheLayout, Span};
+use crate::hy4_startup as startup;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::os::unix::fs::FileExt;
 
 pub(super) const BLAS_BYTES: usize = 8 << 20;
+#[cfg(test)]
+#[path = "../../hy4_startup/device_tests.rs"]
+mod startup_tests;
 // Largest native FP8 projection is the sliding layer gate or output projection.
 pub(super) const DEQUANT_ELEMENTS: usize = 64 * 256 * 3072;
 
@@ -55,21 +58,24 @@ fn upload<'c, T: Element>(
             .offset
             .checked_add(start as u64)
             .ok_or("tensor range offset overflow")?;
-        range
-            .file
-            .read_exact_at(chunk, offset)
-            .map_err(|e| format!("{name}: {e}"))?;
-        sha.update(chunk);
-        stream
-            .copy_from_host_subrange_async(&staging, 0, &buffer, start / width, len / width)
-            .map_err(err)?;
-        stream.synchronize().map_err(err)?;
+        startup::timed("device_upload_read_sha", || {
+            range.file.read_exact_at(chunk, offset)?;
+            sha.update(chunk);
+            std::io::Result::Ok(())
+        })
+        .map_err(|e| format!("{name}: {e}"))?;
+        startup::h2d("h2d_enqueue", len, || {
+            stream.copy_from_host_subrange_async(&staging, 0, &buffer, start / width, len / width)
+        })
+        .map_err(err)?;
+        startup::timed("existing_stream_sync", || stream.synchronize()).map_err(err)?;
     }
     if &<[u8; 32]>::from(sha.finalize()) != expected {
         return Err(format!(
             "checkpoint SHA-256 mismatch during upload of {name}"
         ));
     }
+    startup::verified("device_upload_pread_sha", range.path, bytes as u64);
     drop_device_range_page_cache(range);
     Ok(buffer)
 }
@@ -92,10 +98,21 @@ impl<'c> Weights<'c> {
         ctx: &'c Context,
         stream: &Stream<'c>,
         source: &ReferencePackage<'_>,
+        span: &std::ops::Range<usize>,
     ) -> Result<Self, String> {
         let mut weights = HashMap::new();
         for desc in &source.manifest().device_tensors {
-            if routed_parameter(&desc.name) {
+            // Full ranks own every layer in this span. A checked one-layer replay maps
+            // only that layer's authenticated sources from the same complete manifest.
+            let layer = desc
+                .name
+                .strip_prefix("model.layers.")
+                .and_then(|s| s.split_once('.'))
+                .and_then(|(index, _)| index.parse::<usize>().ok());
+            let final_weight = desc.name == "lm_head.weight" || desc.name == "model.norm.weight"
+                || desc.name.starts_with("model.hc_head.");
+            if layer.is_some_and(|i| !span.contains(&i)) || routed_parameter(&desc.name)
+                || (final_weight && span.end != super::LAYERS) {
                 continue;
             }
             let (_, ranges) = source
@@ -154,6 +171,8 @@ pub(super) struct RankDevice<'ctx> {
     pub(super) stream: Stream<'ctx>,
     pub(super) blas: Blas<'ctx>,
     pub(super) ordered: Option<OrderedDevice<'ctx>>,
+    // Set by the checked single-ticket verification scope on this CUDA thread.
+    pub(super) independent_q1: bool,
     pub(super) workspace: DeviceBuffer<'ctx, u8>,
     pub(super) cache: DeviceBuffer<'ctx, u8>,
     pub(super) rank: usize,
@@ -164,8 +183,15 @@ pub(super) struct RankDevice<'ctx> {
 }
 
 impl<'c> RankDevice<'c> {
-    pub(super) fn experimental_prefill(&self) -> bool {
-        self.kernels.mode == MathMode::Tiled
+    pub(super) fn independent_q1(&self) -> bool {
+        self.independent_q1
+    }
+    pub(super) fn strict_q1(&self) -> bool {
+        self.kernels.mode.strict_q1()
+    }
+
+    pub(super) fn tiled_rows(&self, rows: usize) -> bool {
+        self.kernels.mode.tiled_rows(rows)
     }
 
     pub(super) fn fidelity(&self) -> bool {
@@ -189,7 +215,7 @@ impl<'c> RankDevice<'c> {
             ));
         }
         let cache = ctx.allocate(cache_bytes).map_err(err)?;
-        let ordered = if kernels.mode == MathMode::Fidelity {
+        let ordered = if kernels.mode.ordered() {
             Some(OrderedDevice::new(ctx)?)
         } else {
             None
@@ -199,6 +225,7 @@ impl<'c> RankDevice<'c> {
             stream,
             blas,
             ordered,
+            independent_q1: false,
             workspace,
             cache,
             rank,
@@ -318,6 +345,21 @@ impl<'c> RankDevice<'c> {
             _ => return Err(format!("{base}: unsupported resident projection dtype")),
         };
         if let Some(ordered) = &self.ordered {
+            if self.independent_q1() && rows > 1 {
+                // The dequantized weight above is shared by all GEMVs on this stream.
+                for row in 0..rows {
+                    ordered.run(
+                        &self.stream,
+                        &x.view(row * k, k).map_err(err)?,
+                        weight,
+                        &out.view(row * n, n).map_err(err)?,
+                        1,
+                        n,
+                        k,
+                    )?;
+                }
+                return Ok(());
+            }
             return ordered.run(&self.stream, x, weight, out, rows, n, k);
         }
         self.blas

@@ -9,6 +9,9 @@ use std::{env, fs, path::Path, process::Command};
 #[path = "checkpoint_gate.rs"]
 mod checkpoint_gate;
 
+#[path = "submission_scopes.rs"]
+mod submission_scopes;
+
 #[test]
 fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
     let temp = TempDir::new("hy4-resident-headers");
@@ -38,6 +41,8 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
         packs: temp.0.join("unused-kernels"),
         cublaslt: None,
         experimental_prefill: false,
+        experimental_ordered_prefill: false,
+        strict_q1: false,
         fidelity: false,
     };
     let draft = MappedFile::open(&temp.0.join("dfly2.ref.qep")).unwrap();
@@ -67,6 +72,9 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
             assert!(config.memory_plan(&layout, [74, 74]).is_err());
             config.experimental_prefill = false;
             config.fidelity = false;
+            config.experimental_ordered_prefill = true;
+            assert_eq!(config.memory_plan(&layout, [74, 74]).unwrap(), ordered);
+            config.experimental_ordered_prefill = false;
             for (rank, report) in plan.into_iter().enumerate() {
                 let routed_layers = [21, 20][rank];
                 // Marlin duplicates each checkpoint FP32 global scale across its two input lanes.
@@ -210,6 +218,115 @@ impl CacheIo for NoCopies {
     }
 }
 
+#[test]
+#[ignore = "requires authenticated layers 0..2 and the W8 release; uses the CUDA mock"]
+fn ordered_prefill_pairs_index_and_attention_across_threshold_and_q1() -> Result<(), String> {
+    check_normal_attention_dispatch(MathMode::OrderedPrefill)
+}
+
+#[test]
+#[ignore = "requires authenticated layers 0..2 and the strict-Q1 release; uses the CUDA mock"]
+fn strict_q1_uses_the_ordered_multirow_path_on_normal_tickets() -> Result<(), String> {
+    check_normal_attention_dispatch(MathMode::StrictQ1)
+}
+
+fn check_normal_attention_dispatch(mode: MathMode) -> Result<(), String> {
+    struct DiscardCopies;
+    impl CacheIo for DiscardCopies {
+        fn copy(&mut self, _: &[CopyOp]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    with_slice(|source, packs, layers| {
+        if layers < 3 {
+            return Err("ordered prefill test needs indexed and sliding layers".into());
+        }
+        mock::reset();
+        cublaslt::mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).map_err(err)?;
+        let layout = CacheLayout::new(16_384, 16, 0, 36).map_err(err)?;
+        let blas = Blas::with_library(&ctx, cublaslt::mock::library()).map_err(err)?;
+        let mut rank = Rank::from_source(
+            &ctx,
+            0,
+            &layout,
+            0..3,
+            source,
+            packs,
+            mode,
+            blas,
+        )?;
+        let mut store = CacheStore::new(layout.clone(), layout.device_bytes()).map_err(err)?;
+        let (slot, _) = store.open(&mut DiscardCopies, 0, &[]).map_err(err)?;
+        let mut past = 0;
+        for (start, rows) in [
+            (0, 36),
+            (36, 1),
+            (2046, 2),
+            (2048, 3),
+            (2051, 1),
+            (2052, 36),
+        ] {
+            // Advance only cache metadata to the boundary. The mock performs no tensor arithmetic.
+            while past < start {
+                let n = (start - past).min(36);
+                let t = store
+                    .begin_prefill(&mut DiscardCopies, slot, &vec![12; n])
+                    .map_err(err)?;
+                store
+                    .finish(&mut DiscardCopies, t, Decision::Prefill)
+                    .map_err(err)?;
+                past += n;
+            }
+            let t = store
+                .begin_prefill(&mut DiscardCopies, slot, &vec![12; rows])
+                .map_err(err)?;
+            let offset = mock::launches().len();
+            let plan = store.target(t).map_err(err)?;
+            rank.graph.forward(&rank.dev, &plan, None)?;
+            rank.dev.stream.synchronize().map_err(err)?;
+            let launches = mock::launches();
+            let count = |name: &str| launches[offset..].iter().filter(|l| l.name == name).count();
+            let scored = start + rows > 2048;
+            let tiled = mode.tiled_rows(rows);
+            let direct = mode.strict_q1() && rows == 1;
+            let index_layers = crate::hy4_cache::DSA_LAYERS
+                .iter()
+                .filter(|&&i| i < 3)
+                .count();
+            assert_eq!(
+                count("hy4_prefill_index_scores"),
+                if tiled && scored { index_layers } else { 0 }
+            );
+            assert_eq!(
+                count("hy4_fidelity_index_scores"),
+                if !tiled && !direct && scored { index_layers } else { 0 }
+            );
+            assert_eq!(count("hy4_direct_q1_scores"), if direct && scored { index_layers } else { 0 });
+            assert_eq!(count("hy4_index_select"), index_layers);
+            assert_eq!(
+                count("hy4_prefill_dsa"),
+                if tiled { index_layers } else { 0 }
+            );
+            assert_eq!(
+                count("hy4_prefill_swa"),
+                if tiled { 3 - index_layers } else { 0 }
+            );
+            assert_eq!(count("hy4_fidelity_eager"), if !tiled && !direct { 3 * rows } else { 0 });
+            assert_eq!(count("hy4_direct_q1_attention"), if direct { 3 } else { 0 });
+            assert_eq!(
+                count("hy4_mla_eager_attention") + count("hy4_index_scores_paged"),
+                0
+            );
+            store
+                .finish(&mut DiscardCopies, t, Decision::Prefill)
+                .map_err(err)?;
+            past += rows;
+        }
+        Ok(())
+    })
+}
+
 /// An authenticated rank-zero slice exercises all operators present in that slice.
 /// This verifies real weight names, extents, loads and submissions using a mock CUDA driver.
 #[test]
@@ -222,7 +339,7 @@ fn submits_checkpoint_rank_slice_on_driver_mock() -> Result<(), String> {
         let layout = CacheLayout::new(16_384, 16, 0, 6).map_err(err)?;
         let blas = Blas::with_library(&ctx, cublaslt::mock::library()).map_err(err)?;
         let mode = checkpoint_gate::mode()?;
-        let tiled = mode == MathMode::Tiled;
+        let tiled = mode.tiled_rows(5);
         let mut rank = Rank::from_source(&ctx, 0, &layout, 0..layers, source, packs, mode, blas)?;
         let mut input = Input::new(&ctx, source.host_tensors().clone(), layout.max_stage_rows())?;
         let mut store = CacheStore::new(layout.clone(), layout.device_bytes()).map_err(err)?;
@@ -241,7 +358,7 @@ fn submits_checkpoint_rank_slice_on_driver_mock() -> Result<(), String> {
             .filter(|&&i| i < layers)
             .count();
         let engrams = [1, 11, 21].into_iter().filter(|&i| i < layers).count();
-        let fidelity = mode == MathMode::Fidelity;
+        let fidelity = mode.ordered();
         assert_eq!(count("hy4_ihc_pre"), if fidelity { 0 } else { 2 * layers });
         assert_eq!(count("hy4_ihc_post"), 2 * layers);
         assert_eq!(count("hy4_index_select"), indexed);
@@ -255,7 +372,7 @@ fn submits_checkpoint_rank_slice_on_driver_mock() -> Result<(), String> {
         );
         assert_eq!(
             count("hy4_fidelity_eager"),
-            if fidelity { 5 * layers } else { 0 }
+            if fidelity && !tiled { 5 * layers } else { 0 }
         );
         assert_eq!(count("hy4_prefill_dsa"), if tiled { indexed } else { 0 });
         assert_eq!(

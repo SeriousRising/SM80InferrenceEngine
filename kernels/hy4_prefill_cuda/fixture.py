@@ -6,6 +6,9 @@ import numpy as np
 from tools._cuda_test_common import bf16_bits_to_f32_np as floats, f32_to_bf16_bits_np as bits
 from tools.test_hy4_mla_reference import select_groups, visibility
 
+TRAINED = {"trained_l0_m3": (0, 3, 32), "trained_l2_m3": (0, 3, 64),
+           "trained_l0_sparse": (2111, 7, 32)}
+
 FORMAT = "hy4-prefill-fixture/v1"
 
 
@@ -51,6 +54,40 @@ def compare(actual, expected, *, fp32=False):
                 near_zero_max_ordered_ulp=int(delta[near].max(initial=0)),
                 near_zero_over_1ulp=int(((delta > 1) & near).sum()),
                 worst_index=list(map(int, i)), worst_actual_bits=int(ab[i]), worst_expected_bits=int(bb[i]))
+
+
+def metrics(actual, expected):
+    """Bound memory while preserving full-tensor ordered ULP, indices and signs."""
+    a, b = np.asarray(actual), np.asarray(expected)
+    if a.shape != b.shape or a.dtype != b.dtype or not a.size:
+        raise ValueError("incompatible stage tensors")
+    template = None
+    fp32 = a.dtype == np.float32
+    word = "u4" if fp32 else "u2"
+    for start in range(0, a.size, 1 << 18):
+        x, y = a.reshape(-1)[start:start+(1 << 18)], b.reshape(-1)[start:start+(1 << 18)]
+        z = compare(x, y, fp32=fp32)
+        if template is None:
+            total = dict(z)
+            for k in ("elements", "bit_mismatches", "reference_masked", "unexpected_nonfinite_or_mask",
+                      "over_1ulp", "near_zero_elements", "near_zero_over_1ulp"):
+                total[k] = 0
+            total.update(max_ordered_ulp=-1, first_bit_mismatch=None)
+            template = total
+        total["passed"] &= z["passed"]
+        for k in ("elements", "bit_mismatches", "reference_masked", "unexpected_nonfinite_or_mask",
+                  "over_1ulp", "near_zero_elements", "near_zero_over_1ulp"):
+            total[k] += z[k]
+        total["near_zero_max_ordered_ulp"] = max(total["near_zero_max_ordered_ulp"],z["near_zero_max_ordered_ulp"])
+        if total["first_bit_mismatch"] is None and z["bit_mismatches"]:
+            loc = int(np.flatnonzero(x.view(word) != y.view(word))[0])
+            total["first_bit_mismatch"] = dict(index=list(map(int,np.unravel_index(start+loc,a.shape))),
+                                                actual_bits=int(x.view(word)[loc]), expected_bits=int(y.view(word)[loc]))
+        if z["max_ordered_ulp"] > total["max_ordered_ulp"]:
+            loc = start + z["worst_index"][0]
+            total.update(max_ordered_ulp=z["max_ordered_ulp"], worst_index=list(map(int,np.unravel_index(loc,a.shape))),
+                         worst_actual_bits=z["worst_actual_bits"], worst_expected_bits=z["worst_expected_bits"])
+    return total
 
 
 def physical(rows, past, page, pages=None):
@@ -161,3 +198,25 @@ def logical_mask(data):
     rows, heads, _ = data["q"].shape
     end = len(data["kv"])
     return visibility(np.arange(end - rows, end), end, 512 if heads == 64 else 0, data.get("selected"))
+
+
+def faithful_work(data):
+    """Issued warp MMA counts include the 15 zero inner coordinates."""
+    rows, heads, _ = data["q"].shape
+    n = len(data["kv"])
+    key_tiles = terms = 0
+    for _, slots, _ in tiles(data):
+        key_tiles += len(np.unique(slots // 16)) if heads == 64 else (len(slots) + 15) // 16
+        terms += len(np.unique(slots // 2)) * 2
+    visits = key_tiles * heads
+    proj = 0 if n == 1 else visits * (2*192+448)//8 * 512
+    qk = visits * 3 * 2 * 256
+    pv = heads * terms * (256//8)
+    idx = 0
+    if "iq" in data:
+        idx = int((((np.arange(n-rows,n)//4) + 15)//16).sum()) * 2 * 128
+    return dict(past=n-rows,queries=rows,heads=heads,attention_ctas=(rows+15)//16*heads,
+                visible_query_key_pairs=int(logical_mask(data).sum()),key_tiles_per_head_per_pass=key_tiles,
+                attention_passes=3,projection_rank1_mma=proj,qk_rank1_mma=qk,pv_rank1_mma=pv,
+                index_rank1_mma=idx,issued_tensor_flops=(proj+qk+pv+idx)*2*16*8*16,
+                bos_projection_scalar_fmas=visits*(2*192+448)*512 if n==1 else 0)

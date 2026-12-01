@@ -98,3 +98,39 @@ For a contiguous cache, keep old rows immutable while processing `Q` new rows. A
 The Rust worker writes staged target K/V, normalized/pending keys, completed pooled keys and group IDs for every query before cache-store acceptance. Streaming prefill and speculative verification use the same ticket interface. Committing only the accepted input prefix leaves rejected rows unreachable. The current implementation addresses one unpadded text sequence per plan. The raw rotary primitive additionally accepts externally supplied multimodal positions. [Resident implementation](../../runtime/src/executor/hy4_resident/attention.rs).
 
 The resident option `--hy4-tiled-prefill` loads the separate `packs/prefill` candidate. On tickets containing at least two rows it routes group scoring and attention to the tiled kernels. Single-row tickets use eager attention. The optional route takes the same staged spans and uses the existing score workspace. It requires its own device qualification. [Tiled launch contract](../../runtime/src/executor/hy4_resident/prefill.rs).
+
+## Independent Q1 verification
+
+`--hy4-verify independent-q1` stages the anchor and up to five proposals together on the ordered target. For row `q` the attention predictor uses query width one and context length `past + q + 1`. The physical gather reads committed slots below the ticket's original `past` and staged slots from `past` through `past + q`. Each SWA query reads at most 512 slots. Each indexed query reads its own selected-group row, including its partially visible quartet. The score row uses the ticket's full group stride and masks all groups at or beyond the query's own group.
+
+With `--hy4-strict-q1`, ordinary single-row decode and each independent verification row use the same two kernels from `packs/direct_q1`. The signed IndexPool reduction runs once per query. Attention reads the gathered rows and their absolute positions after ordered KV expansion. Ordinary multirow execution under `--hy4-ordered-prefill` keeps its tiled kernels. The scalar ordered predictor remains available as a control. [Resident dispatch](../../runtime/src/executor/hy4_resident/attention.rs) and [direct Q1 ABI](../../runtime/src/executor/hy4_resident/direct_q1.rs).
+
+The standalone replay compares each staged row to a separately committed one-row call on the same frozen Q, KV, gate, sink and index-projection operands. Five cases cover trained DSA and SWA, trained sparse DSA, wraparound and the 2,048-token cutoff on permuted pages. The cutoff case preserves the archived rotary-encoded words after dropping 2,048 prefix slots and checks logical positions 2047 through 2055. Each receipt records BF16 ordered-ULP maxima and counts over one, exact FP32 live scores, integer IDs and causal masks. The staged-to-serial gate requires identical bits. The optional direct-upstream reference supplies separate final-row comparisons for trained sparse DSA and wrapped SWA. Full-model and output-projection equivalence run through the resident executor gate.
+
+```sh
+w=.local/hillclimb-hy4
+fixture="$w/prefill-faithful/fixture.npz"
+reference="$w/prefill-faithful/w8-review/direct-q1.npz"
+packs="$w/prefill-faithful/w8-review/installed-packs"
+python3 -I tools/test_hy4_mla_q1.py --cpu --strict-q1 --fixture "$fixture" \
+  --direct-reference "$reference" --json "$w/mla-q1/cpu-strict.json"
+
+# Execute on an SM80 device in an approved window.
+python3 -I tools/test_hy4_mla_q1.py --execute --device 0 --packs "$packs" \
+  --fixture "$fixture" --direct-reference "$reference" --json "$w/mla-q1/device-scalar.json"
+python3 -I tools/test_hy4_mla_q1.py --execute --device 0 --strict-q1 --packs "$packs" \
+  --fixture "$fixture" --direct-reference "$reference" --json "$w/mla-q1/device-strict.json"
+```
+
+The CPU replay produced identical staged and serial outputs on all 26 rows in both modes, covering 278,528 gated BF16 words. The strict predictor also matched both archived final rows bit for bit. The scalar predictor exceeded one BF16 ULP on one trained sparse output (maximum two) and 27 wrapped SWA outputs (maximum 56). The standalone runner verifies the fixture, reference, manifest and cubin hashes before evaluating the corresponding device paths.
+
+The resident launch tests use a mock CUDA driver and an authenticated rank-zero package containing layers 0 through 2. They validate sparse page and score addresses, immutable ticket spans, row offsets, predictor selection and ordinary multirow dispatch for both head counts. The command below uses the local checkpoint slice and installed packs.
+
+```sh
+export HY4_RESIDENT_SLICE="$PWD/.local/hy4-forward/l0-2.qep"
+export HY4_RESIDENT_SLICE_SHA256="$(cat "$HY4_RESIDENT_SLICE.manifest.sha256")"
+export HY4_RESIDENT_CHECKPOINT="$PWD/.local/hy4-forward/checkpoint"
+export HY4_RESIDENT_PACKS="$PWD/.local/hillclimb-hy4/prefill-faithful/w8-review/installed-packs"
+cargo test --release --offline --locked --manifest-path runtime/Cargo.toml --lib \
+  executor::hy4_resident::attention::q1_tests:: -- --ignored --test-threads=1
+```

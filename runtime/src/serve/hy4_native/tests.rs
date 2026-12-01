@@ -6,6 +6,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 #[path = "nvtx_tests.rs"]
 mod nvtx_tests;
+#[path = "serial_oracle_tests.rs"]
+mod serial_oracle_tests;
+#[path = "serial_tests.rs"]
+mod serial_tests;
 
 fn opts(args: &[&str]) -> Result<Options, String> {
     Options::parse(args.iter().map(|s| s.to_string()).collect())
@@ -26,6 +30,8 @@ fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
         assert!(!o.execute);
         assert!(!o.nvtx);
         assert!(!o.tiled_prefill);
+        assert!(!o.ordered_prefill);
+        assert!(!o.strict_q1);
         assert_eq!(o.arithmetic(), "native");
         assert!(o.serve.thinking);
         assert_eq!(
@@ -51,9 +57,23 @@ fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
         "B"
     );
     assert!(opts(&["--hy4-tiled-prefill"]).unwrap().tiled_prefill);
+    for flags in [
+        &["--hy4-ordered-prefill"][..],
+        &["--hy4-fidelity", "--hy4-ordered-prefill"],
+    ] {
+        let o = opts(flags).unwrap();
+        assert!(o.ordered_prefill && !o.tiled_prefill && !o.execute);
+        assert_eq!(o.arithmetic(), "ordered-fidelity");
+    }
     assert!(opts(&["--hy4-nvtx"]).unwrap().nvtx);
     assert_eq!(
         opts(&["--hy4-fidelity"]).unwrap().arithmetic(),
+        "ordered-fidelity"
+    );
+    let strict = opts(&["--hy4-strict-q1", "--hy4-ordered-prefill"]).unwrap();
+    assert!(strict.strict_q1 && strict.ordered_prefill && !strict.tiled_prefill);
+    assert_eq!(
+        opts(&["--hy4-strict-q1"]).unwrap().arithmetic(),
         "ordered-fidelity"
     );
     let digest = "ab".repeat(32);
@@ -94,6 +114,8 @@ fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
         &["--execute", "--dry-run"],
         &["--unknown"],
         &["--hy4-fidelity", "--hy4-tiled-prefill"],
+        &["--hy4-ordered-prefill", "--hy4-tiled-prefill"],
+        &["--hy4-strict-q1", "--hy4-tiled-prefill"],
         &["--dfly2-arithmetic", "tensor-core"],
         &["--dfly2-arithmetic", "fp32"],
     ] {
@@ -172,6 +194,7 @@ enum TestHead {
     Consecutive,
     Wide,
     RewardSeen,
+    FutureSensitive,
 }
 
 #[derive(Default)]
@@ -180,12 +203,17 @@ struct Audit {
     restored: Vec<usize>,
     drafts: Vec<(usize, i32)>,
     pairs: Vec<(usize, usize)>,
+    independent: Vec<(usize, usize)>,
     fail_next: bool,
     fail_second_commit_bank: Option<usize>,
+    fail_on_pair_number: Option<usize>,
     copies_until_failure: Option<usize>,
     completed_after_arm: usize,
     cancel_during_pair: Option<Arc<std::sync::atomic::AtomicBool>>,
     head: TestHead,
+    draft_matches: Option<[usize; 2]>,
+    draft_filler: i32,
+    replay: Option<Arc<serial_oracle_tests::Replay>>,
 }
 
 // The test target stores one word in each simulated hidden row. Committed positions, prefix
@@ -194,6 +222,8 @@ struct TestTarget {
     audit: Arc<Mutex<Audit>>,
     words: HashMap<(usize, u64), i32>,
     draft: bool,
+    tracing: bool,
+    routes: Vec<(Ticket, Vec<Vec<u16>>)>,
 }
 
 impl CacheIo for TestTarget {
@@ -247,6 +277,12 @@ fn logits(head: TestHead, token: i32) -> Vec<f32> {
             scores[..64].fill(1.);
             scores[5000] = 0.;
         }
+        TestHead::FutureSensitive => {
+            scores[token as usize] = 0.;
+            if token != 42 {
+                scores[(token + 1) as usize] = -0.15;
+            }
+        }
     }
     scores
 }
@@ -270,12 +306,17 @@ impl Target for TestTarget {
         a: &TargetPlan<'_>,
         b: &TargetPlan<'_>,
         head: HeadRows,
+        independent_q1: bool,
         mut enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<[Vec<f32>; 2], String> {
         assert_ne!(a.slot_index(), b.slot_index());
         let mut audit = self.audit.lock().unwrap();
         audit.pairs.push((a.slot_index(), b.slot_index()));
-        if audit.fail_second_commit_bank == Some(b.slot_index()) {
+        if audit.fail_second_commit_bank == Some(b.slot_index())
+            && audit
+                .fail_on_pair_number
+                .is_none_or(|n| n == audit.pairs.len())
+        {
             audit.fail_second_commit_bank = None;
             audit.copies_until_failure = Some(1);
         }
@@ -290,16 +331,17 @@ impl Target for TestTarget {
         let left = {
             let _range = enter(a.ticket(), 1);
             nvtx_tests::submission("head", 1, Some(a.slot_index()));
-            self.rows(a, head)?
+            self.rows(a, head, independent_q1)?
         };
         let _range = enter(b.ticket(), 1);
         nvtx_tests::submission("layers", 1, Some(b.slot_index()));
-        Ok([left, self.rows(b, head)?])
+        Ok([left, self.rows(b, head, independent_q1)?])
     }
     fn forward<G>(
         &mut self,
         plan: &TargetPlan<'_>,
         head: HeadRows,
+        independent_q1: bool,
         mut enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<Vec<f32>, String> {
         {
@@ -308,7 +350,7 @@ impl Target for TestTarget {
         }
         let _range = enter(plan.ticket(), 1);
         nvtx_tests::submission("layers", 1, Some(plan.slot_index()));
-        self.rows(plan, head)
+        self.rows(plan, head, independent_q1)
     }
     fn restored_head(&mut self, past: &Committed<'_>) -> Result<Vec<f32>, String> {
         nvtx_tests::submission("restored_head", 1, Some(past.slot_index()));
@@ -321,9 +363,13 @@ impl Target for TestTarget {
             .map(|token| logits(audit.head, token))
             .ok_or("missing copied hidden".into())
     }
-    fn set_routing_trace(&mut self, _: bool) {}
-    fn take_routing_trace(&mut self, _: crate::hy4_cache::Ticket) -> Option<Vec<Vec<u16>>> {
-        None
+    fn set_routing_trace(&mut self, enabled: bool) {
+        self.tracing = enabled;
+        self.routes.clear();
+    }
+    fn take_routing_trace(&mut self, ticket: Ticket) -> Option<Vec<Vec<u16>>> {
+        let index = self.routes.iter().position(|(t, _)| *t == ticket)?;
+        Some(self.routes.swap_remove(index).1)
     }
     fn has_drafter(&self) -> bool {
         self.draft
@@ -335,20 +381,48 @@ impl Target for TestTarget {
         sampling: Sampling,
     ) -> Result<DraftBlock, String> {
         nvtx_tests::submission("proposal", 1, Some(past.slot_index()));
-        self.audit.lock().unwrap().drafts.push((past.len(), anchor));
+        let mut audit = self.audit.lock().unwrap();
+        audit.drafts.push((past.len(), anchor));
+        if let Some(reference) = &audit.replay {
+            return reference.block(past.len(), anchor, sampling);
+        }
+        let tokens = if let Some(counts) = audit.draft_matches {
+            let mut previous = anchor;
+            std::array::from_fn(|i| {
+                previous = if i >= counts[past.slot_index() % 2] {
+                    audit.draft_filler
+                } else if previous == 700 {
+                    EOS as i32
+                } else {
+                    previous + 1
+                };
+                previous
+            })
+        } else {
+            [anchor + 1, anchor + 2, 3, 4, 5]
+        };
         Ok(DraftBlock::test_point_mass(
             past.len(),
             anchor,
-            [anchor + 1, anchor + 2, 3, 4, 5],
+            tokens,
             sampling,
         ))
     }
 }
 
 impl TestTarget {
-    fn rows(&mut self, plan: &TargetPlan<'_>, head: HeadRows) -> Result<Vec<f32>, String> {
+    fn rows(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        head: HeadRows,
+        independent_q1: bool,
+    ) -> Result<Vec<f32>, String> {
         let ids: Vec<_> = plan.rows().iter().map(|r| r.token).collect();
         let mut audit = self.audit.lock().unwrap();
+        if independent_q1 {
+            assert_eq!(head, HeadRows::All);
+            audit.independent.push((plan.slot_index(), ids.len()));
+        }
         audit
             .runs
             .push((plan.slot_index(), plan.past().len(), ids.clone()));
@@ -356,6 +430,34 @@ impl TestTarget {
             return Err("test launch failed after drain".into());
         }
         let Span { rank, offset, .. } = plan.write_hidden();
+        if let Some(reference) = &audit.replay {
+            let past = plan.past();
+            let committed = past
+                .hidden()
+                .map(|span| self.words[&(span.rank, span.offset)]);
+            assert_eq!(committed, (past.len() > 0).then_some(past.len() as i32));
+            let row = reference.row(past.len(), &ids)?;
+            self.words.insert((rank, offset), (past.len() + 1) as i32);
+            return Ok(if head == HeadRows::None {
+                vec![]
+            } else {
+                row.to_vec()
+            });
+        }
+        if self.tracing {
+            let layers = (1..42)
+                .map(|layer| {
+                    let mut experts: Vec<_> = ids
+                        .iter()
+                        .flat_map(|&id| (0..16).map(move |i| ((id + layer + i) % 512) as u16))
+                        .collect();
+                    experts.sort_unstable();
+                    experts.dedup();
+                    experts
+                })
+                .collect();
+            self.routes.push((plan.ticket(), layers));
+        }
         let mut out = Vec::new();
         for (i, &id) in ids.iter().enumerate() {
             let token = if id == 700 { EOS as i32 } else { id as i32 + 1 };
@@ -363,7 +465,19 @@ impl TestTarget {
                 .insert((rank, offset + (i * HIDDEN_BYTES) as u64), token);
             if matches!(head, HeadRows::All) || matches!(head, HeadRows::Last) && i + 1 == ids.len()
             {
-                out.extend(logits(audit.head, token));
+                let mut scores = logits(audit.head, token);
+                if !independent_q1
+                    && matches!(audit.head, TestHead::FutureSensitive)
+                    && i + 1 < ids.len()
+                {
+                    // Two possible future fillers change p while retaining the same greedy token.
+                    scores[(token + 1) as usize] = match ids.last() {
+                        Some(71) => -3.,
+                        Some(89) => -0.002,
+                        _ => -0.15,
+                    };
+                }
+                out.extend(scores);
             }
         }
         Ok(out)
@@ -401,6 +515,27 @@ fn profiled_scheduler<P: nvtx::Profiling>(
     trace: Option<trace::Trace>,
     profiling: P,
 ) -> (BatchedScheduler<Backend<TestTarget, P>>, Arc<Mutex<Audit>>) {
+    scheduler_with_policy(
+        name,
+        prefixes,
+        if dfly {
+            config::VerificationPolicy::Batch
+        } else {
+            config::VerificationPolicy::PlainQ1
+        },
+        trace,
+        profiling,
+    )
+}
+
+fn scheduler_with_policy<P: nvtx::Profiling>(
+    name: &str,
+    prefixes: usize,
+    verification: config::VerificationPolicy,
+    trace: Option<trace::Trace>,
+    profiling: P,
+) -> (BatchedScheduler<Backend<TestTarget, P>>, Arc<Mutex<Audit>>) {
+    let dfly = verification != config::VerificationPolicy::PlainQ1;
     let profile = opts(&["--profile", name]).unwrap().profile;
     let layout = CacheLayout::new(profile.context, profile.slots, prefixes, 32).unwrap();
     let bytes = layout.device_bytes();
@@ -409,12 +544,15 @@ fn profiled_scheduler<P: nvtx::Profiling>(
         audit: audit.clone(),
         words: HashMap::new(),
         draft: dfly,
+        tracing: false,
+        routes: vec![],
     };
     let backend = Backend::new(
         target,
         CacheStore::new(layout, bytes).unwrap(),
         prefixes,
         true,
+        verification,
         trace,
         profiling,
     );
@@ -426,6 +564,14 @@ fn profiled_scheduler<P: nvtx::Profiling>(
 }
 
 fn trace_file(label: &str, dfly: bool) -> (std::path::PathBuf, trace::Trace) {
+    trace_file_with_math(label, dfly, "native")
+}
+
+fn trace_file_with_math(
+    label: &str,
+    dfly: bool,
+    arithmetic: &'static str,
+) -> (std::path::PathBuf, trace::Trace) {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -440,7 +586,9 @@ fn trace_file(label: &str, dfly: bool) -> (std::path::PathBuf, trace::Trace) {
         label.to_owned(),
         false,
         false,
-        "native",
+        false,
+        false,
+        arithmetic,
         dfly.then_some("ordered"),
     )
     .unwrap();
@@ -567,9 +715,15 @@ fn full_width_draws_reach_the_last_vocabulary_block_on_prefill_hit_and_verify() 
     // With 128 equiprobable IDs, the fixed seed picks index 87 on prefill,
     // 91 on a plain target draw, and 102 after rejecting the point-mass draft.
     // Each index above 63 maps into the final 64 vocabulary entries.
-    for (dfly, expected) in [(false, [120791, 120795]), (true, [120791, 120806])] {
+    use config::VerificationPolicy::{Batch, PlainQ1, SerialQ1};
+    for (mode, expected) in [
+        (PlainQ1, [120791, 120795]),
+        (Batch, [120791, 120806]),
+        (SerialQ1, [120791, 120806]),
+    ] {
+        let dfly = mode != PlainQ1;
         let (path, trace) = trace_file("wide-head", dfly);
-        let (mut engine, audit) = scheduler_with_trace(2, dfly, Some(trace));
+        let (mut engine, audit) = scheduler_with_policy("B", 2, mode, Some(trace), ());
         audit.lock().unwrap().head = TestHead::Wide;
         for (id, restored) in [(1, 0), (2, 64)] {
             assert_eq!(
@@ -608,10 +762,11 @@ fn full_width_draws_reach_the_last_vocabulary_block_on_prefill_hit_and_verify() 
 
 #[test]
 fn reply_penalties_can_promote_raw_rank_65_in_plain_and_speculative_rounds() {
+    use config::VerificationPolicy::{Batch, PlainQ1, SerialQ1};
     let prompt = vec![41; 64];
-    for dfly in [false, true] {
+    for mode in [PlainQ1, Batch, SerialQ1] {
         for temperature in [0., 0.9] {
-            let (mut engine, audit) = scheduler(2, dfly);
+            let (mut engine, audit) = scheduler_with_policy("B", 2, mode, None, ());
             audit.lock().unwrap().head = TestHead::RewardSeen;
             // The first token is 5000. On the next row, 64 other tokens have
             // logit 1 and token 5000 has logit 0. Its reply count adds 2.
@@ -860,6 +1015,15 @@ fn invalid_prompts_and_failed_target_steps_do_not_poison_the_next_slot_owner() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_during_a_verify_pair_releases_only_that_request_after_drain() {
+    for policy in [
+        config::VerificationPolicy::Batch,
+        config::VerificationPolicy::SerialQ1,
+    ] {
+        disconnect_pair(policy).await;
+    }
+}
+
+async fn disconnect_pair(policy: config::VerificationPolicy) {
     use crate::serve::{DpRouter, MockTokenizer, ReplyFormat, http::Event, spawn_worker_batched};
     use std::sync::atomic::AtomicBool;
     use tokio::sync::mpsc;
@@ -867,7 +1031,7 @@ async fn disconnect_during_a_verify_pair_releases_only_that_request_after_drain(
     let disconnected = Arc::new(AtomicBool::new(false));
     let device_cancel = disconnected.clone();
     let worker = spawn_worker_batched(move || {
-        let (engine, audit) = scheduler(0, true);
+        let (engine, audit) = scheduler_with_policy("B", 0, policy, None, ());
         audit.lock().unwrap().cancel_during_pair = Some(device_cancel);
         let encoder = MockTokenizer {
             encoded: Some(vec![64]),

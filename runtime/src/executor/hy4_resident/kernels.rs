@@ -117,7 +117,7 @@ pub(super) struct Kernels<'c> {
 impl<'c> Kernels<'c> {
     pub(super) fn load(ctx: &'c Context, root: &Path, mode: MathMode) -> Result<Self, String> {
         let mut functions = HashMap::new();
-        let engram = if mode == MathMode::Fidelity {
+        let engram = if mode.ordered() {
             "engram_fidelity"
         } else {
             "engram_ihc"
@@ -128,14 +128,22 @@ impl<'c> Kernels<'c> {
             (engram, ENGRAM),
             ("mla", MLA),
         ];
-        let optional = match mode {
-            MathMode::Native => None,
+        let prefill = match mode {
             MathMode::Tiled => Some(("prefill", super::prefill::ABI)),
-            MathMode::Fidelity => Some(("mla_fidelity", super::attention::FIDELITY_ABI)),
+            MathMode::OrderedPrefill | MathMode::OrderedPrefillStrictQ1 => Some((super::prefill::ORDERED_PACK, super::prefill::ABI)),
+            _ => None,
         };
-        for (pack, entries) in packs.into_iter().chain(optional) {
+        let ordered = mode
+            .ordered()
+            .then_some(("mla_fidelity", super::attention::FIDELITY_ABI));
+        let direct = mode.strict_q1().then_some((super::direct_q1::PACK, super::direct_q1::ABI));
+        for (pack, entries) in packs.into_iter().chain(ordered).chain(prefill).chain(direct) {
             let dir = root.join(pack);
-            let manifest = KernelManifest::read_native(&dir, pack).map_err(err)?;
+            let manifest = match pack {
+                super::prefill::ORDERED_PACK => super::prefill::pinned_manifest(&dir, super::ORDERED_PREFILL_MANIFEST_SHA256)?,
+                super::direct_q1::PACK => super::prefill::pinned_manifest(&dir, super::DIRECT_Q1_MANIFEST_SHA256)?,
+                _ => KernelManifest::read_native(&dir, pack).map_err(err)?,
+            };
             let mut required = Vec::with_capacity(entries.len());
             for &(name, abi) in entries {
                 let spec = manifest
@@ -246,11 +254,26 @@ mod tests {
         );
         let fidelity = Kernels::load(&ctx, &temp.0, MathMode::Fidelity).unwrap();
         assert_eq!(fidelity.mode, MathMode::Fidelity);
+        let direct_entries = super::super::direct_q1::ABI;
+        assert!(direct_entries.iter().all(|(name, _)| !fidelity.functions.contains_key(name)));
+        assert!(Kernels::load(&ctx, &temp.0, MathMode::StrictQ1).is_err());
+        write(&temp.0.join(super::super::direct_q1::PACK), direct_entries);
+        let direct_error = Kernels::load(&ctx, &temp.0, MathMode::StrictQ1).err().unwrap();
+        assert!(direct_error.contains(super::super::DIRECT_Q1_MANIFEST_SHA256));
+        assert!(Kernels::load(&ctx, &temp.0, MathMode::Fidelity).is_ok());
         assert!(
             super::super::prefill::ABI
                 .iter()
                 .all(|(name, _)| !fidelity.functions.contains_key(name))
         );
+        assert!(Kernels::load(&ctx, &temp.0, MathMode::OrderedPrefill).is_err());
+        let ordered_dir = temp.0.join(super::super::prefill::ORDERED_PACK);
+        write(&ordered_dir, super::super::prefill::ABI);
+        let error = Kernels::load(&ctx, &temp.0, MathMode::OrderedPrefill)
+            .err()
+            .unwrap();
+        assert!(error.contains(super::super::prefill::ORDERED_PREFILL_MANIFEST_SHA256));
+        assert!(Kernels::load(&ctx, &temp.0, MathMode::Fidelity).is_ok());
         std::fs::write(dir.join("test.cubin"), b"changed").unwrap();
         assert!(Kernels::load(&ctx, &temp.0, MathMode::Tiled).is_err());
         write(&dir, super::super::prefill::ABI);

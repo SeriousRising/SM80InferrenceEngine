@@ -126,21 +126,30 @@ impl<'c> Engram<'c> {
          -> Result<(), String> {
             let weight = dev.bf16(&format!("{base}.{name}.weight"), &[HIDDEN, WIDTH])?;
             let bias = dev.bf16(&format!("{base}.{name}.bias"), &[HIDDEN])?;
-            dev.launch(
-                "hy4_engram_project",
-                grid(if dev.fidelity() {
-                    HIDDEN / 64
-                } else {
-                    HIDDEN / 4
-                }),
-                &[
-                    dev.cache_arg(embedding)?,
-                    weight.as_arg(),
-                    bias.as_arg(),
-                    out.as_arg_at(offset).map_err(err)?,
-                    (stride as i32).into(),
-                ],
-            )
+            let width = if dev.fidelity() {
+                HIDDEN / 64
+            } else {
+                HIDDEN / 4
+            };
+            // The fidelity projection uses grid.x to choose GEMV vs GEMM arithmetic.
+            // Gather/authenticate the Engram rows once and project each row in place.
+            let chunk = if dev.independent_q1() { 1 } else { rows };
+            let range = dev.cache_range(embedding)?;
+            let embeddings = dev.cache.view(range.start, range.len()).map_err(err)?;
+            for row in (0..rows).step_by(chunk) {
+                dev.launch(
+                    "hy4_engram_project",
+                    [chunk as u32, width as u32, 1],
+                    &[
+                        embeddings.as_arg_at(row * WIDTH * 2).map_err(err)?,
+                        weight.as_arg(),
+                        bias.as_arg(),
+                        out.as_arg_at(offset + row * stride).map_err(err)?,
+                        (stride as i32).into(),
+                    ],
+                )?;
+            }
+            Ok(())
         };
         project("value_proj", value, 0, HIDDEN)?;
         for h in 0..STREAMS {
@@ -220,12 +229,11 @@ impl<'c> LayerScratch<'c> {
         rows * (base + if rank == 0 { 4 * DENSE_WIDTH } else { 0 })
     }
 
-    fn pre(
+    fn collapse(
         &self,
         dev: &RankDevice<'c>,
         layer: &str,
         which: &str,
-        norm: &str,
         rows: usize,
     ) -> Result<(), String> {
         let key = format!("{layer}.hc_{which}_layer.hc_pre.hc");
@@ -233,14 +241,13 @@ impl<'c> LayerScratch<'c> {
         let weight = dev.f32(&format!("{key}_fn"), &[gates, STREAM_WIDTH])?;
         let base = dev.f32(&format!("{key}_base"), &[gates])?;
         let scale = dev.f32(&format!("{key}_scale"), &[2])?;
-        if let Some(ordered) = &dev.ordered {
-            ordered.hc_pre(
-                &dev.stream,
+        if dev.fidelity() {
+            dev.ordered_hc(
                 &self.streams,
                 weight,
                 base,
                 scale,
-                &self.post,
+                Some(&self.post),
                 &self.hidden,
                 rows,
             )?;
@@ -258,6 +265,18 @@ impl<'c> LayerScratch<'c> {
                 ],
             )?;
         }
+        Ok(())
+    }
+
+    fn pre(
+        &self,
+        dev: &RankDevice<'c>,
+        layer: &str,
+        which: &str,
+        norm: &str,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.collapse(dev, layer, which, rows)?;
         dev.norm(
             &format!("{layer}.{norm}.weight"),
             &self.hidden,
@@ -313,7 +332,8 @@ impl<'c> Graph<'c> {
             moe_workspace: MoeWorkspace::new(dev.ctx, rows)?,
             scratch: LayerScratch::new(dev.ctx, dev.rank, rows)?,
         };
-        dev.stream.synchronize().map_err(err)?;
+        crate::hy4_startup::timed("existing_graph_stream_sync", || dev.stream.synchronize())
+            .map_err(err)?;
         Ok(graph)
     }
 
@@ -405,18 +425,25 @@ impl<'c> Graph<'c> {
                     HIDDEN,
                 )?;
             } else {
-                self.routed
+                let routed = self
+                    .routed
                     .get(&i)
-                    .ok_or_else(|| format!("missing routed layer {i}"))?
-                    .forward(
-                        &dev.stream,
-                        &self.moe,
-                        &mut self.moe_workspace,
-                        &s.hidden,
-                        &s.block,
-                        rows,
-                    )
-                    .map_err(|e| format!("{layer} routed FFN: {e}"))?;
+                    .ok_or_else(|| format!("missing routed layer {i}"))?;
+                let launch = if dev.independent_q1() {
+                    MoeLayer::forward_independent_q1
+                } else {
+                    MoeLayer::forward
+                };
+                launch(
+                    routed,
+                    &dev.stream,
+                    &self.moe,
+                    &mut self.moe_workspace,
+                    &s.hidden,
+                    &s.block,
+                    rows,
+                )
+                .map_err(|e| format!("{layer} routed FFN: {e}"))?;
                 if let Some(report) = routing.as_deref_mut() {
                     report.push(self.moe_workspace.take_routing_union());
                 }
@@ -428,16 +455,8 @@ impl<'c> Graph<'c> {
             let weight = dev.f32("model.hc_head.hc_head_fn", &[STREAMS, STREAM_WIDTH])?;
             let base = dev.f32("model.hc_head.hc_head_base", &[STREAMS])?;
             let scale = dev.f32("model.hc_head.hc_head_scale", &[1])?;
-            if let Some(ordered) = &dev.ordered {
-                ordered.hc_head(
-                    &dev.stream,
-                    &s.streams,
-                    weight,
-                    base,
-                    scale,
-                    &s.hidden,
-                    rows,
-                )?;
+            if dev.fidelity() {
+                dev.ordered_hc(&s.streams, weight, base, scale, None, &s.hidden, rows)?;
             } else {
                 dev.launch(
                     "hy4_ihc_head",
@@ -466,3 +485,7 @@ impl<'c> Graph<'c> {
 #[cfg(test)]
 #[path = "engram_checkpoint_gate.rs"]
 mod checkpoint_gate;
+
+#[cfg(test)]
+#[path = "checkpoint_stage_gate.rs"]
+mod stage_gate;

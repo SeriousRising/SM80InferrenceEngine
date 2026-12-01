@@ -94,7 +94,7 @@ impl RankRanges for Labels {
 pub(super) enum Phase {
     Prefill,
     FirstProposal,
-    Verify,
+    Verify { forward_index: usize, rows: usize },
     NextProposal,
 }
 
@@ -156,16 +156,24 @@ impl Profiling for RequestRanges {
             .as_ref()
             .filter(|req| req.slot == slot)
             .ok_or("NVTX submission without an attached request generation")?;
-        let (index, phase) = match phase {
+        let (index, name) = match phase {
             Phase::Prefill => (None, "prefill"),
             Phase::FirstProposal => (None, "next_proposal"),
-            Phase::Verify => (Some(request.round), "verify"),
+            Phase::Verify { .. } => (Some(request.round), "verify"),
             Phase::NextProposal => (Some(request.round), "next_proposal"),
         };
         let group = group.map(|n| group_id(&self.instance, n));
         let ranks = std::array::from_fn(|rank| {
-            let json = json!({"instance_id":self.instance,"group_id":group,"rank":rank,
-                "device":self.devices[rank],"work":[[request.id,index,phase]]});
+            let mut json = json!({"instance_id":self.instance,"group_id":group,"rank":rank,
+                "device":self.devices[rank],"work":[[request.id,index,name]]});
+            if let Phase::Verify {
+                forward_index,
+                rows,
+            } = phase
+            {
+                json["target_forward_index"] = forward_index.into();
+                json["target_forward_rows"] = rows.into();
+            }
             // The legacy PushA ABI takes ASCII. Escape Unicode in user-supplied instance IDs
             // as JSON UTF-16 sequences so the SQLite export round-trips them in any locale.
             let mut label = String::from("hy4.work.v1 ");
