@@ -24,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let messages = [Message {
         role: message["role"].as_str().ok_or("missing role")?.into(),
         content: message["content"].as_str().ok_or("missing content")?.into(),
+        native_fallback: false,
         extra: Default::default(),
     }];
     let tools = request["tools"].as_array().ok_or("missing tools")?;
@@ -38,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         checkpoint_dir: fixture,
         read_timeout: Duration::from_secs(10),
         prefix_cache: false,
+        native_tokenizer: false,
         native_detokenizer: false,
     })?;
     let mut wall_ns = Vec::with_capacity(samples);

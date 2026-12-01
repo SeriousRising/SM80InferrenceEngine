@@ -136,6 +136,8 @@ pub struct EngineConfig {
     /// `sm80-serve --group-prefix-cache` (docs/prefix-cache.md).
     pub group_prefix_cache: bool,
     pub fast_tokenizer_ipc: bool,
+    /// Encode supported Qwen3.8 ASCII prompts in-process (default off).
+    pub fast_native_tokenizer: bool,
     /// `--fast-native-detokenizer` (Wave V5C): parse `<checkpoint_dir>/tokenizer.json`
     /// once at startup for in-process Rust `ByteLevel` detokenization (`0 B` VRAM;
     /// falls back cleanly to the subprocess helper if unsupported; default off).
@@ -297,6 +299,7 @@ impl Default for EngineConfig {
             draft_sampling: false,
             group_prefix_cache: false,
             fast_tokenizer_ipc: false,
+            fast_native_tokenizer: false,
             fast_native_detokenizer: false,
             tool_call_header_newline: false,
             thinking_budget: None,
@@ -565,6 +568,7 @@ pub const ENGINE_USAGE: &str = "\
  --mtp-tree-topology MODE     tree preset for --mtp-tree: adaptive (default), deep-asym, fork2, bal2, wide3, bush, fork5, chain\n\
  --mtp-tree-proposal-presence  apply committed reply presence penalties to Fork5 root proposals (default off)\n\
  --mtp-tree-branch-threshold F  adaptive EMA sensitivity scalar in (0, 1] controlling entry into Fork5 tree mode (default 0.80 -> enter EMA 2.00; requires --mtp-tree)\n\
+ --fast-native-tokenizer      encode supported Qwen3.8 ASCII prompts in-process (default off; 0 B extra VRAM)\n\
  --fast-native-detokenizer    Wave V5C opt-in in-process Rust ByteLevel detokenizer parsed once from checkpoint tokenizer.json (0 B extra VRAM; falls back cleanly to helper if unsupported; default off)\n\
  --fast-startup-parallel      Wave V5C opt-in multi-threaded single-pass startup: overlaps parallel PLE shard hashing with concurrent Rank 0 & Rank 1 single-pass upload+SHA-256 (100% verified; default off)\n\
  --fast-startup-single-pass   Wave V5C opt-in single-pass hash-during-upload for inline .qep tensors and 8-wide AVX2 batched 256 MiB ping-pong device upload (100% verified; default off)";
@@ -630,6 +634,7 @@ impl EngineConfig {
             "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
             "--qsa-prep-overlap-prefill" => self.options.qsa_prep_overlap_prefill = true,
             "--fast-commit" => self.options.fast_commit = true,
+            "--fast-native-tokenizer" => self.fast_native_tokenizer = true,
             "--fast-native-detokenizer" => self.fast_native_detokenizer = true,
             "--fast-startup-parallel" => {
                 self.fast_startup_parallel = true;
@@ -2754,6 +2759,7 @@ impl EngineConfig {
             command: self.tokenizer_command.clone(),
             read_timeout: self.tokenizer_timeout,
             prefix_cache: self.fast_tokenizer_ipc,
+            native_tokenizer: self.fast_native_tokenizer,
             native_detokenizer: self.fast_native_detokenizer,
             checkpoint_dir: self
                 .options

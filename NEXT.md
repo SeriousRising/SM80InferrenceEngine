@@ -1,10 +1,11 @@
 # Next steps
 
-## Wave W3a branch
+## November 30 Qwen 3.8 Flash Next NVFP4 v18 Latency Sprint (`t3/v18-latency-sprint`) — **In Progress**
 
-| Unit | Scope & verified evidence | State | Model, effort and review rounds |
+| Unit | Scope & Verified Evidence | State | Model, effort and review rounds |
 |---|---|---|---|
-| W3a | `--qsa-stable-splits` removes split-count changes at 32-token boundaries below position 4096. QSA scoring starts at 2051 and still changes the graph bucket. | CPU checks passed on `t3/qsa-stable-splits`. QSA filter passed 87 tests with 2 ignored. Server suite passed 38 tests. GPU parity and latency pending. | `gpt-6.2-sol`, high. 0 independent review rounds. |
+| **Wave W1** (`fbe35a5b`) | `--fast-native-tokenizer`: CPU-only Qwen3.8 ASCII prompt encoding + shared checkpoint parse + lazy helper fallback. Matched Python token-for-token on 4,500 raw/chat cases + 14 fallbacks; median encode latency `-98.0%` @ 33t, `-99.1%` @ 15kt, `-99.3%` @ 244kt. | Merged to `t3/v18-latency-sprint` | `gpt-6.2-sol`, high; review pending |
+| **Wave W3a** (`eb95c263`) | `--qsa-stable-splits`: removes split-count changes at 32-token boundaries below position 4096 (87 QSA + 38 serve tests PASS). | Merged to `t3/v18-latency-sprint` | `gpt-6.2-sol`, high; review pending |
 
 ## November 30 Qwen 3.8 Flash Next NVFP4 v17 Latency Sprint (`main` `bb626cc7`) — **Merged, Qualified on VM131 (`2× CMP 170HX`), & Promoted Live on `:18420`**
 
