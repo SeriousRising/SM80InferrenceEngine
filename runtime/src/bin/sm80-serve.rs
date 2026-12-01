@@ -2717,6 +2717,27 @@ mod tests {
             Some(PathBuf::from("qsa_prefill_cuda"))
         );
 
+        assert!(!default.engine.options.qsa_decode_cuda_all_pos);
+        assert!(!default.engine.options.qsa_prefill_attn_tc_v2);
+        assert!(!default.engine.options.qwen_in_proj_ba_main_tc);
+        let w4a = parse(&[
+            "--mock-engine",
+            "--gemm",
+            "cublas",
+            "--qwen-in-proj-ba-main-tc",
+            "--small-gemm-cuda-kernels",
+            "small_gemm_cuda",
+            "--qsa-prefill-attn-tc-v2",
+            "--qsa-decode-cuda-all-pos",
+            "--qsa-prefill-cuda-kernels",
+            "qsa_prefill_cuda",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(w4a.engine.options.qsa_decode_cuda_all_pos);
+        assert!(w4a.engine.options.qsa_prefill_attn_tc_v2);
+        assert!(w4a.engine.options.qwen_in_proj_ba_main_tc);
+
         // Wave D3 flags default off, validate requirements, and parse cleanly.
         assert!(!default.engine.options.qsa_decode_splits_v2);
         assert!(!default.engine.options.qsa_coarse_graph_buckets);

@@ -1226,7 +1226,7 @@ def main() -> None:
         help="add Unit P4a direct-page / packed-5 decode QSA kernels to a copy of --qsa-base",
     )
     parser.add_argument("--qsa-prefill-fast-exp2", action="store_true",
-                        help="use the native SM80 base-2 exponential for normal softmax weights")
+                        help="build qsa_prefill_cuda with fast exp2 in the legacy fast-exp2 output directory")
     args = parser.parse_args()
     if args.qsa_prefill_fast_exp2:
         if args.set != "qsa_prefill_cuda" or args.qsa_base or args.full80 or args.decode_fast:

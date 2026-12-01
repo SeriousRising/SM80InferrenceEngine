@@ -1045,3 +1045,57 @@ bf16_gemm_tc_m8_small_n_sk_cuda(
     }
   }
 }
+
+// Each CTA owns a 16x8 output tile. K partials never leave shared memory.
+extern "C" __global__ void __launch_bounds__(256, 2)
+bf16_gemm_tc_small_n_sk_cuda(
+    const __nv_bfloat16* __restrict__ a_ptr,
+    const __nv_bfloat16* __restrict__ b_ptr,
+    __nv_bfloat16* __restrict__ c_ptr,
+    int32_t m, int32_t n, int32_t k, int32_t ldc) {
+  constexpr int K_WARPS = 8;
+  if (!a_ptr || !b_ptr || !c_ptr || m < 1 || m > 64 ||
+      n < 8 || n % 8 || k < 64 || k % 64 || ldc < n) {
+    return;
+  }
+  const int m0 = blockIdx.y * 16;
+  const int n0 = blockIdx.x * 8;
+  if (m0 >= m || n0 >= n) return;
+
+  const int tid = threadIdx.x;
+  const int warp = tid / 32;
+  const int g = (tid % 32) / 4;
+  const int t = tid % 4;
+  const int row = m0 + g;
+  const auto* a0 = row < m
+      ? reinterpret_cast<const uint4*>(a_ptr + static_cast<int64_t>(row) * k) : nullptr;
+  const auto* a1 = row + 8 < m
+      ? reinterpret_cast<const uint4*>(a_ptr + static_cast<int64_t>(row + 8) * k) : nullptr;
+  const auto* b = reinterpret_cast<const uint4*>(b_ptr + static_cast<int64_t>(n0 + g) * k);
+
+  float acc[4] = {};
+  for (int chunk = warp; chunk < k / 32; chunk += K_WARPS) {
+    const int offset = chunk * 4 + t;
+    const uint4 lo = transpose_words(load_vector<true>(a0, offset), t);
+    const uint4 hi = transpose_words(load_vector<true>(a1, offset), t);
+    const uint4 w = transpose_words(b[offset], t);
+    mma_m16n8k16_bf16(acc, lo.x, hi.x, lo.y, hi.y, w.x, w.y);
+    mma_m16n8k16_bf16(acc, lo.z, hi.z, lo.w, hi.w, w.z, w.w);
+  }
+
+  __shared__ float partial[K_WARPS][16][8];
+  partial[warp][g][2 * t] = acc[0];
+  partial[warp][g][2 * t + 1] = acc[1];
+  partial[warp][g + 8][2 * t] = acc[2];
+  partial[warp][g + 8][2 * t + 1] = acc[3];
+  __syncthreads();
+  const int r = tid / 8;
+  const int c = tid % 8;
+  if (r < 16 && m0 + r < m) {
+    const float lo = (partial[0][r][c] + partial[1][r][c]) +
+                     (partial[2][r][c] + partial[3][r][c]);
+    const float hi = (partial[4][r][c] + partial[5][r][c]) +
+                     (partial[6][r][c] + partial[7][r][c]);
+    c_ptr[static_cast<int64_t>(m0 + r) * ldc + n0 + c] = __float2bfloat16_rn(lo + hi);
+  }
+}

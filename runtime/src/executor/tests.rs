@@ -1639,6 +1639,63 @@ fn gdn_decode_fast_manifest_compat_dispatch_graphs_and_zero_vram_delta() {
 }
 
 #[test]
+fn small_gemm_cuda_main_stream_ba_avoids_the_gdn_fork() {
+    let ctx = context();
+    let package = package_with_gemm_weights();
+    let directory = kernels();
+    let dense = marlin_dense_kernels();
+    let gdn = gdn_cuda_kernels_v2(true, true);
+    let router = Directory::new();
+    super::router_cuda::write_mock_pack(&router.0);
+    let small = Directory::new();
+    small_gemm_cuda::write_mock_pack(&small.0);
+    let executor = load_with(
+        &ctx,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gemm: GemmBackend::MockCublas,
+            small_gemm: SmallGemm::Cublas,
+            w8a16_backend: W8a16Backend::Marlin,
+            marlin_dense_kernels: Some(dense.0.clone()),
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(gdn.0.clone()),
+            moe_zero_copy_overlap: true,
+            router_cuda_kernels: Some(router.0.clone()),
+            qwen_in_proj_ba_main_tc: true,
+            small_gemm_cuda_kernels: Some(small.0.clone()),
+            max_step_tokens: Some(80),
+            ..ExecutorOptions::default()
+        },
+    )
+    .unwrap();
+    let aux = executor.moe_aux.as_ref().unwrap();
+
+    mock::clear_launches();
+    mock::clear_stream_log();
+    executor
+        .launch_gdn(0, 0, 64, 1, &executor.scratch.normed, false)
+        .unwrap();
+    let launches = mock::launches();
+    let ba = launches
+        .iter()
+        .find(|l| l.name == small_gemm_cuda::SMALL_N_KERNEL)
+        .unwrap();
+    assert_eq!(ba.grid, [12, 4, 1]);
+    assert_eq!(ba.block, [256, 1, 1]);
+    assert!(mock::launch_streams().contains(&(
+        small_gemm_cuda::SMALL_N_KERNEL.to_owned(),
+        executor.stream.raw_handle(),
+    )));
+    assert_eq!(ba.arguments[2], executor.scratch.ba.address());
+    assert!(!mock::stream_log().contains(&mock::StreamOp::Record {
+        stream: executor.stream.raw_handle(),
+        event: aux.fork_event.raw_handle(),
+    }));
+}
+
+#[test]
 fn gdn_decode_fast_overlaps_in_proj_ba_on_moe_aux_and_preserves_diagnostics_conv_output() {
     let ctx = context();
     let package = package_with_gemm_weights();

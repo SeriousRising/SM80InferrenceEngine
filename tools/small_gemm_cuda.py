@@ -69,6 +69,8 @@ REPACK_B_ARGUMENTS: list[tuple[str, str]] = [
 ]
 
 # (name, n_tile, grid, num_stages, arguments)
+SMALL_N_KERNEL = "bf16_gemm_tc_small_n_sk_cuda"
+
 KERNEL_CONFIGS: list[tuple[str, int, str, int, list[tuple[str, str]]]] = [
     ("bf16_gemm_tc_m8_n8_cuda", TC_M8_N8_TILE, "(cdiv(N, 8), 1, 1)", 4, GEMM_ARGUMENTS),
     ("bf16_gemm_tc_m8_n16_cuda", TC_M8_N16_TILE, "(cdiv(N, 16), 1, 1)", 3, GEMM_ARGUMENTS),
@@ -115,6 +117,7 @@ KERNEL_CONFIGS: list[tuple[str, int, str, int, list[tuple[str, str]]]] = [
         4,
         SMALL_N_SK_GEMM_ARGUMENTS,
     ),
+    (SMALL_N_KERNEL, TC_M8_N8_TILE, "(cdiv(N, 8), cdiv(M, 16), 1)", 1, GEMM_ARGUMENTS),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
@@ -248,20 +251,21 @@ def manifest_for_digest(
 ) -> dict[str, Any]:
     kernels = []
     for name, n_tile, grid, num_stages, arg_spec in KERNEL_CONFIGS:
+        max_m, warps = (64, 8) if name == SMALL_N_KERNEL else (TC_M8_MAX_M, TC_M8_K_WARPS)
         entry: dict[str, Any] = {
             "name": name,
             "entry_symbol": name,
             "arguments": _arguments(arg_spec),
             "hidden_arguments": [],
             "constexprs": {
-                "MAX_M": TC_M8_MAX_M,
+                "MAX_M": max_m,
                 "N_TILE": n_tile,
-                "K_WARPS": TC_M8_K_WARPS,
+                "K_WARPS": warps,
                 "K_ALIGN": TC_M8_K_ALIGN,
                 "N_ALIGN": TC_M8_N_ALIGN,
-                "THREADS": TC_M8_THREADS,
+                "THREADS": warps * 32,
             },
-            "num_warps": TC_M8_K_WARPS,
+            "num_warps": warps,
             "num_stages": num_stages,
             "shared_memory_bytes": 0,
             "grid": grid,
