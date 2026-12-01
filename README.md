@@ -16,36 +16,37 @@ A native **Rust + raw CUDA (SM80)** LLM inference engine and OpenAI-compatible H
 
 The numbers below come from interleaved or flanked hardware qualification runs. Current receipts are under [`baselines/`](baselines/). Historical receipts, reports, and vLLM variants and overlays are in the [archive checkout at `660fd5d7`](https://github.com/SeriousRising/SM80InferrenceEngine/tree/660fd5d7). Hardware platforms are kept strictly separated because `CMP 170HX` (`74` SMs, `175 W`, PCIe Gen2) and `A100-SXM4-80GB` (`108` SMs, `400 W`, `2,039 GB/s` HBM2e) have different compute, power, and memory-bandwidth ceilings.
 
-### 1. Qwen3.8-Flash-Next-NVFP4 (`v17`, `2× NVIDIA CMP 170HX` 64 GiB SM80, `PP=2`)
+### 1. Qwen3.8-Flash-Next-NVFP4 (`v18`, `2× NVIDIA CMP 170HX` 64 GiB SM80, `PP=2`)
 
-![Qwen 3.8 Flash Next (NVFP4) v17 — Real-World User Experience on 2× NVIDIA CMP 170HX](docs/assets/qwen38-v17-user-experience.png)
+![Qwen 3.8 Flash Next (NVFP4) v18 — Real-World User Experience on 2× NVIDIA CMP 170HX](docs/assets/qwen38-v18-user-experience.png)
 
-- **Quantization & stack:** 100% lossless optimization stack — NVFP4 routed MoE (dual gate/up global scales) + W8A16 dense & draft head (`768 MiB` prefill dequant cache) + INT8 `gdn_out`/`qsa`/`lm_head` + host FP8 PLE table + lossless `M <= 8` adaptive MTP tree speculation + GDN rank-1 delta replay + sliding-window GDN conv commit + `gdn_chunk_v5` exact `expf` + fused QSA prep/hist + native in-process Rust `ByteLevel` detokenizer (`--fast-native-detokenizer`) + single-pass parallel startup (`--fast-startup-parallel --fast-startup-single-pass`).
-- **Receipt:** [`baselines/2026-11-30-qwen38-v17-cmp170hx.json`](baselines/2026-11-30-qwen38-v17-cmp170hx.json) (alternating `v16` flanking controls → `v17`, `7/7` needles exact including a `243,876`-token near-limit prompt; prior `v16` receipt preserved at [`baselines/2026-11-29-qwen38-v16-cmp170hx.json`](baselines/2026-11-29-qwen38-v16-cmp170hx.json)).
+- **Quantization & stack:** 100% lossless optimization stack — NVFP4 routed MoE (dual gate/up global scales) + W8A16 dense & draft head (`1536 MiB` Config A / `768 MiB` Config B prefill dequant cache) + INT8 `gdn_out`/`qsa`/`lm_head` + host FP8 PLE table + lossless `M <= 8` adaptive MTP tree speculation + GDN rank-1 delta replay + `gdn_chunk_v5` exact `expf` + fused HC/PLE/SiLU `v18` SM80 kernels + stable short-context QSA decode splits (`--qsa-stable-splits`) + 64-token fine-cut prefix cache (`--prefix-cache-fine-cut`) + double-buffered packed lookahead H2D (`--fast-packed-lookahead`) + native in-process Rust BPE tokenizer & `ByteLevel` detokenizer (`--fast-native-tokenizer --fast-native-detokenizer`) + single-pass parallel startup (`--fast-startup-parallel --fast-startup-single-pass`).
+- **Receipt:** [`baselines/2026-11-30-qwen38-v18-cmp170hx.json`](baselines/2026-11-30-qwen38-v18-cmp170hx.json) (alternating `v17` flanking controls → `v18`, then alternating pre-slim `v18` flanking controls → `v18-slim` after a **`-51.1%` active source / `-62.7%` total line** reduction with `0` Rust warnings, zero performance drop-off, `100%` bit-exact greedy SHA16s, and `7/7` needles exact up to `243,876` tokens; prior receipts preserved at [`baselines/2026-11-30-qwen38-v17-cmp170hx.json`](baselines/2026-11-30-qwen38-v17-cmp170hx.json) and [`baselines/2026-11-29-qwen38-v16-cmp170hx.json`](baselines/2026-11-29-qwen38-v16-cmp170hx.json)).
 
 #### Config A — Production Long-Context (`262,144` context × `5` slots, `max-batch 3`, `chunk=3072`, `--pp-split 26`)
-*Idle VRAM: `61,478 / 61,360 MiB` (`4.06 / 4.18 GiB` free/card); Post-`244K` Peak VRAM: `61,588 / 61,758 MiB`; Cold Startup: **`107.1 s`** (`-18.5%` vs `v16` `131.4 s`, `89.6 s` cool best); Streaming Detok: **`0.30 ms`** avg (`-99.5%` vs `v16` `55.2 ms`).*
+*Idle VRAM: `62,248 / 62,140 MiB` (`3.29 / 3.40 GiB` free/card); Post-`244K` Peak VRAM: `62,278 / 62,218 MiB`; Cold Startup: **`106.6 s`** (`87.6 s` cool best); Streaming Detok: **`0.27 ms`** avg (`-99.5%` vs `v16` `55.2 ms`); Prompt Tokenization: **`-98.0%` to `-99.3%`** vs Python IPC.*
 
-| Workload | `v17` Measured | User Experience / Notes |
+| Workload | `v18` Measured | User Experience / Notes |
 |---|---:|---|
-| **Short Chat TTFT** (`32–52` prompt tok) | **`31.6–40.5 ms`** | Instant (`~4×` faster than a human blink) |
-| **Warm Cached Follow-Up TTFT** (`14K` / `114K` / `174K`) | **`399` / `68` / `585 ms`** | `5.3×–38×` faster than cold read via prefix cache |
-| **`c1` Greedy Decode Avg** (`32–52` prompt tok, `512` comp) | **`340.80 tok/s`** | `2.9 ms/tok` (`JSON`: **`431.0`**, `Code`: `298.4`, `Math`: `293.0`) |
-| **`c1` Sampled Decode Avg** (`temp=0.6`, `512` comp) | **`323.44 tok/s`** | `3.1 ms/tok` (`~65×` human reading speed) |
-| **`c1` High-Entropy Tree Decode Avg** (`temp=0.7–1.0`, `512` comp) | **`171.44 tok/s`** | `5.8 ms/tok` creative prose / dialogue |
-| **Deep `114K` Greedy Decode** (`113,728` prompt tok, `256` comp) | **`210.23 tok/s`** | **`+3.63%`** vs `v16` (`202.86`); `4.8 ms/tok`, needle exact |
-| **Deep `174K` Greedy / Sampled Decode** (`174,229` prompt tok) | **`205.61` / `200.02 tok/s`** | `4.9 ms/tok` even at `174K` context; needle exact |
-| **Cold Prefill `14K` / `81K` / `114K`** | **`6,488` / `7,864` / `7,957 tok/s`** | `2.1 s` / `10.3 s` / `14.3 s` TTFT (`+2.3%–2.9%` vs warm `v16`; cool peak **`8,102 tok/s`**) |
-| **Cold Prefill `174K` / Near-Limit `244K`** | **`7,772` / `7,683 tok/s`** | `22.4 s` / `31.7 s` TTFT; **`7/7` needles PASS**, zero OOM |
+| **Short Chat TTFT** (`32–52` prompt tok) | **`31.4–39.9 ms`** | Instant (`33.0 ms` short32; `~4×` faster than a human blink) |
+| **Warm Cached Follow-Up TTFT** (`14K` / `114K` / `174K`) | **`66.7` / `67.4` / `61.1 ms`** | **`-83.1%`** (`14K`) & **`-89.8%`** (`174K`) vs `v17` (`399` / `586 ms`); `28×–343×` vs cold |
+| **`c1` Greedy Decode Avg** (`32–52` prompt tok, `512` comp) | **`349.56 tok/s`** | **`+2.1%`** vs `v17`; `2.9 ms/tok` (`JSON`: **`423.0`**, `Code`: **`325.6`**, `Math`: **`300.1`**) |
+| **`c1` Sampled Decode Avg** (`temp=0.6`, `512` comp) | **`320.36 tok/s`** | `3.1 ms/tok` (`~64×` human reading speed) |
+| **`c1` High-Entropy Tree Decode Avg** (`temp=0.7–1.0`, `512` comp) | **`170.51 tok/s`** | `5.9 ms/tok` creative prose / dialogue |
+| **Deep `114K` Greedy Decode** (`113,728` prompt tok, `256` comp) | **`207.25 tok/s`** | `4.8 ms/tok`, needle exact, bit-exact greedy SHA16 |
+| **Deep `174K` Greedy / Sampled Decode** (`174,229` prompt tok) | **`212.34` / `186.02 tok/s`** | **`+3.9%`** greedy vs `v17` (`204.31`); `4.7 ms/tok` at `174K` context; needle exact |
+| **Cold Prefill `14K` / `81K` / `114K`** | **`7,267` / `8,440` / `8,422 tok/s`** | `1.90 s` / `9.56 s` / `13.5 s` TTFT (**`+11.5%` / `+6.2%` / `+5.4%`** vs `v17`; cool peak **`8,613 tok/s`**) |
+| **Cold Prefill `174K` / Near-Limit `244K`** | **`8,325` / `8,161 tok/s`** | `20.9 s` / `29.9 s` TTFT (**`+6.3%` / `+5.6%`** vs `v17`; cool peak `8,513` / `8,324 tok/s`); **`7/7` needles PASS**, zero OOM |
 
 #### Config B — High-Concurrency Serving (`16,384` context × `16` slots, `max-batch 16`, `chunk=2048`, `--pp-split 26`)
-*Idle VRAM: `49,056 / 46,176 MiB`; Cold Startup: **`99.6 s`** (**`-28.6%`** / `-39.8 s` vs `v16` `139.4 s`); Streaming Detok: **`1.11 ms`** avg (**`-97.4%`** vs `v16` `43.4 ms`).*
+*Idle VRAM: `49,056 / 46,176 MiB` (`0 MiB` delta vs `v17`); Cold Startup: **`88.6–92.6 s`** (`-3.0 s` vs `v17`, `-34%` vs `v16`); Streaming Detok: **`1.07 ms`** avg (`-97.5%` vs `v16`).*
 
-| Workload | `v17` Measured | User Experience / Notes |
+| Workload | `v18` Measured | User Experience / Notes |
 |---|---:|---|
-| **Live `c1 → c4` Join & Post-Batch Step Time** | **`12.72 ms/call`** | Faster per-step than `v16` (`12.95 ms/call`); live join PASS |
-| **`c8` Concurrent Greedy / Sampled** (`8 × 256` comp) | **`806.02` / `735.35 agg tok/s`** | **`+3.38%`** greedy (`~101 tok/s/user`; Stage-3 sampled `792.82`) |
-| **`c16` Concurrent Greedy / Sampled** (`16 × 256` comp) | **`1,100.78` / `1,025.20 agg tok/s`** | `~69 tok/s/user` greedy; steady step `18.17 ms` (`v16` `18.30 ms`), commits `-80%` |
+| **Solo Pre / Post-Batch (`c1_pre` / `c1_post`)** | **`296.58` / `306.31 tok/s`** | **`+14.6%`** `c1_pre` vs `v17` (`257.16`); `c1_transition_exact = True` |
+| **Live `c1 → c4` Concurrent Join** | **`483.31 agg tok/s`** | **`+5.4%`** vs `v17` (`458.70`); live join PASS |
+| **`c8` Concurrent Greedy / Sampled** (`8 × 256` comp) | **`796.90` / `793.51 agg tok/s`** | **`~100 tok/s/user`** on both greedy & sampled (`draft glue -42%`) |
+| **`c16` Concurrent Greedy / Sampled** (`16 × 256` comp) | **`1,114.76` / `1,050.34 agg tok/s`** | **`+1.6%`** greedy vs `v17` (`~70 tok/s/user` greedy, `~66 tok/s/user` sampled) |
 
 ---
 
@@ -76,8 +77,8 @@ The numbers below come from interleaved or flanked hardware qualification runs. 
 
 ## Architecture & Repository Layout
 
-- `runtime/` — Native Rust engine (`sm80-serve`, `sm80-generate`, `sm80-frontend`, `layer0-run`, `layer0-compare`, `qsa-compare`), CUDA driver & cuBLASLt wrappers, continuous batching scheduler, prefix cache, `PP=2`/`DP=2` coordination, and OpenAI HTTP server.
-- `kernels/` — Raw SM80 CUDA (`.cu`/`.h`) and Triton kernels for Marlin NVFP4/MXFP8 MoE, W8A16 dense GEMM, GDN recurrent/delta-replay/chunked prefill, QSA sparse attention, HC fusions, router/top-k, and Inkling-2-Mini SWA/Global/DSpark ops.
+- `runtime/` — Native Rust engine (`sm80-serve`, `bend-policy-bench`), CUDA driver & cuBLASLt wrappers, continuous batching scheduler, fine-cut prefix cache, in-process BPE tokenizer & `ByteLevel` detokenizer, `PP=2`/`DP=2` coordination, and OpenAI HTTP server (`0` compiler warnings; archived offline tools such as `sm80-generate`, `sm80-frontend`, and `layer0-run` are preserved at commit `660fd5d7`).
+- `kernels/` — Raw SM80 CUDA (`.cu`/`.h`) and Triton kernels for Marlin NVFP4/MXFP8 MoE (`marlin_common/`), W8A16 dense GEMM, GDN recurrent/delta-replay/chunked prefill, QSA sparse attention, HC/PLE fusions, and router/top-k (Inkling-2-Mini / DSpark kernels are archived at `660fd5d7`).
 - `tools/` — Execution-package exporter, SM80 kernel pack builders (`tools/build_kernels.py`), live GPU `--execute` parity harnesses, persistent tokenizer helper (`tools/tokenize_prompt.py`), and benchmarking scripts.
 - `experiments/bend/` — Formally verified admission & request-lifecycle policies in Bend/Lean.
 - `docs/` — [Architecture](docs/architecture.md), [Serving guide](docs/serving-best.md), [Native HTTP API](docs/native-serve.md), [MTP Tree Speculation RFC](docs/rfc-mtp-tree-spec.md), [Worker contract](docs/worker-contract.md), [Bend feasibility](docs/bend-feasibility.md), and [STATUS.md](STATUS.md) / [NEXT.md](NEXT.md).
