@@ -117,9 +117,9 @@ All paths require compute capability 8.0. E1 prints per-output p50/p99/max and v
 
 The CLI prints load, step, download, and comparison timings to stderr. CUDA events measure the whole step; `--kernel-timing` adds an event pair around each kernel for the per-kernel breakdown, which inflates host enqueue, so leave it off when measuring host time. Host timing covers input staging and enqueue work, including metadata fences. `--bench 50` runs 50 additional steps with the same inputs, without downloads or comparisons, then reports median, p10, and p90 host and GPU times plus median per-kernel GPU totals. `--timing-json` saves all phase, per-step, and per-kernel measurements in either mode.
 
-## cuBLAS GEMMs and W8A16 tile tuning (prepared, not run)
+## cuBLAS GEMMs and W8A16 tile tuning (archived at `660fd5d7`)
 
-`layer0-run` and the executor take three GEMM options; defaults keep the measured path (Triton `bf16_gemm`, manifest-default `w8a16_gemm`):
+Note: `layer0-run` was archived at commit `660fd5d7`; run the tuning steps below from a full `660fd5d7` checkout (`git worktree add .worktrees/archive-660fd5d7 660fd5d7`). `layer0-run` and the executor take three GEMM options; defaults keep the measured path (Triton `bf16_gemm`, manifest-default `w8a16_gemm`):
 
 - `--gemm cublas` runs the ten BF16 projections through cuBLASLt (`cublasLtMatmul`, BF16 in/out, FP32 compute and scale) on the executor's stream with a 32 MiB workspace the executor owns. Row-major `Y[M,N] = X[M,K] W[N,K]^T` is issued as column-major `Y^T = op_T(W) X^T`: A = W with layout K x N, ld K and `TRANSA=T`; B = X with layout K x M, ld K, `TRANSB=N`; C = D = Y with layout N x M, ld N. Descriptors and the heuristic's top algorithm are cached per (M, N, K), so only the first step of a shape pays the heuristic. Timing lists these as `cublas_bf16_gemm`.
 - `--cublaslt PATH` loads that libcublasLt file; without it the loader tries `libcublasLt.so.13`, `.so.12`, `.so` through `LD_LIBRARY_PATH`. A missing library or symbol fails the load with a typed error. The library has no dependency besides libc (RUNPATH `$ORIGIN`), so copying the one file out of the serving image is enough.
@@ -163,12 +163,12 @@ done
 
 Make cuBLAS the default only if every run in step 4 passes and the step GPU median drops against the matching `triton` run. A tuned table is kept only if its runs pass the same gates. The `cargo test` mock suite covers call order, argument mapping, error propagation and variant selection; it cannot show cuBLASLt numerics, heuristic choices, or whether a variant computes correctly.
 
-## Unit Q: native layers 0-2 with PLE (prepared, not run)
+## Unit Q: native layers 0-2 with PLE (archived at `660fd5d7`)
 
-CPU-side artifacts already exist on the desktop: `.local/packages/layers0-2.qep` (4.9 GB, sha256 `1f34ef42a6747dc246f3278465088915121722320441188b63987c8797bfd318`, exported by `python3 tools/export_package.py --layers 0-2 --checkpoint .local/model-layers0-3 --output .local/packages/layers0-2.qep` in 50 s), the E1 range references `.local/e1-range-s{0-b1-s0,1-b4-s4,2-b16-s2}{.npz,.inputs.npz}` (`tools/reference_layer0.py --layers 0-2`), and capture `.local/captures/layers0-3-20261101`. The package's 128 `host_tensor` records name `model-plefp8-0000N.safetensors` by offset and hash; on VM131 `--ple-dir` points at the checkpoint holding those same files. The executor hashes all 51 GB at load (17-30 s on the desktop, warm cache; VM131 speed unmeasured) and keeps the table mapped in host memory.
+Note: `layer0-run` and the CLI fixture generator were archived at commit `660fd5d7`. Run the sync and `layer0-run` commands below from a full `660fd5d7` archive checkout (do not run `tools/sync_vm131.sh` from the slim checkout before invoking `layer0-run`, as `--delete` removes retired binaries). CPU-side artifacts already exist on the desktop: `.local/packages/layers0-2.qep` (4.9 GB, sha256 `1f34ef42a6747dc246f3278465088915121722320441188b63987c8797bfd318`, exported by `python3 tools/export_package.py --layers 0-2 --checkpoint .local/model-layers0-3 --output .local/packages/layers0-2.qep` in 50 s), the E1 range references `.local/e1-range-s{0-b1-s0,1-b4-s4,2-b16-s2}{.npz,.inputs.npz}` (`tools/reference_layer0.py --layers 0-2`), and capture `.local/captures/layers0-3-20261101`. The package's 128 `host_tensor` records name `model-plefp8-0000N.safetensors` by offset and hash; on VM131 `--ple-dir` points at the checkpoint holding those same files. The executor hashes all 51 GB at load (17-30 s on the desktop, warm cache; VM131 speed unmeasured) and keeps the table mapped in host memory.
 
 ```sh
-# Desktop, before the window: code, package, E1 references and the capture to VM131.
+# Desktop, from a full 660fd5d7 archive checkout, before the window: code, package, E1 references and the capture to VM131.
 bash tools/sync_vm131.sh
 ssh vm131 'mkdir -p SM80InferrenceEngine/.local/packages SM80InferrenceEngine/.local/captures'
 rsync -a .local/packages/layers0-2.qep vm131:SM80InferrenceEngine/.local/packages/
