@@ -25,7 +25,7 @@ Build and export these once from a `main` checkout on VM131. Paths are relative 
 | `../.local/packages/layers24-47.ref.qep` | `tools/export_package.py --layers 24-47 --head --reference-weights` | Rank 1 package (`--pp-split 26` loads 26–47) |
 | `../.local/packages/mtp.ref.qep` | MTP drafter package ([mtp.md](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/mtp.md)) | Layer 48 drafter |
 | `../.local/draft-ids-65536.json` | `tools/draft_vocab.py` | Pruned 64k W8A16 draft vocabulary |
-| `../.local/timing/w8a16-tuning-uu.json` | `layer0-run --tune` ([execution.md](execution.md)) | W8A16 dense Marlin schedule |
+| `../.local/timing/w8a16-tuning-uu.json` | Saved W8A16 schedule (archived `layer0-run --tune` in a `660fd5d7` checkout; [execution.md](execution.md)) | W8A16 dense Marlin schedule |
 | `../.local/timing/cublaslt-serve-tuning.json` | One-time `sm80-serve --cublaslt-autotune-startup --cublaslt-tuning-save ...` | **Config B (`chunk=80`) only** — omit on Config A (`chunk=256`) |
 | `../.local/cublas/libcublasLt.so.13` | cuBLASLt shared library | Loaded dynamically by `--gemm cublas` |
 

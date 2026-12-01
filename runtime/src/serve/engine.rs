@@ -347,8 +347,6 @@ pub const ENGINE_USAGE: &str = "\
  --qwen-prefill-last-logits   compute Qwen prefill lm_head/argmax only on final chunk's last row per request (opt-in; default off)\n\
  --qwen-skip-prefill-final-hc Wave P3 opt-in skipping wasted FinalHC mixer on non-final prefill chunks (preserving Rank-1 hc_combine for MTP target_multi) and slicing FinalHC to last rows on final prefill chunks (requires --qwen-prefill-last-logits; 0 B extra VRAM; default off)\n\
  --qwen-slim-scratch          share QSA step scratch across layers and skip capture/isolated scratch for large Qwen chunks (opt-in; auto >256)\n\
- --qwen-skinny-bf16 off|scalar|tc-reg|auto  opt-in skinny-M SM80 BF16 GEMM kernels for Qwen decode (requires --gemm cublas; default off)\n\
- --qwen-skinny-bf16-kernels DIR  required pack directory for --qwen-skinny-bf16\n\
  --qwen-fused-mlp-tc          Wave D7 (Q47) opt-in zero-global-split-K SM80 Tensor-Core BF16 GEMM for fused_mlp ([1800, 2560] at M=1..8; requires --small-gemm fused and --gemm cublas; 0 B extra VRAM; default off)\n\
  --qwen-fused-shared-down     Wave V2A opt-in fused silu_and_mul+shared_down SM80 TC BF16 kernel for M=1..8 [2560, 640] (requires --gemm cublas; 0 B extra VRAM; default off)\n\
  --small-gemm-prepack-b       Wave V2A opt-in load-time tile-major MMA prepack of small_gemm_cuda BF16 weights into dedicated pre-accounted VRAM (requires --qwen-fused-mlp-tc or --qwen-fused-shared-down; default off)\n\
@@ -866,9 +864,18 @@ impl EngineConfig {
                     })?;
                 self.qwen_hc_cuda_max_m_cli = true;
             }
-            "--qwen-skinny-bf16" => self.options.qwen_skinny_bf16 = SkinnyBf16Mode::parse(&value)?,
+            "--qwen-skinny-bf16" => {
+                let mode = SkinnyBf16Mode::parse(&value)?;
+                if mode.is_enabled() {
+                    return Err("--qwen-skinny-bf16 was retired in v18; omit it or pass --qwen-skinny-bf16 off (use --small-gemm fused --qwen-fused-mlp-tc)".to_owned());
+                }
+                self.options.qwen_skinny_bf16 = mode;
+            }
             "--qwen-skinny-bf16-kernels" => {
-                self.options.qwen_skinny_bf16_kernels = Some(PathBuf::from(value))
+                return Err(
+                    "--qwen-skinny-bf16-kernels was retired in v18 with --qwen-skinny-bf16"
+                        .to_owned(),
+                );
             }
             "--small-gemm-cuda-kernels" => {
                 self.options.small_gemm_cuda_kernels = Some(PathBuf::from(value))

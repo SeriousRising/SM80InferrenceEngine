@@ -63,9 +63,9 @@ cargo test --test cuda_smoke -- --ignored --nocapture
 
 The test uses device ordinal 0 (respecting `CUDA_VISIBLE_DEVICES`), requires compute capability 8.0, loads the embedded vector-add PTX through `libcuda.so.1`, checks all 256 output elements, and prints CUDA-event elapsed time. It needs the NVIDIA driver but no CUDA toolkit. A PTX JIT/module-load failure, wrong output, invalid timing, or non-SM80 device is a failed gate; do not change drivers or services to make it pass.
 
-## Unit G layer-0 native execution (archived fixture generator at `660fd5d7`)
+## Unit G layer-0 native execution (archived at `660fd5d7`)
 
-Use an approved idle-SM80 window and a real v2 package plus the 16 matching cubins. The standalone CLI fixture generator (`tools/reference_layer0.py` CLI) and `layer0-run` binary were archived at commit `660fd5d7`; restore them from `git show 660fd5d7:...` if regenerating E1 `.npz` fixtures for `cargo test --test layer0_gpu -- --ignored --nocapture`:
+Use an approved idle-SM80 window and a real v2 package plus the 16 matching cubins. The standalone CLI fixture generator (`tools/reference_layer0.py` CLI) and `layer0-run` binary (along with their supporting capture/replay modules) were archived at commit `660fd5d7`; check out a full `660fd5d7` worktree (`git worktree add .worktrees/archive-660fd5d7 660fd5d7`) if regenerating E1 `.npz` fixtures or running `layer0-run`:
 
 ```sh
 python3 tools/reference_layer0.py \

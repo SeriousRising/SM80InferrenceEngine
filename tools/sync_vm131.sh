@@ -3,5 +3,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 printf '%s %s\n' "$(git rev-parse HEAD)" "$([ -z "$(git status --porcelain)" ] && echo clean || echo dirty)" > REVISION
-rsync -a --exclude .local --exclude .git --exclude .worktrees --exclude 'runtime/target' --exclude __pycache__ \
+rsync -a --delete --exclude .local --exclude .git --exclude .worktrees --exclude 'build/kernels' --exclude 'runtime/target' --exclude __pycache__ \
   --exclude .audit ./ vm131:SM80InferrenceEngine/
