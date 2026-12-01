@@ -1,19 +1,20 @@
-//! Tokenizer access for sm80-serve. The real tokenizer is one persistent
-//! Python helper (`tools/tokenize_prompt.py --serve`, usually through
-//! `tools/tokenize_image.sh`) spawned once and driven over a JSON line
-//! protocol; tests use [`MockTokenizer`], a byte-level stand-in whose
-//! tokens split multi-byte characters exactly like a byte BPE can.
+//! Tokenizer access for sm80-serve. By default, workers use persistent
+//! Python helpers over a JSON line protocol. Native ByteLevel encoding and
+//! decoding are opt-in and delegate unsupported requests to the same helper.
+//! Tests also use [`MockTokenizer`], a byte-level stand-in.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::openai::Message;
 
@@ -283,36 +284,16 @@ impl NativeByteLevelDetokenizer {
     /// Returns `Err(reason)` if the file is missing or uses an unsupported
     /// decoder/normalizer/cleanup configuration so callers can fall back cleanly.
     pub fn load_from_checkpoint_dir(checkpoint_dir: &Path) -> Result<Self, String> {
-        let tokenizer_path = checkpoint_dir.join("tokenizer.json");
-        let file = std::fs::File::open(&tokenizer_path)
-            .map_err(|e| format!("could not open {}: {e}", tokenizer_path.display()))?;
-        let root: Value = serde_json::from_reader(BufReader::new(file))
-            .map_err(|e| format!("could not parse {}: {e}", tokenizer_path.display()))?;
+        let (root, config) = read_checkpoint_tokenizer(checkpoint_dir)?;
+        Self::from_checkpoint_values(&root, config.as_ref())
+    }
 
-        let config_path = checkpoint_dir.join("tokenizer_config.json");
-        let config_value = match std::fs::File::open(&config_path) {
-            Ok(cfg_file) => {
-                let cfg: Value = serde_json::from_reader(BufReader::new(cfg_file))
-                    .map_err(|e| format!("could not parse {}: {e}", config_path.display()))?;
-                if cfg
-                    .get("clean_up_tokenization_spaces")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    return Err(
-                        "tokenizer_config.json enables clean_up_tokenization_spaces".to_owned()
-                    );
-                }
-                Some(cfg)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(format!("could not open {}: {err}", config_path.display()));
-            }
-        };
-
-        let mut detok = Self::from_value(&root)?;
-        if let Some(cfg) = config_value.as_ref() {
+    fn from_checkpoint_values(root: &Value, config: Option<&Value>) -> Result<Self, String> {
+        if config.and_then(|cfg| cfg["clean_up_tokenization_spaces"].as_bool()) == Some(true) {
+            return Err("tokenizer_config.json enables clean_up_tokenization_spaces".to_owned());
+        }
+        let mut detok = Self::from_value(root)?;
+        if let Some(cfg) = config {
             detok.reconcile_tokenizer_config(cfg)?;
         }
         Ok(detok)
@@ -658,6 +639,576 @@ impl NativeByteLevelDetokenizer {
     }
 }
 
+fn read_checkpoint_tokenizer(checkpoint_dir: &Path) -> Result<(Value, Option<Value>), String> {
+    fn read_json(path: &Path) -> Result<Option<Value>, String> {
+        match std::fs::File::open(path) {
+            Ok(file) => serde_json::from_reader(BufReader::new(file))
+                .map(Some)
+                .map_err(|error| format!("could not parse {}: {error}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("could not open {}: {error}", path.display())),
+        }
+    }
+
+    let tokenizer_path = checkpoint_dir.join("tokenizer.json");
+    let root = read_json(&tokenizer_path)?.ok_or_else(|| {
+        format!(
+            "could not open {}: file not found",
+            tokenizer_path.display()
+        )
+    })?;
+    let config = read_json(&checkpoint_dir.join("tokenizer_config.json"))?;
+    Ok((root, config))
+}
+
+const QWEN_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+// Qwen3.8 Flash Next checkpoint chat_template, including whitespace.
+const QWEN_TEMPLATE_SHA256: [u8; 32] = [
+    0xc3, 0xcf, 0x9e, 0x34, 0xab, 0xf4, 0xf9, 0xe3, 0x6c, 0x2d, 0x72, 0x16, 0x5a, 0xa9, 0xc1, 0x32,
+    0xd3, 0xe2, 0xa7, 0x25, 0xb6, 0xc2, 0x58, 0x6a, 0xaa, 0x3a, 0x8a, 0xf9, 0xd7, 0xa8, 0x10, 0x41,
+];
+const QWEN_REASONING_INSTRUCTIONS: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+const QWEN_TEMPLATE_ATOMS: [&str; 4] = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"];
+const PIECE_CACHE_CAPACITY: usize = 65_536;
+const MAX_CACHED_PIECE_BYTES: usize = 64;
+const SHORT_PIECE_BYTES: usize = 16;
+
+type PieceCache = HashMap<Box<[u8]>, Box<[i64]>>;
+type MergeTable = HashMap<(u32, u32), (u32, u32)>;
+
+#[derive(Debug)]
+struct NativeByteLevelTokenizer {
+    bytes: [u32; 128],
+    merges: MergeTable,
+    added: HashMap<String, i64>,
+    special_ids: Vec<i64>,
+    atoms: [i64; QWEN_TEMPLATE_ATOMS.len()],
+}
+
+impl NativeByteLevelTokenizer {
+    fn from_checkpoint_values(
+        checkpoint_dir: &Path,
+        root: &Value,
+        config: Option<&Value>,
+    ) -> Result<Self, String> {
+        let config = config.ok_or("tokenizer_config.json is required for native encoding")?;
+        let verified =
+            |template: &str| Sha256::digest(template.as_bytes()).as_slice() == QWEN_TEMPLATE_SHA256;
+        if !config["chat_template"].as_str().is_some_and(verified) {
+            return Err("unrecognized Qwen3.8 chat template".to_owned());
+        }
+        match std::fs::read_to_string(checkpoint_dir.join("chat_template.jinja")) {
+            Ok(template) if verified(&template) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("unrecognized chat_template.jinja override".to_owned()),
+        }
+        for name in [
+            "chat_templates",
+            "added_tokens.json",
+            "special_tokens_map.json",
+            "vocab.json",
+            "merges.txt",
+        ] {
+            if checkpoint_dir
+                .join(name)
+                .try_exists()
+                .map_err(|e| format!("{name}: {e}"))?
+            {
+                return Err(format!("unsupported tokenizer override {name}"));
+            }
+        }
+        Self::from_values(root, config)
+    }
+
+    fn from_values(root: &Value, config: &Value) -> Result<Self, String> {
+        let byte_level = json!({
+            "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false
+        });
+        let pre_tokenizer = json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": QWEN_SPLIT}, "behavior": "Isolated", "invert": false},
+                byte_level,
+            ]
+        });
+        if root["version"] != "1.0"
+            || root["normalizer"] != json!({"type": "NFC"})
+            || root["pre_tokenizer"] != pre_tokenizer
+            || root["post_processor"] != byte_level
+            || !root["padding"].is_null()
+            || !root["truncation"].is_null()
+        {
+            return Err("unsupported Qwen3.8 ByteLevel tokenizer pipeline".to_owned());
+        }
+        let model = &root["model"];
+        if model["type"] != "BPE"
+            || !model["dropout"].is_null()
+            || !model["unk_token"].is_null()
+            || ["continuing_subword_prefix", "end_of_word_suffix"]
+                .iter()
+                .any(|key| !model[key].is_null() && model[key] != "")
+            || ["fuse_unk", "byte_fallback", "ignore_merges"]
+                .iter()
+                .any(|key| !matches!(model[key], Value::Null | Value::Bool(false)))
+        {
+            return Err("unsupported tokenizer BPE settings".to_owned());
+        }
+        let vocab = model["vocab"].as_object().ok_or("missing model.vocab")?;
+        let merge_rows = model["merges"].as_array().ok_or("missing model.merges")?;
+        let mut vocab_ids = HashSet::with_capacity(vocab.len());
+        for id in vocab.values() {
+            if !vocab_ids.insert(parse_token_id(id, "model.vocab")?) {
+                return Err("duplicate tokenizer vocabulary ID".to_owned());
+            }
+        }
+        let id_for = |token: &str| {
+            vocab
+                .get(token)
+                .ok_or_else(|| format!("BPE token {token:?} missing from vocabulary"))
+                .and_then(|id| parse_token_id(id, "model.vocab"))
+                .map(|id| id as u32)
+        };
+        let mut bytes = [0; 128];
+        for (byte, id) in bytes.iter_mut().enumerate() {
+            *id = id_for(gpt2_byte_to_char(byte as u8).encode_utf8(&mut [0; 4]))?;
+        }
+
+        let mut merges = HashMap::with_capacity(merge_rows.len());
+        for (rank, row) in merge_rows.iter().enumerate() {
+            let pair = if let Some(text) = row.as_str() {
+                text.split_once(' ')
+                    .filter(|(_, right)| !right.contains(' '))
+            } else if let Some([left, right]) = row.as_array().map(Vec::as_slice) {
+                left.as_str().zip(right.as_str())
+            } else {
+                None
+            };
+            let (left, right) = pair.ok_or("invalid tokenizer BPE merge")?;
+            let merged_id = id_for(&format!("{left}{right}"))?;
+            if merges
+                .insert((id_for(left)?, id_for(right)?), (rank as u32, merged_id))
+                .is_some()
+            {
+                return Err("duplicate tokenizer BPE merge pair".to_owned());
+            }
+        }
+
+        let added_rows = root["added_tokens"]
+            .as_array()
+            .ok_or("missing added_tokens")?;
+        let config_rows = config["added_tokens_decoder"]
+            .as_object()
+            .ok_or("missing tokenizer config added_tokens_decoder")?;
+        if added_rows.len() != config_rows.len() {
+            return Err("tokenizer config added tokens differ from tokenizer.json".to_owned());
+        }
+        let mut added = HashMap::with_capacity(added_rows.len());
+        let mut special_ids = Vec::new();
+        for (offset, row) in added_rows.iter().enumerate() {
+            let token = row["content"]
+                .as_str()
+                .ok_or("missing added token content")?;
+            let id = parse_token_id(&row["id"], "added_tokens")?;
+            if !token
+                .strip_prefix('<')
+                .and_then(|t| t.strip_suffix('>'))
+                .is_some_and(|inner| {
+                    !inner.is_empty()
+                        && inner
+                            .bytes()
+                            .all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
+                })
+                || ["single_word", "lstrip", "rstrip", "normalized"]
+                    .iter()
+                    .any(|key| row[key] != false)
+                || !row["special"].is_boolean()
+                // Hugging Face assigns new added IDs in file order after the model vocab.
+                || id != vocab.len() + offset
+                || vocab.contains_key(token)
+                || !vocab_ids.insert(id)
+                || added.insert(token.to_owned(), id as i64).is_some()
+            {
+                return Err(format!("unsupported added token {token:?}"));
+            }
+            let mut definition = row.as_object().ok_or("invalid added token")?.clone();
+            definition.remove("id");
+            if config_rows.get(&id.to_string()) != Some(&Value::Object(definition)) {
+                return Err(format!(
+                    "tokenizer config differs for added token {token:?}"
+                ));
+            }
+            if row["special"] == true {
+                special_ids.push(id as i64);
+            }
+        }
+
+        // Qwen2 can reconstruct the pipeline from tokenizer_config.json and
+        // register more tokens. Accept only the verified config's options.
+        let config_keys = [
+            "tokenizer_class",
+            "chat_template",
+            "model_max_length",
+            "added_tokens_decoder",
+            "add_bos_token",
+            "add_prefix_space",
+            "split_special_tokens",
+            "errors",
+            "clean_up_tokenization_spaces",
+            "pretokenize_regex",
+            "bos_token",
+            "eos_token",
+            "pad_token",
+            "unk_token",
+            "additional_special_tokens",
+            "extra_special_tokens",
+        ];
+        if !config
+            .as_object()
+            .is_some_and(|cfg| cfg.keys().all(|key| config_keys.contains(&key.as_str())))
+            || config["tokenizer_class"] != "Qwen2Tokenizer"
+            || config["pretokenize_regex"] != QWEN_SPLIT
+            || config["errors"] != "replace"
+            || [
+                "add_bos_token",
+                "add_prefix_space",
+                "split_special_tokens",
+                "clean_up_tokenization_spaces",
+            ]
+            .iter()
+            .any(|key| config[key] != false)
+        {
+            return Err("unsupported Qwen3.8 tokenizer_config.json settings".to_owned());
+        }
+        let is_special = |value: &Value| {
+            value
+                .as_str()
+                .and_then(|token| added.get(token))
+                .is_some_and(|id| special_ids.contains(id))
+        };
+        if ["bos_token", "eos_token", "pad_token", "unk_token"]
+            .iter()
+            .any(|key| !config[key].is_null() && !is_special(&config[key]))
+            || !config["additional_special_tokens"]
+                .as_array()
+                .is_some_and(|items| items.iter().all(is_special))
+            || !config["extra_special_tokens"]
+                .as_object()
+                .is_some_and(|items| items.values().all(is_special))
+        {
+            return Err("unsupported Qwen3.8 special token registration".to_owned());
+        }
+
+        special_ids.sort_unstable();
+        let [Some(start), Some(end), Some(think), Some(think_end)] =
+            QWEN_TEMPLATE_ATOMS.map(|atom| added.get(atom).copied())
+        else {
+            return Err("missing Qwen3.8 chat template markers".to_owned());
+        };
+        if INKLING2_DETECT_TOKENS
+            .iter()
+            .all(|token| added.contains_key(*token))
+        {
+            return Err(
+                "Inkling-2 markers are incompatible with native Qwen3.8 encoding".to_owned(),
+            );
+        }
+        Ok(Self {
+            bytes,
+            merges,
+            added,
+            special_ids,
+            atoms: [start, end, think, think_end],
+        })
+    }
+
+    fn supports_text(&self, text: &str) -> bool {
+        text.is_ascii()
+            && !text.contains("|>")
+            && !text.match_indices('<').any(|(at, _)| {
+                let suffix = &text[at..];
+                suffix.starts_with("<|")
+                    || self.added.keys().any(|token| suffix.starts_with(token))
+                    || QWEN_REPLY_TAGS
+                        .iter()
+                        .any(|(tag, _)| suffix.starts_with(tag))
+            })
+    }
+
+    fn try_encode_raw(&self, text: &str, cache: &mut PieceCache) -> Option<Vec<i64>> {
+        if !self.supports_text(text) {
+            return None;
+        }
+        let mut ids = Vec::with_capacity(text.len() / 4);
+        self.append_plain(&mut ids, text, cache);
+        Some(ids)
+    }
+
+    fn try_encode_chat(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        kwargs: Option<&Value>,
+        cache: &mut PieceCache,
+    ) -> Option<Vec<i64>> {
+        let thinking = match kwargs {
+            None | Some(Value::Null) => false,
+            Some(Value::Object(map)) if map.is_empty() => false,
+            Some(Value::Object(map)) if map.len() == 1 => map.get("enable_thinking")?.as_bool()?,
+            _ => return None,
+        };
+        if !tools.is_empty() || !messages.iter().any(|message| message.role == "user") {
+            return None;
+        }
+        let mut bytes = 0;
+        for (index, message) in messages.iter().enumerate() {
+            if !matches!(
+                (index, message.role.as_str()),
+                (0, "system") | (_, "user" | "assistant")
+            ) || message.native_fallback
+                || !message.extra.is_empty()
+                || !self.supports_text(&message.content)
+            {
+                return None;
+            }
+            let text = trim_template_text(&message.content);
+            // The helper's prompt guard switches to piecewise encoding on a
+            // partial added token at a message edge. Let it handle those seams.
+            if self.added.keys().any(|token| {
+                (1..token.len())
+                    .any(|i| text.starts_with(&token[i..]) || text.ends_with(&token[..i]))
+            }) {
+                return None;
+            }
+            bytes += text.len();
+        }
+
+        let [start, end, think, think_end] = self.atoms;
+        let mut ids = Vec::with_capacity(bytes / 4 + messages.len() * 8 + 12);
+        let system = messages.first().filter(|message| message.role == "system");
+        let system_text = system.map_or("", |message| trim_template_text(&message.content));
+        if thinking || !system_text.is_empty() {
+            ids.push(start);
+            let mut text = String::from("system\n");
+            if thinking {
+                text.push_str(QWEN_REASONING_INSTRUCTIONS);
+                if !system_text.is_empty() {
+                    text.push_str("\n\n");
+                }
+            }
+            text.push_str(system_text);
+            self.append_plain(&mut ids, &text, cache);
+            ids.push(end);
+            self.append_plain(&mut ids, "\n", cache);
+        }
+        for message in &messages[usize::from(system.is_some())..] {
+            ids.push(start);
+            let text = trim_template_text(&message.content);
+            if message.role == "assistant" {
+                self.append_plain(&mut ids, "assistant\n", cache);
+                ids.push(think);
+                self.append_plain(&mut ids, "\n\n", cache);
+                ids.push(think_end);
+                self.append_after_newlines(&mut ids, "\n\n", text, cache);
+            } else {
+                self.append_after_newlines(&mut ids, "user\n", text, cache);
+            }
+            ids.push(end);
+            self.append_plain(&mut ids, "\n", cache);
+        }
+        ids.push(start);
+        self.append_plain(&mut ids, "assistant\n", cache);
+        ids.push(think);
+        if thinking {
+            self.append_plain(&mut ids, "\n", cache);
+        } else {
+            self.append_plain(&mut ids, "\n\n", cache);
+            ids.push(think_end);
+            self.append_plain(&mut ids, "\n\n", cache);
+        }
+        Some(ids)
+    }
+
+    fn append_after_newlines(
+        &self,
+        ids: &mut Vec<i64>,
+        prefix: &str,
+        text: &str,
+        cache: &mut PieceCache,
+    ) {
+        // The template trims content. Its first byte therefore cannot
+        // extend the preceding newline match or be prefixed by that LF.
+        self.append_plain(ids, prefix, cache);
+        self.append_plain(ids, text, cache);
+    }
+
+    fn append_plain(&self, ids: &mut Vec<i64>, text: &str, cache: &mut PieceCache) {
+        let mut rest = text.as_bytes();
+        while !rest.is_empty() {
+            let end = qwen_ascii_piece_len(rest);
+            let piece = &rest[..end];
+            rest = &rest[end..];
+            if let [byte] = piece {
+                ids.push(i64::from(self.bytes[usize::from(*byte)]));
+                continue;
+            }
+            if let Some(cached) = cache.get(piece) {
+                ids.extend_from_slice(cached);
+                continue;
+            }
+            let start = ids.len();
+            if piece.len() <= SHORT_PIECE_BYTES {
+                let mut symbols = [0; SHORT_PIECE_BYTES];
+                for (&byte, id) in piece.iter().zip(symbols.iter_mut()) {
+                    *id = self.bytes[usize::from(byte)];
+                }
+                let mut len = piece.len();
+                while let Some((_, left, merged)) = symbols[..len]
+                    .windows(2)
+                    .enumerate()
+                    .filter_map(|(left, pair)| {
+                        let &(rank, merged) = self.merges.get(&(pair[0], pair[1]))?;
+                        Some((rank, left, merged))
+                    })
+                    .min()
+                {
+                    symbols[left] = merged;
+                    symbols.copy_within(left + 2..len, left + 1);
+                    len -= 1;
+                }
+                ids.extend(symbols[..len].iter().map(|&id| i64::from(id)));
+            } else {
+                self.merge_long_piece(piece, ids);
+            }
+            if piece.len() <= MAX_CACHED_PIECE_BYTES {
+                if cache.len() == PIECE_CACHE_CAPACITY {
+                    cache.clear();
+                }
+                cache.insert(piece.into(), ids[start..].into());
+            }
+        }
+    }
+
+    fn merge_long_piece(&self, piece: &[u8], ids: &mut Vec<i64>) {
+        struct Symbol {
+            id: u32,
+            prev: usize,
+            next: usize,
+        }
+        let len = piece.len();
+        // Keep original positions for leftmost tie-breaking. Stale heap
+        // entries are discarded after either neighbor has been merged.
+        let mut symbols: Vec<_> = piece
+            .iter()
+            .enumerate()
+            .map(|(pos, &byte)| Symbol {
+                id: self.bytes[usize::from(byte)],
+                prev: pos.checked_sub(1).unwrap_or(len),
+                next: pos + 1,
+            })
+            .collect();
+        let mut heap = BinaryHeap::new();
+        let queue = |heap: &mut BinaryHeap<_>, symbols: &[Symbol], left: usize| {
+            if let Some(right) = symbols.get(symbols[left].next)
+                && let Some(&(rank, merged)) = self.merges.get(&(symbols[left].id, right.id))
+            {
+                heap.push(Reverse((rank, left, merged)));
+            }
+        };
+        for left in 0..len - 1 {
+            queue(&mut heap, &symbols, left);
+        }
+        while let Some(Reverse((rank, left, merged))) = heap.pop() {
+            let right = symbols[left].next;
+            if right == len
+                || self.merges.get(&(symbols[left].id, symbols[right].id)) != Some(&(rank, merged))
+            {
+                continue;
+            }
+            let next = symbols[right].next;
+            symbols[right].next = len;
+            symbols[left].id = merged;
+            symbols[left].next = next;
+            if next != len {
+                symbols[next].prev = left;
+            }
+            let prev = symbols[left].prev;
+            if prev != len {
+                queue(&mut heap, &symbols, prev);
+            }
+            queue(&mut heap, &symbols, left);
+        }
+        let mut pos = 0;
+        while pos != len {
+            ids.push(i64::from(symbols[pos].id));
+            pos = symbols[pos].next;
+        }
+    }
+}
+
+fn qwen_ascii_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t'..=b'\r')
+}
+
+fn trim_template_text(text: &str) -> &str {
+    // Python str.strip (Jinja's trim) also strips ASCII information separators.
+    text.trim_matches(|ch: char| matches!(ch, ' ' | '\t'..='\r' | '\x1c'..='\x1f'))
+}
+
+fn qwen_ascii_piece_len(input: &[u8]) -> usize {
+    let first = input[0];
+    let linebreak = |b| matches!(b, b'\r' | b'\n');
+    let punctuation = |b: u8| !qwen_ascii_space(b) && !b.is_ascii_alphanumeric();
+    if first == b'\'' {
+        match input.get(1).map(u8::to_ascii_lowercase) {
+            Some(b's' | b't' | b'm' | b'd') => return 2,
+            Some(b'r' | b'v') if input.get(2).is_some_and(|b| b.eq_ignore_ascii_case(&b'e')) => {
+                return 3;
+            }
+            Some(b'l') if input.get(2).is_some_and(|b| b.eq_ignore_ascii_case(&b'l')) => return 3,
+            _ => {}
+        }
+    }
+
+    let prefix = usize::from(!first.is_ascii_alphanumeric() && !linebreak(first));
+    let letters = input[prefix..]
+        .iter()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    if letters != 0 {
+        return prefix + letters;
+    }
+    if first.is_ascii_digit() {
+        return 1;
+    }
+
+    let prefix = usize::from(first == b' ');
+    let punct = input[prefix..]
+        .iter()
+        .take_while(|&&b| punctuation(b))
+        .count();
+    if punct != 0 {
+        let end = prefix + punct;
+        return end + input[end..].iter().take_while(|&&b| linebreak(b)).count();
+    }
+
+    let mut end = 0;
+    let mut last_linebreak = 0;
+    while end < input.len() && qwen_ascii_space(input[end]) {
+        end += 1;
+        if linebreak(input[end - 1]) {
+            last_linebreak = end;
+        }
+    }
+    if last_linebreak != 0 {
+        last_linebreak
+    } else if end < input.len() && end > 1 {
+        // Greedy \s+ backtracks by one to satisfy (?!\S).
+        end - 1
+    } else {
+        end
+    }
+}
+
 fn parse_token_id(value: &Value, context: &str) -> Result<usize, String> {
     let raw = value
         .as_i64()
@@ -715,6 +1266,8 @@ pub struct TokenizerCommand {
     /// Parse `<checkpoint_dir>/tokenizer.json` once at startup for in-process
     /// `ByteLevel` detokenization (`--fast-native-detokenizer`, default false).
     pub native_detokenizer: bool,
+    /// Encode supported Qwen3.8 ASCII prompts in-process (default off).
+    pub native_tokenizer: bool,
 }
 
 type LineResult = Result<String, String>;
@@ -821,6 +1374,66 @@ impl TokenizerCommand {
     }
 }
 
+#[derive(Clone, Default)]
+struct NativeTokenizerModels {
+    encoder: Option<Arc<NativeByteLevelTokenizer>>,
+    decoder: Option<Arc<NativeByteLevelDetokenizer>>,
+}
+
+impl NativeTokenizerModels {
+    fn load(spec: &TokenizerCommand) -> Self {
+        if !spec.native_tokenizer && !spec.native_detokenizer {
+            return Self::default();
+        }
+        let files = read_checkpoint_tokenizer(&spec.checkpoint_dir);
+        let encoder = spec
+            .native_tokenizer
+            .then(|| match &files {
+                Ok((root, config)) => NativeByteLevelTokenizer::from_checkpoint_values(
+                    &spec.checkpoint_dir,
+                    root,
+                    config.as_ref(),
+                ),
+                Err(reason) => Err(reason.clone()),
+            })
+            .and_then(|encoder| match encoder {
+                Ok(encoder) => {
+                    eprintln!("native byte-level tokenizer: on");
+                    Some(Arc::new(encoder))
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "native byte-level tokenizer: falling back to helper subprocess ({reason})"
+                    );
+                    None
+                }
+            });
+        let decoder = spec.native_detokenizer.then(|| match &files {
+            Ok((root, config)) => NativeByteLevelDetokenizer::from_checkpoint_values(root, config.as_ref()),
+            Err(reason) => Err(reason.clone()),
+        }).and_then(|decoder| match decoder {
+            Ok(decoder) => {
+                eprintln!(
+                    "native byte-level detokenizer: on (vocab={}, added={}, inkling2={})",
+                    decoder.vocab_len(),
+                    decoder.added_len(),
+                    decoder.is_inkling2()
+                );
+                Some(Arc::new(decoder))
+            }
+            Err(reason) => {
+                eprintln!("native byte-level detokenizer: falling back to helper subprocess ({reason})");
+                None
+            }
+        });
+        Self { encoder, decoder }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.encoder.is_some() && self.decoder.is_some()
+    }
+}
+
 /// One long-lived helper process; a transport-failed call is retried
 /// once against a freshly spawned helper. A call that exceeds
 /// `spec.read_timeout` is not retried (it would likely time out again):
@@ -829,7 +1442,8 @@ impl TokenizerCommand {
 pub struct PersistentTokenizer {
     scalar_decode_only: bool,
     spec: TokenizerCommand,
-    native_detok: Option<Arc<NativeByteLevelDetokenizer>>,
+    native: NativeTokenizerModels,
+    piece_cache: PieceCache,
     child: Option<Child>,
     writer: Option<Writer>,
     lines: Option<mpsc::Receiver<LineResult>>,
@@ -838,61 +1452,95 @@ pub struct PersistentTokenizer {
 
 impl PersistentTokenizer {
     pub fn new(spec: TokenizerCommand) -> Result<Self, String> {
-        let native_detok = if spec.native_detokenizer {
-            match NativeByteLevelDetokenizer::load_from_checkpoint_dir(&spec.checkpoint_dir) {
-                Ok(detok) => {
-                    eprintln!(
-                        "native byte-level detokenizer: on (vocab={}, added={}, inkling2={})",
-                        detok.vocab_len(),
-                        detok.added_len(),
-                        detok.is_inkling2()
-                    );
-                    Some(Arc::new(detok))
-                }
-                Err(reason) => {
-                    eprintln!(
-                        "native byte-level detokenizer: falling back to helper subprocess ({reason})"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        Self::new_with_native_detok(spec, native_detok)
+        let native = NativeTokenizerModels::load(&spec);
+        Self::with_native(spec, native)
     }
 
-    pub fn new_with_native_detok(
+    /// The two worker threads share one immutable model load. Each owns its
+    /// cache and fallback subprocess, so a blocked fallback cannot lock the peer.
+    pub fn worker_startup(
         spec: TokenizerCommand,
-        native_detok: Option<Arc<NativeByteLevelDetokenizer>>,
-    ) -> Result<Self, String> {
+    ) -> (
+        impl FnOnce() -> Result<Self, String> + Send,
+        impl FnOnce() -> Result<Self, String> + Send,
+    ) {
+        let shared = Arc::new(OnceLock::<NativeTokenizerModels>::new());
+        let prompt_shared = Arc::clone(&shared);
+        let mut prompt = spec.clone();
+        (
+            move || {
+                if prompt.native_tokenizer {
+                    let native = prompt_shared
+                        .get_or_init(|| NativeTokenizerModels::load(&prompt))
+                        .clone();
+                    Self::with_native(prompt, native)
+                } else {
+                    prompt.native_detokenizer = false;
+                    Self::new(prompt)
+                }
+            },
+            move || {
+                if spec.native_tokenizer {
+                    let native = shared
+                        .get_or_init(|| NativeTokenizerModels::load(&spec))
+                        .clone();
+                    Self::with_native(spec, native)
+                } else {
+                    Self::new(spec)
+                }
+            },
+        )
+    }
+
+    fn with_native(spec: TokenizerCommand, native: NativeTokenizerModels) -> Result<Self, String> {
         let mut tokenizer = Self {
             scalar_decode_only: false,
             spec,
-            native_detok,
+            native,
+            piece_cache: PieceCache::new(),
             child: None,
             writer: None,
             lines: None,
             container: None,
         };
-        tokenizer.respawn()?;
-        // The splitters act on marked tags only: with a helper that cannot
-        // mark them no reply would ever close its thinking or return a
-        // tool call, silently. A helper from an older tree fails here.
-        tokenizer
-            .call_once(&json!({"op": "decode_marked", "ids": []}), parse_response)
-            .map_err(|error| {
-                format!(
-                    "the tokenizer helper does not answer decode_marked ({error}); \
-                     the server binary and tools/tokenize_prompt.py must come from the same tree"
-                )
-            })?;
+        if !tokenizer.native.is_complete() {
+            tokenizer.start_helper()?;
+        }
         Ok(tokenizer)
+    }
+
+    fn start_helper(&mut self) -> Result<(), String> {
+        self.respawn()?;
+        // The reply splitters require marked tags, including after lazy startup.
+        if let Err(error) =
+            self.call_once(&json!({"op": "decode_marked", "ids": []}), parse_response)
+        {
+            self.kill();
+            return Err(format!(
+                "the tokenizer helper does not answer decode_marked ({error}); \
+                 the server binary and tools/tokenize_prompt.py must come from the same tree"
+            ));
+        }
+        Ok(())
     }
 
     /// Returns `true` when in-process native ByteLevel detokenization is active.
     pub fn has_native_detokenizer(&self) -> bool {
-        self.native_detok.is_some()
+        self.native.decoder.is_some()
+    }
+
+    /// Encodes raw text without a chat template or wrapping special tokens.
+    pub fn encode_raw(&mut self, text: &str) -> Result<Vec<i64>, TokenizerError> {
+        if let Some(native) = &self.native.encoder
+            && let Some(ids) = native.try_encode_raw(text, &mut self.piece_cache)
+        {
+            return Ok(ids);
+        }
+        self.call(
+            &json!({"op": "encode_raw", "text": text}),
+            parse_prompt_response,
+        )?
+        .into_ids(true)
     }
 
     fn decode_via_helper(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
@@ -999,6 +1647,9 @@ impl PersistentTokenizer {
         request: &Value,
         parse: fn(&str) -> Result<T, TokenizerError>,
     ) -> Result<T, TokenizerError> {
+        if self.child.is_none() && self.native.is_complete() {
+            self.start_helper().map_err(TokenizerError::unavailable)?;
+        }
         match self.call_once(request, parse) {
             Ok(response) => Ok(response),
             // Helper-level errors are input problems on a live process;
@@ -1077,7 +1728,7 @@ fn parse_python_prompt_ids(line: &str) -> Option<Vec<i64>> {
 }
 
 impl PromptResponse {
-    fn into_ids(self) -> Result<Vec<i64>, TokenizerError> {
+    fn into_ids(self, allow_empty: bool) -> Result<Vec<i64>, TokenizerError> {
         let ids = match self {
             Self::Ids(ids) => ids,
             Self::Other(response) => response["prompt_ids"]
@@ -1093,7 +1744,7 @@ impl PromptResponse {
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         };
-        if ids.is_empty() {
+        if !allow_empty && ids.is_empty() {
             return Err(TokenizerError::helper("the templated prompt is empty"));
         }
         Ok(ids)
@@ -1107,6 +1758,12 @@ impl Tokenizer for PersistentTokenizer {
         tools: &[Value],
         chat_template_kwargs: Option<&Value>,
     ) -> Result<Vec<i64>, TokenizerError> {
+        if let Some(native) = &self.native.encoder
+            && let Some(ids) =
+                native.try_encode_chat(messages, tools, chat_template_kwargs, &mut self.piece_cache)
+        {
+            return Ok(ids);
+        }
         let messages: Vec<Value> = messages.iter().map(Message::to_json).collect();
         self.call(
             &json!({
@@ -1117,14 +1774,14 @@ impl Tokenizer for PersistentTokenizer {
             }),
             parse_prompt_response,
         )?
-        .into_ids()
+        .into_ids(false)
     }
 
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
         if ids.is_empty() {
             return Ok(String::new());
         }
-        if let Some(native) = &self.native_detok
+        if let Some(native) = &self.native.decoder
             && let Some(result) = native.try_decode_marked(ids)
         {
             return result;
@@ -1133,7 +1790,7 @@ impl Tokenizer for PersistentTokenizer {
     }
 
     fn decode_marked_batch(&mut self, rows: &[&[i32]]) -> Vec<DecodedRow> {
-        if let Some(native) = self.native_detok.clone() {
+        if let Some(native) = self.native.decoder.clone() {
             return rows
                 .iter()
                 .map(|ids| {
@@ -1195,6 +1852,19 @@ impl Tokenizer for PersistentTokenizer {
         added: &str,
         plain: &[&str],
     ) -> Result<(Option<i64>, Vec<Vec<i64>>), TokenizerError> {
+        if let Some(native) = &self.native.encoder
+            && plain.iter().all(|text| text.is_ascii())
+        {
+            let ids = plain
+                .iter()
+                .map(|text| {
+                    let mut ids = Vec::new();
+                    native.append_plain(&mut ids, text, &mut self.piece_cache);
+                    ids
+                })
+                .collect();
+            return Ok((native.added.get(added).copied(), ids));
+        }
         let response = self.call(
             &json!({"op": "token_ids", "added": added, "plain": plain}),
             parse_response,
@@ -1217,6 +1887,9 @@ impl Tokenizer for PersistentTokenizer {
     }
 
     fn special_token_ids(&mut self) -> Result<Vec<i64>, TokenizerError> {
+        if let Some(native) = &self.native.encoder {
+            return Ok(native.special_ids.clone());
+        }
         let response = self.call(&json!({"op": "special_token_ids"}), parse_response)?;
         response["ids"]
             .as_array()
@@ -1601,7 +2274,7 @@ mod tests {
 
     #[test]
     fn prompt_replies_preserve_helper_error_and_id_validation() {
-        let ids = |line: &str| parse_prompt_response(line)?.into_ids();
+        let ids = |line: &str| parse_prompt_response(line)?.into_ids(false);
         assert_eq!(
             ids(r#"{"prompt_ids": [0, 9, 999999999]}"#).unwrap(),
             [0, 9, 999999999]
@@ -1665,6 +2338,7 @@ mod tests {
                 &[Message {
                     role: "user".into(),
                     content: "hé".into(),
+                    native_fallback: false,
                     extra: serde_json::Map::new(),
                 }],
                 &[],
@@ -1751,12 +2425,14 @@ mod tests {
             checkpoint_dir: dir.clone(),
             read_timeout: Duration::from_secs(5),
             prefix_cache: false,
+            native_tokenizer: false,
             native_detokenizer: false,
         };
         let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
         let mut messages = vec![Message {
             role: "user".into(),
             content: "hi".into(),
+            native_fallback: false,
             extra: serde_json::Map::new(),
         }];
         assert_eq!(tokenizer.encode_chat(&messages, &[], None).unwrap(), [4, 5]);
@@ -1768,6 +2444,7 @@ mod tests {
         messages.push(Message {
             role: "assistant".into(),
             content: String::new(),
+            native_fallback: false,
             extra: serde_json::Map::from_iter([("tool_calls".to_owned(), json!([call]))]),
         });
         let echoed = tokenizer.encode_chat(&messages, &tools, None).unwrap();
@@ -1853,6 +2530,7 @@ mod tests {
             checkpoint_dir: dir.clone(),
             read_timeout: Duration::from_millis(300),
             prefix_cache: false,
+            native_tokenizer: false,
             native_detokenizer: false,
         };
         let mut tokenizer = PersistentTokenizer::new(spec).unwrap();
@@ -1920,6 +2598,349 @@ mod tests {
                 {"id": 307, "content": "<strip_tok>", "single_word": false, "lstrip": true, "rstrip": false, "normalized": false, "special": false}
             ]
         })
+    }
+
+    fn native_tokenizer_fixture() -> (Value, Value) {
+        let mut root = build_qwen_test_tokenizer_json();
+        let mut vocab: serde_json::Map<_, _> = (0u8..=255)
+            .map(|byte| (gpt2_byte_to_char(byte).to_string(), json!(byte)))
+            .collect();
+        for (id, token) in (256..).zip(["aa", "ab", "bc", "baa"]) {
+            vocab.insert(token.to_owned(), json!(id));
+        }
+        let added = root["added_tokens"].as_array_mut().unwrap();
+        added.pop(); // Strip flags are deliberately unsupported by the encoder.
+        for (offset, row) in added.iter_mut().enumerate() {
+            row["id"] = json!(vocab.len() + offset);
+        }
+        root["model"]["vocab"] = Value::Object(vocab);
+        root["pre_tokenizer"] = json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": QWEN_SPLIT}, "behavior": "Isolated", "invert": false},
+                root["decoder"],
+            ],
+        });
+        root["post_processor"] = root["decoder"].clone();
+        let config_rows = root["added_tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let mut definition = row.as_object().unwrap().clone();
+                let id = definition.remove("id").unwrap().to_string();
+                (id, Value::Object(definition))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let config = json!({
+            "tokenizer_class": "Qwen2Tokenizer",
+            "added_tokens_decoder": config_rows,
+            "add_bos_token": false, "add_prefix_space": false,
+            "split_special_tokens": false, "clean_up_tokenization_spaces": false,
+            "errors": "replace", "pretokenize_regex": QWEN_SPLIT,
+            "additional_special_tokens": ["<|im_start|>", "<|im_end|>"],
+            "extra_special_tokens": {},
+        });
+        (root, config)
+    }
+
+    fn message(role: &str, content: &str) -> Message {
+        Message {
+            role: role.to_owned(),
+            content: content.to_owned(),
+            native_fallback: false,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn native_tokenizer_ascii_split_matches_regex_order() {
+        for (text, expected) in [
+            (
+                "I'm can't we'd you've we're he'll it's",
+                &[
+                    "I", "'m", " can", "'t", " we", "'d", " you", "'ve", " we", "'re", " he",
+                    "'ll", " it", "'s",
+                ][..],
+            ),
+            (
+                "'S 'T\n'Re\n'Ve\n'M\n'LL\n'D",
+                &[
+                    "'S", " '", "T", "\n", "'Re", "\n", "'Ve", "\n", "'M", "\n", "'LL", "\n", "'D",
+                ],
+            ),
+            ("A123 B42", &["A", "1", "2", "3", " B", "4", "2"]),
+            ("hi!??\r\nbye", &["hi", "!??\r\n", "bye"]),
+            (" \t\r\n  \n\t  Y", &[" \t\r\n  \n", "\t ", " Y"]),
+            (
+                "X \t 42 \x0b\x0c",
+                &["X", " \t", " ", "4", "2", " \x0b\x0c"],
+            ),
+            (
+                "!\x1c!\x0b!\x0c!\tword\x1fZ",
+                &["!\x1c!", "\x0b", "!", "\x0c", "!", "\tword", "\x1fZ"],
+            ),
+            (
+                "a   b   !   4 ",
+                &["a", "  ", " b", "  ", " !", "  ", " ", "4", " "],
+            ),
+        ] {
+            let mut rest = text;
+            let mut got = Vec::new();
+            while !rest.is_empty() {
+                let len = qwen_ascii_piece_len(rest.as_bytes());
+                assert!(len != 0);
+                let (piece, tail) = rest.split_at(len);
+                got.push(piece);
+                rest = tail;
+            }
+            assert_eq!(got, expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn native_tokenizer_bpe_resolves_rank_and_leftmost_ties() {
+        let (mut root, config) = native_tokenizer_fixture();
+        root["model"]["merges"] = json!(["b c", ["a", "a"], "a b", ["b", "aa"]]);
+        let model = NativeByteLevelTokenizer::from_values(&root, &config).unwrap();
+        let mut cache = PieceCache::new();
+        for _ in 0..2 {
+            // bc outranks ab; in aaa the leftmost aa wins.
+            assert_eq!(
+                model.try_encode_raw("abc aaa", &mut cache).unwrap(),
+                [97, 258, 32, 256, 97]
+            );
+            // Exercise the heap and stale candidates beyond the short-piece limit.
+            assert_eq!(
+                model
+                    .try_encode_raw("baaaabaaaaaaabaaaa", &mut cache)
+                    .unwrap(),
+                [259, 256, 259, 256, 256, 257, 256, 256],
+            );
+        }
+        let piece = "a".repeat(131_073);
+        let ids = model.try_encode_raw(&piece, &mut cache).unwrap();
+        assert_eq!(ids.len(), 65_537);
+        assert!(ids[..65_536].iter().all(|&id| id == 256));
+        assert_eq!(ids[65_536], 97);
+        assert!(!cache.contains_key(piece.as_bytes()));
+    }
+
+    #[test]
+    fn native_tokenizer_renders_both_qwen_thinking_modes() {
+        let (root, config) = native_tokenizer_fixture();
+        let model = NativeByteLevelTokenizer::from_values(&root, &config).unwrap();
+        let mut cache = PieceCache::new();
+        fn render(ids: Vec<i64>) -> String {
+            ids.into_iter()
+                .map(|id| match id {
+                    260 => "<|im_end|>".to_owned(),
+                    261 => "<|im_start|>".to_owned(),
+                    262 => "<think>".to_owned(),
+                    263 => "</think>".to_owned(),
+                    byte => char::from(byte as u8).to_string(),
+                })
+                .collect()
+        }
+        let messages = [
+            message("system", "\x1c Be terse. \x1f"),
+            message("user", "  Hi!\n"),
+            message("assistant", "\tHello. "),
+        ];
+        let history = "<|im_start|>user\nHi!<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHello.<|im_end|>\n";
+        let off = format!(
+            "<|im_start|>system\nBe terse.<|im_end|>\n{history}<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+        let on = format!(
+            "<|im_start|>system\n{QWEN_REASONING_INSTRUCTIONS}\n\nBe terse.<|im_end|>\n{history}<|im_start|>assistant\n<think>\n"
+        );
+        for (kwargs, expected) in [
+            (None, &off),
+            (Some(json!({"enable_thinking": false})), &off),
+            (Some(json!({"enable_thinking": true})), &on),
+        ] {
+            let ids = model
+                .try_encode_chat(&messages, &[], kwargs.as_ref(), &mut cache)
+                .unwrap();
+            assert_eq!(&render(ids), expected);
+        }
+
+        let empty_system = [message("system", " \n "), message("user", "")];
+        for (thinking, system) in [
+            (false, String::new()),
+            (
+                true,
+                format!("<|im_start|>system\n{QWEN_REASONING_INSTRUCTIONS}<|im_end|>\n"),
+            ),
+        ] {
+            let ids = model
+                .try_encode_chat(
+                    &empty_system,
+                    &[],
+                    Some(&json!({"enable_thinking": thinking})),
+                    &mut cache,
+                )
+                .unwrap();
+            let end = if thinking { "" } else { "\n</think>\n\n" };
+            assert_eq!(
+                render(ids),
+                format!(
+                    "{system}<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>\n{end}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn native_tokenizer_defers_unsupported_inputs() {
+        let (root, config) = native_tokenizer_fixture();
+        assert!(
+            NativeByteLevelTokenizer::from_checkpoint_values(Path::new("."), &root, Some(&config))
+                .unwrap_err()
+                .contains("unrecognized")
+        );
+        let mut wrong_ids = root.clone();
+        let mut wrong_config = config.clone();
+        wrong_ids["added_tokens"][0]["id"] = json!(999);
+        let config_tokens = wrong_config["added_tokens_decoder"]
+            .as_object_mut()
+            .unwrap();
+        let old = config_tokens.remove("260").unwrap();
+        config_tokens.insert("999".to_owned(), old);
+        assert!(NativeByteLevelTokenizer::from_values(&wrong_ids, &wrong_config).is_err());
+
+        let model = NativeByteLevelTokenizer::from_values(&root, &config).unwrap();
+        let mut cache = PieceCache::new();
+        for text in [
+            "cafe\u{261}",
+            "<tool_response>",
+            "<|unknown",
+            "x|>y",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+        ] {
+            assert!(model.try_encode_raw(text, &mut cache).is_none(), "{text:?}");
+            assert!(
+                model
+                    .try_encode_chat(&[message("user", text)], &[], None, &mut cache)
+                    .is_none()
+            );
+        }
+        let messages = [message("user", "hi")];
+        for kwargs in [
+            json!(false),
+            json!({"enable_thinking": 0}),
+            json!({"enable_thinking": true, "reasoning_effort": "medium"}),
+            json!({"other": false}),
+        ] {
+            assert!(
+                model
+                    .try_encode_chat(&messages, &[], Some(&kwargs), &mut cache)
+                    .is_none()
+            );
+        }
+        assert!(
+            model
+                .try_encode_chat(&messages, &[json!({"tool": 1})], None, &mut cache)
+                .is_none()
+        );
+
+        let mut extra = message("user", "hi");
+        extra.extra.insert("name".to_owned(), json!("sender"));
+        let mut multipart = message("user", "hi");
+        multipart.native_fallback = true;
+        for messages in [
+            vec![message("assistant", "no user")],
+            vec![message("user", "hi"), message("developer", "unknown")],
+            vec![message("user", "hi"), message("system", "late")],
+            vec![message("user", "a<thi")],
+            vec![message("user", "/think> here")],
+            vec![extra],
+            vec![multipart],
+        ] {
+            assert!(
+                model
+                    .try_encode_chat(&messages, &[], None, &mut cache)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn native_tokenizer_and_detokenizer_start_helper_on_first_fallback() {
+        let dir =
+            std::env::temp_dir().join(format!("sm80-native-tokenizer-lazy-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("fake_helper.py");
+        let spawned = dir.join("spawned");
+        std::fs::write(
+            &script,
+            r#"import json, os, pathlib, sys
+with open(pathlib.Path(__file__).with_name("spawned"), "a") as f:
+    print(os.getpid(), file=f)
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req["op"]
+    if op == "decode_marked":
+        out = {"text": "helper" if req["ids"] else ""}
+    elif op == "encode_raw":
+        out = {"prompt_ids": [900]}
+    else:
+        out = {"prompt_ids": [901]}
+    print(json.dumps(out), flush=True)
+"#,
+        )
+        .unwrap();
+        let spec = TokenizerCommand {
+            python: PathBuf::from("python3"),
+            helper: script,
+            command: None,
+            checkpoint_dir: dir.clone(),
+            read_timeout: Duration::from_secs(5),
+            prefix_cache: false,
+            native_tokenizer: true,
+            native_detokenizer: true,
+        };
+        let (root, config) = native_tokenizer_fixture();
+        let native = NativeTokenizerModels {
+            encoder: Some(Arc::new(
+                NativeByteLevelTokenizer::from_values(&root, &config).unwrap(),
+            )),
+            decoder: Some(Arc::new(
+                NativeByteLevelDetokenizer::from_value(&root).unwrap(),
+            )),
+        };
+        let mut tokenizer = PersistentTokenizer::with_native(spec, native).unwrap();
+        assert_eq!(tokenizer.encode_raw("ok").unwrap(), [111, 107]);
+        assert_eq!(tokenizer.decode(&[111, 107]).unwrap(), "ok");
+        assert_eq!(
+            tokenizer.token_ids("</think>", &["\n"]).unwrap(),
+            (Some(263), vec![vec![10]])
+        );
+        assert_eq!(tokenizer.special_token_ids().unwrap(), [260, 261]);
+        assert_eq!(
+            tokenizer
+                .encode_chat(&[message("user", "ok")], &[], None)
+                .unwrap()[0],
+            261
+        );
+        assert!(!spawned.exists());
+        assert_eq!(tokenizer.encode_raw("caf\u{e9}").unwrap(), [900]);
+        assert_eq!(
+            tokenizer
+                .encode_chat(&[message("user", "<think>")], &[], None)
+                .unwrap(),
+            [901]
+        );
+        assert_eq!(tokenizer.decode(&[1000]).unwrap(), "helper");
+        assert_eq!(
+            std::fs::read_to_string(&spawned).unwrap().lines().count(),
+            1
+        );
+        drop(tokenizer);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2161,6 +3182,7 @@ mod tests {
             checkpoint_dir: dir.clone(),
             read_timeout: Duration::from_secs(5),
             prefix_cache: false,
+            native_tokenizer: false,
             native_detokenizer: false,
         };
         let mut tok_off = PersistentTokenizer::new(off_spec).unwrap();
@@ -2184,6 +3206,7 @@ mod tests {
             checkpoint_dir: dir.clone(),
             read_timeout: Duration::from_secs(5),
             prefix_cache: false,
+            native_tokenizer: false,
             native_detokenizer: true,
         };
         let mut tok_on = PersistentTokenizer::new(on_spec).unwrap();
@@ -2191,6 +3214,7 @@ mod tests {
         let msg = [Message {
             role: "user".into(),
             content: "hi".into(),
+            native_fallback: false,
             extra: serde_json::Map::new(),
         }];
         assert_eq!(tok_on.encode_chat(&msg, &[], None).unwrap(), vec![10, 20]);
@@ -2218,6 +3242,7 @@ mod tests {
             checkpoint_dir: dir.clone(),
             read_timeout: Duration::from_secs(5),
             prefix_cache: false,
+            native_tokenizer: false,
             native_detokenizer: true,
         };
         let mut tok_fb = PersistentTokenizer::new(fallback_spec).unwrap();

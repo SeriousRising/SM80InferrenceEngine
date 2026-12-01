@@ -709,6 +709,11 @@ def serve_one(tokenizer, line, prefix_cache=None):
             if not ids:
                 raise ValueError("the templated prompt is empty")
             return {"prompt_ids": ids}
+        if op == "encode_raw":
+            text = request.get("text")
+            if not isinstance(text, str):
+                raise ValueError("raw text must be a string")
+            return {"prompt_ids": tokenizer.encode(text, add_special_tokens=False)}
         if op == "decode":  # plain text, for a server built before the reply tags were marked
             ids = valid_ids(request.get("ids"), allow_empty=True)
             return {"text": tokenizer.decode(ids, skip_special_tokens=True) if ids else ""}

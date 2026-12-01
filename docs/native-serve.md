@@ -787,24 +787,32 @@ unchanged, and no field is added.
   split either. The one-shot `--decode-ids` prints unmarked text.
   Check against the real tokenizer: `tools/check_content_markers.py
   --checkpoint-dir DIR`, cases `(e)`.
-- **Tokenizer: one persistent helper.** `tools/tokenize_prompt.py
+- **Tokenizer helpers.** `tools/tokenize_prompt.py
   --serve` (usually via `--tokenizer-command ../tools/tokenize_image.sh`,
-  which now passes `-i` to docker in this mode) speaks JSON lines:
+  which passes `-i` to Docker in this mode) speaks JSON lines.
   `{"op":"encode_chat","messages":[...],"tools":[...],"chat_template_kwargs":...}` →
-  `{"prompt_ids":[...]}`, `{"op":"decode","ids":[...]}` → `{"text":...}`
-  (marked, see "Reply tags are tokens" above), and
+  `{"prompt_ids":[...]}`, `{"op":"encode_raw","text":"..."}` → `{"prompt_ids":[...]}`,
+  `{"op":"decode_marked","ids":[...]}` → `{"text":...}` (see "Reply tags
+  are tokens" above), and
   `{"op":"token_ids","added":"<tool_call>","plain":["\n","<"]}` →
-  `{"added":248058,"plain":[[198],[27]]}` (asked at start, only
-  with `--tool-call-header-newline` or `--thinking-budget`).
-  It is spawned once at startup (before engine load, so a bad command
-  fails fast); a dead helper is respawned once per failed call, while
-  helper-level errors (bad template input) surface as 400s without a
-  respawn. Every call has a read deadline
+  `{"added":248058,"plain":[[198],[27]]}`. The server uses token lookups
+  for tool-call headers and thinking markers.
+  Each worker normally starts its helper during engine startup.
+  A dead helper is respawned once per failed call. Helper-level errors
+  such as invalid template input surface as 400s without a respawn.
+  Every helper call has a read deadline
   (`--tokenizer-timeout-secs`, default 30 s): on expiry the helper is
   killed and respawned, that request fails 500 (not 400), and an
   unrecoverable helper (respawn/second failure) is 503.
   Detokenization in `sm80-generate` was this helper's one-shot
   `--decode-ids` at the end of the run; serve needs it incrementally.
+- **`--fast-native-tokenizer`** encodes supported Qwen3.8 ASCII text and chat
+  in-process with a bounded BPE piece cache. The runtime verifies the tokenizer
+  files and chat template before using the fast path. Unicode, literal control
+  markers, tools, and chat fields outside the supported text-only format go
+  through the Python helper. With `--fast-native-detokenizer` also active, the
+  workers share one tokenizer file parse and each starts its helper on its first
+  fallback. Both flags default off and use no VRAM.
 - **Incremental detokenization.** Both serving modes forward committed
   batches to a detokenization thread. `WindowDetokenizer` decodes the
   trailing IDs on each batch. Once the window grows beyond 32 IDs, it

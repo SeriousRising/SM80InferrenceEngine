@@ -98,6 +98,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --fast-startup-parallel      Wave V5C opt-in multi-threaded single-pass startup: overlaps parallel PLE shard hashing with concurrent Rank 0 & Rank 1 single-pass upload+SHA-256 (default off; 100% verified)\n\
                      --fast-startup-single-pass   Wave V5C opt-in single-pass hash-during-upload for inline .qep tensors and 8-wide AVX2 batched 256 MiB ping-pong device upload (default off; 100% verified)\n\
                      --fast-tokenizer-ipc         enable tokenizer prefix+exact cache, pipelined prompt encoder queue, fast stream/non-stream detok, and TCP_NODELAY (default off; byte-identical)\n\
+                     --fast-native-tokenizer      encode supported Qwen3.8 ASCII prompts in-process (default off; 0 B extra VRAM)\n\
                      --fast-native-detokenizer    enable in-process Rust ByteLevel detokenizer parsed once from checkpoint tokenizer.json (default off; 0 B extra VRAM; falls back cleanly to helper if unsupported)\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
@@ -116,6 +117,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 serve.fast_tokenizer_ipc = true;
                 engine.fast_tokenizer_ipc = true;
             }
+            "--fast-native-tokenizer" => engine.fast_native_tokenizer = true,
             "--fast-native-detokenizer" => engine.fast_native_detokenizer = true,
             "--model-card-sampling" => serve.model_card_sampling = true,
             "--check-topk" => engine.check_topk = true,
@@ -691,9 +693,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     scope.spawn(move || {
                         if batched {
                             spawn_worker_batched_with_fast_ipc(fast_ipc, move || {
-                                let mut tok_cmd = config.tokenizer_command()?;
-                                let tok_cmd_detok = tok_cmd.clone();
-                                tok_cmd.native_detokenizer = false;
+                                let (start_tokenizer, start_detok) =
+                                    PersistentTokenizer::worker_startup(config.tokenizer_command()?);
                                 let (mut loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
                                     || {
                                         load_inkling2_engine_shared(
@@ -706,8 +707,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                         )
                                         .map_err(|error| describe(&*error))
                                     },
-                                    move || PersistentTokenizer::new(tok_cmd),
-                                    move || PersistentTokenizer::new(tok_cmd_detok),
+                                    start_tokenizer,
+                                    start_detok,
                                 )?;
                                 let (inkling2_ids, control_ids) = config.resolve_inkling_loop_cd_tokens(&mut tokenizer)?;
                                 if !control_ids.is_empty() {
@@ -748,9 +749,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             })
                         } else {
                             spawn_worker(eos, move || {
-                                let mut tok_cmd = config.tokenizer_command()?;
-                                let tok_cmd_detok = tok_cmd.clone();
-                                tok_cmd.native_detokenizer = false;
+                                let (start_tokenizer, start_detok) =
+                                    PersistentTokenizer::worker_startup(config.tokenizer_command()?);
                                 let (mut loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
                                     || {
                                         load_inkling2_engine_shared(
@@ -763,8 +763,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                         )
                                         .map_err(|error| describe(&*error))
                                     },
-                                    move || PersistentTokenizer::new(tok_cmd),
-                                    move || PersistentTokenizer::new(tok_cmd_detok),
+                                    start_tokenizer,
+                                    start_detok,
                                 )?;
                                 let (inkling2_ids, control_ids) = config.resolve_inkling_loop_cd_tokens(&mut tokenizer)?;
                                 if !control_ids.is_empty() {
@@ -868,16 +868,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     move |contexts| {
                         // Validate tokenizer config before spawning helpers or loading the engine
                         // so invalid `--tokenizer-command` config fails fast immediately.
-                        let mut tok_cmd = config.tokenizer_command()?;
-                        let tok_cmd_detok = tok_cmd.clone();
-                        tok_cmd.native_detokenizer = false;
+                        let (start_tokenizer, start_detok) =
+                            PersistentTokenizer::worker_startup(config.tokenizer_command()?);
                         let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
                             || {
                                 load_engine_batched(contexts, &config, false)
                                     .map_err(|error| describe(&*error))
                             },
-                            move || PersistentTokenizer::new(tok_cmd),
-                            move || PersistentTokenizer::new(tok_cmd_detok),
+                            start_tokenizer,
+                            start_detok,
                         )?;
                         // Only the flag asks the helper for ids.
                         let header = config
@@ -919,13 +918,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     // Validate tokenizer config before spawning helpers or loading the engine
                     // so invalid `--tokenizer-command` config fails fast immediately.
                     // Serial prompt encoding remains on the engine thread.
-                    let mut tok_cmd = config.tokenizer_command()?;
-                    let tok_cmd_detok = tok_cmd.clone();
-                    tok_cmd.native_detokenizer = false;
+                    let (start_tokenizer, start_detok) =
+                        PersistentTokenizer::worker_startup(config.tokenizer_command()?);
                     let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
                         || load_engine(contexts, &config, false).map_err(|error| describe(&*error)),
-                        move || PersistentTokenizer::new(tok_cmd),
-                        move || PersistentTokenizer::new(tok_cmd_detok),
+                        start_tokenizer,
+                        start_detok,
                     )?;
                     Ok((
                         Box::new(NativeEngine::new(loaded, &config))
@@ -982,6 +980,29 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<super::Arguments>, String> {
         arguments_from(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn native_tokenizer_cli_is_opt_in_and_independent_of_detokenizer() {
+        for (flags, encode, decode) in [
+            (&[][..], false, false),
+            (&["--fast-native-tokenizer"][..], true, false),
+            (&["--fast-native-detokenizer"][..], false, true),
+            (
+                &["--fast-native-tokenizer", "--fast-native-detokenizer"][..],
+                true,
+                true,
+            ),
+        ] {
+            let mut args = vec!["--mock-engine", "--checkpoint-dir", "checkpoint"];
+            args.extend_from_slice(flags);
+            let engine = parse(&args).unwrap().unwrap().engine;
+            assert_eq!(engine.fast_native_tokenizer, encode);
+            assert_eq!(engine.fast_native_detokenizer, decode);
+            let spec = engine.tokenizer_command().unwrap();
+            assert_eq!(spec.native_tokenizer, encode);
+            assert_eq!(spec.native_detokenizer, decode);
+        }
     }
 
     #[test]

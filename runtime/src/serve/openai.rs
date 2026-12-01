@@ -67,6 +67,8 @@ pub struct Message {
     pub role: String,
     /// Flattened text; empty for an assistant message without content.
     pub content: String,
+    /// The request had fields or content forms outside native text-only chat.
+    pub native_fallback: bool,
     /// `tool_calls` (each call's `arguments` as an object, which is what
     /// the chat template iterates), `tool_call_id`, `name` and
     /// `reasoning_content`, handed to the template as they are.
@@ -569,6 +571,10 @@ pub fn parse_chat_request_with_format(
         messages.push(Message {
             role: role.to_owned(),
             content,
+            native_fallback: !item.get("content").is_some_and(Value::is_string)
+                || item
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "role" | "content")),
             extra,
         });
     }
@@ -1052,6 +1058,30 @@ mod tests {
             SamplingPolicy::GreedyOnly,
             false,
         )
+    }
+
+    #[test]
+    fn native_tokenizer_fallback_keeps_the_existing_helper_message() {
+        let request = parse(
+            r#"{"messages":[
+                {"role":"user","content":"plain"},
+                {"role":"user","content":"unknown","custom":"value"},
+                {"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":" two"}]},
+                {"role":"assistant","content":null}
+            ]}"#,
+        ).unwrap();
+        assert!(!request.messages[0].native_fallback);
+        assert!(request.messages[1..].iter().all(|msg| msg.native_fallback));
+        let helper_messages: Vec<_> = request.messages.iter().map(Message::to_json).collect();
+        assert_eq!(
+            helper_messages,
+            [
+                json!({"role":"user","content":"plain"}),
+                json!({"role":"user","content":"unknown"}),
+                json!({"role":"user","content":"one two"}),
+                json!({"role":"assistant","content":""}),
+            ]
+        );
     }
 
     #[test]
