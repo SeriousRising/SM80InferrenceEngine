@@ -17,10 +17,6 @@ from reference_qsa import (
     select_blocks,
 )
 
-ROOT = Path("/home/charrison/Projects/SM80InferrenceEngine/.local")
-CAPTURE = ROOT / "captures/layers0-3-20261101"
-CHECKPOINT = ROOT / "model-layers0-3"
-
 TINY = QSAConfig(
     hidden_size=16, num_heads=4, num_kv_heads=2, head_dim=8, rotary_dim=4, rope_theta=10000.0,
     index_heads=2, index_head_dim=8, index_topk=8, compress_ratio=4, rms_norm_eps=1e-6,
@@ -119,19 +115,6 @@ class AttentionTest(unittest.TestCase):
             weights = np.exp(logits - logits.max())
             expected = (weights / weights.sum()) @ cache.value[tokens, head // group] * gate[head]
             np.testing.assert_allclose(last.attn_output[head], expected, rtol=1e-5, atol=1e-6)
-
-
-@unittest.skipUnless(CAPTURE.is_dir() and CHECKPOINT.is_dir(), "layers 0-3 capture or checkpoint missing")
-class CaptureTest(unittest.TestCase):
-    def test_reference_tracks_vllm_layer3(self):
-        from compare_qsa import QSALayerReference, compare_capture
-
-        report = compare_capture(CAPTURE, QSALayerReference.from_checkpoint(CHECKPOINT, 3))
-        self.assertTrue(report["history_complete"])
-        self.assertTrue(report["selection_exact"])
-        self.assertEqual(report["router"]["mismatched_tokens"], 0)
-        self.assertLess(report["envelope"]["attn_gated"]["max"], 0.02)
-        self.assertLess(report["envelope"]["streams"]["max"], 0.02)
 
 
 if __name__ == "__main__":

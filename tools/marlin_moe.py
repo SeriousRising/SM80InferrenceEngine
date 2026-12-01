@@ -139,6 +139,7 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
             "-arch=sm_80",
             "-cubin",
             f"-I{SOURCE_DIR}",
+            f"-I{SOURCE_DIR.parent / 'marlin_common'}",
             "-o",
             str(output),
             str(source),

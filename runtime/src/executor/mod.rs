@@ -1,8 +1,6 @@
 mod abi;
-pub mod capture;
 pub mod compare;
 pub mod dspark;
-pub mod dump;
 pub mod e1;
 pub(crate) mod gdn_chunk_cuda;
 mod gdn_cuda;
@@ -28,7 +26,6 @@ mod qsa_cuda;
 mod qsa_prefill_cuda;
 pub use qsa_prefill_cuda::QsaDecodeCudaSplits;
 mod qsa_scores_cuda;
-pub mod replay;
 mod router_cuda;
 pub mod sample;
 mod skinny_gemm;
@@ -1514,15 +1511,8 @@ pub struct ExecutorOptions {
     pub head_topk_check: bool,
     /// Materialize the last layer's delayed tuple as the [T, 10240] PP boundary payload.
     pub pipeline_payload: bool,
-    /// Diagnostic worst-element dump directory (`layer0-run --dump-worst DIR`): capture
-    /// and replay runs write `worst.json` there (see [`dump`]). Also makes every step
-    /// download the native router logits and MoE inputs the dump explains router
-    /// mismatches with; without it those histories are dummy buffers and step outputs
-    /// carry empty rows.
-    pub dump_worst: Option<PathBuf>,
-    /// Worst elements kept per (mode, layer, output) in the dump; 0 means
-    /// [`dump::DEFAULT_TOP`].
-    pub dump_worst_top: usize,
+    /// Include native router logits and MoE input rows in step outputs.
+    pub tensor_diagnostics: bool,
     /// Unit P4a opt-in QSA decode fast path (`--qsa-decode-fast`): contiguous
     /// direct-page split/direct attention, packed-5 compressed-key scorer,
     /// and bucketed decode score grid (preserves `default_splits` for bit-exactness).
@@ -1959,8 +1949,7 @@ impl Default for ExecutorOptions {
             head_margins: false,
             head_topk_check: false,
             pipeline_payload: false,
-            dump_worst: None,
-            dump_worst_top: 0,
+            tensor_diagnostics: false,
             qsa_decode_fast: false,
             qsa_prep_overlap: false,
             qsa_prep_overlap_prefill: false,
@@ -3080,10 +3069,10 @@ pub struct RequestOutput {
     pub router_indices: Vec<i32>,
     pub router_weights: Vec<f32>,
     /// Native router logits `[tokens, 512]` widened from BF16; empty unless the
-    /// executor loaded with [`ExecutorOptions::dump_worst`].
+    /// executor loaded with [`ExecutorOptions::tensor_diagnostics`].
     pub router_logits: Vec<f32>,
     /// Native MoE input rows (streams after hc) `[tokens, HIDDEN_SIZE]`; empty
-    /// unless the executor loaded with [`ExecutorOptions::dump_worst`].
+    /// unless the executor loaded with [`ExecutorOptions::tensor_diagnostics`].
     pub moe_input_bf16: Vec<u16>,
 }
 
@@ -4798,8 +4787,6 @@ pub struct Layer0Executor<'ctx> {
     draft_vocab: Option<Arc<DraftVocab>>,
     head_multi: bool,
     pipeline_payload: bool,
-    dump_worst: Option<PathBuf>,
-    dump_worst_top: usize,
     record_kernel_timing: Cell<bool>,
     /// The in-flight step carries MTP device-glue inputs (set per step like
     /// `record_kernel_timing`); `launch_step` runs the FC GEMMs first.
@@ -5266,9 +5253,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let gdn_delta_replay = options.gdn_delta_replay && has_gdn_layers;
         let gdn_delta_replay_v2 = options.gdn_delta_replay_v2 && gdn_delta_replay;
-        if gdn_delta_replay && options.dump_worst.is_some() {
+        if gdn_delta_replay && options.tensor_diagnostics {
             return Err(ExecutorError::InvalidPackage(
-                "--gdn-delta-replay is not supported with --dump-worst diagnostics".to_owned(),
+                "--gdn-delta-replay is not supported with tensor diagnostics".to_owned(),
             ));
         }
         if gdn_delta_replay && max_decode_tokens > 8 {
@@ -6274,7 +6261,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             layers: layers.len(),
             final_head: head,
             head_vocab_rows,
-            diagnostics: options.dump_worst.is_some(),
+            diagnostics: options.tensor_diagnostics,
             fused_gdn: has_gdn
                 && matches!(
                     options.gdn_kernels,
@@ -8974,8 +8961,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 draft_vocab: options.draft_vocab.clone(),
                 head_multi: options.head_multi,
                 pipeline_payload: options.pipeline_payload,
-                dump_worst: options.dump_worst.clone(),
-                dump_worst_top: options.dump_worst_top,
                 record_kernel_timing: Cell::new(false),
                 mtp_step: Cell::new(false),
                 mtp_device_embed: Cell::new(false),
@@ -9520,13 +9505,6 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     pub fn has_pipeline_payload(&self) -> bool {
         self.pipeline_payload
-    }
-
-    /// The `--dump-worst` directory and per-output keep count, when diagnostics run.
-    pub fn dump_worst(&self) -> Option<(&Path, usize)> {
-        self.dump_worst
-            .as_deref()
-            .map(|directory| (directory, self.dump_worst_top))
     }
 
     /// Native router rows for expert-set mismatches only. Each layer's GEMM already owns a
