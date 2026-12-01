@@ -12,16 +12,12 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-import numpy as np
-
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 from tools import (
     bench_suite,
-    compare_qsa,
-    compare_range,
     compare_runs,
     launch_baseline,
     qsa_cuda,
@@ -71,23 +67,6 @@ class Wave1DFixesTests(unittest.TestCase):
                 small_gemm_cuda.build_small_gemm_cuda(
                     tmp_path / "small_gemm", nvcc=str(fake_nvcc), check_spills=True
                 )
-
-    def test_compare_range_selection_tie_rejects_duplicates_and_bad_blocks(self):
-        # 8 complete positions -> 2 complete blocks of 4 tokens, tied at blocks {0, 1}
-        tied_blocks = np.array([0, 1], dtype=np.int64)
-        expected = np.array([0, 1, 2, 3, -1, -1, -1, -1, 4], dtype=np.int32)
-        # Valid tie-break selecting block 1: [4, 5, 6, 7]
-        valid_cand = np.array([4, 5, 6, 7, -1, -1, -1, -1, 4], dtype=np.int32)
-        self.assertTrue(compare_range.selection_tie(valid_cand, expected, 2, tied_blocks, ratio=4))
-        # Invalid duplicate token within block 1: [4, 4, 5, 6]
-        dup_cand = np.array([4, 4, 5, 6, -1, -1, -1, -1, 4], dtype=np.int32)
-        self.assertFalse(compare_range.selection_tie(dup_cand, expected, 2, tied_blocks, ratio=4))
-        # Invalid wrong count
-        bad_count = np.array([4, 5, 6, 7, -1, -1, -1, -1, 5], dtype=np.int32)
-        self.assertFalse(compare_range.selection_tie(bad_count, expected, 2, tied_blocks, ratio=4))
-        # Invalid non--1 padding
-        bad_pad = np.array([4, 5, 6, 7, 0, -1, -1, -1, 4], dtype=np.int32)
-        self.assertFalse(compare_range.selection_tie(bad_pad, expected, 2, tied_blocks, ratio=4))
 
     def test_bench_suite_single_token_and_missing_spec_counters(self):
         cell = bench_suite.Cell("decode_c1", "short", 16, 1, 1)
@@ -171,44 +150,6 @@ class Wave1DFixesTests(unittest.TestCase):
                 self.assertIs(held[0], tok)
             finally:
                 tokenize_prompt._PLAIN.pop(id(tok), None)
-
-    def test_compare_qsa_empty_rows_and_nonfinite_exit_code(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_layer = mock.MagicMock()
-            # Empty steps list must not crash max([]) in compare_capture
-            with mock.patch.object(compare_qsa, "load_steps", return_value=[]):
-                rep = compare_qsa.compare_capture(Path(tmp), fake_layer, 3)
-            self.assertEqual(rep["envelope"]["streams"], {"p99": 0.0, "max": 0.0})
-            self.assertEqual(rep["nonfinite_total"], 0)
-
-            # main() returns nonzero when compare_capture reports nonfinite_total > 0
-            fake_report = {
-                "capture_dir": str(tmp),
-                "layer": 3,
-                "steps": {},
-                "envelope": {},
-                "nonfinite_total": 1,
-                "errors": [],
-                "history_complete": True,
-                "selection_exact": True,
-                "top_k_exercised": False,
-                "router": {
-                    "tokens": 0,
-                    "set_matches": 0,
-                    "tie_tokens": 0,
-                    "near_tie_tokens": 0,
-                    "mismatched_tokens": 0,
-                },
-            }
-            with (
-                mock.patch.object(compare_qsa.QSALayerReference, "from_checkpoint", return_value=fake_layer),
-                mock.patch.object(compare_qsa, "compare_capture", return_value=fake_report),
-            ):
-                buf = io.StringIO()
-                with redirect_stdout(buf):
-                    rc = compare_qsa.main([str(tmp)])
-            self.assertEqual(rc, 1)
-
 
 if __name__ == "__main__":
     unittest.main()

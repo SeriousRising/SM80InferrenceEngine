@@ -28,10 +28,10 @@
 // Torch dispatch was removed; the compute body is called by extern-C SM80 entries.
 #ifndef MARLIN_MOE_M64
 #include "marlin.cuh"
-#include "marlin_dtypes.cuh"
-#include "dequant.h"
-#include "marlin_mma.h"
-#include "scalar_type.hpp"
+#include "../marlin_common/marlin_dtypes.cuh"
+#include "../marlin_common/dequant.h"
+#include "../marlin_common/marlin_mma.h"
+#include "../marlin_common/scalar_type.hpp"
 #endif
 
 #define STATIC_ASSERT_SCALAR_TYPE_VALID(scalar_t)               \
