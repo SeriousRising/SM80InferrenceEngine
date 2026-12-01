@@ -356,10 +356,45 @@ pub struct MtpGlue {
     vocab: i64,
     norm_embedding: Vec<f32>,
     norm_hidden: Vec<f32>,
+    embed_cache: Option<std::cell::RefCell<NormedEmbedCache>>,
+}
+
+const NORMED_EMBED_CACHE_ROWS: usize = 8192;
+
+/// Each instance is tied to one immutable embedding table and one norm weight.
+struct NormedEmbedCache {
+    ids: Box<[i64]>,
+    rows: Box<[u16]>,
+}
+
+impl NormedEmbedCache {
+    fn new() -> Self {
+        Self {
+            ids: vec![-1; NORMED_EMBED_CACHE_ROWS].into_boxed_slice(),
+            rows: vec![0; NORMED_EMBED_CACHE_ROWS * HIDDEN_SIZE].into_boxed_slice(),
+        }
+    }
+
+    fn write(&mut self, ids: &[i64], table: &[u8], weight: &[f32], output: &mut [u16]) {
+        let mut scratch = [0.0; HIDDEN_SIZE];
+        for (&id, dst) in ids.iter().zip(output.chunks_exact_mut(HIDDEN_SIZE)) {
+            let index = id as usize % NORMED_EMBED_CACHE_ROWS;
+            let row = &mut self.rows[index * HIDDEN_SIZE..(index + 1) * HIDDEN_SIZE];
+            if self.ids[index] != id {
+                norm_embed_row(table, id, weight, &mut scratch, row);
+                self.ids[index] = id;
+            }
+            dst.copy_from_slice(row);
+        }
+    }
 }
 
 impl MtpGlue {
     pub fn from_host(host: Arc<HostTensors>) -> Result<Self, ExecutorError> {
+        Self::from_host_with_cache(host, false)
+    }
+
+    fn from_host_with_cache(host: Arc<HostTensors>, fast: bool) -> Result<Self, ExecutorError> {
         let (descriptor, _) = host
             .get(EMBEDDING)
             .ok_or_else(|| ExecutorError::MissingTensor(EMBEDDING.to_owned()))?;
@@ -373,6 +408,7 @@ impl MtpGlue {
             vocab: shape[0] as i64,
             norm_embedding: host_bf16(&host, NORM_EMBEDDING, HIDDEN_SIZE)?,
             norm_hidden: host_bf16(&host, MTP_NORM_HIDDEN, HC_WIDTH)?,
+            embed_cache: fast.then(|| std::cell::RefCell::new(NormedEmbedCache::new())),
             host,
         })
     }
@@ -433,6 +469,14 @@ impl MtpGlue {
             .get(EMBEDDING)
             .ok_or_else(|| ExecutorError::MissingTensor(EMBEDDING.to_owned()))?;
         let weight = self.norm_embedding.as_slice();
+        if let Some(cache) = &self.embed_cache
+            && token_ids.len() <= MAX_REQUESTS * MAX_TOKENS
+        {
+            cache
+                .borrow_mut()
+                .write(token_ids, embed_bytes, weight, out);
+            return Ok(());
+        }
         let workers = glue_worker_count(token_ids.len());
         if workers > 1 {
             let chunk_tokens = token_ids.len().div_ceil(workers);
@@ -755,7 +799,7 @@ impl<'ctx> MtpDrafter<'ctx> {
                 "the MTP drafter needs the layer-48 package with mtp_head".to_owned(),
             ));
         }
-        let glue = MtpGlue::from_host(host)?;
+        let glue = MtpGlue::from_host_with_cache(host, executor.fast_host_stage)?;
         let request = executor.acquire()?;
         executor.initialize_fresh(request)?;
         Ok(Self {
@@ -955,7 +999,21 @@ impl<'ctx> MtpDrafter<'ctx> {
         }
         let started = Instant::now();
         let glue_started = Instant::now();
+        let direct_embed = self.executor.fast_host_stage && !prompt && prepared_embed.is_none();
         let (glue, device_inputs) = match prepared_embed {
+            None if direct_embed => {
+                let hidden = self.glue.normed_hidden(token_ids.len(), multi_bf16)?;
+                let staged = self.executor.staging.pending_block.as_mut_slice()?;
+                self.glue
+                    .normed_embed_into(token_ids, &mut staged[..token_ids.len() * HIDDEN_SIZE])?;
+                (
+                    MtpGlueInput {
+                        hidden: MtpHidden::HostNormed(hidden),
+                        normed_embed_bf16: Vec::new(),
+                    },
+                    true,
+                )
+            }
             None => (self.glue.prepare(token_ids, multi_bf16)?, false),
             Some(PreparedSingleMtpEmbed::Host(embed)) => {
                 let expected = token_ids.len() * HIDDEN_SIZE;
@@ -1003,12 +1061,14 @@ impl<'ctx> MtpDrafter<'ctx> {
             mtp_glue: Some(glue),
             device_inputs,
         };
+        self.executor.host_mtp_embed_staged = direct_embed;
         self.executor.set_qsa_skip_ring_write(skip_qsa_ring_write);
         let stepped = if prompt {
             self.executor.step_generation_prompt(&[decode], true, true)
         } else {
             self.executor.step_generation_timed(&[decode])
         };
+        self.executor.host_mtp_embed_staged = false;
         self.executor.set_qsa_skip_ring_write(false);
         let (output, timing) = match stepped {
             Ok(stepped) => stepped,
@@ -1360,9 +1420,10 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 "the MTP drafter needs the layer-48 package with mtp_head".to_owned(),
             ));
         }
+        let glue = MtpGlue::from_host_with_cache(host, executor.fast_host_stage)?;
         Ok(Self {
             executor,
-            glue: MtpGlue::from_host(host)?,
+            glue,
             base_positions: [-1; MAX_REQUESTS],
             round_phases: DraftPhaseTiming::default(),
             proposals: std::array::from_fn(|_| Vec::new()),
@@ -1783,13 +1844,20 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
         };
         let started = Instant::now();
         let glue_started = Instant::now();
-        let computed_embeds =
-            if prepared_embeds.is_none() && rows.len() > 1 && total >= PARALLEL_GLUE_THRESHOLD {
-                let id_slices: Vec<&[i64]> = rows.iter().map(|(_, ids, _)| *ids).collect();
-                Some(self.glue.normed_embed_batch(&id_slices)?)
-            } else {
-                None
-            };
+        let direct_embed = self.executor.fast_host_stage
+            && kind == StepKind::GenerationDecode
+            && prepared_embeds.is_none()
+            && total <= self.executor.max_flat_rows;
+        let computed_embeds = if !direct_embed
+            && prepared_embeds.is_none()
+            && rows.len() > 1
+            && total >= PARALLEL_GLUE_THRESHOLD
+        {
+            let id_slices: Vec<&[i64]> = rows.iter().map(|(_, ids, _)| *ids).collect();
+            Some(self.glue.normed_embed_batch(&id_slices)?)
+        } else {
+            None
+        };
         let mut batch = Vec::with_capacity(rows.len());
         let mut prepared_iter = match prepared_embeds {
             Some(PreparedMtpEmbeds::Host(embeds)) => Some(embeds.into_iter()),
@@ -1803,7 +1871,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 }
                 TargetMulti::Device(rows) => MtpHidden::Device(rows),
             };
-            let normed_embed_bf16 = if device_embed {
+            let normed_embed_bf16 = if device_embed || direct_embed {
                 Vec::new()
             } else {
                 match prepared_iter.as_mut() {
@@ -1821,9 +1889,24 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                     normed_embed_bf16,
                     hidden,
                 }),
-                device_inputs: device_embed,
+                device_inputs: device_embed || direct_embed,
             });
         }
+        if direct_embed {
+            let mut offset = 0;
+            let pinned = self.executor.staging.pending_block.as_mut_slice()?;
+            for (&(_, ids, _), decode) in rows.iter().zip(&batch) {
+                if decode.token_count() != ids.len() {
+                    return Err(ExecutorError::InvalidBatch(
+                        "staged MTP embedding and hidden row counts differ".to_owned(),
+                    ));
+                }
+                let end = offset + ids.len() * HIDDEN_SIZE;
+                self.glue.normed_embed_into(ids, &mut pinned[offset..end])?;
+                offset = end;
+            }
+        }
+        self.executor.host_mtp_embed_staged = direct_embed;
         let glue_seconds = glue_started.elapsed().as_secs_f64();
         self.executor.set_qsa_skip_ring_write(skip_qsa_ring_write);
         let stepped = match post_launch {
@@ -1843,6 +1926,7 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
                 .executor
                 .step_generation_inner(&batch, true, false, kind),
         };
+        self.executor.host_mtp_embed_staged = false;
         self.executor.set_qsa_skip_ring_write(false);
         let (output, timing) = match stepped {
             Ok(stepped) => stepped,
@@ -3487,6 +3571,29 @@ mod tests {
         std::fs::write(dir.join("glue.bin"), &blob).unwrap();
         let host = Arc::new(HostTensors::open_with_device(&descriptors, &[], &dir).unwrap());
         (MtpGlue::from_host(host).unwrap(), dir)
+    }
+
+    #[test]
+    fn w2_normed_embed_cache_preserves_bits_on_hits_and_collisions() {
+        let (plain, dir) = synthetic_mtp_glue(NORMED_EMBED_CACHE_ROWS + 4);
+        let cached = MtpGlue::from_host_with_cache(Arc::clone(&plain.host), true).unwrap();
+        let collision = NORMED_EMBED_CACHE_ROWS as i64 + 1;
+        let mut staged = vec![0; 6 * HIDDEN_SIZE];
+        for ids in [
+            [0, 1, 3, 1, 1, 3],
+            [collision, collision, 1, 3, collision, 1],
+            [3, 3, 0, 1, 1, 1],
+        ] {
+            cached.normed_embed_into(&ids, &mut staged).unwrap();
+            assert_eq!(staged, plain.normed_embed(&ids).unwrap());
+        }
+        assert!(cached.normed_embed(&[-1]).is_err());
+        assert!(
+            cached
+                .normed_embed(&[NORMED_EMBED_CACHE_ROWS as i64 + 4])
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
