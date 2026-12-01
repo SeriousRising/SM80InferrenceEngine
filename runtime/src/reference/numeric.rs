@@ -1,15 +1,6 @@
-const E2M1: [f32; 16] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-];
-
 #[inline]
 pub fn decode_bf16(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
-}
-
-#[inline]
-pub fn decode_e2m1(nibble: u8) -> f32 {
-    E2M1[usize::from(nibble & 0x0f)]
 }
 
 pub fn decode_fp8_e4m3(byte: u8) -> f32 {

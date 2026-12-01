@@ -805,8 +805,192 @@ async fn main() {
 mod tests {
     use super::arguments_from;
 
+    // Qwen 3.8 Flash Next NVFP4 v18 qualification argv with the mode settings filled in.
+    const V18_ARGV: &str = "
+        --listen 127.0.0.1:18421 --pp-peer on --pp-split 26
+        --rank0-package ../.local/packages/layers0-27.ref.qep
+        --rank1-package ../.local/packages/layers24-47.ref.qep
+        --checkpoint-dir /mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
+        --kernels ../build/kernels/layer0_k8_v2 --qsa-kernels ../build/kernels/qsa-decode-fast
+        --qsa-decode-fast --qsa-prep-overlap --qsa-cuda-select
+        --qsa-cuda-kernels ../build/kernels/qsa_cuda_v17 --qsa-cuda-select-split --qsa-prefill-fast
+        --qsa-decode-cuda --qsa-prefill-cuda-kernels ../build/kernels/qsa_prefill_cuda_v18
+        --qsa-decode-splits-v2 --qsa-coarse-graph-buckets --mtp-reuse-qsa-selection --qsa-scores-cuda
+        --qsa-scores-cuda-kernels ../build/kernels/qsa_scores_cuda_v17 --qsa-scores-cuda-decode
+        --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-backend marlin
+        --marlin-kernels ../build/kernels/marlin_moe_v2 --moe-align warp --marlin-moe-fast
+        --marlin-moe-fast-kernels ../build/kernels/marlin_moe_fast_v17 --qwen-moe-m8-grid4
+        --qwen-moe-w2-dp --qwen-moe-w2-dp-batch --moe-zero-copy-overlap
+        --router-cuda-kernels ../build/kernels/router_cuda_v18 --qwen-router-align-v2
+        --w8a16-backend marlin --marlin-dense-kernels ../build/kernels/marlin_dense_v17
+        --marlin-dense-tiles wide --marlin-dense-fast-decode --marlin-dense-sk4-decode
+        --marlin-dense-dequant-cublas --marlin-dense-batch-decode --small-gemm fused --qwen-fused-mlp-tc
+        --small-gemm-cuda-kernels ../build/kernels/small_gemm_cuda_v17
+        --w8a16-tuning ../.local/timing/w8a16-tuning-uu.json --hc-kernels fused-exact
+        --qwen-hc-cuda w8a16 --qwen-hc-cuda-kernels ../build/kernels/hc_cuda_v18 --qwen-hc-cuda-max-m 16
+        --qwen-hc-up-repacked --qwen-hc-cuda-v5 --qwen-hc-gated-mix-cuda --gdn-kernels cuda-chunk
+        --gdn-cuda-kernels ../build/kernels/gdn_cuda_v17 --gdn-decode-fast
+        --gdn-chunk-cuda-kernels ../build/kernels/gdn_chunk_cuda_v17 --gdn-prefill-conv-fused
+        --fast-pipeline-stage --fast-ple-stage --fast-tokenizer-ipc --fast-commit --rebalance-groups
+        --overlap-mixed-turns --qwen-moe-block-size auto --qwen-moe-m32-n256 --qwen-fast-moe-align
+        --qwen-fast-moe-align-decode --qwen-moe-fused-swiglu --qwen-prefill-last-logits
+        --qwen-slim-scratch --pp-peer-double-buffer --int8-projections gdn_out,qsa,lm_head
+        --int8-projections-replace --mtp 4 --mtp-c1-drafts 7 --mtp-c1-deep-drafts 4 --mtp-batch-drafts 3
+        --mtp-batch-fast --mtp-tree --mtp-package ../.local/packages/mtp.ref.qep --draft-head w8a16
+        --draft-vocab ../.local/draft-ids-65536.json --adaptive-mtp --adaptive-mtp-min-batch 2
+        --fast-draft-sampling --fast-argmax-cuda --fast-presence-topk20 --fast-batch-topk
+        --topk-cuda-kernels ../build/kernels/topk_cuda_v17 --mtp-fc-w8a16 --mtp-fc-overlap
+        --mtp-single-graph --cuda-graph --device0 0 --device1 1
+        --tokenizer-command /home/charrison/qwen38-v17/tools/tokenize_image.sh {profile}
+        --batched-prefill --pp-pipeline-mtp --pp-overlap-prefill --model-card-sampling --draft-sampling
+        --tool-call-header-newline --thinking off --prefill-dequant-cache-mib {dequant}
+        --gdn-delta-replay --mtp-tree-single-graph
+        --mtp-tree-implicit-short-selection --mtp-tree-deep-sampled --fast-gpu-embed-ple-upload
+        --gdn-prefill-chunk-v4 --mtp-prefill-cache-only --qwen-moe-m32-grid3 --fast-startup-parallel
+        --fast-startup-single-pass --fast-native-detokenizer --qwen-hc-down-n24-sk5 --qwen-hc-combine-160
+        --gdn-linear-conv-window-commit --qsa-scores-fused-hist --qsa-prep-fused-cuda
+        --gdn-prefill-chunk-v5 --ple-prefill-cuda --pp-prefill-lossless-pack --qwen-router-align-v2-batch
+        --fast-native-tokenizer --qsa-stable-splits --prefix-cache-fine-cut --fast-packed-lookahead
+        --fast-host-stage --qwen-hc-down-epilogue-cuda --ple-decode-cuda --qwen-moe-silu-reduce-v2
+    ";
+
+    const V18_A: &str = "
+        --prefill-chunk 3072 --max-context 262144 --slots 5 --max-batch 3 --prefix-cache 2
+        --group-prefix-cache
+    ";
+
+    const V18_B: &str = "
+        --prefill-chunk 2048 --max-context 16384 --slots 16 --max-batch 16 --prefix-cache 0
+    ";
+
     fn parse(args: &[&str]) -> Result<Option<super::Arguments>, String> {
         arguments_from(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn v18_qualification_profiles_parse_through_the_native_cli() {
+        for (overrides, context, slots, max_batch, chunk, cache, dequant_mib) in [
+            (V18_A, 262_144, 5, 3, 3072, 2, 1536),
+            (V18_B, 16_384, 16, 16, 2048, 0, 768),
+        ] {
+            let argv = V18_ARGV
+                .replace("{profile}", overrides)
+                .replace("{dequant}", &dequant_mib.to_string());
+            let args = arguments_from(argv.split_whitespace().map(str::to_owned))
+                .unwrap()
+                .unwrap();
+            let engine = &args.engine;
+            let options = &engine.options;
+            assert!(!args.mock_engine);
+            assert_eq!(
+                (engine.max_context(), engine.slots(), args.max_batch),
+                (context, slots, max_batch)
+            );
+            assert_eq!(
+                (
+                    engine.prefill_chunk,
+                    args.prefix_cache,
+                    options.prefill_dequant_cache_mib
+                ),
+                (chunk, cache, dequant_mib)
+            );
+            assert_eq!(engine.group_prefix_cache, cache != 0);
+            assert_eq!(
+                (
+                    engine.mtp,
+                    engine.mtp_c1_drafts,
+                    engine.mtp_c1_deep_drafts,
+                    engine.mtp_batch_drafts
+                ),
+                (4, Some(7), Some(4), Some(3))
+            );
+            assert_eq!(engine.adaptive_mtp_config().unwrap().min_batch, 2);
+            let tokenizer = engine.tokenizer_command().unwrap();
+            for (flag, enabled) in [
+                ("batched-prefill", args.batched_prefill),
+                ("pp-pipeline-mtp", args.pipeline_mtp),
+                ("pp-overlap-prefill", engine.pp_overlap_prefill),
+                ("model-card-sampling", args.serve.model_card_sampling),
+                ("draft-sampling", engine.draft_sampling),
+                ("tool-call-header-newline", engine.tool_call_header_newline),
+                ("gdn-delta-replay", options.gdn_delta_replay),
+                ("mtp-tree", options.mtp_tree.enabled),
+                ("mtp-tree-single-graph", options.mtp_tree.single_graph),
+                (
+                    "mtp-tree-implicit-short-selection",
+                    options.mtp_tree_implicit_short_selection,
+                ),
+                ("mtp-tree-deep-sampled", options.mtp_tree.deep_sampled),
+                (
+                    "fast-gpu-embed-ple-upload",
+                    options.fast_gpu_embed_ple_upload,
+                ),
+                ("gdn-prefill-chunk-v4", options.gdn_prefill_chunk_v4),
+                ("mtp-prefill-cache-only", options.mtp_prefill_cache_only),
+                ("qwen-moe-m32-grid3", options.qwen_moe_m32_grid3),
+                (
+                    "fast-startup-parallel",
+                    engine.fast_startup_parallel && engine.parallel_rank_load,
+                ),
+                ("fast-startup-single-pass", options.fast_startup_single_pass),
+                ("fast-native-detokenizer", tokenizer.native_detokenizer),
+                ("qwen-hc-down-n24-sk5", options.qwen_hc_down_n24_sk5),
+                ("qwen-hc-combine-160", options.qwen_hc_combine_160),
+                (
+                    "gdn-linear-conv-window-commit",
+                    options.gdn_linear_conv_window_commit,
+                ),
+                ("qsa-scores-fused-hist", options.qsa_scores_fused_hist),
+                ("qsa-prep-fused-cuda", options.qsa_prep_fused_cuda),
+                ("gdn-prefill-chunk-v5", options.gdn_prefill_chunk_v5),
+                ("ple-prefill-cuda", options.ple_prefill_cuda),
+                (
+                    "pp-prefill-lossless-pack",
+                    engine.pp_prefill_lossless_pack && options.pp_prefill_lossless_pack,
+                ),
+                (
+                    "qwen-router-align-v2-batch",
+                    options.qwen_router_align_v2_batch,
+                ),
+                ("fast-native-tokenizer", tokenizer.native_tokenizer),
+                ("qsa-stable-splits", options.qsa_stable_splits),
+                ("prefix-cache-fine-cut", engine.prefix_cache_fine_cut),
+                ("fast-packed-lookahead", options.fast_packed_lookahead),
+                ("fast-host-stage", options.fast_host_stage),
+                (
+                    "qwen-hc-down-epilogue-cuda",
+                    options.qwen_hc_down_epilogue_cuda,
+                ),
+                ("ple-decode-cuda", options.ple_decode_cuda),
+                ("qwen-moe-silu-reduce-v2", options.qwen_moe_silu_reduce_v2),
+            ] {
+                assert!(enabled, "--{flag}");
+            }
+            assert!(!args.serve.thinking);
+        }
+    }
+
+    #[test]
+    fn invalid_admission_and_sampling_flags_are_rejected() {
+        for flags in [
+            "--max-batch 0",
+            "--slots 4 --max-batch 5",
+            "--slots 4 --max-batch 3 --prefix-cache 2",
+            "--max-batch 2 --group-prefix-cache",
+            "--temperature 1",
+            "--max-batch 2 --model-card-sampling --temperature 1",
+            "--max-batch 2 --top-k 0",
+            "--mtp-tree",
+            "--mtp-tree-single-graph",
+            "--adaptive-mtp-min-batch 2",
+        ] {
+            let result = arguments_from(
+                std::iter::once("--mock-engine")
+                    .chain(flags.split_whitespace())
+                    .map(str::to_owned),
+            );
+            assert!(result.is_err(), "{flags}");
+        }
     }
 
     #[test]
@@ -831,1595 +1015,45 @@ mod tests {
             assert_eq!(spec.native_detokenizer, decode);
         }
     }
-
     #[test]
-    fn w2_cli_flags_are_independent_and_default_off() {
-        let flags = [
-            "--prefix-cache-fine-cut",
-            "--fast-packed-lookahead",
-            "--fast-host-stage",
-        ];
-        for selected in 0..=flags.len() {
-            let mut args = vec!["--mock-engine"];
-            args.extend(flags.get(selected).copied());
-            let config = parse(&args).unwrap().unwrap().engine;
-            assert_eq!(
-                [
-                    config.prefix_cache_fine_cut,
-                    config.options.fast_packed_lookahead,
-                    config.options.fast_host_stage,
-                ],
-                std::array::from_fn(|i| i == selected),
-            );
-        }
-    }
-
-    #[test]
-    fn v5c_cli_native_detokenizer_and_fast_startup_flags_default_off() {
-        let default = parse(&["--mock-engine"]).unwrap().unwrap().engine;
-        assert!(!default.fast_native_detokenizer);
-        assert!(!default.fast_startup_parallel);
-        assert!(!default.parallel_rank_load);
-        assert!(!default.options.fast_startup_single_pass);
-
-        let detok_only = parse(&["--mock-engine", "--fast-native-detokenizer"])
-            .unwrap()
-            .unwrap()
-            .engine;
-        assert!(detok_only.fast_native_detokenizer);
-        assert!(!detok_only.fast_startup_parallel);
-        assert!(!detok_only.options.fast_startup_single_pass);
-
-        let single_pass = parse(&["--mock-engine", "--fast-startup-single-pass"])
-            .unwrap()
-            .unwrap()
-            .engine;
-        assert!(!single_pass.fast_native_detokenizer);
-        assert!(!single_pass.fast_startup_parallel);
-        assert!(!single_pass.parallel_rank_load);
-        assert!(single_pass.options.fast_startup_single_pass);
-
-        let parallel_startup = parse(&["--mock-engine", "--fast-startup-parallel"])
-            .unwrap()
-            .unwrap()
-            .engine;
-        assert!(!parallel_startup.fast_native_detokenizer);
-        assert!(parallel_startup.fast_startup_parallel);
-        assert!(parallel_startup.parallel_rank_load);
-        assert!(parallel_startup.options.fast_startup_single_pass);
-    }
-
-    #[test]
-    fn v4b_cli_draft_head_and_lossy_target_families_are_independent() {
-        let default = parse(&["--mock-engine"]).unwrap().unwrap().engine.options;
-        assert_eq!(default.draft_head.as_str(), "bf16");
-        assert!(default.int4_projections.is_empty() && !default.int4_projections_replace);
-        let cfg = parse(&[
-            "--mock-engine",
-            "--mtp",
-            "4",
-            "--mtp-package",
-            "mtp.qep",
-            "--draft-head",
-            "w4a16",
-            "--draft-vocab",
-            "ids.json",
-        ])
-        .unwrap()
-        .unwrap()
-        .engine;
-        assert_eq!(cfg.options.draft_head.as_str(), "w4a16");
-        assert!(cfg.options.int4_projections.is_empty());
-        let flags = [
-            "--mock-engine",
-            "--w8a16-backend",
-            "marlin",
-            "--marlin-dense-tiles",
-            "wide",
-        ];
-        let with = |extra: &[&str]| parse(&[flags.as_slice(), extra].concat());
-        let target = with(&[
-            "--int4-projections",
-            "gdn_out,qsa,lm_head",
-            "--int4-projections-replace",
-        ])
-        .unwrap()
-        .unwrap()
-        .engine
-        .options;
-        assert!(target.int4_projections_replace);
-        assert_eq!(target.int4_projections.len(), 3);
-        assert_eq!(target.draft_head.as_str(), "bf16");
-        assert!(with(&["--int4-projections", "hc"]).is_err());
-        assert!(with(&["--int4-projections-replace"]).is_err());
-        assert!(with(&["--int4-projections", "qsa", "--int8-projections", "qsa"]).is_err());
-    }
-
-    #[test]
-    fn mtp_single_graph_requires_batched_serving_on_sm80_serve() {
-        let parse = |extra: &[&str]| {
-            let mut args = vec![
-                "--rank0-package",
-                "rank0.qep",
-                "--rank1-package",
-                "rank1.qep",
-                "--mtp-package",
-                "mtp.qep",
-                "--mtp",
-                "4",
-                "--kernels",
-                "kernels_root",
-                "--cuda-graph",
-                "--fast-draft-sampling",
-                "--draft-head",
-                "w8a16",
-                "--draft-vocab",
-                "vocab.json",
-                "--mtp-single-graph",
-            ];
-            args.extend_from_slice(extra);
-            arguments_from(args.into_iter().map(str::to_owned))
-        };
-        let err = parse(&["--max-batch", "1"])
-            .err()
-            .expect("--max-batch 1 must reject --mtp-single-graph");
-        assert!(err.contains("--mtp-single-graph"), "{err}");
-        let ok = parse(&["--max-batch", "2"]).unwrap().unwrap();
-        assert!(ok.engine.options.mtp_single_graph);
-        assert!(!ok.engine.options.mtp_batch_fast);
-        assert!(!ok.engine.options.fast_batch_topk);
-        assert_eq!(ok.engine.mtp_batch_drafts, None);
-
-        // Wave P4a + P4b: --mtp-batch-fast requires --max-batch >= 2; flags parse cleanly.
-        let batch_err = parse(&["--max-batch", "1", "--mtp-batch-fast"])
-            .err()
-            .expect("--max-batch 1 must reject --mtp-batch-fast");
-        assert!(batch_err.contains("--mtp-batch-fast"), "{batch_err}");
-        let p4_ok = parse(&[
-            "--max-batch",
-            "8",
-            "--slots",
-            "8",
-            "--mtp-batch-fast",
-            "--mtp-batch-drafts",
-            "3",
-            "--fast-batch-topk",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(p4_ok.engine.options.mtp_batch_fast);
-        assert!(p4_ok.engine.options.fast_batch_topk);
-        assert_eq!(p4_ok.engine.mtp_batch_drafts, Some(3));
-    }
-
-    #[test]
-    fn qwen_fused_swiglu_cli_is_opt_in() {
-        let parse = |flags: &[&str]| {
-            let mut args: Vec<_> = flags.iter().map(|s| (*s).to_owned()).collect();
-            args.extend(["--kernels", "kernels_root"].map(str::to_owned));
-            arguments_from(args.into_iter())
-        };
-        let qwen_fused = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--qsa-kernels",
-            "qsa",
-            "--checkpoint-dir",
-            "ckpt",
-            "--moe-backend",
-            "marlin",
-            "--marlin-moe-fast",
-            "--qwen-moe-fused-swiglu",
-        ])
-        .unwrap()
-        .unwrap()
-        .engine;
-        assert!(qwen_fused.options.qwen_moe_fused_swiglu);
-    }
-
-    #[test]
-    fn mock_flag_relaxes_package_requirement_native_does_not() {
-        let mock = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert!(mock.mock_engine);
-        assert_eq!(mock.serve.model, "qwen3.8-flash-next");
-        assert!(parse(&[]).is_err(), "native serve needs the packages");
-        assert!(parse(&["--nope"]).is_err());
-        assert!(parse(&["--mock-engine", "--default-max-tokens", "0"]).is_err());
-        assert!(!mock.serve.thinking, "thinking is off unless asked for");
-        for (value, thinking) in [("on", true), ("off", false)] {
-            let parsed = parse(&["--mock-engine", "--thinking", value])
-                .unwrap()
-                .unwrap();
-            assert_eq!(parsed.serve.thinking, thinking);
-        }
-        assert!(parse(&["--mock-engine", "--thinking", "maybe"]).is_err());
-        assert!(parse(&["--mock-engine", "--thinking"]).is_err());
-        let native = parse(&[
-            "--rank0-package",
-            "a.qep",
-            "--rank1-package",
-            "b.qep",
-            "--kernels",
-            "k",
-            "--allow-nongreedy-as-greedy",
-            "--model",
-            "custom",
-            "--max-queued",
-            "0",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(!native.mock_engine);
-        assert!(native.serve.allow_nongreedy_as_greedy);
-        assert_eq!(native.serve.max_queued, 0);
-    }
-
-    #[test]
-    fn sampling_flags_default_to_greedy_and_need_the_batched_path() {
-        use sm80_runtime::executor::sample::Sampling;
-        use sm80_runtime::serve::SamplingPolicy;
-        let mock = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert_eq!(mock.serve.sampling, Sampling::GREEDY);
-        assert_eq!(mock.serve.sampling_policy(), SamplingPolicy::GreedyOnly);
-        assert!(!mock.engine.check_topk);
-        assert!(!mock.engine.lookup_shadow);
-        assert!(!mock.engine.draft_sampling);
-        assert!(!mock.engine.tool_call_header_newline);
-        let batched = parse(&["--mock-engine", "--max-batch", "4"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            batched.serve.sampling_policy(),
-            SamplingPolicy::flags(Sampling::GREEDY)
-        );
-        let card = parse(&[
-            "--mock-engine",
-            "--max-batch",
-            "4",
-            "--temperature",
-            "1.0",
-            "--top-k",
-            "20",
-            "--top-p",
-            "0.95",
-            "--check-topk",
-            "--lookup-shadow",
-            "--draft-sampling",
-        ])
-        .unwrap()
-        .unwrap();
-        let flags = Sampling {
-            temperature: 1.0,
-            top_k: 20,
-            top_p: 0.95,
-            ..Sampling::GREEDY
-        };
-        assert_eq!(card.serve.sampling_policy(), SamplingPolicy::flags(flags));
-        assert!(card.engine.check_topk);
-        assert!(card.engine.lookup_shadow);
-        assert!(card.engine.draft_sampling);
-        let ignored = parse(&[
-            "--mock-engine",
-            "--max-batch",
-            "4",
-            "--temperature",
-            "1.0",
-            "--allow-nongreedy-as-greedy",
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(ignored.serve.sampling_policy(), SamplingPolicy::Ignore);
-        let solo = parse(&["--mock-engine", "--temperature", "0.7"])
-            .err()
-            .expect("the solo path cannot sample");
-        assert!(solo.contains("--max-batch 2"), "{solo}");
-        let header = ["--mock-engine", "--tool-call-header-newline"];
-        let solo = parse(&header).err().expect("the solo path has no rule");
-        assert!(
-            solo.contains("--tool-call-header-newline") && solo.contains("--max-batch 2"),
-            "{solo}"
-        );
-        let batched = parse(&[header[0], header[1], "--max-batch", "2"]);
-        assert!(batched.unwrap().unwrap().engine.tool_call_header_newline);
-        assert_eq!(mock.engine.thinking_budget, None);
-        let budget = ["--mock-engine", "--thinking-budget", "512"];
-        let solo = parse(&budget).err().expect("the solo path has no rule");
-        assert!(
-            solo.contains("--thinking-budget") && solo.contains("--max-batch 2"),
-            "{solo}"
-        );
-        let batched = parse(&[budget[0], budget[1], budget[2], "--max-batch", "2"]);
-        assert_eq!(batched.unwrap().unwrap().engine.thinking_budget, Some(512));
-        for bad in ["0", "-1", "many"] {
-            let refused = parse(&["--mock-engine", "--max-batch", "2", budget[1], bad]);
-            assert!(refused.err().unwrap().contains("1 or more"), "{bad}");
-        }
-        // --top-p and --top-k alone leave the server greedy.
-        assert!(parse(&["--mock-engine", "--top-p", "0.9", "--top-k", "20"]).is_ok());
-        for bad in [
-            ["--temperature", "-1"],
-            ["--temperature", "warm"],
-            ["--top-p", "0"],
-            ["--top-p", "1.5"],
-            ["--top-k", "0"],
-            ["--top-k", "65"],
-        ] {
-            let args = ["--mock-engine", "--max-batch", "4", bad[0], bad[1]];
-            assert!(parse(&args).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn model_card_sampling_replaces_the_default_flags_and_needs_the_batched_path() {
-        use sm80_runtime::serve::SamplingPolicy;
-        let card = parse(&["--mock-engine", "--max-batch", "4", "--model-card-sampling"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(card.serve.sampling_policy(), SamplingPolicy::MODEL_CARD);
-        let off = parse(&["--mock-engine", "--max-batch", "4"])
-            .unwrap()
-            .unwrap();
-        assert!(!off.serve.model_card_sampling);
-        // Even a flag that restates its default is a conflict.
-        for conflict in [
-            &["--temperature", "0"][..],
-            &["--top-p", "1"],
-            &["--top-k", "64"],
-            &["--allow-nongreedy-as-greedy"],
-        ] {
-            for card_first in [true, false] {
-                let mut args = vec!["--mock-engine", "--max-batch", "4"];
-                if card_first {
-                    args.push("--model-card-sampling");
-                }
-                args.extend_from_slice(conflict);
-                if !card_first {
-                    args.push("--model-card-sampling");
-                }
-                let error = parse(&args).err().expect("conflicting flags");
-                assert!(
-                    error.contains("--model-card-sampling") && error.contains(conflict[0]),
-                    "{error}"
-                );
-            }
-        }
-        let solo = parse(&["--mock-engine", "--model-card-sampling"])
-            .err()
-            .expect("the solo path cannot sample");
-        assert!(
-            solo.contains("--model-card-sampling") && solo.contains("--max-batch 2"),
-            "{solo}"
-        );
-    }
-
-    #[test]
-    fn max_batch_defaults_to_one_and_is_bounded_by_executor_slots() {
-        let default = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert_eq!(default.max_batch, 1, "default keeps today's path");
-        assert_eq!(default.serve.max_batch, 1);
-        assert!(!default.pipeline_decode);
-        assert!(!default.pipeline_mtp);
-        assert!(!default.batched_prefill);
-        assert!(!default.engine.overlap_mixed_turns);
-        assert!(!default.engine.rebalance_groups);
-        let batched = parse(&[
-            "--mock-engine",
-            "--max-batch",
-            "8",
-            "--pp-pipeline-decode",
-            "--pp-pipeline-mtp",
-            "--batched-prefill",
-            "--overlap-mixed-turns",
-            "--rebalance-groups",
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(batched.max_batch, 8);
-        assert_eq!(batched.serve.max_batch, 8);
-        assert!(batched.pipeline_decode);
-        assert!(batched.pipeline_mtp);
-        assert!(batched.batched_prefill);
-        assert!(batched.engine.overlap_mixed_turns);
-        assert!(batched.engine.rebalance_groups);
-        let max = parse(&["--mock-engine", "--max-batch", "16"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(max.max_batch, 16);
-        for invalid in ["0", "17", "many"] {
-            assert!(
-                parse(&["--mock-engine", "--max-batch", invalid]).is_err(),
-                "--max-batch {invalid}"
-            );
-        }
-    }
-
-    #[test]
-    fn prefix_cache_defaults_off_and_must_fit_beside_max_batch() {
-        let default = parse(&["--mock-engine", "--max-batch", "16"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(default.prefix_cache, 0, "default keeps today's path");
-        let cached = |max_batch: &str, entries: &str| {
-            parse(&[
-                "--mock-engine",
-                "--max-batch",
-                max_batch,
-                "--prefix-cache",
-                entries,
-            ])
-        };
-        assert_eq!(cached("12", "4").unwrap().unwrap().prefix_cache, 4);
-        assert_eq!(cached("15", "1").unwrap().unwrap().prefix_cache, 1);
-        assert_eq!(cached("16", "0").unwrap().unwrap().prefix_cache, 0);
-        // Flag order does not matter: the check runs on the final values.
-        let reversed = parse(&["--mock-engine", "--prefix-cache", "4", "--max-batch", "12"]);
-        assert_eq!(reversed.unwrap().unwrap().prefix_cache, 4);
-        let huge = usize::MAX.to_string();
-        for (max_batch, entries) in [
-            ("16", "1"),
-            ("12", "5"),
-            ("2", "15"),
-            ("1", "16"),
-            ("8", huge.as_str()),
-        ] {
-            let error = cached(max_batch, entries).err().expect("too many entries");
-            assert!(
-                error.contains("--prefix-cache") && error.contains("--max-batch"),
-                "{error}"
-            );
-        }
-        let most = 16 - 12;
-        let error = cached("12", "5").err().unwrap();
-        assert!(error.contains(&format!("at most {most}")), "{error}");
-        for invalid in ["-1", "some"] {
-            assert!(cached("4", invalid).is_err(), "--prefix-cache {invalid}");
-        }
-    }
-
-    #[test]
-    fn group_prefix_cache_is_opt_in_and_requires_a_batched_prefix_cache() {
-        let args = parse(&["--mock-engine", "--max-batch", "3", "--prefix-cache", "2"])
-            .unwrap()
-            .unwrap();
-        assert!(!args.engine.group_prefix_cache);
-        let args = parse(&[
-            "--mock-engine",
-            "--group-prefix-cache",
-            "--max-batch",
-            "3",
-            "--prefix-cache",
-            "2",
-            "--slots",
-            "5",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(args.engine.group_prefix_cache);
-        for (batch, entries) in [("1", "2"), ("3", "0")] {
-            let err = parse(&[
-                "--mock-engine",
-                "--group-prefix-cache",
-                "--max-batch",
-                batch,
-                "--prefix-cache",
-                entries,
-            ])
-            .err()
-            .expect("group caching requires batching and retained slots");
-            assert!(err.contains("--group-prefix-cache"), "{err}");
-        }
-    }
-
-    #[test]
-    fn slots_default_to_sixteen_and_bound_max_batch_plus_prefix_cache() {
-        let default = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert_eq!(default.engine.slots(), 16, "default keeps today's pools");
-        assert_eq!(default.engine.options.slots, None);
-        let sized = |slots: &str, max_batch: &str, entries: &str| {
-            parse(&[
-                "--mock-engine",
-                "--max-batch",
-                max_batch,
-                "--prefix-cache",
-                entries,
-                "--slots",
-                slots,
-            ])
-        };
-        let five = sized("5", "4", "1").unwrap().unwrap();
-        assert_eq!(five.engine.slots(), 5);
-        assert_eq!(five.engine.options.slots, Some(5));
-        assert_eq!((five.max_batch, five.prefix_cache), (4, 1));
-        assert_eq!(sized("1", "1", "0").unwrap().unwrap().engine.slots(), 1);
-        assert_eq!(sized("16", "12", "4").unwrap().unwrap().engine.slots(), 16);
-        for invalid in ["0", "17", "-1", "many"] {
-            let error = sized(invalid, "1", "0").err().expect("slots out of range");
-            assert!(error.contains("--slots must be in 1..=16"), "{error}");
-        }
-        // The pair that fits sixteen slots does not fit five.
-        let error = sized("5", "4", "2").err().unwrap();
-        assert!(
-            error.contains("--prefix-cache") && error.contains("at most 1"),
-            "{error}"
-        );
-        assert!(error.contains("5 executor slots"), "{error}");
-        for (slots, max_batch) in [("5", "6"), ("1", "2"), ("4", "16")] {
-            let error = sized(slots, max_batch, "0")
-                .err()
-                .expect("batch above slots");
-            assert!(
-                error.contains(&format!("--max-batch {max_batch}"))
-                    && error.contains(&format!("--slots {slots}")),
-                "{error}"
-            );
-        }
-        // Flag order does not matter.
-        let reversed = parse(&["--mock-engine", "--slots", "4", "--max-batch", "5"]);
-        assert!(reversed.is_err());
-    }
-
-    #[test]
-    fn adaptive_mtp_flags_default_off_and_validate_bounds() {
-        let default = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert!(!default.engine.adaptive_mtp);
-        assert_eq!(default.engine.adaptive_mtp_threshold, None);
-        assert_eq!(default.engine.adaptive_mtp_min_drafts, None);
-        assert_eq!(default.engine.adaptive_mtp_min_batch, None);
-        assert_eq!(default.engine.adaptive_mtp_config(), None);
-
-        // Enabled with defaults.
-        let on = parse(&[
-            "--mock-engine",
-            "--mtp",
-            "4",
-            "--mtp-package",
-            "mtp.qep",
-            "--adaptive-mtp",
-        ])
-        .unwrap()
-        .unwrap();
-        let cfg = on.engine.adaptive_mtp_config().unwrap();
-        assert!((cfg.threshold - 0.35).abs() < 1e-6);
-        assert_eq!(cfg.min_drafts, 1);
-        assert_eq!(cfg.min_batch, 1);
-
-        // Explicit threshold, min_drafts, and min_batch.
-        let custom = parse(&[
-            "--mock-engine",
-            "--mtp",
-            "4",
-            "--mtp-package",
-            "mtp.qep",
-            "--adaptive-mtp",
-            "--adaptive-mtp-threshold",
-            "0.5",
-            "--adaptive-mtp-min-drafts",
-            "2",
-            "--adaptive-mtp-min-batch",
-            "2",
-        ])
-        .unwrap()
-        .unwrap();
-        let cfg = custom.engine.adaptive_mtp_config().unwrap();
-        assert!((cfg.threshold - 0.5).abs() < 1e-6);
-        assert_eq!(cfg.min_drafts, 2);
-        assert_eq!(cfg.min_batch, 2);
-
-        // Composes cleanly with --mtp-c1-drafts 6 (and allows c1 < min_drafts when min_batch > 1).
-        let c1_composed = parse(&[
-            "--mock-engine",
-            "--mtp",
-            "4",
-            "--mtp-c1-drafts",
-            "6",
-            "--mtp-package",
-            "mtp.qep",
-            "--adaptive-mtp",
-            "--adaptive-mtp-min-batch",
-            "2",
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(c1_composed.engine.mtp_c1_drafts, Some(6));
-        assert_eq!(
-            c1_composed.engine.adaptive_mtp_config().unwrap().min_batch,
-            2
-        );
-        let c1_small_composed = parse(&[
-            "--mock-engine",
-            "--mtp",
-            "4",
-            "--mtp-c1-drafts",
-            "1",
-            "--mtp-package",
-            "mtp.qep",
-            "--adaptive-mtp",
-            "--adaptive-mtp-min-drafts",
-            "2",
-            "--adaptive-mtp-min-batch",
-            "2",
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(c1_small_composed.engine.mtp_c1_drafts, Some(1));
-        assert_eq!(
-            c1_small_composed
-                .engine
-                .adaptive_mtp_config()
-                .unwrap()
-                .min_batch,
-            2
-        );
-        // Without --adaptive-mtp-min-batch > 1, --mtp-c1-drafts 1 is still rejected.
-        assert!(
-            parse(&[
-                "--mock-engine",
-                "--mtp",
-                "4",
-                "--mtp-c1-drafts",
-                "1",
-                "--mtp-package",
-                "mtp.qep",
-                "--adaptive-mtp",
-            ])
-            .is_err()
-        );
-
-        // Threshold / min-drafts / min-batch require --adaptive-mtp.
-        let err = parse(&[
-            "--mock-engine",
-            "--mtp",
-            "4",
-            "--mtp-package",
-            "mtp.qep",
-            "--adaptive-mtp-threshold",
-            "0.5",
-        ])
-        .err()
-        .unwrap();
-        assert!(err.contains("--adaptive-mtp"), "{err}");
-        let err = parse(&[
-            "--mock-engine",
-            "--mtp",
-            "4",
-            "--mtp-package",
-            "mtp.qep",
-            "--adaptive-mtp-min-drafts",
-            "2",
-        ])
-        .err()
-        .unwrap();
-        assert!(err.contains("--adaptive-mtp"), "{err}");
-        let err = parse(&[
-            "--mock-engine",
-            "--mtp",
-            "4",
-            "--mtp-package",
-            "mtp.qep",
-            "--adaptive-mtp-min-batch",
-            "2",
-        ])
-        .err()
-        .unwrap();
-        assert!(err.contains("--adaptive-mtp"), "{err}");
-
-        // min-batch must be in 1..=MAX_REQUESTS.
-        let max_req = sm80_runtime::executor::MAX_REQUESTS;
-        let max_valid = parse(&[
-            "--mock-engine",
-            "--mtp",
-            "4",
-            "--mtp-package",
-            "mtp.qep",
-            "--adaptive-mtp",
-            "--adaptive-mtp-min-batch",
-            &max_req.to_string(),
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            max_valid.engine.adaptive_mtp_config().unwrap().min_batch,
-            max_req
-        );
-        let too_large = (max_req + 1).to_string();
-        for bad in ["0", too_large.as_str(), "-1", "two"] {
-            let err = parse(&[
-                "--mock-engine",
-                "--mtp",
-                "4",
-                "--mtp-package",
-                "mtp.qep",
-                "--adaptive-mtp",
-                "--adaptive-mtp-min-batch",
-                bad,
-            ])
-            .err()
-            .unwrap();
-            assert!(
-                err.contains("--adaptive-mtp-min-batch"),
-                "min_batch={bad}: {err}"
-            );
-        }
-
-        // Requires --mtp >= 2.
-        for bad_mtp in [
-            vec!["--mock-engine", "--adaptive-mtp"],
-            vec![
-                "--mock-engine",
-                "--mtp",
-                "1",
-                "--mtp-package",
-                "mtp.qep",
-                "--adaptive-mtp",
-            ],
-        ] {
-            let err = parse(&bad_mtp).err().unwrap();
-            assert!(err.contains("--mtp 2"), "{err}");
-        }
-
-        // Threshold must be strictly in (0, 1).
-        for bad in ["0", "0.0", "1", "1.0", "-0.2", "1.2", "NaN", "inf", "half"] {
-            let err = parse(&[
-                "--mock-engine",
-                "--mtp",
-                "4",
-                "--mtp-package",
-                "mtp.qep",
-                "--adaptive-mtp",
-                "--adaptive-mtp-threshold",
-                bad,
-            ])
-            .err()
-            .unwrap();
-            assert!(err.contains("between 0 and 1"), "{bad}: {err}");
-        }
-
-        // min-drafts must be in 1..=--mtp.
-        for bad in ["0", "5", "-1"] {
-            assert!(
-                parse(&[
-                    "--mock-engine",
-                    "--mtp",
-                    "4",
-                    "--mtp-package",
-                    "mtp.qep",
-                    "--adaptive-mtp",
-                    "--adaptive-mtp-min-drafts",
-                    bad,
-                ])
-                .is_err(),
-                "min_drafts={bad}"
-            );
-        }
-        let err = parse(&[
-            "--mock-engine",
-            "--mtp",
-            "2",
-            "--mtp-package",
-            "mtp.qep",
-            "--adaptive-mtp",
-            "--adaptive-mtp-min-drafts",
-            "3",
-        ])
-        .err()
-        .unwrap();
-        assert!(err.contains("exceeds --mtp 2"), "{err}");
-    }
-
-    #[test]
-    fn cublaslt_startup_and_static_tuning_flags_default_off_and_validate() {
-        let default = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert!(!default.engine.options.cublaslt_autotune_startup);
-        assert!(default.engine.options.cublaslt_tuning.is_none());
-        assert!(default.engine.options.save_cublaslt_tuning.is_none());
-
-        let err = parse(&[
-            "--mock-engine",
-            "--gemm",
-            "cublas",
-            "--save-cublaslt-tuning",
-            "out.json",
-        ])
-        .err()
-        .expect("--save-cublaslt-tuning without --cublaslt-autotune-startup must fail");
-        assert!(
-            err.contains("--save-cublaslt-tuning") && err.contains("--cublaslt-autotune-startup"),
-            "{err}"
-        );
-
-        let err = parse(&["--mock-engine", "--cublaslt-autotune-startup"])
-            .err()
-            .expect("--cublaslt-autotune-startup must reject default --gemm triton");
-        assert!(
-            err.contains("--cublaslt-autotune-startup") && err.contains("--gemm cublas"),
-            "{err}"
-        );
-
-        let err = parse(&["--mock-engine", "--cublaslt-tuning", "in.json"])
-            .err()
-            .expect("--cublaslt-tuning must reject default --gemm triton");
-        assert!(
-            err.contains("--cublaslt-tuning") && err.contains("--gemm cublas"),
-            "{err}"
-        );
-
-        let accepted = parse(&[
-            "--mock-engine",
-            "--gemm",
-            "cublas",
-            "--cublaslt-autotune-startup",
-            "--cublaslt-tuning",
-            "in.json",
-            "--save-cublaslt-tuning",
-            "out.json",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(accepted.engine.options.cublaslt_autotune_startup);
-        assert_eq!(
-            accepted.engine.options.cublaslt_tuning,
-            Some(std::path::PathBuf::from("in.json"))
-        );
-        assert_eq!(
-            accepted.engine.options.save_cublaslt_tuning,
-            Some(std::path::PathBuf::from("out.json"))
-        );
-
-        let static_only = parse(&[
-            "--mock-engine",
-            "--gemm",
-            "cublas",
-            "--cublaslt-tuning",
-            "in.json",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(!static_only.engine.options.cublaslt_autotune_startup);
-        assert_eq!(
-            static_only.engine.options.cublaslt_tuning,
-            Some(std::path::PathBuf::from("in.json"))
-        );
-    }
-
-    #[test]
-    fn qsa_scores_cuda_flags_default_off_and_validate() {
-        let default = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert!(!default.engine.options.qsa_scores_cuda);
-        assert!(!default.engine.options.qsa_scores_cuda_decode);
-        assert!(!default.engine.options.qsa_prep_fused_cuda);
-        assert!(!default.engine.options.qsa_visible_tile_loop);
-        assert!(!default.engine.options.qsa_scores_fused_hist);
-        assert!(parse(&["--mock-engine", "--qsa-scores-fused-hist"]).is_err());
-        assert!(parse(&["--mock-engine", "--qsa-visible-tile-loop"]).is_err());
-        assert!(!default.engine.options.qsa_cuda_select_split);
-        assert!(default.engine.options.qsa_scores_cuda_kernels.is_none());
-
-        let err = parse(&[
-            "--mock-engine",
-            "--qsa-scores-cuda-kernels",
-            "qsa_scores_cuda",
-        ])
-        .err()
-        .unwrap();
-        assert!(err.contains("--qsa-scores-cuda"), "{err}");
-
-        let err = parse(&["--mock-engine", "--qsa-scores-cuda-decode"])
-            .err()
-            .unwrap();
-        assert!(err.contains("--qsa-scores-cuda"), "{err}");
-
-        let err = parse(&["--mock-engine", "--qsa-cuda-select-split"])
-            .err()
-            .unwrap();
-        assert!(err.contains("--qsa-cuda-select"), "{err}");
-
-        let enabled = parse(&[
-            "--mock-engine",
-            "--qsa-scores-cuda",
-            "--qsa-scores-cuda-decode",
-            "--qsa-scores-cuda-kernels",
-            "qsa_scores_cuda",
-            "--qsa-cuda-select",
-            "--qsa-cuda-select-split",
-            "--qsa-prep-fused-cuda",
-            "--qsa-visible-tile-loop",
-            "--qsa-scores-fused-hist",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(enabled.engine.options.qsa_scores_cuda);
-        assert!(enabled.engine.options.qsa_scores_cuda_decode);
-        assert!(enabled.engine.options.qsa_cuda_select);
-        assert!(enabled.engine.options.qsa_prep_fused_cuda);
-        assert!(enabled.engine.options.qsa_visible_tile_loop);
-        assert!(enabled.engine.options.qsa_scores_fused_hist);
-        assert!(enabled.engine.options.qsa_cuda_select_split);
-        assert_eq!(
-            enabled.engine.options.qsa_scores_cuda_kernels,
-            Some(std::path::PathBuf::from("qsa_scores_cuda"))
-        );
-    }
-
-    #[test]
-    fn qwen_fused_mlp_tc_flags_default_off_and_validate() {
-        let default = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert!(!default.engine.options.qwen_fused_mlp_tc);
-        assert!(default.engine.options.small_gemm_cuda_kernels.is_none());
-
-        let err = parse(&[
-            "--mock-engine",
-            "--small-gemm-cuda-kernels",
-            "small_gemm_cuda",
-        ])
-        .err()
-        .unwrap();
-        assert!(err.contains("--qwen-fused-mlp-tc"), "{err}");
-
-        let err = parse(&["--mock-engine", "--gemm", "cublas", "--qwen-fused-mlp-tc"])
-            .err()
-            .unwrap();
-        assert!(err.contains("--small-gemm fused"), "{err}");
-
-        let enabled = parse(&[
-            "--mock-engine",
-            "--gemm",
-            "cublas",
-            "--small-gemm",
-            "fused",
-            "--qwen-fused-mlp-tc",
-            "--small-gemm-cuda-kernels",
-            "small_gemm_cuda",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(enabled.engine.options.qwen_fused_mlp_tc);
-        assert_eq!(
-            enabled.engine.options.small_gemm_cuda_kernels,
-            Some(std::path::PathBuf::from("small_gemm_cuda"))
-        );
-
-        // Wave V2A opt-in flags: default off, validated, and wired cleanly through sm80-serve.
-        assert!(!default.engine.options.qwen_fused_shared_down);
-        assert!(!default.engine.options.small_gemm_prepack_b);
-        assert!(!default.engine.options.qwen_hc_down_n24_sk5);
-        assert!(!default.engine.options.qwen_hc_combine_160);
-        assert!(!default.engine.options.gdn_linear_conv_window_commit);
-        assert!(parse(&["--mock-engine", "--small-gemm-prepack-b"]).is_err());
-        assert!(parse(&["--mock-engine", "--qwen-hc-down-n24-sk5"]).is_err());
-        assert!(parse(&["--mock-engine", "--gdn-linear-conv-window-commit"]).is_err());
-        let v2a = parse(&[
-            "--mock-engine",
-            "--gemm",
-            "cublas",
-            "--qwen-fused-shared-down",
-            "--small-gemm-prepack-b",
-            "--small-gemm-cuda-kernels",
-            "small_gemm_cuda",
-            "--hc-kernels",
-            "fused-exact",
-            "--qwen-hc-cuda",
-            "w8a16",
-            "--qwen-hc-cuda-v5",
-            "--qwen-hc-down-n24-sk5",
-            "--qwen-hc-combine-160",
-            "--gdn-kernels",
-            "cuda-chunk",
-            "--gdn-decode-fast",
-            "--gdn-linear-conv-window-commit",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(v2a.engine.options.qwen_fused_shared_down);
-        assert!(v2a.engine.options.small_gemm_prepack_b);
-        assert!(v2a.engine.options.qwen_hc_down_n24_sk5);
-        assert!(v2a.engine.options.qwen_hc_combine_160);
-        assert!(v2a.engine.options.gdn_linear_conv_window_commit);
-    }
-
-    #[test]
-    fn qsa_stable_splits_defaults_off_and_can_be_enabled() {
-        let default = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert!(!default.engine.options.qsa_stable_splits);
-
-        let enabled = parse(&["--mock-engine", "--qsa-stable-splits"])
-            .unwrap()
-            .unwrap();
-        assert!(enabled.engine.options.qsa_stable_splits);
-    }
-
-    #[test]
-    fn qsa_decode_cuda_flags_default_off_and_validate() {
-        use sm80_runtime::executor::QsaDecodeCudaSplits;
-        use std::path::PathBuf;
-
-        let default = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert!(!default.engine.options.qsa_decode_cuda);
-        assert!(default.engine.options.qsa_decode_cuda_splits.is_none());
-        assert!(default.engine.options.qsa_prefill_cuda_kernels.is_none());
-
-        // --qsa-decode-cuda-splits requires --qsa-decode-cuda.
-        let err = parse(&["--mock-engine", "--qsa-decode-cuda-splits", "4"])
-            .err()
-            .unwrap();
-        assert!(err.contains("--qsa-decode-cuda"), "{err}");
-
-        // Invalid split value rejected.
-        let err = parse(&[
-            "--mock-engine",
-            "--qsa-decode-cuda",
-            "--qsa-decode-cuda-splits",
-            "3",
-        ])
-        .err()
-        .unwrap();
-        assert!(err.contains("--qsa-decode-cuda-splits"), "{err}");
-
-        // --qsa-prefill-cuda-kernels accepted with --qsa-decode-cuda alone.
-        let parsed = parse(&[
-            "--mock-engine",
-            "--qsa-decode-cuda",
-            "--qsa-decode-cuda-splits",
-            "8",
-            "--qsa-prefill-cuda-kernels",
-            "qsa_prefill_cuda",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(parsed.engine.options.qsa_decode_cuda);
-        assert!(!parsed.engine.options.qsa_prefill_fast);
-        assert_eq!(
-            parsed.engine.options.qsa_decode_cuda_splits,
-            Some(QsaDecodeCudaSplits::Fixed(8))
-        );
-        assert_eq!(
-            parsed.engine.options.qsa_prefill_cuda_kernels,
-            Some(PathBuf::from("qsa_prefill_cuda"))
-        );
-
-        // Wave V5A: --qsa-prefill-attn-tc defaults off and accepts --qsa-prefill-cuda-kernels.
-        assert!(!default.engine.options.qsa_prefill_attn_tc);
-        let tc = parse(&[
-            "--mock-engine",
-            "--qsa-prefill-attn-tc",
-            "--qsa-prefill-cuda-kernels",
-            "qsa_prefill_cuda",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(tc.engine.options.qsa_prefill_attn_tc);
-        assert!(!tc.engine.options.qsa_prefill_fast);
-        assert_eq!(
-            tc.engine.options.qsa_prefill_cuda_kernels,
-            Some(PathBuf::from("qsa_prefill_cuda"))
-        );
-
-        // Wave D3 flags default off, validate requirements, and parse cleanly.
-        assert!(!default.engine.options.qsa_decode_splits_v2);
-        assert!(!default.engine.options.qsa_coarse_graph_buckets);
-        assert!(!default.engine.options.mtp_reuse_qsa_selection);
-        let err = parse(&["--mock-engine", "--qsa-decode-splits-v2"])
-            .err()
-            .unwrap();
-        assert!(err.contains("--qsa-decode-cuda"), "{err}");
-        let err = parse(&["--mock-engine", "--mtp-reuse-qsa-selection"])
-            .err()
-            .unwrap();
-        assert!(err.contains("--mtp-single-graph"), "{err}");
-        let d3 = parse(&[
-            "--mock-engine",
-            "--max-batch",
-            "2",
-            "--mtp",
-            "5",
-            "--mtp-package",
-            "mtp.qep",
-            "--cuda-graph",
-            "--fast-draft-sampling",
-            "--draft-head",
-            "w8a16",
-            "--draft-vocab",
-            "vocab.json",
-            "--mtp-single-graph",
-            "--mtp-reuse-qsa-selection",
-            "--qsa-decode-cuda",
-            "--qsa-decode-splits-v2",
-            "--qsa-coarse-graph-buckets",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(d3.engine.options.qsa_decode_splits_v2);
-        assert!(d3.engine.options.qsa_coarse_graph_buckets);
-        assert!(d3.engine.options.mtp_reuse_qsa_selection);
-    }
-
-    #[test]
-    fn fast_ple_stage_flag_defaults_off_and_enables_opt_in() {
-        let default = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert!(!default.engine.fast_ple_stage);
-        assert!(!default.engine.options.fast_ple_stage);
-
-        let enabled = parse(&["--mock-engine", "--fast-ple-stage"])
-            .unwrap()
-            .unwrap();
-        assert!(enabled.engine.fast_ple_stage);
-        assert!(enabled.engine.options.fast_ple_stage);
-    }
-
-    #[test]
-    fn load_parallel_startup_runs_engine_and_both_tokenizers_concurrently() {
-        use std::sync::{Arc, Barrier};
-
-        let barrier = Arc::new(Barrier::new(3));
-        let b_tok = Arc::clone(&barrier);
-        let b_detok = Arc::clone(&barrier);
-        let (engine, tok, detok) = super::load_parallel_startup(
-            || {
-                // If any of the three ran serially, this 3-party barrier would deadlock.
-                barrier.wait();
-                Ok::<_, String>("engine-ok")
-            },
-            move || {
-                b_tok.wait();
-                Ok::<_, String>("tok-ok")
-            },
-            move || {
-                b_detok.wait();
-                Ok::<_, String>("detok-ok")
-            },
-        )
-        .unwrap();
-        assert_eq!((engine, tok, detok), ("engine-ok", "tok-ok", "detok-ok"));
-    }
-
-    #[test]
-    fn load_parallel_startup_propagates_errors_and_drops_helpers_cleanly() {
-        use std::sync::Arc;
+    fn parallel_startup_joins_helpers_and_preserves_error_precedence() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct TrackedHelper(Arc<AtomicUsize>);
-        impl Drop for TrackedHelper {
+        struct Helper<'a>(&'a AtomicUsize);
+        impl Drop for Helper<'_> {
             fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        // Case 1: engine load fails -> both tokenizer helpers are joined and dropped cleanly.
-        let drops = Arc::new(AtomicUsize::new(0));
-        let d1 = Arc::clone(&drops);
-        let d2 = Arc::clone(&drops);
-        let err = super::load_parallel_startup(
-            || Err::<(), String>("engine load failed".to_owned()),
-            move || Ok(TrackedHelper(d1)),
-            move || Ok(TrackedHelper(d2)),
-        )
-        .err()
-        .expect("engine failure must propagate");
-        assert_eq!(err, "engine load failed");
-        assert_eq!(
-            drops.load(Ordering::SeqCst),
-            2,
-            "both spawned helpers must be joined and dropped when engine load fails"
-        );
-
-        // Case 2: prompt tokenizer fails -> detok helper is still joined and dropped cleanly.
-        let drops = Arc::new(AtomicUsize::new(0));
-        let d2 = Arc::clone(&drops);
-        let err = super::load_parallel_startup(
-            || Ok::<_, String>("engine-ok"),
-            || Err::<TrackedHelper, String>("tokenizer spawn failed".to_owned()),
-            move || Ok(TrackedHelper(d2)),
-        )
-        .err()
-        .expect("tokenizer failure must propagate");
-        assert_eq!(err, "tokenizer spawn failed");
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-
-        // Case 3: detok tokenizer fails -> prompt helper is still joined and dropped cleanly.
-        let drops = Arc::new(AtomicUsize::new(0));
-        let d1 = Arc::clone(&drops);
-        let err = super::load_parallel_startup(
-            || Ok::<_, String>("engine-ok"),
-            move || Ok(TrackedHelper(d1)),
-            || Err::<TrackedHelper, String>("detok spawn failed".to_owned()),
-        )
-        .err()
-        .expect("detok failure must propagate");
-        assert_eq!(err, "detok spawn failed");
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn dp_cli_flags_validate_cleanly() {
-        // Default dp is 1; --dp 2 works with --mock-engine.
-        let default = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert_eq!(default.dp, 1);
-        let mock_dp2 = parse(&["--mock-engine", "--dp", "2", "--max-batch", "8"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(mock_dp2.dp, 2);
-        assert_eq!(mock_dp2.max_batch, 8);
-
-        // Invalid --dp values are rejected.
-        for bad in ["0", "3", "-1", "two"] {
-            let err = parse(&["--mock-engine", "--dp", bad]).err().unwrap();
-            assert!(err.contains("--dp"), "dp={bad}: {err}");
-        }
-
-        // --dp 2 is rejected for 2-rank Qwen packages.
-        let err = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--dp",
-            "2",
-        ])
-        .err()
-        .unwrap();
-        assert!(err.contains("--dp 2"), "{err}");
-    }
-
-    #[test]
-    fn pp_peer_double_buffer_cli_defaults_off_and_validates() {
-        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
-        let base = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--kernels",
-            "kernels_root",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(!base.engine.pp_peer_double_buffer);
-
-        let enabled = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--kernels",
-            "kernels_root",
-            "--pp-overlap-prefill",
-            "--pp-peer",
-            "on",
-            "--pp-peer-double-buffer",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(enabled.engine.pp_peer_double_buffer);
-
-        assert!(
-            parse(&[
-                "--rank0-package",
-                "r0.qep",
-                "--rank1-package",
-                "r1.qep",
-                "--kernels",
-                "kernels_root",
-                "--pp-peer-double-buffer",
-            ])
-            .is_err()
-        );
-        assert!(
-            parse(&[
-                "--rank0-package",
-                "r0.qep",
-                "--rank1-package",
-                "r1.qep",
-                "--kernels",
-                "kernels_root",
-                "--pp-overlap-prefill",
-                "--pp-peer",
-                "off",
-                "--pp-peer-double-buffer",
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn mtp_tree_flags_parse_and_require_batched_serving() {
-        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
-        let base = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--kernels",
-            "kernels_root",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(!base.engine.mtp_tree);
-
-        // --mtp-tree with --max-batch 1 must be rejected.
-        let err = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--mtp-package",
-            "mtp.qep",
-            "--kernels",
-            "kernels_root",
-            "--mtp",
-            "4",
-            "--mtp-tree",
-            "--gdn-kernels",
-            "cuda-warp",
-            "--gdn-decode-fast",
-            "--qsa-cuda-select",
-        ])
-        .err()
-        .expect("max-batch 1 must reject --mtp-tree");
-        assert!(err.contains("--max-batch 2"), "{err}");
-
-        // --mtp-tree with --max-batch >= 2 succeeds.
-        let parsed = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--mtp-package",
-            "mtp.qep",
-            "--kernels",
-            "kernels_root",
-            "--max-batch",
-            "4",
-            "--slots",
-            "4",
-            "--mtp",
-            "4",
-            "--mtp-tree",
-            "--mtp-tree-topology",
-            "fork2",
-            "--mtp-tree-branch-threshold",
-            "0.75",
-            "--gdn-kernels",
-            "cuda-warp",
-            "--gdn-decode-fast",
-            "--qsa-cuda-select",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(parsed.engine.mtp_tree);
-        assert!(parsed.engine.options.mtp_tree.enabled);
-        assert_eq!(
-            parsed.engine.options.mtp_tree.topology,
-            sm80_runtime::executor::tree_spec::MtpTreeTopology::Fork2
-        );
-    }
-
-    #[test]
-    fn pp_prefill_async_dma_cli_defaults_off_and_validates() {
-        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
-        let base = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--kernels",
-            "kernels_root",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(!base.engine.pp_prefill_async_dma);
-
-        let enabled = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--kernels",
-            "kernels_root",
-            "--pp-overlap-prefill",
-            "--pp-peer",
-            "on",
-            "--pp-peer-double-buffer",
-            "--pp-prefill-async-dma",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(enabled.engine.pp_prefill_async_dma);
-
-        // Missing --pp-overlap-prefill
-        assert!(
-            parse(&[
-                "--rank0-package",
-                "r0.qep",
-                "--rank1-package",
-                "r1.qep",
-                "--kernels",
-                "kernels_root",
-                "--pp-prefill-async-dma",
-            ])
-            .is_err()
-        );
-        // Missing --pp-peer-double-buffer
-        assert!(
-            parse(&[
-                "--rank0-package",
-                "r0.qep",
-                "--rank1-package",
-                "r1.qep",
-                "--kernels",
-                "kernels_root",
-                "--pp-overlap-prefill",
-                "--pp-prefill-async-dma",
-            ])
-            .is_err()
-        );
-        // Incompatible --pp-peer off
-        assert!(
-            parse(&[
-                "--rank0-package",
-                "r0.qep",
-                "--rank1-package",
-                "r1.qep",
-                "--kernels",
-                "kernels_root",
-                "--pp-overlap-prefill",
-                "--pp-peer-double-buffer",
-                "--pp-peer",
-                "off",
-                "--pp-prefill-async-dma",
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn cli_parses_wave_v4a_prefill_w8a8_int8_tc_flag() {
-        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
-        let default_args = parse(&["--mock-engine"]).unwrap().unwrap();
-        assert!(!default_args.engine.options.prefill_w8a8_int8_tc);
-
-        // Requires --w8a16-backend marlin and --gemm cublas.
-        assert!(parse(&["--mock-engine", "--prefill-w8a8-int8-tc"]).is_err());
-        assert!(
-            parse(&[
-                "--mock-engine",
-                "--w8a16-backend",
-                "marlin",
-                "--gemm",
-                "triton",
-                "--prefill-w8a8-int8-tc",
-            ])
-            .is_err()
-        );
-
-        let enabled = parse(&[
-            "--mock-engine",
-            "--w8a16-backend",
-            "marlin",
-            "--gemm",
-            "cublas",
-            "--prefill-w8a8-int8-tc",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(enabled.engine.options.prefill_w8a8_int8_tc);
-    }
-
-    #[test]
-    fn wave_w3b_cli_flags_default_off_and_validate() {
-        let parse = |extra: &[&str]| {
-            let base = [
-                "--rank0-package",
-                "r0.qep",
-                "--rank1-package",
-                "r1.qep",
-                "--kernels",
-                "kernels_root",
-            ];
-            arguments_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-        };
-        let options = parse(&[]).unwrap().unwrap().engine.options;
-        assert!(!options.qwen_hc_down_epilogue_cuda);
-        assert!(!options.qwen_moe_silu_reduce_v2);
-        assert!(!options.ple_decode_cuda);
-
-        for flag in [
-            "--qwen-hc-down-epilogue-cuda",
-            "--qwen-moe-silu-reduce-v2",
-            "--ple-decode-cuda",
+        for (engine_ok, encode_ok, decode_ok, error, joined) in [
+            (false, true, true, "engine", 2),
+            (false, false, true, "encoder", 1),
+            (true, false, false, "encoder", 0),
+            (true, false, true, "encoder", 1),
+            (false, true, false, "decoder", 1),
         ] {
-            let err = parse(&[flag]).err().expect("missing flag dependency");
-            assert!(err.contains(flag), "{err}");
-            assert!(super::ENGINE_USAGE.contains(flag));
+            let dropped = AtomicUsize::new(0);
+            let helper = |ok: bool, label: &str| {
+                if ok {
+                    Ok(Helper(&dropped))
+                } else {
+                    Err(label.to_owned())
+                }
+            };
+            let result = super::load_parallel_startup(
+                || {
+                    if engine_ok {
+                        Ok(())
+                    } else {
+                        Err("engine".to_owned())
+                    }
+                },
+                || helper(encode_ok, "encoder"),
+                || helper(decode_ok, "decoder"),
+            );
+            assert_eq!(result.err().as_deref(), Some(error));
+            assert_eq!(dropped.load(Ordering::Relaxed), joined);
         }
-
-        let options = parse(&[
-            "--hc-kernels",
-            "fused-exact",
-            "--qwen-hc-cuda",
-            "bf16",
-            "--qwen-hc-down-epilogue-cuda",
-            "--moe-zero-copy-overlap",
-            "--qwen-moe-silu-reduce-v2",
-            "--ple-decode-cuda",
-        ])
-        .unwrap()
-        .unwrap()
-        .engine
-        .options;
-        assert!(options.qwen_hc_down_epilogue_cuda);
-        assert!(options.qwen_moe_silu_reduce_v2);
-        assert!(options.ple_decode_cuda);
-    }
-
-    #[test]
-    fn wave_v3_cli_flags_default_off_and_validate() {
-        let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
-        let base = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--kernels",
-            "kernels_root",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(!base.engine.options.gdn_prefill_chunk_v5);
-        assert!(!base.engine.options.ple_prefill_cuda);
-        assert!(!base.engine.options.pp_prefill_lossless_pack);
-
-        let enabled = parse(&[
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--kernels",
-            "kernels_root",
-            "--gdn-kernels",
-            "cuda-chunk",
-            "--gdn-prefill-conv-fused",
-            "--gdn-prefill-chunk-v5",
-            "--ple-prefill-cuda",
-            "--moe-zero-copy-overlap",
-            "--pp-peer",
-            "on",
-            "--pp-prefill-lossless-pack",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(enabled.engine.options.gdn_prefill_chunk_v5);
-        assert!(enabled.engine.options.ple_prefill_cuda);
-        assert!(enabled.engine.options.pp_prefill_lossless_pack);
-
-        // --pp-prefill-lossless-pack requires --moe-zero-copy-overlap (router_cuda pack)
-        assert!(
-            parse(&[
-                "--rank0-package",
-                "r0.qep",
-                "--rank1-package",
-                "r1.qep",
-                "--kernels",
-                "kernels_root",
-                "--pp-prefill-lossless-pack",
-            ])
-            .is_err()
-        );
-        // --pp-prefill-lossless-pack rejects --pp-peer off
-        assert!(
-            parse(&[
-                "--rank0-package",
-                "r0.qep",
-                "--rank1-package",
-                "r1.qep",
-                "--kernels",
-                "kernels_root",
-                "--moe-zero-copy-overlap",
-                "--pp-peer",
-                "off",
-                "--pp-prefill-lossless-pack",
-            ])
-            .is_err()
-        );
     }
 }

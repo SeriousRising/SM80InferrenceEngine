@@ -5589,29 +5589,19 @@ mod tests {
 
     #[test]
     fn payload_mode_selection_falls_back_unless_peer_is_proven() {
-        // Off always wins; Auto needs both probe directions.
-        assert_eq!(
-            select_payload_mode(PpPeerRequest::Off, BOTH).unwrap(),
-            PpPayloadMode::Host
-        );
-        assert_eq!(
-            select_payload_mode(PpPeerRequest::Auto, BOTH).unwrap(),
-            PpPayloadMode::Peer
-        );
-        assert_eq!(
-            select_payload_mode(PpPeerRequest::Auto, ONE_WAY).unwrap(),
-            PpPayloadMode::Host
-        );
-        assert_eq!(
-            select_payload_mode(PpPeerRequest::Auto, None).unwrap(),
-            PpPayloadMode::Host
-        );
-        // On is explicit: anything short of a both-ways probe is an error.
-        assert_eq!(
-            select_payload_mode(PpPeerRequest::On, BOTH).unwrap(),
-            PpPayloadMode::Peer
-        );
-        assert!(select_payload_mode(PpPeerRequest::On, ONE_WAY).is_err());
-        assert!(select_payload_mode(PpPeerRequest::On, None).is_err());
+        use PpPayloadMode::{Host, Peer};
+        use PpPeerRequest::{Auto, Off, On};
+
+        for (request, access, expected) in [
+            (Off, BOTH, Some(Host)),
+            (Auto, BOTH, Some(Peer)),
+            (Auto, ONE_WAY, Some(Host)),
+            (Auto, None, Some(Host)),
+            (On, BOTH, Some(Peer)),
+            (On, ONE_WAY, None),
+            (On, None, None),
+        ] {
+            assert_eq!(select_payload_mode(request, access).ok(), expected);
+        }
     }
 }

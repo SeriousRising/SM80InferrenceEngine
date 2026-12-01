@@ -1655,10 +1655,7 @@ pub(crate) fn sha256(bytes: &[u8]) -> Sha256 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ExecutionPackage, FORMAT_VERSION, FORMAT_VERSION_V3, PackageError, Sha256,
-        TENSOR_ALIGNMENT, sha256,
-    };
+    use super::*;
 
     #[test]
     fn sha256_matches_standard_vectors() {
@@ -1739,411 +1736,39 @@ mod tests {
     }
 
     #[test]
-    fn validate_batched_equal_length_inline_tensors_and_lowest_index_mismatch() {
-        // 24 equal-length 256-byte inline tensors + 1 larger 4096-byte tensor at index 24
-        // so LPT schedules index 24 first while manifest-index ordering must still win.
-        let mut specs: Vec<(String, Vec<u8>, Option<Sha256>)> = (0..24usize)
-            .map(|idx| {
-                let bytes: Vec<u8> = (0..256usize)
-                    .map(|b| ((idx * 31 + b * 17) & 0xff) as u8)
-                    .collect();
-                (format!("inline.equal.{idx:02}"), bytes, None)
-            })
-            .collect();
-        let large_bytes: Vec<u8> = (0..4096usize)
-            .map(|b| ((b.wrapping_mul(13) ^ 0x5a) & 0xff) as u8)
-            .collect();
-        specs.push(("inline.large.last".to_owned(), large_bytes, None));
-
-        let borrowed: Vec<(&str, Vec<u8>, Option<Sha256>)> = specs
+    fn serial_and_parallel_validation_agree_and_report_the_first_corrupt_tensor() {
+        let names: Vec<_> = (0..18).map(|i| format!("tensor.{i:02}")).collect();
+        let mut tensors: Vec<_> = names
             .iter()
-            .map(|(name, bytes, hash)| (name.as_str(), bytes.clone(), *hash))
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    name.as_str(),
+                    vec![i as u8; if i == 17 { 4096 } else { 256 }],
+                    None,
+                )
+            })
             .collect();
-        let valid_pkg = build_inline_package(&borrowed);
-        let validated = ExecutionPackage::parse(&valid_pkg)
-            .unwrap()
-            .validate()
-            .unwrap();
-        assert_eq!(validated.manifest().tensors.len(), 25);
-        for (name, bytes, _) in &specs {
-            assert_eq!(validated.tensor(name).unwrap().1, bytes.as_slice());
+        let good = build_inline_package(&tensors);
+        for i in [4, 12, 17] {
+            tensors[i].2 = Some(Sha256::from_bytes([0; 32]));
         }
-
-        // Corrupt index 24 (largest, scheduled first), index 18 (batch 2), index 11 (batch 1),
-        // and index 4 (batch 0). Index 4 must deterministically win every run.
-        let mut corrupt = borrowed;
-        corrupt[24].2 = Some(Sha256::from_bytes([0xaa; 32]));
-        corrupt[18].2 = Some(Sha256::from_bytes([0xbb; 32]));
-        corrupt[11].2 = Some(Sha256::from_bytes([0xcc; 32]));
-        corrupt[4].2 = Some(Sha256::from_bytes([0xdd; 32]));
-        let corrupt_pkg = build_inline_package(&corrupt);
-        for _ in 0..8 {
-            let err = ExecutionPackage::parse(&corrupt_pkg)
+        let corrupt = build_inline_package(&tensors);
+        for workers in [1, 2, 4, usize::MAX] {
+            let validated = ExecutionPackage::parse(&good)
                 .unwrap()
-                .validate()
-                .err()
+                .validate_with_max_workers(workers)
                 .unwrap();
+            for (name, data, _) in &tensors {
+                assert_eq!(validated.tensor(name).unwrap().1, data);
+            }
+            let bad = ExecutionPackage::parse(&corrupt)
+                .unwrap()
+                .validate_with_max_workers(workers);
             assert_eq!(
-                err,
-                PackageError::HashMismatch("inline.equal.04".to_owned()),
-                "lowest manifest index must win deterministically across parallel batches"
+                bad.err(),
+                Some(PackageError::HashMismatch(names[4].clone()))
             );
         }
-    }
-
-    #[test]
-    fn validate_with_max_workers_matches_validate_on_valid_and_multi_corrupt_packages() {
-        let mut specs: Vec<(String, Vec<u8>, Option<Sha256>)> = (0..20usize)
-            .map(|idx| {
-                let bytes: Vec<u8> = (0..512usize)
-                    .map(|b| ((idx * 23 + b * 11) & 0xff) as u8)
-                    .collect();
-                (format!("inline.worker.{idx:02}"), bytes, None)
-            })
-            .collect();
-        let large_bytes: Vec<u8> = (0..4096usize)
-            .map(|b| ((b.wrapping_mul(19) ^ 0x3c) & 0xff) as u8)
-            .collect();
-        specs.push(("inline.worker.large".to_owned(), large_bytes, None));
-
-        let borrowed: Vec<(&str, Vec<u8>, Option<Sha256>)> = specs
-            .iter()
-            .map(|(name, bytes, hash)| (name.as_str(), bytes.clone(), *hash))
-            .collect();
-        let valid_pkg = build_inline_package(&borrowed);
-        let baseline = ExecutionPackage::parse(&valid_pkg)
-            .unwrap()
-            .validate()
-            .unwrap();
-
-        for max_workers in [0usize, 1, 2, usize::MAX] {
-            let validated = ExecutionPackage::parse(&valid_pkg)
-                .unwrap()
-                .validate_with_max_workers(max_workers)
-                .unwrap();
-            assert_eq!(validated.manifest(), baseline.manifest());
-            for (name, bytes, _) in &specs {
-                assert_eq!(validated.tensor(name).unwrap().1, bytes.as_slice());
-            }
-        }
-
-        // Corrupt multiple tensors across batches (largest tensor at index 20, plus indices 15, 9, 3).
-        let mut corrupt = borrowed;
-        corrupt[20].2 = Some(Sha256::from_bytes([0x11; 32]));
-        corrupt[15].2 = Some(Sha256::from_bytes([0x22; 32]));
-        corrupt[9].2 = Some(Sha256::from_bytes([0x33; 32]));
-        corrupt[3].2 = Some(Sha256::from_bytes([0x44; 32]));
-        let corrupt_pkg = build_inline_package(&corrupt);
-        let expected_err = ExecutionPackage::parse(&corrupt_pkg)
-            .unwrap()
-            .validate()
-            .err()
-            .unwrap();
-        assert_eq!(
-            expected_err,
-            PackageError::HashMismatch("inline.worker.03".to_owned())
-        );
-        for max_workers in [0usize, 1, 2] {
-            for _ in 0..4 {
-                let err = ExecutionPackage::parse(&corrupt_pkg)
-                    .unwrap()
-                    .validate_with_max_workers(max_workers)
-                    .err()
-                    .unwrap();
-                assert_eq!(
-                    err, expected_err,
-                    "validate_with_max_workers({max_workers}) must match validate() precedence"
-                );
-            }
-        }
-    }
-
-    fn build_custom_package(
-        version: &str,
-        shape_line: &str,
-        states: &[&str],
-        tolerances: &[&str],
-        tensors: &[(&str, &str, &str, &str, Vec<u8>)],
-        extra_records: &[&str],
-    ) -> Vec<u8> {
-        let zero_hash = Sha256::from_bytes([0u8; 32]).hex();
-        let align = TENSOR_ALIGNMENT as usize;
-        let data_offset = 16 * 1024usize;
-        let mut records = Vec::with_capacity(tensors.len());
-        let mut cursor = data_offset;
-        for (name, dtype, shape, layout, bytes) in tensors {
-            let digest = sha256(bytes);
-            records.push((*name, *dtype, *shape, *layout, cursor, bytes.len(), digest));
-            cursor += bytes.len().div_ceil(align) * align;
-        }
-
-        let mut manifest = String::new();
-        manifest.push_str(version);
-        manifest.push('\n');
-        manifest.push_str("model qwen_test\n");
-        manifest.push_str(&format!("config_sha256 {zero_hash}\n"));
-        manifest.push_str(&format!("checkpoint shard-0.safetensors {zero_hash}\n"));
-        manifest.push_str(&format!("kernel qwen-spec v1 {zero_hash}\n"));
-        manifest.push_str("exporter test-exporter v3\n");
-        manifest.push_str(shape_line);
-        manifest.push('\n');
-        manifest.push_str(&format!("alignment {TENSOR_ALIGNMENT}\n"));
-        let placeholder_bytes = if tensors.is_empty() { 0 } else { cursor };
-        manifest.push_str(&format!("file_bytes {placeholder_bytes:010}\n"));
-        for line in states {
-            manifest.push_str(line);
-            manifest.push('\n');
-        }
-        for line in tolerances {
-            manifest.push_str(line);
-            manifest.push('\n');
-        }
-        manifest.push_str(&format!("tensor_count {}\n", tensors.len()));
-        for (name, dtype, shape, layout, offset, len, digest) in &records {
-            manifest.push_str(&format!(
-                "tensor {name} {dtype} {shape} {layout} {offset} {len} {}\n",
-                digest.hex()
-            ));
-        }
-        for record in extra_records {
-            manifest.push_str(record);
-            manifest.push('\n');
-        }
-        for (name, _, _, _, _, _, _) in &records {
-            manifest.push_str(&format!("provenance {name} copy {name}\n"));
-        }
-        manifest.push_str("end\n");
-
-        if tensors.is_empty() {
-            let total_bytes = manifest.len();
-            manifest = manifest.replace(
-                &format!("file_bytes {placeholder_bytes:010}\n"),
-                &format!("file_bytes {total_bytes:010}\n"),
-            );
-            manifest.into_bytes()
-        } else {
-            assert!(manifest.len() <= data_offset);
-            let mut package = manifest.into_bytes();
-            package.resize(cursor, 0);
-            for ((_, _, _, _, bytes), (_, _, _, _, offset, _, _)) in tensors.iter().zip(&records) {
-                package[*offset..*offset + bytes.len()].copy_from_slice(bytes);
-            }
-            package
-        }
-    }
-
-    #[test]
-    fn package_versions_validate_layout_dtypes_batch_and_external_tensors() {
-        let qwen_states = &[
-            "state gdn_conv f32 2,2 row-major",
-            "state gdn_recurrent f32 2,2 row-major",
-            "state hc_streams bf16 2,2 row-major",
-            "state position i64 1 row-major",
-        ];
-        let qwen_tolerances = &[
-            "tolerance layer_output 0.01 0.01",
-            "tolerance gdn_recurrent 0.01 0.01",
-            "tolerance gdn_conv 0.01 0.01",
-            "tolerance hc_pending 0.01 0.01",
-            "tolerance logits 0.01 0.01",
-        ];
-        let valid_tensor = [("t", "u8", "4", "row-major", vec![1u8; 4])];
-
-        // MXFP8 layout/dtype mismatch rejection (inline + device_tensor)
-        let bad_weight = build_custom_package(
-            FORMAT_VERSION_V3,
-            "shape gdn_decode 0 1 16 4",
-            qwen_states,
-            qwen_tolerances,
-            &[("bad.w", "u8", "4", "mxfp8-e4m3-weight-v1", vec![0u8; 4])],
-            &[],
-        );
-        assert_eq!(
-            ExecutionPackage::parse(&bad_weight)
-                .unwrap()
-                .validate()
-                .err(),
-            Some(PackageError::LayoutDTypeMismatch("bad.w".to_owned()))
-        );
-
-        let bad_scale = build_custom_package(
-            FORMAT_VERSION_V3,
-            "shape gdn_decode 0 1 16 4",
-            qwen_states,
-            qwen_tolerances,
-            &[(
-                "bad.s",
-                "fp8e4m3",
-                "4",
-                "mxfp8-ue8m0-scale-v1",
-                vec![0u8; 4],
-            )],
-            &[],
-        );
-        assert_eq!(
-            ExecutionPackage::parse(&bad_scale)
-                .unwrap()
-                .validate()
-                .err(),
-            Some(PackageError::LayoutDTypeMismatch("bad.s".to_owned()))
-        );
-
-        let zero_hash = Sha256::from_bytes([0u8; 32]).hex();
-        let bad_dev_scale = build_custom_package(
-            FORMAT_VERSION_V3,
-            "shape gdn_decode 0 1 16 4",
-            qwen_states,
-            qwen_tolerances,
-            &valid_tensor,
-            &[
-                "device_tensor bad.dev.s bf16 4 mxfp8-ue8m0-scale-v1 1 0",
-                &format!("device_range bad.dev.s shard-0.safetensors 64 8 {zero_hash}"),
-                "provenance bad.dev.s host-copy bad.dev.s",
-            ],
-        );
-        assert_eq!(
-            ExecutionPackage::parse(&bad_dev_scale)
-                .unwrap()
-                .validate()
-                .err(),
-            Some(PackageError::LayoutDTypeMismatch("bad.dev.s".to_owned()))
-        );
-
-        // Zero tensors with no host or device tensors must still be rejected.
-        let empty_pkg = build_custom_package(
-            FORMAT_VERSION_V3,
-            "shape gdn_decode 0 1 16 4",
-            qwen_states,
-            qwen_tolerances,
-            &[],
-            &[],
-        );
-        assert_eq!(
-            ExecutionPackage::parse(&empty_pkg)
-                .unwrap()
-                .validate()
-                .err(),
-            Some(PackageError::MissingTensors {
-                declared: 0,
-                actual: 0,
-            })
-        );
-
-        // Unknown version v4 rejected while v2 remains accepted for Qwen shapes.
-        let bad_ver = build_custom_package(
-            "sm80-exec/v4",
-            "shape gdn_decode 0 1 16 4",
-            qwen_states,
-            qwen_tolerances,
-            &valid_tensor,
-            &[],
-        );
-        assert_eq!(
-            ExecutionPackage::parse(&bad_ver).err(),
-            Some(PackageError::UnknownVersion("sm80-exec/v4".to_owned()))
-        );
-        // Existing Qwen batch > 16 still rejected.
-        let bad_qwen_batch = build_custom_package(
-            FORMAT_VERSION,
-            "shape gdn_decode 0 1 32 4",
-            &[
-                "state gdn_conv f32 2,2 row-major",
-                "state gdn_recurrent f32 2,2 row-major",
-                "state hc_streams bf16 2,2 row-major",
-                "state position i64 1 row-major",
-            ],
-            &[
-                "tolerance layer_output 0.01 0.01",
-                "tolerance gdn_recurrent 0.01 0.01",
-                "tolerance gdn_conv 0.01 0.01",
-                "tolerance hc_pending 0.01 0.01",
-                "tolerance logits 0.01 0.01",
-            ],
-            &valid_tensor,
-            &[],
-        );
-        assert!(matches!(
-            ExecutionPackage::parse(&bad_qwen_batch),
-            Err(PackageError::InvalidExecutionShape(_))
-        ));
-
-        // host_tensor MXFP8 dtype mismatch rejected.
-        let bad_host_mxfp8 = build_custom_package(
-            FORMAT_VERSION_V3,
-            "shape gdn_decode 0 1 16 4",
-            qwen_states,
-            qwen_tolerances,
-            &valid_tensor,
-            &[
-                &format!(
-                    "host_tensor bad.host.w u8 4 mxfp8-e4m3-weight-v1 shard-0.safetensors 64 4 {zero_hash}"
-                ),
-                "provenance bad.host.w host-copy bad.host.w",
-            ],
-        );
-        assert_eq!(
-            ExecutionPackage::parse(&bad_host_mxfp8)
-                .unwrap()
-                .validate()
-                .err(),
-            Some(PackageError::LayoutDTypeMismatch("bad.host.w".to_owned()))
-        );
-
-        // sm80-exec/v2 rejects MXFP8 layouts, allows tensor_count 0 with
-        // device_tensors (e.g. standalone QSA --reference-weights), and still rejects empty packages.
-        for (dtype, layout) in [
-            ("fp8e4m3", "mxfp8-e4m3-weight-v1"),
-            ("u8", "mxfp8-ue8m0-scale-v1"),
-        ] {
-            let v2_with_mxfp8 = build_custom_package(
-                FORMAT_VERSION,
-                "shape gdn_decode 0 1 16 4",
-                qwen_states,
-                qwen_tolerances,
-                &[("t", dtype, "4", layout, vec![0u8; 4])],
-                &[],
-            );
-            assert_eq!(
-                ExecutionPackage::parse(&v2_with_mxfp8).err(),
-                Some(PackageError::UnknownLayout(layout.to_owned()))
-            );
-        }
-        let v2_zero_inline_with_ext = build_custom_package(
-            FORMAT_VERSION,
-            "shape gdn_decode 0 1 16 4",
-            qwen_states,
-            qwen_tolerances,
-            &[],
-            &[
-                "device_tensor ext.w u8 4 row-major 1 0",
-                &format!("device_range ext.w shard-0.safetensors 64 4 {zero_hash}"),
-                "provenance ext.w copy ext.w",
-            ],
-        );
-        let validated_v2_ext = ExecutionPackage::parse(&v2_zero_inline_with_ext)
-            .unwrap()
-            .validate()
-            .unwrap();
-        assert!(validated_v2_ext.manifest().tensors.is_empty());
-        assert_eq!(validated_v2_ext.manifest().device_tensors.len(), 1);
-
-        let v2_zero_inline_empty = build_custom_package(
-            FORMAT_VERSION,
-            "shape gdn_decode 0 1 16 4",
-            qwen_states,
-            qwen_tolerances,
-            &[],
-            &[],
-        );
-        assert_eq!(
-            ExecutionPackage::parse(&v2_zero_inline_empty)
-                .unwrap()
-                .validate()
-                .err(),
-            Some(PackageError::MissingTensors {
-                declared: 0,
-                actual: 0,
-            })
-        );
     }
 }

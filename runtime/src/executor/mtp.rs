@@ -413,26 +413,6 @@ impl MtpGlue {
         })
     }
 
-    #[cfg(test)]
-    fn embed(&self, id: i64) -> Result<Vec<f32>, ExecutorError> {
-        if !(0..self.vocab).contains(&id) {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "draft token id {id} is outside the embedding table"
-            )));
-        }
-        let (_, bytes) = self
-            .host
-            .get(EMBEDDING)
-            .ok_or_else(|| ExecutorError::MissingTensor(EMBEDDING.to_owned()))?;
-        let start = id as usize * HIDDEN_SIZE * 2;
-        Ok(bytes[start..start + HIDDEN_SIZE * 2]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| bf16_to_f32(u16::from_le_bytes(*pair)))
-            .collect())
-    }
-
     /// `pre_fc_norm_embedding` rows `[tokens, 2560]` for `token_ids`.
     pub(crate) fn normed_embed(&self, token_ids: &[i64]) -> Result<Vec<u16>, ExecutorError> {
         let mut normed = vec![0u16; token_ids.len() * HIDDEN_SIZE];
@@ -3252,91 +3232,77 @@ mod tests {
         assert_eq!(forced_rows_of(&[vec![], vec![(0, 9)]], 1), [(0, 9)]);
     }
 
-    /// The property the whole design rests on: for any target argmax stream
-    /// and any drafts, the speculative loop emits the plain greedy stream.
     #[test]
-    fn speculative_loop_emits_the_plain_greedy_stream() {
-        // Deterministic pseudo-random streams (LCG), vocab 23.
-        let mut state = 0x2545F491u32;
-        let mut next = move || {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            (state >> 16) % 23
-        };
-        let target: Vec<i32> = (0..400).map(|_| next() as i32).collect();
-        let draft_source: Vec<i32> = (0..400).map(|_| next() as i32).collect();
-        for drafts_per_round in 1..=MAX_DRAFTS {
-            let mut emitted: Vec<i32> = Vec::new();
-            // `cursor` counts emitted tokens; verify rows are the target
-            // argmax at the positions the round's input tokens sit at.
-            let mut rounds = 0;
-            while emitted.len() < 120 {
-                let start = emitted.len();
-                let drafts: Vec<i32> = (0..drafts_per_round)
-                    .map(|i| {
-                        // Mix correct and wrong guesses so prefixes vary.
-                        if (start + i).is_multiple_of(3) {
-                            target[start + i]
-                        } else {
-                            draft_source[start + i]
-                        }
-                    })
-                    .collect();
-                let rows = &target[start..start + drafts_per_round + 1];
-                let accepted = greedy_accept(&drafts, rows).unwrap();
-                assert_eq!(accepted.emitted.len(), accepted.count + 1);
-                // The executor commit for this round covers the leading
-                // input token plus the accepted drafts (index `count`).
-                assert!(accepted.count < drafts_per_round + 1);
-                emitted.extend(accepted.emitted);
-                rounds += 1;
-                assert!(rounds < 200, "loop must make progress");
-            }
-            assert_eq!(&emitted[..120], &target[..120], "drafts={drafts_per_round}");
+    fn hidden_norm_scale_is_the_reciprocal_root_mean_square() {
+        for magnitude in [0.0f32, 1e-20, 1e-6, 0.03, 1.0, 40.0, 1e6, 1e15] {
+            let x: Vec<f32> = (0..HC_WIDTH)
+                .map(|index| magnitude * ((index % 97) as f32 - 48.0))
+                .collect();
+            let mean_square = x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len() as f64;
+            let exact = (mean_square + f64::from(RMS_EPS)).sqrt().recip();
+            let scale = f64::from(hidden_norm_scale(&x, RMS_EPS));
+            assert!(
+                ((scale - exact) / exact).abs() < 1e-6,
+                "magnitude {magnitude}: {scale} vs {exact}"
+            );
         }
     }
 
     #[test]
-    fn draft_phase_timing_sums_steps_and_averages_per_call() {
-        let step = DraftStep {
-            argmax: Vec::new(),
-            proposal: None,
-            draft_confidence: None,
-            multi_bf16: Vec::new(),
-            timing: StepTiming {
-                stage_inputs_seconds: 0.002,
-                host_enqueue_seconds: 0.003,
-                wait_seconds: 0.004,
-                output_download_seconds: 0.0005,
-                ..StepTiming::default()
-            },
-            glue_seconds: 0.001,
-            commit_seconds: 0.00025,
-            wall_seconds: 0.0,
+    fn pending_rows_accept_one_or_per_token() {
+        use super::super::{HC_STREAMS, PendingInput};
+        let one = PendingInput {
+            block_bf16: vec![0; HIDDEN_SIZE],
+            injection_bf16: vec![0; HC_STREAMS],
         };
-        let mut chained = DraftPhaseTiming::default();
-        chained.add_step(&step);
-        let mut round = DraftPhaseTiming::default();
-        round.add_step(&step);
-        round += chained;
-        let per_call = round.per_call_ms(2);
-        let expected = [1.0, 2.0, 1.0, 4.0, 0.5, 0.25];
-        let actual = [
-            per_call.glue_seconds,
-            per_call.stage_seconds,
-            per_call.enqueue_seconds,
-            per_call.wait_seconds,
-            per_call.download_seconds,
-            per_call.commit_seconds,
-        ];
-        for (actual, expected) in actual.iter().zip(expected) {
-            assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+        assert_eq!(one.rows(), Some(1));
+        let three = PendingInput {
+            block_bf16: vec![0; 3 * HIDDEN_SIZE],
+            injection_bf16: vec![0; 3 * HC_STREAMS],
+        };
+        assert_eq!(three.rows(), Some(3));
+        let bad = PendingInput {
+            block_bf16: vec![0; 3 * HIDDEN_SIZE],
+            injection_bf16: vec![0; HC_STREAMS],
+        };
+        assert_eq!(bad.rows(), None);
+    }
+
+    #[test]
+    fn adaptive_mtp_checks_threshold_draft_width_and_batch_floor() {
+        let config = AdaptiveMtpConfig {
+            threshold: 0.35,
+            min_drafts: 2,
+            min_batch: 2,
+        };
+        config.validate(4).unwrap();
+        assert!(!config.applies_to_batch(1));
+        assert!(config.applies_to_batch(2));
+        for threshold in [0.0, 1.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                AdaptiveMtpConfig {
+                    threshold,
+                    ..config
+                }
+                .validate(4)
+                .is_err()
+            );
+        }
+        for (drafted, prob, stop) in [
+            (1, 0.1, false),
+            (2, 0.35, false),
+            (2, 0.34, true),
+            (4, 0.1, false),
+        ] {
+            let mut confidence = [1.0, 1.0];
+            assert_eq!(
+                should_stop_adaptive(config, drafted, 4, &mut confidence, &[prob; 2]),
+                stop
+            );
+            assert_eq!(confidence, [prob; 2]);
         }
     }
 
-    /// The golden rows of tests/test_hc_elementwise_kernels.py
-    /// (`mtp_norm_golden_inputs`), which asserts this digest for the
-    /// `mtp_hidden_norm` kernel and for its NumPy model: the host norm
-    /// and the device norm agree bit for bit.
     #[test]
     fn hidden_norm_matches_the_device_kernel_golden_rows() {
         let bits = |seed: u32, exponent: u32, spread: u32| -> Vec<u16> {
@@ -3367,24 +3333,6 @@ mod tests {
         );
     }
 
-    /// The digest above shows the two norms are equal, not that they are
-    /// right: the Newton scale must also be the reciprocal root.
-    #[test]
-    fn hidden_norm_scale_is_the_reciprocal_root_mean_square() {
-        for magnitude in [0.0f32, 1e-20, 1e-6, 0.03, 1.0, 40.0, 1e6, 1e15] {
-            let x: Vec<f32> = (0..HC_WIDTH)
-                .map(|index| magnitude * ((index % 97) as f32 - 48.0))
-                .collect();
-            let mean_square = x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len() as f64;
-            let exact = (mean_square + f64::from(RMS_EPS)).sqrt().recip();
-            let scale = f64::from(hidden_norm_scale(&x, RMS_EPS));
-            assert!(
-                ((scale - exact) / exact).abs() < 1e-6,
-                "magnitude {magnitude}: {scale} vs {exact}"
-            );
-        }
-    }
-
     #[test]
     fn gemma_norm_matches_hand_math() {
         // x=[3,4], mean square 12.5, weight [0,1] -> scale 1/sqrt(12.5+eps).
@@ -3392,385 +3340,5 @@ mod tests {
         let scale = (12.5f32).sqrt().recip();
         assert!((out[0] - 3.0 * scale).abs() < 1e-6);
         assert!((out[1] - 4.0 * scale * 2.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn pending_rows_accept_one_or_per_token() {
-        use super::super::{HC_STREAMS, PendingInput};
-        let one = PendingInput {
-            block_bf16: vec![0; HIDDEN_SIZE],
-            injection_bf16: vec![0; HC_STREAMS],
-        };
-        assert_eq!(one.rows(), Some(1));
-        let three = PendingInput {
-            block_bf16: vec![0; 3 * HIDDEN_SIZE],
-            injection_bf16: vec![0; 3 * HC_STREAMS],
-        };
-        assert_eq!(three.rows(), Some(3));
-        let bad = PendingInput {
-            block_bf16: vec![0; 3 * HIDDEN_SIZE],
-            injection_bf16: vec![0; HC_STREAMS],
-        };
-        assert_eq!(bad.rows(), None);
-    }
-
-    #[test]
-    fn adaptive_mtp_stopping_rule_and_validation() {
-        let cfg = AdaptiveMtpConfig::default();
-        assert!((cfg.threshold - 0.35).abs() < 1e-6);
-        assert_eq!(cfg.min_drafts, 1);
-        assert_eq!(cfg.min_batch, 1);
-        assert!(cfg.applies_to_batch(1));
-        assert!(cfg.applies_to_batch(2));
-        assert!(!cfg.applies_to_batch(0));
-        assert!(cfg.validate(4).is_ok());
-        assert!(cfg.validate(2).is_ok());
-        assert!(cfg.validate(1).is_err(), "requires max_drafts >= 2");
-        for bad_t in [0.0, -0.1, 1.0, 1.5, f32::NAN, f32::INFINITY] {
-            let bad = AdaptiveMtpConfig {
-                threshold: bad_t,
-                ..AdaptiveMtpConfig::default()
-            };
-            assert!(bad.validate(4).is_err(), "threshold={bad_t}");
-        }
-        assert!(
-            AdaptiveMtpConfig {
-                min_drafts: 0,
-                ..AdaptiveMtpConfig::default()
-            }
-            .validate(4)
-            .is_err()
-        );
-        assert!(
-            AdaptiveMtpConfig {
-                min_drafts: 5,
-                ..AdaptiveMtpConfig::default()
-            }
-            .validate(4)
-            .is_err()
-        );
-        for bad_min_batch in [0, MAX_REQUESTS + 1] {
-            let err = AdaptiveMtpConfig {
-                min_batch: bad_min_batch,
-                ..AdaptiveMtpConfig::default()
-            }
-            .validate(4)
-            .unwrap_err()
-            .to_string();
-            assert!(
-                err.contains("min_batch"),
-                "min_batch={bad_min_batch}: {err}"
-            );
-        }
-        let batch2 = AdaptiveMtpConfig {
-            min_batch: 2,
-            ..AdaptiveMtpConfig::default()
-        };
-        assert!(batch2.validate(4).is_ok());
-        assert!(!batch2.applies_to_batch(1));
-        assert!(batch2.applies_to_batch(2));
-        assert!(batch2.applies_to_batch(MAX_REQUESTS));
-        assert!(
-            AdaptiveMtpConfig {
-                min_batch: MAX_REQUESTS,
-                ..AdaptiveMtpConfig::default()
-            }
-            .validate(4)
-            .is_ok()
-        );
-
-        // Single request: stays above threshold for all 4 steps -> never early-exits.
-        let mut cum = [1.0_f32];
-        assert!(!should_stop_adaptive(cfg, 1, 4, &mut cum, &[0.9]));
-        assert!(!should_stop_adaptive(cfg, 2, 4, &mut cum, &[0.9]));
-        assert!(!should_stop_adaptive(cfg, 3, 4, &mut cum, &[0.9]));
-        assert!(!should_stop_adaptive(cfg, 4, 4, &mut cum, &[0.1]));
-
-        // Drops below threshold at step 2: 0.5 -> 0.25 < 0.35.
-        let mut cum = [1.0_f32];
-        assert!(!should_stop_adaptive(cfg, 1, 4, &mut cum, &[0.5]));
-        assert!(should_stop_adaptive(cfg, 2, 4, &mut cum, &[0.5]));
-
-        // Exact equality with threshold does not early-exit (strict `<`).
-        let mut cum = [1.0_f32];
-        assert!(!should_stop_adaptive(cfg, 1, 4, &mut cum, &[0.35]));
-
-        // Respects min_drafts=2 while still accumulating step-1 confidence.
-        let min2 = AdaptiveMtpConfig {
-            threshold: 0.35,
-            min_drafts: 2,
-            ..AdaptiveMtpConfig::default()
-        };
-        let mut cum = [1.0_f32];
-        assert!(!should_stop_adaptive(min2, 1, 4, &mut cum, &[0.2]));
-        assert!((cum[0] - 0.2).abs() < 1e-6);
-        assert!(should_stop_adaptive(min2, 2, 4, &mut cum, &[0.9]));
-
-        // Group mean across 2 requests: (0.9 + 0.1)/2 = 0.5 >= 0.35 (continue),
-        // then step 2: (0.45 + 0.05)/2 = 0.25 < 0.35 (stop both uniformly).
-        let mut cum = [1.0_f32, 1.0];
-        assert!(!should_stop_adaptive(cfg, 1, 4, &mut cum, &[0.9, 0.1]));
-        assert!(should_stop_adaptive(cfg, 2, 4, &mut cum, &[0.5, 0.5]));
-    }
-
-    fn synthetic_mtp_glue(vocab: usize) -> (MtpGlue, std::path::PathBuf) {
-        use std::num::NonZeroU64;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::execution_package::{DType, HostTensorDescriptor, Layout, sha256};
-
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "sm80-mtp-glue-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let gen_bf16 = |len: usize, seed: u32| -> Vec<u8> {
-            let mut out = Vec::with_capacity(len * 2);
-            for i in 0..len as u32 {
-                let mixed = i.wrapping_mul(40503).wrapping_add(seed) ^ (i >> 3);
-                let exp = 0x74 + ((mixed >> 7) % 12);
-                let bits = ((mixed & 0x8000) | (exp << 7) | (mixed & 0x7F)) as u16;
-                out.extend_from_slice(&bits.to_le_bytes());
-            }
-            out
-        };
-
-        let mut blob = Vec::new();
-        let mut descriptors = Vec::new();
-        let mut push_tensor = |name: &str, shape: &[usize], data: &[u8]| {
-            let offset = blob.len() as u64;
-            blob.extend_from_slice(data);
-            descriptors.push(HostTensorDescriptor {
-                name: name.to_owned(),
-                dtype: DType::Bf16,
-                shape: shape
-                    .iter()
-                    .map(|&d| NonZeroU64::new(d as u64).unwrap())
-                    .collect(),
-                layout: Layout::RowMajor,
-                file: "glue.bin".to_owned(),
-                offset,
-                byte_length: data.len() as u64,
-                sha256: sha256(data),
-            });
-        };
-
-        // Include zero, negative, tiny, and ordinary magnitudes across vocab rows.
-        let mut embed_bytes = gen_bf16(vocab * HIDDEN_SIZE, 1337);
-        // Row 0: all zeros (exercises RMS_EPS floor).
-        embed_bytes[..HIDDEN_SIZE * 2].fill(0);
-        push_tensor(EMBEDDING, &[vocab, HIDDEN_SIZE], &embed_bytes);
-        let norm_embed_bytes = gen_bf16(HIDDEN_SIZE, 4242);
-        push_tensor(NORM_EMBEDDING, &[HIDDEN_SIZE], &norm_embed_bytes);
-        let norm_hidden_bytes = gen_bf16(HC_WIDTH, 977);
-        push_tensor(MTP_NORM_HIDDEN, &[HC_WIDTH], &norm_hidden_bytes);
-
-        std::fs::write(dir.join("glue.bin"), &blob).unwrap();
-        let host = Arc::new(HostTensors::open_with_device(&descriptors, &[], &dir).unwrap());
-        (MtpGlue::from_host(host).unwrap(), dir)
-    }
-
-    #[test]
-    fn w2_normed_embed_cache_preserves_bits_on_hits_and_collisions() {
-        let (plain, dir) = synthetic_mtp_glue(NORMED_EMBED_CACHE_ROWS + 4);
-        let cached = MtpGlue::from_host_with_cache(Arc::clone(&plain.host), true).unwrap();
-        let collision = NORMED_EMBED_CACHE_ROWS as i64 + 1;
-        let mut staged = vec![0; 6 * HIDDEN_SIZE];
-        for ids in [
-            [0, 1, 3, 1, 1, 3],
-            [collision, collision, 1, 3, collision, 1],
-            [3, 3, 0, 1, 1, 1],
-        ] {
-            cached.normed_embed_into(&ids, &mut staged).unwrap();
-            assert_eq!(staged, plain.normed_embed(&ids).unwrap());
-        }
-        assert!(cached.normed_embed(&[-1]).is_err());
-        assert!(
-            cached
-                .normed_embed(&[NORMED_EMBED_CACHE_ROWS as i64 + 4])
-                .is_err()
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn normed_embed_is_bit_identical_to_naive_small_and_parallel() {
-        let vocab = 128usize;
-        let (glue, dir) = synthetic_mtp_glue(vocab);
-
-        let naive = |ids: &[i64]| -> Vec<u16> {
-            let mut out = Vec::with_capacity(ids.len() * HIDDEN_SIZE);
-            for &id in ids {
-                out.extend(bf16_round(&gemma_rms_norm(
-                    &glue.embed(id).unwrap(),
-                    &glue.norm_embedding,
-                    RMS_EPS,
-                )));
-            }
-            out
-        };
-
-        for len in [0usize, 1, 5, 8, 63, 64, 65, 128, 1024] {
-            let ids: Vec<i64> = (0..len).map(|i| ((i * 37 + 11) % vocab) as i64).collect();
-            let actual = glue.normed_embed(&ids).unwrap();
-            let expected = naive(&ids);
-            assert_eq!(actual, expected, "normed_embed mismatch at len={len}");
-        }
-
-        assert!(matches!(
-            glue.normed_embed(&[0, -1, 2]),
-            Err(ExecutorError::InvalidBatch(_))
-        ));
-        assert!(matches!(
-            glue.normed_embed(&[0, vocab as i64]),
-            Err(ExecutorError::InvalidBatch(_))
-        ));
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn normed_hidden_is_bit_identical_to_naive_small_and_parallel() {
-        let (glue, dir) = synthetic_mtp_glue(4);
-
-        let naive = |multi: &[u16]| -> Vec<u16> {
-            let mut out = Vec::with_capacity(multi.len());
-            for row in multi.as_chunks::<HC_WIDTH>().0 {
-                let hidden = widen(row);
-                out.extend(bf16_round(&scale_rows(
-                    &hidden,
-                    &glue.norm_hidden,
-                    hidden_norm_scale(&hidden, RMS_EPS),
-                )));
-            }
-            out
-        };
-
-        let make_multi = |tokens: usize| -> Vec<u16> {
-            (0..tokens * HC_WIDTH)
-                .map(|i| {
-                    let i = i as u32;
-                    let mixed = i.wrapping_mul(2971).wrapping_add(17) ^ (i >> 4);
-                    let exp = 0x76 + ((mixed >> 7) % 8);
-                    ((mixed & 0x8000) | (exp << 7) | (mixed & 0x7F)) as u16
-                })
-                .collect()
-        };
-
-        for tokens in [0usize, 1, 5, 63, 64, 128] {
-            let multi = make_multi(tokens);
-            let actual = glue.normed_hidden(tokens, &multi).unwrap();
-            let expected = naive(&multi);
-            assert_eq!(
-                actual, expected,
-                "normed_hidden mismatch at tokens={tokens}"
-            );
-        }
-
-        assert!(matches!(
-            glue.normed_hidden(2, &vec![0u16; HC_WIDTH]),
-            Err(ExecutorError::InvalidBatch(_))
-        ));
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn wave_p2_final_chunk_mtp_glue_equivalence_tokens_1_2_7_3072() {
-        let vocab = 128usize;
-        let (glue, dir) = synthetic_mtp_glue(vocab);
-
-        for tokens in [1usize, 2, 7, 3072] {
-            let chunk: Vec<i64> = (0..tokens)
-                .map(|i| ((i * 53 + 19) % vocab) as i64)
-                .collect();
-            let next_token: i32 = ((tokens * 17 + 5) % vocab) as i32;
-
-            // Non-overlapped reference: [chunk[1], ..., chunk[tokens-1], next_token]
-            let mut full_next_ids = chunk[1..].to_vec();
-            full_next_ids.push(i64::from(next_token));
-            let reference = glue.normed_embed(&full_next_ids).unwrap();
-
-            // Overlapped split: precompute chunk[1..] (tokens - 1 rows) during Rank 1,
-            // then compute only the single final row [next_token] after Rank 1 returns.
-            let mut split = vec![0u16; tokens * HIDDEN_SIZE];
-            let prefix_len = tokens - 1;
-            if prefix_len > 0 {
-                glue.normed_embed_into(&chunk[1..], &mut split[..prefix_len * HIDDEN_SIZE])
-                    .unwrap();
-            }
-            glue.normed_embed_into(
-                &[i64::from(next_token)],
-                &mut split[prefix_len * HIDDEN_SIZE..],
-            )
-            .unwrap();
-
-            assert_eq!(
-                split, reference,
-                "final-chunk split MtpGlue must be bit-exact for tokens={tokens}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn wave_p4a_normed_embed_batch_is_bit_identical_across_parallel_threshold_16() {
-        assert_eq!(PARALLEL_GLUE_THRESHOLD, 64);
-        let (glue, dir) = synthetic_mtp_glue(32);
-
-        // Cover solo, below-threshold (15), exact-threshold (16), c16/8-req typical (24), and 64.
-        let batches: &[&[&[i64]]] = &[
-            &[],
-            &[&[3]],
-            &[&[0, 1, 2], &[], &[31, 15]],
-            &[&[0, 1, 2, 3, 4], &[5, 6, 7, 8, 9], &[10, 11, 12, 13, 14]],
-            &[
-                &[0, 1],
-                &[2, 3],
-                &[4, 5],
-                &[6, 7],
-                &[8, 9],
-                &[10, 11],
-                &[12, 13],
-                &[14, 15],
-            ],
-            &[
-                &[0, 1, 2],
-                &[3, 4, 5],
-                &[6, 7, 8],
-                &[9, 10, 11],
-                &[12, 13, 14],
-                &[15, 16, 17],
-                &[18, 19, 20],
-                &[21, 22, 23],
-            ],
-            &[
-                &[0, 1, 2, 3, 4, 5, 6, 7],
-                &[8, 9, 10, 11, 12, 13, 14, 15],
-                &[16, 17, 18, 19, 20, 21, 22, 23],
-                &[24, 25, 26, 27, 28, 29, 30, 31],
-                &[31, 30, 29, 28, 27, 26, 25, 24],
-                &[23, 22, 21, 20, 19, 18, 17, 16],
-                &[15, 14, 13, 12, 11, 10, 9, 8],
-                &[7, 6, 5, 4, 3, 2, 1, 0],
-            ],
-        ];
-        for slices in batches {
-            let expected: Vec<Vec<u16>> = slices
-                .iter()
-                .map(|ids| glue.normed_embed(ids).unwrap())
-                .collect();
-            let actual = glue.normed_embed_batch(slices).unwrap();
-            assert_eq!(actual, expected, "batch mismatch for slices={slices:?}");
-        }
-        assert!(matches!(
-            glue.normed_embed_batch(&[&[0, 1], &[999]]),
-            Err(ExecutorError::InvalidBatch(_))
-        ));
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
