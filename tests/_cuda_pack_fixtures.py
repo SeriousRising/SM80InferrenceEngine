@@ -2,8 +2,11 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
+import subprocess
+import sys
 import tempfile
 
 from tools._cuda_test_common import Driver
@@ -39,3 +42,38 @@ def assert_rejects_tampered_entry(case, builder, index):
         # Hash verification must finish before the driver receives any cubins.
         with case.assertRaisesRegex(RuntimeError, f"SHA-256 mismatch for {spec['name']}"):
             driver.load_pack(pack)
+
+
+def ptxas_output(rows):
+    return "ptxas info    : 0 bytes gmem\n" + "".join(
+        f"ptxas info    : Compiling entry function '{name}' for 'sm_80'\n"
+        f"ptxas info    : Function properties for {name}\n"
+        "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+        f"ptxas info    : Used {regs} registers{barriers}, {smem} bytes smem, {cmem} bytes cmem[0]\n"
+        for name, regs, smem, cmem, *extra in rows
+        for barriers in (extra[0] if extra else "",)
+    )
+
+
+def dry_run(case, script, *arguments):
+    tool = Path(__file__).resolve().parents[1] / "tools" / script
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = subprocess.run(
+            [sys.executable, str(tool), *arguments],
+            cwd=tmp, capture_output=True, text=True, check=True,
+        )
+        case.assertEqual(list(Path(tmp).iterdir()), [])
+    payload = json.loads(proc.stdout)
+    case.assertEqual(payload["mode"], "dry-run")
+    return payload
+
+
+def assert_build_dispatch(case, pack, directory, nvcc, manifest, kernel_count):
+    root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, str(root / "tools/build_kernels.py"), "--set", pack, "--out", str(directory)],
+        cwd=root, env={**os.environ, "NVCC": str(nvcc)}, capture_output=True, text=True, check=True,
+    )
+    case.assertIn(f"wrote {kernel_count} kernels", proc.stdout)
+    saved = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    case.assertEqual(saved, manifest)

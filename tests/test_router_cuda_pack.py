@@ -1,16 +1,13 @@
 import hashlib
 from itertools import groupby
-import json
 import math
-import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
+from _cuda_pack_fixtures import assert_build_dispatch, dry_run, assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, router_cuda, test_router_cuda
 
@@ -318,7 +315,7 @@ int main() {
 
   // 2. Fused router_top10_align8_fused_e512_k10 bit-exact parity vs router_top10_cuda + align8_fast across M=0..16.
   int fused_cases = 0;
-  auto check_fused = [&](const std::vector<__nv_bfloat16>& logits, int stride, int tokens, bool exact, bool null_ids) {
+  auto check_router_align = [&](auto kernel, int threads, bool bit_exact, const std::vector<__nv_bfloat16>& logits, int stride, int tokens, bool exact, bool null_ids) {
     const int pairs = tokens * 10;
     std::vector<int32_t> ref_ids(pairs, guard);
     std::vector<float> ref_w(pairs, -99.0f);
@@ -348,8 +345,8 @@ int main() {
     std::vector<int32_t> got_sorted(head + max_padded + 1, guard);
     std::vector<int32_t> got_experts(max_blocks + 1, guard);
     int32_t got_total = guard;
-    run_cta(512, 0, [&] {
-      router_top10_align8_fused_e512_k10(
+    run_cta(threads, 0, [&] {
+      kernel(
           logits.data(),
           null_ids ? nullptr : got_ids.data(),
           got_w.data(),
@@ -366,13 +363,28 @@ int main() {
     if (!null_ids) {
       for (int i = 0; i < pairs; ++i) assert(got_ids[i] == ref_ids[i]);
     }
-    for (int i = 0; i < pairs; ++i) assert(f2u(got_w[i]) == f2u(ref_w[i]));
+    float max_diff = 0.0f;
+    for (int i = 0; i < pairs; ++i) {
+      if (bit_exact) {
+        assert(f2u(got_w[i]) == f2u(ref_w[i]));
+      } else if (std::isnan(ref_w[i])) {
+        assert(std::isnan(got_w[i]));
+      } else {
+        float diff = std::fabs(got_w[i] - ref_w[i]);
+        max_diff = std::max(max_diff, diff);
+        assert(diff <= 1e-6f);
+      }
+    }
     for (int i = 0; i < head; ++i) assert(got_sorted[i] == guard);
     for (int i = 0; i < ref_total; ++i) assert(got_sorted[head + i] == ref_sorted[i]);
     for (int i = head + ref_total; i < static_cast<int>(got_sorted.size()); ++i) assert(got_sorted[i] == guard);
     for (int i = 0; i < ref_blocks; ++i) assert(got_experts[i] == ref_experts[i]);
-    for (int i = ref_blocks; i < max_blocks; ++i) assert(got_experts[i] == -1);
+    for (int i = ref_blocks; i < max_blocks; ++i) assert(got_experts[i] == (bit_exact ? -1 : guard));
     assert(got_experts[max_blocks] == guard);
+    return max_diff;
+  };
+  auto check_fused = [&](const std::vector<__nv_bfloat16>& logits, int stride, int tokens, bool exact, bool null_ids) {
+    check_router_align(router_top10_align8_fused_e512_k10, 512, true, logits, stride, tokens, exact, null_ids);
     ++fused_cases;
   };
 
@@ -423,68 +435,7 @@ int main() {
   int v2_cases = 0;
   float v2_max_w_diff = 0.0f;
   auto check_v2 = [&](const std::vector<__nv_bfloat16>& logits, int stride, int tokens, bool exact, bool null_ids) {
-    const int pairs = tokens * 10;
-    std::vector<int32_t> ref_ids(pairs, guard);
-    std::vector<float> ref_w(pairs, -99.0f);
-    if (tokens > 0) {
-      int grid_x = (tokens + 3) / 4;
-      for (int bx = 0; bx < grid_x; ++bx) {
-        run_cta(128, bx, [&] {
-          router_top10_cuda(logits.data(), ref_ids.data(), ref_w.data(), stride, tokens);
-        });
-      }
-    }
-    int ref_cap = pairs + 512 * 7;
-    int ref_bcap = ref_cap / 8 + 4;
-    std::vector<int32_t> ref_sorted(ref_cap, guard);
-    std::vector<int32_t> ref_experts(ref_bcap, guard);
-    int32_t ref_total = guard;
-    run_cta(1024, 0, [&] {
-      marlin_moe_align8_fast_e512_k10(ref_ids.data(), ref_sorted.data(), ref_experts.data(), &ref_total, tokens, ref_cap, ref_bcap);
-    });
-    int ref_blocks = ref_total / 8;
-
-    int max_padded = exact ? ref_total : ref_cap;
-    int max_blocks = exact ? (tokens == 0 ? 4 : ref_blocks) : ref_bcap;
-    int head = exact ? 1 : 0;
-    std::vector<int32_t> got_ids(pairs, guard);
-    std::vector<float> got_w(pairs, -99.0f);
-    std::vector<int32_t> got_sorted(head + max_padded + 1, guard);
-    std::vector<int32_t> got_experts(max_blocks + 1, guard);
-    int32_t got_total = guard;
-    run_cta(512, 0, [&] {
-      router_top10_align8_m8_v2_e512_k10(
-          logits.data(),
-          null_ids ? nullptr : got_ids.data(),
-          got_w.data(),
-          got_sorted.data() + head,
-          got_experts.data(),
-          &got_total,
-          stride,
-          tokens,
-          max_padded,
-          max_blocks);
-    });
-
-    assert(got_total == ref_total);
-    if (!null_ids) {
-      for (int i = 0; i < pairs; ++i) assert(got_ids[i] == ref_ids[i]);
-    }
-    for (int i = 0; i < pairs; ++i) {
-      if (std::isnan(ref_w[i])) {
-        assert(std::isnan(got_w[i]));
-      } else {
-        float diff = std::fabs(got_w[i] - ref_w[i]);
-        if (diff > v2_max_w_diff) v2_max_w_diff = diff;
-        assert(diff <= 1e-6f);
-      }
-    }
-    for (int i = 0; i < head; ++i) assert(got_sorted[i] == guard);
-    for (int i = 0; i < ref_total; ++i) assert(got_sorted[head + i] == ref_sorted[i]);
-    for (int i = head + ref_total; i < static_cast<int>(got_sorted.size()); ++i) assert(got_sorted[i] == guard);
-    for (int i = 0; i < ref_blocks; ++i) assert(got_experts[i] == ref_experts[i]);
-    // Zero writes past num_unique (ref_blocks): unused tail keeps guard intact!
-    for (int i = ref_blocks; i <= max_blocks; ++i) assert(got_experts[i] == guard);
+    v2_max_w_diff = std::max(v2_max_w_diff, check_router_align(router_top10_align8_m8_v2_e512_k10, 512, false, logits, stride, tokens, exact, null_ids));
     ++v2_cases;
   };
 
@@ -537,66 +488,7 @@ int main() {
   // 3b. Wave V5B router_top10_align8_m64_v2_e512_k10 parity across M=0..64.
   int m64_v2_cases = 0;
   auto check_m64_v2 = [&](const std::vector<__nv_bfloat16>& logits, int stride, int tokens, bool exact, bool null_ids) {
-    const int pairs = tokens * 10;
-    std::vector<int32_t> ref_ids(pairs, guard);
-    std::vector<float> ref_w(pairs, -99.0f);
-    if (tokens > 0) {
-      int grid_x = (tokens + 3) / 4;
-      for (int bx = 0; bx < grid_x; ++bx) {
-        run_cta(128, bx, [&] {
-          router_top10_cuda(logits.data(), ref_ids.data(), ref_w.data(), stride, tokens);
-        });
-      }
-    }
-    int ref_cap = pairs + 512 * 7;
-    int ref_bcap = ref_cap / 8 + 4;
-    std::vector<int32_t> ref_sorted(ref_cap, guard);
-    std::vector<int32_t> ref_experts(ref_bcap, guard);
-    int32_t ref_total = guard;
-    run_cta(1024, 0, [&] {
-      marlin_moe_align8_fast_e512_k10(ref_ids.data(), ref_sorted.data(), ref_experts.data(), &ref_total, tokens, ref_cap, ref_bcap);
-    });
-    int ref_blocks = ref_total / 8;
-
-    int max_padded = exact ? ref_total : ref_cap;
-    int max_blocks = exact ? (tokens == 0 ? 4 : ref_blocks) : ref_bcap;
-    int head = exact ? 1 : 0;
-    std::vector<int32_t> got_ids(pairs, guard);
-    std::vector<float> got_w(pairs, -99.0f);
-    std::vector<int32_t> got_sorted(head + max_padded + 1, guard);
-    std::vector<int32_t> got_experts(max_blocks + 1, guard);
-    int32_t got_total = guard;
-    run_cta(1024, 0, [&] {
-      router_top10_align8_m64_v2_e512_k10(
-          logits.data(),
-          null_ids ? nullptr : got_ids.data(),
-          got_w.data(),
-          got_sorted.data() + head,
-          got_experts.data(),
-          &got_total,
-          stride,
-          tokens,
-          max_padded,
-          max_blocks);
-    });
-
-    assert(got_total == ref_total);
-    if (!null_ids) {
-      for (int i = 0; i < pairs; ++i) assert(got_ids[i] == ref_ids[i]);
-    }
-    for (int i = 0; i < pairs; ++i) {
-      if (std::isnan(ref_w[i])) {
-        assert(std::isnan(got_w[i]));
-      } else {
-        float diff = std::fabs(got_w[i] - ref_w[i]);
-        assert(diff <= 1e-6f);
-      }
-    }
-    for (int i = 0; i < head; ++i) assert(got_sorted[i] == guard);
-    for (int i = 0; i < ref_total; ++i) assert(got_sorted[head + i] == ref_sorted[i]);
-    for (int i = head + ref_total; i < static_cast<int>(got_sorted.size()); ++i) assert(got_sorted[i] == guard);
-    for (int i = 0; i < ref_blocks; ++i) assert(got_experts[i] == ref_experts[i]);
-    for (int i = ref_blocks; i <= max_blocks; ++i) assert(got_experts[i] == guard);
+    check_router_align(router_top10_align8_m64_v2_e512_k10, 1024, false, logits, stride, tokens, exact, null_ids);
     ++m64_v2_cases;
   };
 
@@ -971,52 +863,23 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
 
             # Verify tools/build_kernels.py --set router_cuda dispatches to build_router_cuda.
             self.assertIn("router_cuda", build_kernels.KERNEL_SETS)
-            out_dir2 = tmp_path / "via_build_kernels"
-            env = {**os.environ, "NVCC": str(fake_nvcc)}
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "tools" / "build_kernels.py"),
-                    "--set",
-                    "router_cuda",
-                    "--out",
-                    str(out_dir2),
-                ],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("wrote 23 kernels", proc.stdout)
-            saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved, manifest)
+            assert_build_dispatch(self, "router_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 23)
 
     def test_test_router_cuda_default_dry_run_writes_no_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "test_router_cuda.py")],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            payload = json.loads(proc.stdout)
-            self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(payload["m_values"], [1, 5, 20, 40, 80])
-            self.assertEqual(payload["align256_m_values"], [1, 5, 80, 160, 256])
-            self.assertEqual(
-                payload["align_fast_m_values"],
-                [0, 1, 5, 40, 80, 256, 512, 1024, 2048, 3072, 4096],
-            )
-            self.assertEqual(payload["align_fast_block_sizes"], [8, 16, 32, 64])
-            self.assertEqual(payload["fused_router_align8_m_values"], list(range(17)))
-            self.assertEqual(payload["router_align_v2_m_values"], [0, 1, 2, 5, 7, 8])
-            self.assertEqual(payload["router_align_m64_v2_m_values"], [0, 1, 5, 8, 9, 16, 32, 40, 64])
-            self.assertEqual(payload["moe_reduce_v2_m_values"], [1, 2, 5, 7, 8, 20, 40, 80])
-            self.assertTrue(payload["ptxas_spill_check"])
-            self.assertEqual(len(payload["kernels"]), 23)
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+        payload = dry_run(self, "test_router_cuda.py")
+        self.assertEqual(payload["m_values"], [1, 5, 20, 40, 80])
+        self.assertEqual(payload["align256_m_values"], [1, 5, 80, 160, 256])
+        self.assertEqual(
+            payload["align_fast_m_values"],
+            [0, 1, 5, 40, 80, 256, 512, 1024, 2048, 3072, 4096],
+        )
+        self.assertEqual(payload["align_fast_block_sizes"], [8, 16, 32, 64])
+        self.assertEqual(payload["fused_router_align8_m_values"], list(range(17)))
+        self.assertEqual(payload["router_align_v2_m_values"], [0, 1, 2, 5, 7, 8])
+        self.assertEqual(payload["router_align_m64_v2_m_values"], [0, 1, 5, 8, 9, 16, 32, 40, 64])
+        self.assertEqual(payload["moe_reduce_v2_m_values"], [1, 2, 5, 7, 8, 20, 40, 80])
+        self.assertTrue(payload["ptxas_spill_check"])
+        self.assertEqual(len(payload["kernels"]), 23)
 
     def test_reference_marlin_align8_python_handles_up_to_256_tokens(self):
         for m in test_router_cuda.ALIGN256_TEST_MS:

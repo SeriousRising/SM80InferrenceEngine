@@ -951,8 +951,8 @@ unsafe extern "C" {
 pub(crate) mod mock {
     use super::*;
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub(crate) enum Operation {
@@ -1055,8 +1055,6 @@ pub(crate) mod mock {
     struct State {
         calls: Vec<Operation>,
         failures: HashMap<Operation, DriverResult>,
-        stream_failures: HashMap<(Operation, usize), DriverResult>,
-        context_history: Vec<usize>,
         resource_contexts: HashMap<usize, usize>,
         device_contexts: HashMap<DevicePointer, usize>,
         next_handle: usize,
@@ -1065,16 +1063,13 @@ pub(crate) mod mock {
         functions: HashMap<usize, String>,
         function_registers: HashMap<String, c_int>,
         launches: Vec<LaunchRecord>,
-        launch_streams: Vec<(String, usize)>,
         device_copies: Vec<DeviceCopy>,
         peer_copies: Vec<DeviceCopy>,
-        stream_waits: Vec<(usize, usize)>,
         /// Stream-ordered operations in enqueue order, across threads.
         stream_log: Vec<StreamOp>,
         allocated_bytes: usize,
         /// Every cuMemAlloc since the last reset, in order: (pointer, bytes).
         allocations: Vec<(DevicePointer, usize)>,
-        freed_allocations: HashSet<DevicePointer>,
         /// (free, total) reported by cuMemGetInfo; None means 64 GiB free of 64 GiB.
         memory_info: Option<(usize, usize)>,
         uploads: Vec<Upload>,
@@ -1090,19 +1085,8 @@ pub(crate) mod mock {
         node_graphs: HashMap<usize, usize>,
         node_indices: HashMap<usize, usize>,
         graph_launches: Vec<usize>,
-        launch_gate: Option<LaunchGate>,
         elapsed_times: std::collections::VecDeque<f32>,
     }
-
-    struct LaunchGate {
-        awaited: usize,
-        partner: usize,
-        open: bool,
-        partner_launched: bool,
-        timed_out: bool,
-    }
-
-    static LAUNCH_GATE: Condvar = Condvar::new();
 
     impl State {
         fn capture_node(&mut self, node: CapturedNode) {
@@ -1178,33 +1162,13 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow().launches.clone())
     }
 
-    pub(crate) fn launch_streams() -> Vec<(String, usize)> {
-        STATE.with(|state| state.borrow().launch_streams.clone())
-    }
-
     pub(crate) fn clear_launches() {
-        STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            state.launches.clear();
-            state.launch_streams.clear();
-        });
+        STATE.with(|state| state.borrow_mut().launches.clear());
     }
 
     /// Bytes requested from cuMemAlloc since the last reset (frees are not subtracted).
     pub(crate) fn allocated_bytes() -> usize {
         STATE.with(|state| state.borrow().allocated_bytes)
-    }
-
-    pub(crate) fn resident_bytes() -> usize {
-        STATE.with(|state| {
-            let state = state.borrow();
-            state
-                .allocations
-                .iter()
-                .filter(|(pointer, _)| !state.freed_allocations.contains(pointer))
-                .map(|(_, bytes)| bytes)
-                .sum()
-        })
     }
 
     pub(crate) fn allocations() -> Vec<(DevicePointer, usize)> {
@@ -1236,15 +1200,7 @@ pub(crate) mod mock {
     }
 
     pub(crate) fn clear_stream_log() {
-        STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            state.stream_log.clear();
-            state.stream_waits.clear();
-        });
-    }
-
-    pub(crate) fn stream_waits() -> Vec<(usize, usize)> {
-        STATE.with(|state| state.borrow().stream_waits.clone())
+        STATE.with(|state| state.borrow_mut().stream_log.clear());
     }
 
     pub(crate) fn uploads() -> Vec<Upload> {
@@ -1336,87 +1292,6 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow_mut().elapsed_times.extend(times_ms));
     }
 
-    /// Arms a one-shot rendezvous that only two streams in flight at once
-    /// can pass. Launches on every other stream block until `awaited`
-    /// launches a kernel, and `awaited`'s next synchronize after that (of
-    /// the stream or of an event recorded on it) blocks until `partner` has launched one. A blocked call gives up
-    /// after two seconds and sets [`launch_gate_timed_out`].
-    pub(crate) fn hold_launch_rendezvous(awaited: usize, partner: usize) {
-        STATE.with(|state| {
-            state.borrow_mut().launch_gate = Some(LaunchGate {
-                awaited,
-                partner,
-                open: false,
-                partner_launched: false,
-                timed_out: false,
-            });
-        });
-    }
-
-    pub(crate) fn launch_gate_timed_out() -> bool {
-        STATE.with(|state| {
-            state
-                .borrow()
-                .launch_gate
-                .as_ref()
-                .is_some_and(|gate| gate.timed_out)
-        })
-    }
-
-    /// Blocks until `passed` holds for the gate; on timeout marks the gate
-    /// timed out and releases both holds so nothing blocks twice.
-    fn wait_at_launch_gate(state: MutexGuard<'static, State>, passed: fn(&LaunchGate) -> bool) {
-        let blocked =
-            |state: &mut State| state.launch_gate.as_ref().is_some_and(|gate| !passed(gate));
-        let (mut state, _) = LAUNCH_GATE
-            .wait_timeout_while(state, std::time::Duration::from_secs(2), blocked)
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(gate) = state.launch_gate.as_mut()
-            && !passed(gate)
-        {
-            gate.open = true;
-            gate.partner_launched = true;
-            gate.timed_out = true;
-            LAUNCH_GATE.notify_all();
-        }
-    }
-
-    fn wait_for_awaited_launch(stream: usize) {
-        let state = GlobalStateRef.lock();
-        if state
-            .launch_gate
-            .as_ref()
-            .is_some_and(|gate| stream != gate.awaited && !gate.open)
-        {
-            wait_at_launch_gate(state, |gate| gate.open);
-        }
-    }
-
-    /// `event` is the synchronized event; `None` is `awaited`'s own
-    /// stream synchronize. An event belongs to the stream that last
-    /// recorded it.
-    fn pass_synchronize_gate(stream: usize, event: Option<usize>) {
-        let state = GlobalStateRef.lock();
-        let Some(gate) = state.launch_gate.as_ref() else {
-            return;
-        };
-        let on_awaited = match event {
-            None => stream == gate.awaited,
-            Some(event) => {
-                state.stream_log.iter().rev().find_map(|op| match op {
-                    StreamOp::Record {
-                        stream,
-                        event: recorded,
-                    } if *recorded == event => Some(*stream),
-                    _ => None,
-                }) == Some(gate.awaited)
-            }
-        };
-        if on_awaited && gate.open {
-            wait_at_launch_gate(state, |gate| gate.partner_launched);
-        }
-    }
-
     pub(crate) fn fail_once(operation: Operation) {
         fail_once_with(operation, 999);
     }
@@ -1427,34 +1302,11 @@ pub(crate) mod mock {
         });
     }
 
-    pub(crate) fn fail_once_on_stream(operation: Operation, stream: usize) {
-        STATE.with(|state| {
-            state
-                .borrow_mut()
-                .stream_failures
-                .insert((operation, stream), 999);
-        });
-    }
-
     fn record(operation: Operation) -> DriverResult {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             state.calls.push(operation);
             state.failures.remove(&operation).unwrap_or(0)
-        })
-    }
-
-    fn record_on_stream(operation: Operation, stream: StreamHandle) -> DriverResult {
-        let result = record(operation);
-        if result != 0 {
-            return result;
-        }
-        STATE.with(|state| {
-            state
-                .borrow_mut()
-                .stream_failures
-                .remove(&(operation, stream as usize))
-                .unwrap_or(0)
         })
     }
 
@@ -1476,18 +1328,8 @@ pub(crate) mod mock {
         CURRENT_CONTEXT.get()
     }
 
-    pub(crate) fn context_history() -> Vec<usize> {
-        STATE.with(|state| state.borrow().context_history.clone())
-    }
-
     fn set_current(context: usize) {
         CURRENT_CONTEXT.set(context);
-        STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            if state.context_history.last() != Some(&context) {
-                state.context_history.push(context);
-            }
-        });
     }
 
     fn register(resource: usize) {
@@ -1640,8 +1482,7 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn stream_synchronize(stream: StreamHandle) -> DriverResult {
-        pass_synchronize_gate(stream as usize, None);
-        let result = record_on_stream(Operation::StreamSynchronize, stream);
+        let result = record(Operation::StreamSynchronize);
         if result == 0 {
             check_resource(stream as usize)
         } else {
@@ -1654,11 +1495,10 @@ pub(crate) mod mock {
         event: EventHandle,
         _: c_uint,
     ) -> DriverResult {
-        let result = record_on_stream(Operation::StreamWaitEvent, stream);
+        let result = record(Operation::StreamWaitEvent);
         if result == 0 {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
-                state.stream_waits.push((stream as usize, event as usize));
                 state.stream_log.push(StreamOp::Wait {
                     stream: stream as usize,
                     event: event as usize,
@@ -1697,7 +1537,7 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn event_record(event: EventHandle, stream: StreamHandle) -> DriverResult {
-        let result = record_on_stream(Operation::EventRecord, stream);
+        let result = record(Operation::EventRecord);
         if result == 0 {
             STATE.with(|state| {
                 state.borrow_mut().stream_log.push(StreamOp::Record {
@@ -1717,7 +1557,6 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn event_synchronize(event: EventHandle) -> DriverResult {
-        pass_synchronize_gate(0, Some(event as usize));
         let result = record(Operation::EventSynchronize);
         if result == 0 {
             check_resource(event as usize)
@@ -1795,11 +1634,7 @@ pub(crate) mod mock {
         if result != 0 {
             return result;
         }
-        let result = check_device(pointer);
-        if result == 0 {
-            STATE.with(|state| state.borrow_mut().freed_allocations.insert(pointer));
-        }
-        result
+        check_device(pointer)
     }
 
     unsafe extern "C" fn memory_allocate_host(
@@ -2092,8 +1927,7 @@ pub(crate) mod mock {
         argument_values: *mut *mut c_void,
         _: *mut *mut c_void,
     ) -> DriverResult {
-        wait_for_awaited_launch(stream as usize);
-        let result = record_on_stream(Operation::LaunchKernel, stream);
+        let result = record(Operation::LaunchKernel);
         if result == 0 {
             let function_result = check_resource(function as usize);
             if function_result != 0 {
@@ -2312,23 +2146,10 @@ pub(crate) mod mock {
                     shared_memory_bytes,
                     arguments,
                 };
-                state
-                    .launch_streams
-                    .push((record.name.clone(), stream as usize));
                 state.launches.push(record.clone());
                 state.stream_log.push(StreamOp::Launch {
                     stream: stream as usize,
                 });
-                // Release the other stream only once this successful launch is in the trace.
-                if let Some(gate) = state.launch_gate.as_mut() {
-                    if stream as usize == gate.awaited && !gate.open {
-                        gate.open = true;
-                        LAUNCH_GATE.notify_all();
-                    } else if stream as usize == gate.partner && !gate.partner_launched {
-                        gate.partner_launched = true;
-                        LAUNCH_GATE.notify_all();
-                    }
-                }
                 state.capture_node(CapturedNode::Kernel {
                     function: function as usize,
                     record,

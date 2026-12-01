@@ -845,11 +845,6 @@ impl<'ctx> MtpDrafter<'ctx> {
         self.executor.drain_mtp_embed_async_dma()
     }
 
-    #[cfg(test)]
-    pub(crate) fn executor(&self) -> &Layer0Executor<'ctx> {
-        &self.executor
-    }
-
     /// Wave P2 (Part 3, 0 B VRAM): precomputes `token_ids[1..]` (plus `next_first`
     /// when `Some`) into a full `[token_ids.len(), HIDDEN_SIZE]` buffer during Rank 1
     /// execution. When `next_first` is `None`, the final row is filled after Rank 1
@@ -1539,19 +1534,6 @@ impl<'ctx> BatchedMtpDrafter<'ctx> {
     #[cfg(test)]
     pub(crate) fn executor_mut(&mut self) -> &mut Layer0Executor<'ctx> {
         &mut self.executor
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_base_position_for_test(&mut self, request: Request, pos: i64) {
-        let idx = request.slot_index();
-        self.base_positions[idx] = pos;
-        self.executor.slots[idx].position = pos;
-        self.executor.slots[idx].qsa_ring_max_written = pos;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn base_positions(&self) -> &[i64] {
-        &self.base_positions
     }
 
     #[cfg(test)]

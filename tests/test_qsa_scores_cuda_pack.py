@@ -1,39 +1,22 @@
 import hashlib
-import json
-import os
 import random
 import re
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
+from _cuda_pack_fixtures import assert_build_dispatch, dry_run, ptxas_output, assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, qsa_scores_cuda, test_qsa_scores_cuda
 
 ROOT = Path(__file__).resolve().parents[1]
 
-SAMPLE_PTXAS_CLEAN = """\
-ptxas info    : 0 bytes gmem
-ptxas info    : Compiling entry function 'qsa_index_scores_m1_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_index_scores_m1_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 52 registers, 256 bytes smem, 392 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_index_scores_m8_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_index_scores_m8_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 48 registers, 12880 bytes smem, 392 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_index_scores_m16_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_index_scores_m16_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 64 registers, 17040 bytes smem, 392 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_index_scores_m32_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_index_scores_m32_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 104 registers, used 1 barriers, 25360 bytes smem, 392 bytes cmem[0]
-"""
+SAMPLE_PTXAS_CLEAN = ptxas_output([
+    ("qsa_index_scores_m1_cuda", 52, 256, 392),
+    ("qsa_index_scores_m8_cuda", 48, 12880, 392),
+    ("qsa_index_scores_m16_cuda", 64, 17040, 392),
+    ("qsa_index_scores_m32_cuda", 104, 25360, 392, ", used 1 barriers"),
+])
 
 
 VARIANTS = [
@@ -242,26 +225,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
 
             # Verify tools/build_kernels.py --set qsa_scores_cuda dispatches cleanly.
             self.assertIn("qsa_scores_cuda", build_kernels.KERNEL_SETS)
-            out_dir2 = tmp_path / "via_build_kernels"
-            env = {**os.environ, "NVCC": str(fake_nvcc)}
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "tools" / "build_kernels.py"),
-                    "--set",
-                    "qsa_scores_cuda",
-                    "--out",
-                    str(out_dir2),
-                ],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("wrote 13 kernels", proc.stdout)
-            saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved, manifest)
+            assert_build_dispatch(self, "qsa_scores_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 13)
 
     def test_ptxas_verifier_rejects_spills_and_oversized_smem(self):
         parsed = qsa_scores_cuda.parse_ptxas_v(SAMPLE_PTXAS_CLEAN)
@@ -286,35 +250,25 @@ class QsaScoresCudaPackTest(unittest.TestCase):
         assert_rejects_tampered_entry(self, qsa_scores_cuda, 1)
 
     def test_default_dry_run_writes_no_files_and_covers_matrix(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "test_qsa_scores_cuda.py")],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            payload = json.loads(proc.stdout)
-            self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(
-                payload["kernels"],
-                [
-                    "qsa_index_scores_m1_cuda",
-                    "qsa_index_scores_m8_cuda",
-                    "qsa_index_scores_m16_cuda",
-                    "qsa_index_scores_m32_cuda",
-                    *VARIANTS,
-                ],
-            )
-            self.assertEqual(payload["parity_m_values"], [1, 2, 5, 6, 7, 8, 16, 17, 80, 160, 256])
-            self.assertEqual(payload["bench_m_values"], [1, 5, 7, 80, 160, 256])
-            self.assertEqual([d["name"] for d in payload["depths"]], ["8k", "96k", "185k"])
-            self.assertEqual(len(payload["benchmark_matrix"]), 18)
-            self.assertEqual({(v["m"], v["context"]) for v in payload["v2b_matrix"]},
-                             {(m, c) for m in (1, 5, 8, 40, 3072) for c in (120000, 170000, 262144)})
-            self.assertEqual(payload["geometry"]["PAGE"], 64)
-            self.assertEqual(payload["geometry"]["CPAGE"], 16)
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+        payload = dry_run(self, "test_qsa_scores_cuda.py")
+        self.assertEqual(
+            payload["kernels"],
+            [
+                "qsa_index_scores_m1_cuda",
+                "qsa_index_scores_m8_cuda",
+                "qsa_index_scores_m16_cuda",
+                "qsa_index_scores_m32_cuda",
+                *VARIANTS,
+            ],
+        )
+        self.assertEqual(payload["parity_m_values"], [1, 2, 5, 6, 7, 8, 16, 17, 80, 160, 256])
+        self.assertEqual(payload["bench_m_values"], [1, 5, 7, 80, 160, 256])
+        self.assertEqual([d["name"] for d in payload["depths"]], ["8k", "96k", "185k"])
+        self.assertEqual(len(payload["benchmark_matrix"]), 18)
+        self.assertEqual({(v["m"], v["context"]) for v in payload["v2b_matrix"]},
+                         {(m, c) for m in (1, 5, 8, 40, 3072) for c in (120000, 170000, 262144)})
+        self.assertEqual(payload["geometry"]["PAGE"], 64)
+        self.assertEqual(payload["geometry"]["CPAGE"], 16)
 
     def test_sm80_cuda_source_safety_invariants(self):
         src = qsa_scores_cuda.SOURCE_FILE.read_text(encoding="utf-8")

@@ -66,211 +66,53 @@ NUM_GDN_LAYERS_RANK0 = 20
 
 SINGLE_SEQ_LENGTHS = (1, 17, 63, 64, 65, 128, 257, 1024, 2048)
 
-PARITY_CASES: tuple[dict[str, Any], ...] = (
-    *(
-        {
-            "name": f"single_t{t}",
-            "seq_lens": [t],
-            "alias_h": True,
-            "include_null": False,
-            "decay_range": (0.5, 0.99),
-            "beta_range": (0.05, 0.95),
-            "key_corr": 0.0,
-            "seed": 1000 + t,
-        }
-        for t in SINGLE_SEQ_LENGTHS
+def recurrent_case(name, seq_lens, seed, **overrides):
+    return dict(
+        name=name, seq_lens=seq_lens, seed=seed, alias_h=True, include_null=False,
+        decay_range=(0.5, 0.99), beta_range=(0.05, 0.95), key_corr=0.0,
+    ) | overrides
+
+
+PARITY_CASES = (
+    *(recurrent_case(f"single_t{t}", [t], 1000 + t) for t in SINGLE_SEQ_LENGTHS),
+    recurrent_case("single_t257_non_alias_h", [257], 3101, alias_h=False),
+    recurrent_case("multiseq_uneven_empty_0_37_165_165_300", [37, 128, 0, 135], 3102),
+    recurrent_case("multiseq_uneven_with_null_slot", [37, 128, 0, 135, 65], 3103, include_null=True),
+    recurrent_case("single_t65_init_pos_final_null", [65], 3108, init_pos_final_null=True),
+    recurrent_case("extreme_decay_0.01", [193], 3104, decay_range=(0.01, 0.01), beta_range=(0.5, 0.5)),
+    recurrent_case(
+        "extreme_decay_0.9999_beta_0.99", [256], 3105, decay_range=(0.9999, 0.9999), beta_range=(0.99, 0.99),
     ),
-    {
-        "name": "single_t257_non_alias_h",
-        "seq_lens": [257],
-        "alias_h": False,
-        "include_null": False,
-        "decay_range": (0.5, 0.99),
-        "beta_range": (0.05, 0.95),
-        "key_corr": 0.0,
-        "seed": 3101,
-    },
-    {
-        "name": "multiseq_uneven_empty_0_37_165_165_300",
-        "seq_lens": [37, 128, 0, 135],  # cu_seqlens = [0, 37, 165, 165, 300]
-        "alias_h": True,
-        "include_null": False,
-        "decay_range": (0.5, 0.99),
-        "beta_range": (0.05, 0.95),
-        "key_corr": 0.0,
-        "seed": 3102,
-    },
-    {
-        "name": "multiseq_uneven_with_null_slot",
-        "seq_lens": [37, 128, 0, 135, 65],
-        "alias_h": True,
-        "include_null": True,
-        "decay_range": (0.5, 0.99),
-        "beta_range": (0.05, 0.95),
-        "key_corr": 0.0,
-        "seed": 3103,
-    },
-    {
-        "name": "single_t65_init_pos_final_null",
-        "seq_lens": [65],
-        "alias_h": True,
-        "include_null": False,
-        "init_pos_final_null": True,
-        "decay_range": (0.5, 0.99),
-        "beta_range": (0.05, 0.95),
-        "key_corr": 0.0,
-        "seed": 3108,
-    },
-    {
-        "name": "extreme_decay_0.01",
-        "seq_lens": [193],
-        "alias_h": True,
-        "include_null": False,
-        "decay_range": (0.01, 0.01),
-        "beta_range": (0.5, 0.5),
-        "key_corr": 0.0,
-        "seed": 3104,
-    },
-    {
-        "name": "extreme_decay_0.9999_beta_0.99",
-        "seq_lens": [256],
-        "alias_h": True,
-        "include_null": False,
-        "decay_range": (0.9999, 0.9999),
-        "beta_range": (0.99, 0.99),
-        "key_corr": 0.0,
-        "seed": 3105,
-    },
-    {
-        "name": "extreme_decay_1.0_beta_0.99",
-        "seq_lens": [256],
-        "alias_h": True,
-        "include_null": False,
-        "decay_range": (1.0, 1.0),
-        "beta_range": (0.99, 0.99),
-        "key_corr": 0.0,
-        "seed": 3106,
-    },
-    {
-        "name": "correlated_keys_beta_0.99",
-        "seq_lens": [128],
-        "alias_h": True,
-        "include_null": False,
-        "decay_range": (0.98, 0.999),
-        "beta_range": (0.95, 0.99),
-        "key_corr": 0.8,
-        "seed": 3107,
-    },
+    recurrent_case("extreme_decay_1.0_beta_0.99", [256], 3106, decay_range=(1.0, 1.0), beta_range=(0.99, 0.99)),
+    recurrent_case(
+        "correlated_keys_beta_0.99", [128], 3107, decay_range=(0.98, 0.999), beta_range=(0.95, 0.99), key_corr=0.8,
+    ),
 )
 
 BENCH_LENGTHS = (1024, 2048, 3072)
 
-CONV_PREPARE_PARITY_CASES: tuple[dict[str, Any], ...] = (
-    {
-        "name": "conv_single_t1_chunk0",
-        "seq_lens": [1],
-        "has_initial_state": False,
-        "write_o": False,
-        "include_null": False,
-        "seed": 4101,
-    },
-    {
-        "name": "conv_single_t1_chunk1_short",
-        "seq_lens": [1],
-        "has_initial_state": True,
-        "write_o": True,
-        "include_null": False,
-        "seed": 4102,
-    },
-    {
-        "name": "conv_single_t2_chunk1_short",
-        "seq_lens": [2],
-        "has_initial_state": True,
-        "write_o": False,
-        "include_null": False,
-        "seed": 4103,
-    },
-    {
-        "name": "conv_single_t3_chunk1",
-        "seq_lens": [3],
-        "has_initial_state": True,
-        "write_o": True,
-        "include_null": False,
-        "seed": 4104,
-    },
-    {
-        "name": "conv_single_t15_chunk0",
-        "seq_lens": [15],
-        "has_initial_state": False,
-        "write_o": False,
-        "include_null": False,
-        "seed": 4105,
-    },
-    {
-        "name": "conv_single_t16_chunk1",
-        "seq_lens": [16],
-        "has_initial_state": True,
-        "write_o": False,
-        "include_null": False,
-        "seed": 4106,
-    },
-    {
-        "name": "conv_single_t17_chunk1",
-        "seq_lens": [17],
-        "has_initial_state": True,
-        "write_o": True,
-        "include_null": False,
-        "seed": 4107,
-    },
-    {
-        "name": "conv_single_t63_chunk0",
-        "seq_lens": [63],
-        "has_initial_state": False,
-        "write_o": False,
-        "include_null": False,
-        "seed": 4108,
-    },
-    {
-        "name": "conv_single_t64_chunk1",
-        "seq_lens": [64],
-        "has_initial_state": True,
-        "write_o": False,
-        "include_null": False,
-        "seed": 4109,
-    },
-    {
-        "name": "conv_single_t65_chunk1",
-        "seq_lens": [65],
-        "has_initial_state": True,
-        "write_o": True,
-        "include_null": False,
-        "seed": 4110,
-    },
-    {
-        "name": "conv_multiseq_varlen_short_empty_null",
-        "seq_lens": [1, 2, 17, 0, 65, 130, 19],
-        "has_initial_state": True,
-        "write_o": False,
-        "include_null": True,
-        "seed": 4111,
-    },
-    {
-        "name": "conv_chained_65_then_2",
-        "seq_lens": [65],
-        "chain_next_seq_lens": [2],
-        "has_initial_state": False,
-        "write_o": False,
-        "include_null": False,
-        "seed": 4112,
-    },
-    {
-        "name": "conv_single_t3072_chunk1",
-        "seq_lens": [3072],
-        "has_initial_state": True,
-        "write_o": False,
-        "include_null": False,
-        "seed": 4113,
-    },
+
+def conv_case(name, seq_lens, seed, *, has_initial_state=False, write_o=False, include_null=False, **chain):
+    return dict(
+        name=name, seq_lens=seq_lens, seed=seed, has_initial_state=has_initial_state,
+        write_o=write_o, include_null=include_null, **chain,
+    )
+
+
+CONV_PREPARE_PARITY_CASES = (
+    conv_case("conv_single_t1_chunk0", [1], 4101),
+    conv_case("conv_single_t1_chunk1_short", [1], 4102, has_initial_state=True, write_o=True),
+    conv_case("conv_single_t2_chunk1_short", [2], 4103, has_initial_state=True),
+    conv_case("conv_single_t3_chunk1", [3], 4104, has_initial_state=True, write_o=True),
+    conv_case("conv_single_t15_chunk0", [15], 4105),
+    conv_case("conv_single_t16_chunk1", [16], 4106, has_initial_state=True),
+    conv_case("conv_single_t17_chunk1", [17], 4107, has_initial_state=True, write_o=True),
+    conv_case("conv_single_t63_chunk0", [63], 4108),
+    conv_case("conv_single_t64_chunk1", [64], 4109, has_initial_state=True),
+    conv_case("conv_single_t65_chunk1", [65], 4110, has_initial_state=True, write_o=True),
+    conv_case("conv_multiseq_varlen_short_empty_null", [1, 2, 17, 0, 65, 130, 19], 4111, has_initial_state=True, include_null=True),
+    conv_case("conv_chained_65_then_2", [65], 4112, chain_next_seq_lens=[2]),
+    conv_case("conv_single_t3072_chunk1", [3072], 4113, has_initial_state=True),
 )
 
 CONV_PREPARE_BENCH_LENGTHS = (1024, 2048, 3072)
@@ -418,150 +260,56 @@ def _cosine_similarity(a, b) -> float:
     return float(torch.dot(af, bf).item() / denom)
 
 
-def run_warp_ref(
-    driver: Driver,
-    gdn_cuda_fns: dict[str, Any],
-    data: dict[str, Any],
-    *,
-    alias_h: bool,
-    stream_ptr: int,
-):
-    entry = gdn_cuda_fns["gdn_prefill_warp"]
+def recurrent_tail(data):
+    return [data[key] for key in ("cu_seqlens", "ssm_state_indices", "num_accepted", "N", "T")]
+
+
+def warp_launch(driver, entry, data, o, h_in, h_out, stream):
     v_tiles = int(entry[0]["constexprs"]["V_TILES"])
+    inputs = [data[key] for key in ("decay", "beta", "q", "k", "v")]
+    args = [*inputs, o, h_in, h_out, *recurrent_tail(data)]
+    grid = (v_tiles, data["N"] * GDN_HV, 1)
+    return lambda: driver.launch_manifest(entry, grid, args, stream)
+
+
+def chunk_launches(driver, functions, data, o, h_in, h_out, stream, *, v5):
+    wy_key, scan_key = (WY_PREP_V5_KERNEL, STATE_SCAN_V5_KERNEL) if v5 else (WY_PREP_KERNEL, STATE_SCAN_KERNEL)
+    workspace = [data[key] for key in ("w_buf", "u_buf", "g_cum_buf")]
+    if v5:
+        workspace.append(data["p_buf"])
+        wy_inputs = [data[key] for key in ("g_direct", "beta", "q_bf16", "k", "v")]
+    else:
+        wy_inputs = [data[key] for key in ("decay", "beta", "k", "v")]
+    q = data["q_bf16" if v5 else "q"]
+    wy_args = [*wy_inputs, *workspace, *recurrent_tail(data)]
+    scan_args = [q, data["k"], *workspace, o, h_in, h_out, *recurrent_tail(data)]
+    heads = data["N"] * GDN_HV
+    chunks = max_chunks_for(data["seq_lens"])
+
+    def wy():
+        driver.launch_manifest(functions[wy_key], (chunks, heads, 1), wy_args, stream)
+
+    def scan():
+        driver.launch_manifest(functions[scan_key], (GDN_V_TILES, heads, 1), scan_args, stream)
+
+    return wy, scan
+
+
+def run_warp_ref(driver, gdn_cuda_fns, data, *, alias_h, stream_ptr):
     h_in = data["h0"].clone()
     h_out = h_in if alias_h else data["h0"].clone()
     o = data["o_init"].clone()
-    driver.launch_manifest(
-        entry,
-        (v_tiles, data["N"] * GDN_HV, 1),
-        [
-            data["decay"],
-            data["beta"],
-            data["q"],
-            data["k"],
-            data["v"],
-            o,
-            h_in,
-            h_out,
-            data["cu_seqlens"],
-            data["ssm_state_indices"],
-            data["num_accepted"],
-            data["N"],
-            data["T"],
-        ],
-        stream_ptr,
-    )
+    warp_launch(driver, gdn_cuda_fns["gdn_prefill_warp"], data, o, h_in, h_out, stream_ptr)()
     return o, h_out
 
 
-def run_chunk64(
-    driver: Driver,
-    chunk_fns: dict[str, Any],
-    data: dict[str, Any],
-    *,
-    alias_h: bool,
-    stream_ptr: int,
-):
+def run_chunk(driver, chunk_fns, data, *, alias_h, stream_ptr, v5):
     h_in = data["h0"].clone()
     h_out = h_in if alias_h else data["h0"].clone()
     o = data["o_init"].clone()
-    chunks = max_chunks_for(data["seq_lens"])
-    driver.launch_manifest(
-        chunk_fns[WY_PREP_KERNEL],
-        (chunks, data["N"] * GDN_HV, 1),
-        [
-            data["decay"],
-            data["beta"],
-            data["k"],
-            data["v"],
-            data["w_buf"],
-            data["u_buf"],
-            data["g_cum_buf"],
-            data["cu_seqlens"],
-            data["ssm_state_indices"],
-            data["num_accepted"],
-            data["N"],
-            data["T"],
-        ],
-        stream_ptr,
-    )
-    driver.launch_manifest(
-        chunk_fns[STATE_SCAN_KERNEL],
-        (GDN_V_TILES, data["N"] * GDN_HV, 1),
-        [
-            data["q"],
-            data["k"],
-            data["w_buf"],
-            data["u_buf"],
-            data["g_cum_buf"],
-            o,
-            h_in,
-            h_out,
-            data["cu_seqlens"],
-            data["ssm_state_indices"],
-            data["num_accepted"],
-            data["N"],
-            data["T"],
-        ],
-        stream_ptr,
-    )
-    return o, h_out
-
-
-def run_chunk64_v5(
-    driver: Driver,
-    chunk_fns: dict[str, Any],
-    data: dict[str, Any],
-    *,
-    alias_h: bool,
-    stream_ptr: int,
-):
-    h_in = data["h0"].clone()
-    h_out = h_in if alias_h else data["h0"].clone()
-    o = data["o_init"].clone()
-    chunks = max_chunks_for(data["seq_lens"])
-    driver.launch_manifest(
-        chunk_fns[WY_PREP_V5_KERNEL],
-        (chunks, data["N"] * GDN_HV, 1),
-        [
-            data["g_direct"],
-            data["beta"],
-            data["q_bf16"],
-            data["k"],
-            data["v"],
-            data["w_buf"],
-            data["u_buf"],
-            data["g_cum_buf"],
-            data["p_buf"],
-            data["cu_seqlens"],
-            data["ssm_state_indices"],
-            data["num_accepted"],
-            data["N"],
-            data["T"],
-        ],
-        stream_ptr,
-    )
-    driver.launch_manifest(
-        chunk_fns[STATE_SCAN_V5_KERNEL],
-        (GDN_V_TILES, data["N"] * GDN_HV, 1),
-        [
-            data["q_bf16"],
-            data["k"],
-            data["w_buf"],
-            data["u_buf"],
-            data["g_cum_buf"],
-            data["p_buf"],
-            o,
-            h_in,
-            h_out,
-            data["cu_seqlens"],
-            data["ssm_state_indices"],
-            data["num_accepted"],
-            data["N"],
-            data["T"],
-        ],
-        stream_ptr,
-    )
+    wy, scan = chunk_launches(driver, chunk_fns, data, o, h_in, h_out, stream_ptr, v5=v5)
+    wy()
+    scan()
     return o, h_out
 
 
@@ -584,9 +332,7 @@ def check_parity(
         ref_o, ref_h = run_warp_ref(
             driver, gdn_cuda_fns, data, alias_h=alias_h, stream_ptr=stream_ptr
         )
-        got_o, got_h = run_chunk64(
-            driver, chunk_fns, data, alias_h=alias_h, stream_ptr=stream_ptr
-        )
+        got_o, got_h = run_chunk(driver, chunk_fns, data, alias_h=alias_h, stream_ptr=stream_ptr, v5=False)
         torch.cuda.synchronize()
 
         o_max = float((got_o.float() - ref_o.float()).abs().max().item())
@@ -627,9 +373,7 @@ def check_parity(
             )
 
         if WY_PREP_V5_KERNEL in chunk_fns and STATE_SCAN_V5_KERNEL in chunk_fns:
-            v5_o, v5_h = run_chunk64_v5(
-                driver, chunk_fns, data, alias_h=alias_h, stream_ptr=stream_ptr
-            )
+            v5_o, v5_h = run_chunk(driver, chunk_fns, data, alias_h=alias_h, stream_ptr=stream_ptr, v5=True)
             torch.cuda.synchronize()
             v5_o_max = float((v5_o.float() - got_o.float()).abs().max().item())
             v5_h_max = float((v5_h - got_h).abs().max().item())
@@ -668,74 +412,29 @@ def run_benchmark(
 
     stream_ptr = torch.cuda.current_stream().cuda_stream
     warp_entry = gdn_cuda_fns["gdn_prefill_warp"]
-    warp_v_tiles = int(warp_entry[0]["constexprs"]["V_TILES"])
-    wy_entry = chunk_fns[WY_PREP_KERNEL]
-    scan_entry = chunk_fns[STATE_SCAN_KERNEL]
-
     rows: list[dict[str, Any]] = []
     print(
         f"=== Batched CUDA-event benchmark (warmup={warmup}, iters={iters}, x{NUM_GDN_LAYERS_RANK0}L projected) ==="
     )
     for t in BENCH_LENGTHS:
-        case = {
-            "name": f"bench_t{t}",
-            "seq_lens": [t],
-            "alias_h": True,
-            "include_null": False,
-            "decay_range": (0.5, 0.99),
-            "beta_range": (0.05, 0.95),
-            "key_corr": 0.0,
-            "seed": 9000 + t,
-        }
-        data = make_prepared_inputs(case, device)
-        h_warp = data["h0"].clone()
-        o_warp = data["o_init"].clone()
-        h_chunk = data["h0"].clone()
-        o_chunk = data["o_init"].clone()
-        chunks = max_chunks_for(data["seq_lens"])
+        data = make_prepared_inputs(recurrent_case(f"bench_t{t}", [t], 9000 + t), device)
+        h_warp, h_chunk = data["h0"].clone(), data["h0"].clone()
+        o_warp, o_chunk = data["o_init"].clone(), data["o_init"].clone()
 
-        warp_args = [
-            data["decay"], data["beta"], data["q"], data["k"], data["v"],
-            o_warp, h_warp, h_warp,
-            data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-            data["N"], data["T"],
-        ]
-        wy_args = [
-            data["decay"], data["beta"], data["k"], data["v"],
-            data["w_buf"], data["u_buf"], data["g_cum_buf"],
-            data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-            data["N"], data["T"],
-        ]
-        scan_args = [
-            data["q"], data["k"], data["w_buf"], data["u_buf"], data["g_cum_buf"],
-            o_chunk, h_chunk, h_chunk,
-            data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-            data["N"], data["T"],
-        ]
+        def measure(fn):
+            return time_batched_ms(fn, warmup, iters)
 
-        warp_ms = time_batched_ms(
-            lambda: driver.launch_manifest(warp_entry, (warp_v_tiles, GDN_HV, 1), warp_args, stream_ptr),
-            warmup=warmup,
-            iters=iters,
-        )
-        wy_ms = time_batched_ms(
-            lambda: driver.launch_manifest(wy_entry, (chunks, GDN_HV, 1), wy_args, stream_ptr),
-            warmup=warmup,
-            iters=iters,
-        )
-        scan_ms = time_batched_ms(
-            lambda: driver.launch_manifest(scan_entry, (GDN_V_TILES, GDN_HV, 1), scan_args, stream_ptr),
-            warmup=warmup,
-            iters=iters,
-        )
-        total_chunk_ms = time_batched_ms(
-            lambda: (
-                driver.launch_manifest(wy_entry, (chunks, GDN_HV, 1), wy_args, stream_ptr),
-                driver.launch_manifest(scan_entry, (GDN_V_TILES, GDN_HV, 1), scan_args, stream_ptr),
-            ),
-            warmup=warmup,
-            iters=iters,
-        )
+        def measure_chunk(v5):
+            wy, scan = chunk_launches(driver, chunk_fns, data, o_chunk, h_chunk, h_chunk, stream_ptr, v5=v5)
+
+            def both():
+                wy()
+                scan()
+
+            return measure(wy), measure(scan), measure(both)
+
+        warp_ms = measure(warp_launch(driver, warp_entry, data, o_warp, h_warp, h_warp, stream_ptr))
+        wy_ms, scan_ms, total_chunk_ms = measure_chunk(v5=False)
         speedup = warp_ms / total_chunk_ms if total_chunk_ms > 0.0 else 0.0
         row: dict[str, Any] = {
             "T": t,
@@ -749,38 +448,7 @@ def run_benchmark(
         }
         v5_suffix = ""
         if WY_PREP_V5_KERNEL in chunk_fns and STATE_SCAN_V5_KERNEL in chunk_fns:
-            wy_v5_entry = chunk_fns[WY_PREP_V5_KERNEL]
-            scan_v5_entry = chunk_fns[STATE_SCAN_V5_KERNEL]
-            wy_v5_args = [
-                data["g_direct"], data["beta"], data["q_bf16"], data["k"], data["v"],
-                data["w_buf"], data["u_buf"], data["g_cum_buf"], data["p_buf"],
-                data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-                data["N"], data["T"],
-            ]
-            scan_v5_args = [
-                data["q_bf16"], data["k"], data["w_buf"], data["u_buf"], data["g_cum_buf"],
-                data["p_buf"], o_chunk, h_chunk, h_chunk,
-                data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-                data["N"], data["T"],
-            ]
-            wy_v5_ms = time_batched_ms(
-                lambda: driver.launch_manifest(wy_v5_entry, (chunks, GDN_HV, 1), wy_v5_args, stream_ptr),
-                warmup=warmup,
-                iters=iters,
-            )
-            scan_v5_ms = time_batched_ms(
-                lambda: driver.launch_manifest(scan_v5_entry, (GDN_V_TILES, GDN_HV, 1), scan_v5_args, stream_ptr),
-                warmup=warmup,
-                iters=iters,
-            )
-            total_v5_ms = time_batched_ms(
-                lambda: (
-                    driver.launch_manifest(wy_v5_entry, (chunks, GDN_HV, 1), wy_v5_args, stream_ptr),
-                    driver.launch_manifest(scan_v5_entry, (GDN_V_TILES, GDN_HV, 1), scan_v5_args, stream_ptr),
-                ),
-                warmup=warmup,
-                iters=iters,
-            )
+            wy_v5_ms, scan_v5_ms, total_v5_ms = measure_chunk(v5=True)
             row["wy_prep_v5_ms"] = wy_v5_ms
             row["state_scan_v5_ms"] = scan_v5_ms
             row["chunk64_v5_ms"] = total_v5_ms
@@ -989,6 +657,29 @@ def _make_conv_prepare_inputs(
     }
 
 
+def conv_prepare_args(data, state, o, q, k, v, decay, beta):
+    return [
+        data["x_qkvz"], data["conv_w"], state,
+        data["conv_state_indices"], data["num_accepted"], data["query_starts"],
+        o, q, k, v, data["A_log"], data["ba"], data["dt_bias"], decay, beta,
+        Q_SCALE, 1.0, 20.0, data["batch"], data["num_cache_lines"], GDN_QKVZ_WIDTH, GDN_CONV_DIM,
+    ]
+
+
+def conv_prepare_reference(data):
+    return reference_conv_prepare_ba_prefill_torch(
+        data["x_qkvz"], data["conv_w"], data["conv_state"], data["conv_state_indices"],
+        data["num_accepted"], data["query_starts"], data["A_log"], data["ba"], data["dt_bias"],
+    )
+
+
+def conv_parity_inputs(case, device):
+    return _make_conv_prepare_inputs(
+        list(case["seq_lens"]), has_initial_state=bool(case["has_initial_state"]),
+        include_null=bool(case["include_null"]), seed=int(case["seed"]), device=device,
+    )
+
+
 def check_conv_prepare_parity(
     driver: Driver,
     chunk_fns: dict[str, Any],
@@ -1006,17 +697,7 @@ def check_conv_prepare_parity(
     print(f"=== Parity: {CONV_PREPARE_BA_PREFILL_KERNEL} vs PyTorch reference ===")
 
     def _run_one(label: str, data: dict[str, Any], write_o: bool):
-        ref = reference_conv_prepare_ba_prefill_torch(
-            data["x_qkvz"],
-            data["conv_w"],
-            data["conv_state"],
-            data["conv_state_indices"],
-            data["num_accepted"],
-            data["query_starts"],
-            data["A_log"],
-            data["ba"],
-            data["dt_bias"],
-        )
+        ref = conv_prepare_reference(data)
         got_state = data["conv_state"].clone()
         rows = max(data["total"], 1)
         got_o = torch.full((rows, GDN_CONV_DIM), -5.0, dtype=torch.bfloat16, device=device)
@@ -1030,30 +711,7 @@ def check_conv_prepare_parity(
         driver.launch_manifest(
             entry,
             (max_tiles, data["batch"] * GDN_CONV_CHUNKS, 1),
-            [
-                data["x_qkvz"],
-                data["conv_w"],
-                got_state,
-                data["conv_state_indices"],
-                data["num_accepted"],
-                data["query_starts"],
-                got_o if write_o else 0,
-                got_q,
-                got_k,
-                got_v,
-                data["A_log"],
-                data["ba"],
-                data["dt_bias"],
-                got_decay,
-                got_beta,
-                Q_SCALE,
-                1.0,
-                20.0,
-                data["batch"],
-                data["num_cache_lines"],
-                GDN_QKVZ_WIDTH,
-                GDN_CONV_DIM,
-            ],
+            conv_prepare_args(data, got_state, got_o if write_o else 0, got_q, got_k, got_v, got_decay, got_beta),
             stream_ptr,
         )
         torch.cuda.synchronize()
@@ -1098,13 +756,7 @@ def check_conv_prepare_parity(
         return got_state
 
     for case in CONV_PREPARE_PARITY_CASES:
-        data = _make_conv_prepare_inputs(
-            list(case["seq_lens"]),
-            has_initial_state=bool(case["has_initial_state"]),
-            include_null=bool(case["include_null"]),
-            seed=int(case["seed"]),
-            device=device,
-        )
+        data = conv_parity_inputs(case, device)
         final_state = _run_one(case["name"], data, bool(case["write_o"]))
         if "chain_next_seq_lens" in case:
             next_data = _make_conv_prepare_inputs(
@@ -1121,24 +773,8 @@ def check_conv_prepare_parity(
         v5_entry = chunk_fns[CONV_PREPARE_BA_PREFILL_V5_KERNEL]
         print(f"=== Parity: {CONV_PREPARE_BA_PREFILL_V5_KERNEL} (direct g + BF16 q) ===")
         for case in CONV_PREPARE_PARITY_CASES:
-            data = _make_conv_prepare_inputs(
-                list(case["seq_lens"]),
-                has_initial_state=bool(case["has_initial_state"]),
-                include_null=bool(case["include_null"]),
-                seed=int(case["seed"]),
-                device=device,
-            )
-            ref = reference_conv_prepare_ba_prefill_torch(
-                data["x_qkvz"],
-                data["conv_w"],
-                data["conv_state"],
-                data["conv_state_indices"],
-                data["num_accepted"],
-                data["query_starts"],
-                data["A_log"],
-                data["ba"],
-                data["dt_bias"],
-            )
+            data = conv_parity_inputs(case, device)
+            ref = conv_prepare_reference(data)
             got_state = data["conv_state"].clone()
             rows = max(data["total"], 1)
             got_q = torch.full((rows, GDN_H, GDN_K), -5.0, dtype=torch.bfloat16, device=device)
@@ -1150,30 +786,7 @@ def check_conv_prepare_parity(
             driver.launch_manifest(
                 v5_entry,
                 (max_tiles, data["batch"] * GDN_CONV_CHUNKS, 1),
-                [
-                    data["x_qkvz"],
-                    data["conv_w"],
-                    got_state,
-                    data["conv_state_indices"],
-                    data["num_accepted"],
-                    data["query_starts"],
-                    0,
-                    got_q,
-                    got_k,
-                    got_v,
-                    data["A_log"],
-                    data["ba"],
-                    data["dt_bias"],
-                    got_g,
-                    got_beta,
-                    Q_SCALE,
-                    1.0,
-                    20.0,
-                    data["batch"],
-                    data["num_cache_lines"],
-                    GDN_QKVZ_WIDTH,
-                    GDN_CONV_DIM,
-                ],
+                conv_prepare_args(data, got_state, 0, got_q, got_k, got_v, got_g, got_beta),
                 stream_ptr,
             )
             torch.cuda.synchronize()
@@ -1203,10 +816,7 @@ def check_conv_prepare_parity(
         ov["A_log"][0] = 88.0
         ov["dt_bias"][0] = torch.tensor(0.0, dtype=torch.bfloat16, device=device)
         ov["ba"][:, GDN_HV + 0] = torch.tensor(20.0, dtype=torch.bfloat16, device=device)
-        ov_ref = reference_conv_prepare_ba_prefill_torch(
-            ov["x_qkvz"], ov["conv_w"], ov["conv_state"], ov["conv_state_indices"],
-            ov["num_accepted"], ov["query_starts"], ov["A_log"], ov["ba"], ov["dt_bias"],
-        )
+        ov_ref = conv_prepare_reference(ov)
         ov_state = ov["conv_state"].clone()
         ov_q = torch.empty((64, GDN_H, GDN_K), dtype=torch.bfloat16, device=device)
         ov_k = torch.empty((64, GDN_H, GDN_K), dtype=torch.float32, device=device)
@@ -1216,13 +826,7 @@ def check_conv_prepare_parity(
         driver.launch_manifest(
             v5_entry,
             (1, ov["batch"] * GDN_CONV_CHUNKS, 1),
-            [
-                ov["x_qkvz"], ov["conv_w"], ov_state, ov["conv_state_indices"],
-                ov["num_accepted"], ov["query_starts"], 0, ov_q, ov_k, ov_v,
-                ov["A_log"], ov["ba"], ov["dt_bias"], ov_g, ov_beta,
-                Q_SCALE, 1.0, 20.0, ov["batch"], ov["num_cache_lines"],
-                GDN_QKVZ_WIDTH, GDN_CONV_DIM,
-            ],
+            conv_prepare_args(ov, ov_state, 0, ov_q, ov_k, ov_v, ov_g, ov_beta),
             stream_ptr,
         )
         torch.cuda.synchronize()
@@ -1265,30 +869,7 @@ def run_conv_prepare_benchmark(
         dec_buf = torch.empty((t, GDN_HV), dtype=torch.float32, device=device)
         bet_buf = torch.empty((t, GDN_HV), dtype=torch.float32, device=device)
         max_tiles = (t + GDN_CHUNK - 1) // GDN_CHUNK
-        args = [
-            data["x_qkvz"],
-            data["conv_w"],
-            data["conv_state"],
-            data["conv_state_indices"],
-            data["num_accepted"],
-            data["query_starts"],
-            0,
-            q_buf,
-            k_buf,
-            v_buf,
-            data["A_log"],
-            data["ba"],
-            data["dt_bias"],
-            dec_buf,
-            bet_buf,
-            Q_SCALE,
-            1.0,
-            20.0,
-            data["batch"],
-            data["num_cache_lines"],
-            GDN_QKVZ_WIDTH,
-            GDN_CONV_DIM,
-        ]
+        args = conv_prepare_args(data, data["conv_state"], 0, q_buf, k_buf, v_buf, dec_buf, bet_buf)
         ms = time_batched_ms(
             lambda: driver.launch_manifest(entry, (max_tiles, GDN_CONV_CHUNKS, 1), args, stream_ptr),
             warmup=warmup,

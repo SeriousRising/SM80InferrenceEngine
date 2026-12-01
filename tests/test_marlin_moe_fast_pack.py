@@ -1,14 +1,12 @@
 import hashlib
-import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
+from _cuda_pack_fixtures import assert_build_dispatch, dry_run, assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, marlin_moe, marlin_moe_fast, test_marlin_moe_fast
 
@@ -386,26 +384,7 @@ class MarlinMoeFastPackTest(unittest.TestCase):
 
             # Verify tools/build_kernels.py --set marlin_moe_fast dispatches properly.
             self.assertIn("marlin_moe_fast", build_kernels.KERNEL_SETS)
-            out_dir2 = tmp_path / "via_build_kernels"
-            env = {**os.environ, "NVCC": str(fake_nvcc)}
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "tools" / "build_kernels.py"),
-                    "--set",
-                    "marlin_moe_fast",
-                    "--out",
-                    str(out_dir2),
-                ],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("wrote 28 kernels", proc.stdout)
-            saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved, manifest)
+            assert_build_dispatch(self, "marlin_moe_fast", tmp_path / "via_build_kernels", fake_nvcc, manifest, 28)
 
             # Verify marlin_moe manifest also declares dual_w13_global_scale=1 on all GEMMs
             # and marlin_nvfp4_process_global_scales.
@@ -786,26 +765,16 @@ int main() {
             subprocess.run(["./test"], cwd=path, check=True, timeout=60)
 
     def test_test_marlin_moe_fast_default_dry_run_writes_no_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "test_marlin_moe_fast.py")],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            payload = json.loads(proc.stdout)
-            self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(payload["stock_baseline"], "marlin_nvfp4_m8_k64_n128_t128")
-            self.assertEqual(len(payload["variants"]), 7)
-            self.assertEqual(payload["m32_variants"], [
-                {"name": "marlin_nvfp4_fast_m32_k64_n128_t128_s3", "shared_memory_bytes": 26_624},
-                {"name": "marlin_nvfp4_fast_m32_k64_n256_t128_s3", "shared_memory_bytes": 40_448},
-            ])
-            self.assertEqual([s["m"] for s in payload["bench_shapes"]], [5, 20, 40, 80])
-            self.assertEqual(len(payload["m8_dp_variants"]), 5)
-            self.assertEqual([s["m"] for s in payload["m8_dp_bench_shapes"]], [1, 7])
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+        payload = dry_run(self, "test_marlin_moe_fast.py")
+        self.assertEqual(payload["stock_baseline"], "marlin_nvfp4_m8_k64_n128_t128")
+        self.assertEqual(len(payload["variants"]), 7)
+        self.assertEqual(payload["m32_variants"], [
+            {"name": "marlin_nvfp4_fast_m32_k64_n128_t128_s3", "shared_memory_bytes": 26_624},
+            {"name": "marlin_nvfp4_fast_m32_k64_n256_t128_s3", "shared_memory_bytes": 40_448},
+        ])
+        self.assertEqual([s["m"] for s in payload["bench_shapes"]], [5, 20, 40, 80])
+        self.assertEqual(len(payload["m8_dp_variants"]), 5)
+        self.assertEqual([s["m"] for s in payload["m8_dp_bench_shapes"]], [1, 7])
 
     def test_skewed_routing_hits_target_active_expert_counts(self):
         for m_val, target in test_marlin_moe_fast.BENCH_SHAPES:

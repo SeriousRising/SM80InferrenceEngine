@@ -1052,22 +1052,6 @@ pub(crate) fn write_mock_swiglu_pack(directory: &Path) {
 }
 
 #[cfg(test)]
-pub(crate) fn write_mock_m32_pack(directory: &Path, include_n256: bool) {
-    let names = [
-        KERNEL_NAMES.as_slice(),
-        SWIGLU_KERNEL_NAMES.as_slice(),
-        M32_KERNEL_NAMES.as_slice(),
-        if include_n256 {
-            &M32_N256_KERNEL_NAMES
-        } else {
-            &[]
-        },
-    ]
-    .concat();
-    write_mock_pack_with_names(directory, &names);
-}
-
-#[cfg(test)]
 pub(crate) fn write_mock_m64_pack(directory: &Path) {
     let names = [
         KERNEL_NAMES.as_slice(),

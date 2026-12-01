@@ -445,6 +445,14 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         (HC_DOWN_SPLIT_COUNTERS_U32,), dtype=torch.int32, device=device
     )
 
+    def prepare_launch(entry, grid, block, *arguments):
+        if isinstance(entry, str):
+            entry = functions[entry]
+        return driver.prepare_launch(entry, grid, block, 0, arguments, stream)
+
+    def launch(entry, grid, block, *arguments):
+        prepare_launch(entry, grid, block, *arguments)()
+
     def down_grid(n_cols: int) -> tuple[int, int, int]:
         return (_cdiv(n_cols, HC_DOWN_N_TILE), HC_SPLIT_K, 1)
 
@@ -456,13 +464,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             comb_out = sentinel.clone()
             norm_out = sentinel.clone()
             for bad_tok in (0, -1):
-                driver.launch(
-                    functions["hc_combine_norm_cuda"],
-                    (1, HC_STREAMS, 1),
-                    (256, 1, 1),
-                    0,
-                    [0, 0, 0, 0, 0, comb_out, norm_out, 1, DEFAULT_EPS, bad_tok],
-                    stream,
+                launch(
+                    'hc_combine_norm_cuda', (1, HC_STREAMS, 1), (256, 1, 1),
+                    0, 0, 0, 0, 0, comb_out, norm_out, 1, DEFAULT_EPS, bad_tok,
                 )
             torch.cuda.synchronize(device)
             assert torch.equal(comb_out, sentinel), "hc_combine_norm_cuda wrote on tokens <= 0"
@@ -475,13 +479,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
         # combine == 0 with null pointers for block, injection, has_pending, combined_out.
         norm_out = torch.empty_like(streams)
-        driver.launch(
-            functions["hc_combine_norm_cuda"],
-            (m, HC_STREAMS, 1),
-            (256, 1, 1),
-            0,
-            [streams, 0, 0, 0, weight, 0, norm_out, 0, DEFAULT_EPS, m],
-            stream,
+        launch(
+            'hc_combine_norm_cuda', (m, HC_STREAMS, 1), (256, 1, 1),
+            streams, 0, 0, 0, weight, 0, norm_out, 0, DEFAULT_EPS, m,
         )
         torch.cuda.synchronize(device)
         s_f32 = streams.float()
@@ -501,13 +501,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         for has_pending in pending_cases:
             comb_out = torch.empty_like(streams)
             norm_out = torch.empty_like(streams)
-            driver.launch(
-                functions["hc_combine_norm_cuda"],
-                (m, HC_STREAMS, 1),
-                (256, 1, 1),
-                0,
-                [streams, block, injection, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS, m],
-                stream,
+            launch(
+                'hc_combine_norm_cuda', (m, HC_STREAMS, 1), (256, 1, 1),
+                streams, block, injection, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS, m,
             )
             torch.cuda.synchronize(device)
             x_ref = streams.float()
@@ -540,21 +536,13 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         (1, 324, 0),
         (1, 324, 32),
     ):
-        driver.launch(
-            functions["hc_down_bf16_fused_cuda"],
-            down_grid(HC_DOWN_MAX_N),
-            (256, 1, 1),
-            0,
-            [0, 0, lr_guard, inj_guard, partials_guard, split_counters, bad_m, bad_n, bad_k],
-            stream,
+        launch(
+            'hc_down_bf16_fused_cuda', down_grid(HC_DOWN_MAX_N), (256, 1, 1),
+            0, 0, lr_guard, inj_guard, partials_guard, split_counters, bad_m, bad_n, bad_k,
         )
-        driver.launch(
-            functions["hc_down_w8a16_fused_cuda"],
-            down_grid(HC_DOWN_MAX_N),
-            (256, 1, 1),
-            0,
-            [0, 0, 0, lr_guard, inj_guard, partials_guard, split_counters, bad_m, bad_n, bad_k],
-            stream,
+        launch(
+            'hc_down_w8a16_fused_cuda', down_grid(HC_DOWN_MAX_N), (256, 1, 1),
+            0, 0, 0, lr_guard, inj_guard, partials_guard, split_counters, bad_m, bad_n, bad_k,
         )
     torch.cuda.synchronize(device)
     assert torch.equal(lr_guard, sentinel_lr), "hc_down_*_fused_cuda wrote lowrank on invalid dims"
@@ -585,21 +573,13 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                     else 0
                 )
 
-                driver.launch(
-                    functions["hc_down_bf16_fused_cuda"],
-                    down_grid(n),
-                    (256, 1, 1),
-                    0,
-                    [x, w_bf16, lr_bf16, inj_bf16, partials, split_counters, m, n, k],
-                    stream,
+                launch(
+                    'hc_down_bf16_fused_cuda', down_grid(n), (256, 1, 1),
+                    x, w_bf16, lr_bf16, inj_bf16, partials, split_counters, m, n, k,
                 )
-                driver.launch(
-                    functions["hc_down_w8a16_fused_cuda"],
-                    down_grid(n),
-                    (256, 1, 1),
-                    0,
-                    [x, w_q, w_scales, lr_w8, inj_w8, partials, split_counters, m, n, k],
-                    stream,
+                launch(
+                    'hc_down_w8a16_fused_cuda', down_grid(n), (256, 1, 1),
+                    x, w_q, w_scales, lr_w8, inj_w8, partials, split_counters, m, n, k,
                 )
                 torch.cuda.synchronize(device)
 
@@ -648,21 +628,14 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     x_null_inj = torch.randn((5, HC_STREAMS * HC_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
     lr_null_bf16 = torch.empty((5, HC_R), dtype=torch.bfloat16, device=device)
     lr_null_w8 = torch.empty((5, HC_R), dtype=torch.bfloat16, device=device)
-    driver.launch(
-        functions["hc_down_bf16_fused_cuda"],
-        down_grid(324),
-        (256, 1, 1),
-        0,
-        [x_null_inj, w_down_324, lr_null_bf16, 0, partials, split_counters, 5, 324, HC_STREAMS * HC_H],
-        stream,
+    launch(
+        'hc_down_bf16_fused_cuda', down_grid(324), (256, 1, 1),
+        x_null_inj, w_down_324, lr_null_bf16, 0, partials, split_counters, 5, 324, HC_STREAMS * HC_H,
     )
-    driver.launch(
-        functions["hc_down_w8a16_fused_cuda"],
-        down_grid(324),
-        (256, 1, 1),
-        0,
-        [x_null_inj, w_down_q, w_down_scales, lr_null_w8, 0, partials, split_counters, 5, 324, HC_STREAMS * HC_H],
-        stream,
+    launch(
+        'hc_down_w8a16_fused_cuda', down_grid(324), (256, 1, 1),
+        x_null_inj, w_down_q, w_down_scales, lr_null_w8, 0, partials, split_counters, 5, 324,
+        HC_STREAMS * HC_H,
     )
     torch.cuda.synchronize(device)
     proj_null_bf16 = (x_null_inj.float() @ w_down_324.float().T).to(torch.bfloat16)
@@ -692,21 +665,15 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         lr_w8_rep = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
         inj_w8_rep = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
         for rep in range(REPLAY_ITERS):
-            driver.launch(
-                functions["hc_down_bf16_fused_cuda"],
-                down_grid(324),
-                (256, 1, 1),
-                0,
-                [x_rep, w_down_324, lr_bf16_rep, inj_bf16_rep, partials, split_counters, m, 324, HC_STREAMS * HC_H],
-                stream,
+            launch(
+                'hc_down_bf16_fused_cuda', down_grid(324), (256, 1, 1),
+                x_rep, w_down_324, lr_bf16_rep, inj_bf16_rep, partials, split_counters, m, 324,
+                HC_STREAMS * HC_H,
             )
-            driver.launch(
-                functions["hc_down_w8a16_fused_cuda"],
-                down_grid(324),
-                (256, 1, 1),
-                0,
-                [x_rep, w_down_q, w_down_scales, lr_w8_rep, inj_w8_rep, partials, split_counters, m, 324, HC_STREAMS * HC_H],
-                stream,
+            launch(
+                'hc_down_w8a16_fused_cuda', down_grid(324), (256, 1, 1),
+                x_rep, w_down_q, w_down_scales, lr_w8_rep, inj_w8_rep, partials, split_counters, m, 324,
+                HC_STREAMS * HC_H,
             )
             torch.cuda.synchronize(device)
             if rep == 0:
@@ -731,29 +698,11 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     sentinel_up = torch.full((1, HC_H), -5.0, dtype=torch.bfloat16, device=device)
     up_guard = sentinel_up.clone()
     for bad_m in (0, -1, 17):
-        driver.launch(
-            functions["hc_up_gated_mix_bf16_cuda"],
-            (up_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [0, 0, 0, up_guard, bad_m],
-            stream,
-        )
-        driver.launch(
-            functions["hc_up_gated_mix_w8a16_cuda"],
-            (up_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [0, 0, 0, 0, up_guard, bad_m],
-            stream,
-        )
-        driver.launch(
-            functions["hc_up_gated_mix_w8a16_repacked_cuda"],
-            (up_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [0, 0, 0, 0, up_guard, bad_m],
-            stream,
+        launch('hc_up_gated_mix_bf16_cuda', (up_grid_x, 1, 1), (128, 1, 1), 0, 0, 0, up_guard, bad_m)
+        launch('hc_up_gated_mix_w8a16_cuda', (up_grid_x, 1, 1), (128, 1, 1), 0, 0, 0, 0, up_guard, bad_m)
+        launch(
+            'hc_up_gated_mix_w8a16_repacked_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+            0, 0, 0, 0, up_guard, bad_m,
         )
     torch.cuda.synchronize(device)
     assert torch.equal(up_guard, sentinel_up), "hc_up_gated_mix_*_cuda wrote on invalid m"
@@ -765,14 +714,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     w_up_q, w_up_scales = _quantize_w8a16_torch(w_up_bf16)
     w_up_deq = w_up_q.float() * w_up_scales[:, None]
     w_up_q_repacked = torch.empty_like(w_up_q)
-    driver.launch(
-        functions["hc_up_repack_w8a16_cuda"],
-        (up_grid_x, 1, 1),
-        (128, 1, 1),
-        0,
-        [w_up_q, w_up_q_repacked],
-        stream,
-    )
+    launch('hc_up_repack_w8a16_cuda', (up_grid_x, 1, 1), (128, 1, 1), w_up_q, w_up_q_repacked)
     torch.cuda.synchronize(device)
     assert w_up_q_repacked.numel() * w_up_q_repacked.element_size() == HC_STREAMS * HC_H * HC_R
     ref_repacked = reference_hc_up_repack_w8a16_np(w_up_q.cpu().numpy())
@@ -788,29 +730,17 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         out_w8 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
         out_w8_repacked = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
 
-        driver.launch(
-            functions["hc_up_gated_mix_bf16_cuda"],
-            (up_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [lowrank, w_up_bf16, normed, out_bf16, m],
-            stream,
+        launch(
+            'hc_up_gated_mix_bf16_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+            lowrank, w_up_bf16, normed, out_bf16, m,
         )
-        driver.launch(
-            functions["hc_up_gated_mix_w8a16_cuda"],
-            (up_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [lowrank, w_up_q, w_up_scales, normed, out_w8, m],
-            stream,
+        launch(
+            'hc_up_gated_mix_w8a16_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+            lowrank, w_up_q, w_up_scales, normed, out_w8, m,
         )
-        driver.launch(
-            functions["hc_up_gated_mix_w8a16_repacked_cuda"],
-            (up_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [lowrank, w_up_q_repacked, w_up_scales, normed, out_w8_repacked, m],
-            stream,
+        launch(
+            'hc_up_gated_mix_w8a16_repacked_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+            lowrank, w_up_q_repacked, w_up_scales, normed, out_w8_repacked, m,
         )
         torch.cuda.synchronize(device)
 
@@ -859,29 +789,17 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         final_out = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
 
         # BF16 3-kernel pipeline
-        driver.launch(
-            functions["hc_combine_norm_cuda"],
-            (m, HC_STREAMS, 1),
-            (256, 1, 1),
-            0,
-            [streams, block, inj_in, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS, m],
-            stream,
+        launch(
+            'hc_combine_norm_cuda', (m, HC_STREAMS, 1), (256, 1, 1),
+            streams, block, inj_in, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS, m,
         )
-        driver.launch(
-            functions["hc_down_bf16_fused_cuda"],
-            down_grid(324),
-            (256, 1, 1),
-            0,
-            [norm_out, w_down_324, lr_out, inj_out, partials, split_counters, m, 324, HC_STREAMS * HC_H],
-            stream,
+        launch(
+            'hc_down_bf16_fused_cuda', down_grid(324), (256, 1, 1),
+            norm_out, w_down_324, lr_out, inj_out, partials, split_counters, m, 324, HC_STREAMS * HC_H,
         )
-        driver.launch(
-            functions["hc_up_gated_mix_bf16_cuda"],
-            (up_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [lr_out, w_up_bf16, norm_out, final_out, m],
-            stream,
+        launch(
+            'hc_up_gated_mix_bf16_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+            lr_out, w_up_bf16, norm_out, final_out, m,
         )
         torch.cuda.synchronize(device)
 
@@ -911,21 +829,14 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         )
 
         # W8A16 3-kernel pipeline
-        driver.launch(
-            functions["hc_down_w8a16_fused_cuda"],
-            down_grid(324),
-            (256, 1, 1),
-            0,
-            [norm_out, w_down_q, w_down_scales, lr_out, inj_out, partials, split_counters, m, 324, HC_STREAMS * HC_H],
-            stream,
+        launch(
+            'hc_down_w8a16_fused_cuda', down_grid(324), (256, 1, 1),
+            norm_out, w_down_q, w_down_scales, lr_out, inj_out, partials, split_counters, m, 324,
+            HC_STREAMS * HC_H,
         )
-        driver.launch(
-            functions["hc_up_gated_mix_w8a16_cuda"],
-            (up_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [lr_out, w_up_q, w_up_scales, norm_out, final_out, m],
-            stream,
+        launch(
+            'hc_up_gated_mix_w8a16_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+            lr_out, w_up_q, w_up_scales, norm_out, final_out, m,
         )
         torch.cuda.synchronize(device)
 
@@ -970,34 +881,20 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     v5_inj_guard = torch.full((1, HC_STREAMS), -2.5, dtype=torch.bfloat16, device=device)
     v5_up_guard = torch.full((1, HC_H), -4.5, dtype=torch.bfloat16, device=device)
     for bad_m, bad_n in ((0, 336), (-1, 336), (HC_V5_MAX_M + 1, 336), (1, 0), (1, -8)):
-        driver.launch(
-            functions["hc_combine_norm_down_w8a16_repacked_m8_cuda"],
-            down_v5_grid(HC_DOWN_MAX_N),
-            (256, 1, 1),
-            0,
-            [
-                0, 0, 0, 0, 0, v5_comb_guard, v5_norm_guard, 0, 0, v5_lr_guard, v5_inj_guard,
-                partials, split_counters, 1, DEFAULT_EPS, bad_m, bad_n,
-            ],
-            stream,
+        launch(
+            'hc_combine_norm_down_w8a16_repacked_m8_cuda', down_v5_grid(HC_DOWN_MAX_N), (256, 1, 1),
+            0, 0, 0, 0, 0, v5_comb_guard, v5_norm_guard, 0, 0, v5_lr_guard, v5_inj_guard, partials,
+            split_counters, 1, DEFAULT_EPS, bad_m, bad_n,
         )
     for bad_m, bad_k in ((0, 10240), (17, 10240), (5, 64)):
-        driver.launch(
-            functions["hc_down_w8a16_repacked_fused_cuda"],
-            down_grid(HC_DOWN_MAX_N),
-            (256, 1, 1),
-            0,
-            [0, 0, 0, v5_lr_guard, v5_inj_guard, partials, split_counters, bad_m, 336, bad_k],
-            stream,
+        launch(
+            'hc_down_w8a16_repacked_fused_cuda', down_grid(HC_DOWN_MAX_N), (256, 1, 1),
+            0, 0, 0, v5_lr_guard, v5_inj_guard, partials, split_counters, bad_m, 336, bad_k,
         )
     for bad_m in (0, -1, HC_V5_MAX_M + 1):
-        driver.launch(
-            functions["hc_up_gated_mix_w8a16_repacked_m8_cuda"],
-            (up_v5_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [0, 0, 0, 0, v5_up_guard, 0, v5_inj_guard, bad_m],
-            stream,
+        launch(
+            'hc_up_gated_mix_w8a16_repacked_m8_cuda', (up_v5_grid_x, 1, 1), (128, 1, 1),
+            0, 0, 0, 0, v5_up_guard, 0, v5_inj_guard, bad_m,
         )
     torch.cuda.synchronize(device)
     assert torch.all(v5_comb_guard == 2.5) and torch.all(v5_norm_guard == 2.5)
@@ -1014,13 +911,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         )
         w_q_raw, w_scales_n = _quantize_w8a16_torch(w_down_bf16_n)
         w_q_rep = w_q_raw.clone()
-        driver.launch(
-            functions["hc_repack_down_w8a16_cuda"],
-            (_cdiv(n, HC_DOWN_N_TILE), 1, 1),
-            (256, 1, 1),
-            0,
-            [w_q_rep, n, HC_STREAMS * HC_H],
-            stream,
+        launch(
+            'hc_repack_down_w8a16_cuda', (_cdiv(n, HC_DOWN_N_TILE), 1, 1), (256, 1, 1),
+            w_q_rep, n, HC_STREAMS * HC_H,
         )
         torch.cuda.synchronize(device)
         ref_down_rep = reference_hc_repack_down_w8a16_np(w_q_raw.cpu().numpy())
@@ -1036,21 +929,15 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             inj_v4 = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device) if n > HC_R else 0
             lr_rep = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
             inj_rep = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device) if n > HC_R else 0
-            driver.launch(
-                functions["hc_down_w8a16_fused_cuda"],
-                down_grid(n),
-                (256, 1, 1),
-                0,
-                [x_in, w_q_raw, w_scales_n, lr_v4, inj_v4, partials, split_counters, m, n, HC_STREAMS * HC_H],
-                stream,
+            launch(
+                'hc_down_w8a16_fused_cuda', down_grid(n), (256, 1, 1),
+                x_in, w_q_raw, w_scales_n, lr_v4, inj_v4, partials, split_counters, m, n,
+                HC_STREAMS * HC_H,
             )
-            driver.launch(
-                functions["hc_down_w8a16_repacked_fused_cuda"],
-                down_grid(n),
-                (256, 1, 1),
-                0,
-                [x_in, w_q_rep, w_scales_n, lr_rep, inj_rep, partials, split_counters, m, n, HC_STREAMS * HC_H],
-                stream,
+            launch(
+                'hc_down_w8a16_repacked_fused_cuda', down_grid(n), (256, 1, 1),
+                x_in, w_q_rep, w_scales_n, lr_rep, inj_rep, partials, split_counters, m, n,
+                HC_STREAMS * HC_H,
             )
             torch.cuda.synchronize(device)
             u_lr = _bf16_ulp_diff_torch(lr_rep, lr_v4)
@@ -1080,40 +967,20 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                     inj_v4 = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device) if n > HC_R else 0
                     out_v4 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
 
-                    driver.launch(
-                        functions["hc_combine_norm_cuda"],
-                        (m, HC_STREAMS, 1),
-                        (256, 1, 1),
-                        0,
-                        [
-                            streams,
-                            block if combine_flag else 0,
-                            inj_in if combine_flag else 0,
-                            has_pending if combine_flag else 0,
-                            weight,
-                            comb_v4,
-                            norm_v4,
-                            combine_flag,
-                            DEFAULT_EPS,
-                            m,
-                        ],
-                        stream,
+                    launch(
+                        'hc_combine_norm_cuda', (m, HC_STREAMS, 1), (256, 1, 1),
+                        streams, block if combine_flag else 0, inj_in if combine_flag else 0,
+                        has_pending if combine_flag else 0, weight, comb_v4, norm_v4, combine_flag,
+                        DEFAULT_EPS, m,
                     )
-                    driver.launch(
-                        functions["hc_down_w8a16_fused_cuda"],
-                        down_grid(n),
-                        (256, 1, 1),
-                        0,
-                        [norm_v4, w_q_raw, w_scales_n, lr_v4, inj_v4, partials, split_counters, m, n, HC_STREAMS * HC_H],
-                        stream,
+                    launch(
+                        'hc_down_w8a16_fused_cuda', down_grid(n), (256, 1, 1),
+                        norm_v4, w_q_raw, w_scales_n, lr_v4, inj_v4, partials, split_counters, m, n,
+                        HC_STREAMS * HC_H,
                     )
-                    driver.launch(
-                        functions["hc_up_gated_mix_w8a16_repacked_cuda"],
-                        (up_grid_x, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        [lr_v4, w_up_q_repacked, w_up_scales, norm_v4, out_v4, m],
-                        stream,
+                    launch(
+                        'hc_up_gated_mix_w8a16_repacked_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+                        lr_v4, w_up_q_repacked, w_up_scales, norm_v4, out_v4, m,
                     )
 
                     # v5 2-kernel pipeline using shared pending_injection buffer via partials staging
@@ -1124,48 +991,17 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                     pending_inj_v5 = inj_in.clone()
                     out_v5 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
 
-                    driver.launch(
-                        functions["hc_combine_norm_down_w8a16_repacked_m8_cuda"],
-                        down_v5_grid(n),
-                        (256, 1, 1),
-                        0,
-                        [
-                            streams,
-                            block if combine_flag else 0,
-                            pending_inj_v5 if combine_flag else 0,
-                            has_pending if combine_flag else 0,
-                            weight,
-                            comb_v5,
-                            norm_v5,
-                            w_q_rep,
-                            w_scales_n,
-                            lr_v5,
-                            stage_inj_ptr if n > HC_R else 0,
-                            partials,
-                            split_counters,
-                            combine_flag,
-                            DEFAULT_EPS,
-                            m,
-                            n,
-                        ],
-                        stream,
+                    launch(
+                        'hc_combine_norm_down_w8a16_repacked_m8_cuda', down_v5_grid(n), (256, 1, 1),
+                        streams, block if combine_flag else 0, pending_inj_v5 if combine_flag else 0,
+                        has_pending if combine_flag else 0, weight, comb_v5, norm_v5, w_q_rep,
+                        w_scales_n, lr_v5, stage_inj_ptr if n > HC_R else 0, partials, split_counters,
+                        combine_flag, DEFAULT_EPS, m, n,
                     )
-                    driver.launch(
-                        functions["hc_up_gated_mix_w8a16_repacked_m8_cuda"],
-                        (up_v5_grid_x, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        [
-                            lr_v5,
-                            w_up_q_repacked,
-                            w_up_scales,
-                            norm_v5,
-                            out_v5,
-                            stage_inj_ptr if n > HC_R else 0,
-                            pending_inj_v5 if n > HC_R else 0,
-                            m,
-                        ],
-                        stream,
+                    launch(
+                        'hc_up_gated_mix_w8a16_repacked_m8_cuda', (up_v5_grid_x, 1, 1), (128, 1, 1),
+                        lr_v5, w_up_q_repacked, w_up_scales, norm_v5, out_v5,
+                        stage_inj_ptr if n > HC_R else 0, pending_inj_v5 if n > HC_R else 0, m,
                     )
                     torch.cuda.synchronize(device)
 
@@ -1189,13 +1025,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
                     # Standalone up_v5 check vs up_v4 on identical inputs.
                     out_up_v5 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
-                    driver.launch(
-                        functions["hc_up_gated_mix_w8a16_repacked_m8_cuda"],
-                        (up_v5_grid_x, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        [lr_v4, w_up_q_repacked, w_up_scales, norm_v4, out_up_v5, 0, 0, m],
-                        stream,
+                    launch(
+                        'hc_up_gated_mix_w8a16_repacked_m8_cuda', (up_v5_grid_x, 1, 1), (128, 1, 1),
+                        lr_v4, w_up_q_repacked, w_up_scales, norm_v4, out_up_v5, 0, 0, m,
                     )
                     torch.cuda.synchronize(device)
                     u_up = _bf16_ulp_diff_torch(out_up_v5, out_v4)
@@ -1216,17 +1048,10 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         first_lr = None
         first_inj = None
         for rep in range(REPLAY_ITERS):
-            driver.launch(
-                functions["hc_combine_norm_down_w8a16_repacked_m8_cuda"],
-                down_v5_grid(336),
-                (256, 1, 1),
-                0,
-                [
-                    streams, block, inj_in, has_pending, weight, comb_rep, norm_rep,
-                    w_q_rep_336, w_scales_336, lr_rep, inj_rep, partials, split_counters,
-                    1, DEFAULT_EPS, m, 336,
-                ],
-                stream,
+            launch(
+                'hc_combine_norm_down_w8a16_repacked_m8_cuda', down_v5_grid(336), (256, 1, 1),
+                streams, block, inj_in, has_pending, weight, comb_rep, norm_rep, w_q_rep_336,
+                w_scales_336, lr_rep, inj_rep, partials, split_counters, 1, DEFAULT_EPS, m, 336,
             )
             torch.cuda.synchronize(device)
             if rep == 0:
@@ -1264,22 +1089,14 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         (20, 336, 64),
         (20, 336, 192),
     ):
-        driver.launch(
-            functions["hc_down_w8a16_repacked_fused_m64_cuda"],
-            down_grid(HC_DOWN_MAX_N),
-            (256, 1, 1),
-            0,
-            [0, 0, 0, v6_lr_guard, v6_inj_guard, partials_m64, split_counters, bad_m, bad_n, bad_k],
-            stream,
+        launch(
+            'hc_down_w8a16_repacked_fused_m64_cuda', down_grid(HC_DOWN_MAX_N), (256, 1, 1),
+            0, 0, 0, v6_lr_guard, v6_inj_guard, partials_m64, split_counters, bad_m, bad_n, bad_k,
         )
     for bad_m in (0, -1, HC_M64_MAX_M + 1):
-        driver.launch(
-            functions["hc_up_gated_mix_w8a16_repacked_m64_cuda"],
-            (up_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [0, 0, 0, 0, v6_up_guard, bad_m],
-            stream,
+        launch(
+            'hc_up_gated_mix_w8a16_repacked_m64_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+            0, 0, 0, 0, v6_up_guard, bad_m,
         )
     torch.cuda.synchronize(device)
     assert torch.all(v6_lr_guard == -2.5) and torch.all(v6_inj_guard == -2.5)
@@ -1294,13 +1111,10 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             x_m64 = torch.randn((m, HC_STREAMS * HC_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
             lr_m64 = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
             inj_m64 = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device) if n > HC_R else 0
-            driver.launch(
-                functions["hc_down_w8a16_repacked_fused_m64_cuda"],
-                down_grid(n),
-                (256, 1, 1),
-                0,
-                [x_m64, w_q_rep_n, w_scales_n, lr_m64, inj_m64, partials_m64, split_counters, m, n, HC_STREAMS * HC_H],
-                stream,
+            launch(
+                'hc_down_w8a16_repacked_fused_m64_cuda', down_grid(n), (256, 1, 1),
+                x_m64, w_q_rep_n, w_scales_n, lr_m64, inj_m64, partials_m64, split_counters, m, n,
+                HC_STREAMS * HC_H,
             )
 
             # Reference: tile v5 hc_down_w8a16_repacked_fused_cuda in 16-row slices (0-ULP bit-exact!).
@@ -1315,13 +1129,10 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                     if n > HC_R
                     else 0
                 )
-                driver.launch(
-                    functions["hc_down_w8a16_repacked_fused_cuda"],
-                    down_grid(n),
-                    (256, 1, 1),
-                    0,
-                    [x_slice, w_q_rep_n, w_scales_n, lr_slice, inj_slice, partials, split_counters, m_tile, n, HC_STREAMS * HC_H],
-                    stream,
+                launch(
+                    'hc_down_w8a16_repacked_fused_cuda', down_grid(n), (256, 1, 1),
+                    x_slice, w_q_rep_n, w_scales_n, lr_slice, inj_slice, partials, split_counters,
+                    m_tile, n, HC_STREAMS * HC_H,
                 )
                 lr_tiled[m0 : m0 + m_tile].copy_(lr_slice)
                 if inj_tiled is not None:
@@ -1348,25 +1159,18 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     w_k256_bf16 = torch.randn((336, 256), dtype=torch.bfloat16, device=device, generator=gen) * 0.05
     w_k256_raw, w_k256_scales = _quantize_w8a16_torch(w_k256_bf16)
     w_k256_rep = w_k256_raw.clone()
-    driver.launch(
-        functions["hc_repack_down_w8a16_cuda"],
-        (_cdiv(336, HC_DOWN_N_TILE), 1, 1),
-        (256, 1, 1),
-        0,
-        [w_k256_rep, 336, 256],
-        stream,
+    launch(
+        'hc_repack_down_w8a16_cuda', (_cdiv(336, HC_DOWN_N_TILE), 1, 1), (256, 1, 1),
+        w_k256_rep, 336, 256,
     )
     for m in (20, 64):
         x_k256 = torch.randn((m, 256), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
         lr_k256 = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
         inj_k256 = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
-        driver.launch(
-            functions["hc_down_w8a16_repacked_fused_m64_cuda"],
-            down_grid(336),
-            (256, 1, 1),
-            0,
-            [x_k256, w_k256_rep, w_k256_scales, lr_k256, inj_k256, partials_m64, split_counters, m, 336, 256],
-            stream,
+        launch(
+            'hc_down_w8a16_repacked_fused_m64_cuda', down_grid(336), (256, 1, 1),
+            x_k256, w_k256_rep, w_k256_scales, lr_k256, inj_k256, partials_m64, split_counters, m, 336,
+            256,
         )
         lr_k256_tiled = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
         inj_k256_tiled = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
@@ -1374,13 +1178,10 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             m_tile = min(HC_MAX_M, m - m0)
             lr_s = torch.empty((m_tile, HC_R), dtype=torch.bfloat16, device=device)
             inj_s = torch.empty((m_tile, HC_STREAMS), dtype=torch.bfloat16, device=device)
-            driver.launch(
-                functions["hc_down_w8a16_repacked_fused_cuda"],
-                down_grid(336),
-                (256, 1, 1),
-                0,
-                [x_k256[m0 : m0 + m_tile].contiguous(), w_k256_rep, w_k256_scales, lr_s, inj_s, partials, split_counters, m_tile, 336, 256],
-                stream,
+            launch(
+                'hc_down_w8a16_repacked_fused_cuda', down_grid(336), (256, 1, 1),
+                x_k256[m0:m0 + m_tile].contiguous(), w_k256_rep, w_k256_scales, lr_s, inj_s, partials,
+                split_counters, m_tile, 336, 256,
             )
             lr_k256_tiled[m0 : m0 + m_tile].copy_(lr_s)
             inj_k256_tiled[m0 : m0 + m_tile].copy_(inj_s)
@@ -1390,13 +1191,10 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
     x_null40 = torch.randn((40, HC_STREAMS * HC_H), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
     lr_null40 = torch.empty((40, HC_R), dtype=torch.bfloat16, device=device)
-    driver.launch(
-        functions["hc_down_w8a16_repacked_fused_m64_cuda"],
-        down_grid(336),
-        (256, 1, 1),
-        0,
-        [x_null40, w_q_rep_336, w_scales_336, lr_null40, 0, partials_m64, split_counters, 40, 336, HC_STREAMS * HC_H],
-        stream,
+    launch(
+        'hc_down_w8a16_repacked_fused_m64_cuda', down_grid(336), (256, 1, 1),
+        x_null40, w_q_rep_336, w_scales_336, lr_null40, 0, partials_m64, split_counters, 40, 336,
+        HC_STREAMS * HC_H,
     )
     torch.cuda.synchronize(device)
     assert torch.all(split_counters == 0), "split_counters non-zero after v6 n=336 null-injection guard"
@@ -1406,32 +1204,18 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         lr_in = torch.randn((m, HC_R), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
         normed_in = torch.randn((m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen)
         out_m64 = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
-        driver.launch(
-            functions["hc_up_gated_mix_w8a16_repacked_m64_cuda"],
-            (up_grid_x, 1, 1),
-            (128, 1, 1),
-            0,
-            [lr_in, w_up_q_repacked, w_up_scales, normed_in, out_m64, m],
-            stream,
+        launch(
+            'hc_up_gated_mix_w8a16_repacked_m64_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+            lr_in, w_up_q_repacked, w_up_scales, normed_in, out_m64, m,
         )
         out_tiled = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
         for m0 in range(0, m, HC_MAX_M):
             m_tile = min(HC_MAX_M, m - m0)
             out_s = torch.empty((m_tile, HC_H), dtype=torch.bfloat16, device=device)
-            driver.launch(
-                functions["hc_up_gated_mix_w8a16_repacked_cuda"],
-                (up_grid_x, 1, 1),
-                (128, 1, 1),
-                0,
-                [
-                    lr_in[m0 : m0 + m_tile].contiguous(),
-                    w_up_q_repacked,
-                    w_up_scales,
-                    normed_in[m0 : m0 + m_tile].contiguous(),
-                    out_s,
-                    m_tile,
-                ],
-                stream,
+            launch(
+                'hc_up_gated_mix_w8a16_repacked_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+                lr_in[m0:m0 + m_tile].contiguous(), w_up_q_repacked, w_up_scales,
+                normed_in[m0:m0 + m_tile].contiguous(), out_s, m_tile,
             )
             out_tiled[m0 : m0 + m_tile].copy_(out_s)
         torch.cuda.synchronize(device)
@@ -1458,13 +1242,10 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         first_lr = None
         first_inj = None
         for rep in range(REPLAY_ITERS):
-            driver.launch(
-                functions["hc_down_w8a16_repacked_fused_m64_cuda"],
-                down_grid(336),
-                (256, 1, 1),
-                0,
-                [x_rep, w_q_rep_336, w_scales_336, lr_rep, inj_rep, partials_m64, split_counters, m, 336, HC_STREAMS * HC_H],
-                stream,
+            launch(
+                'hc_down_w8a16_repacked_fused_m64_cuda', down_grid(336), (256, 1, 1),
+                x_rep, w_q_rep_336, w_scales_336, lr_rep, inj_rep, partials_m64, split_counters, m, 336,
+                HC_STREAMS * HC_H,
             )
             torch.cuda.synchronize(device)
             if rep == 0:
@@ -1488,13 +1269,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         sentinel = torch.full((4, HC_H), -9.0, dtype=torch.bfloat16, device=device)
         dummy_in = torch.zeros((4, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device)
         for bad_t in (0, -1):
-            driver.launch(
-                mix_fn,
-                (1, HC_GATED_MIX_CHUNKS, 1),
-                (HC_GATED_MIX_THREADS, 1, 1),
-                0,
-                [dummy_in, dummy_in, sentinel, bad_t],
-                stream,
+            launch(
+                mix_fn, (1, HC_GATED_MIX_CHUNKS, 1), (HC_GATED_MIX_THREADS, 1, 1),
+                dummy_in, dummy_in, sentinel, bad_t,
             )
             torch.cuda.synchronize()
             assert torch.equal(
@@ -1510,13 +1287,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 (m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen
             ) * 2.0
             out_t = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
-            driver.launch(
-                mix_fn,
-                (m, HC_GATED_MIX_CHUNKS, 1),
-                (HC_GATED_MIX_THREADS, 1, 1),
-                0,
-                [norm_t, gates_t, out_t, m],
-                stream,
+            launch(
+                mix_fn, (m, HC_GATED_MIX_CHUNKS, 1), (HC_GATED_MIX_THREADS, 1, 1),
+                norm_t, gates_t, out_t, m,
             )
             torch.cuda.synchronize()
             acc_ref = torch.zeros((m, HC_H), dtype=torch.float32, device=device)
@@ -1551,21 +1324,13 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 n256 = torch.empty_like(streams_t)
                 c160 = torch.empty_like(streams_t)
                 n160 = torch.empty_like(streams_t)
-                driver.launch(
-                    functions["hc_combine_norm_cuda"],
-                    (m, HC_STREAMS, 1),
-                    (256, 1, 1),
-                    0,
-                    [streams_t, block_t, inj_t, pend_t, weight, c256, n256, combine_flag, DEFAULT_EPS, m],
-                    stream,
+                launch(
+                    'hc_combine_norm_cuda', (m, HC_STREAMS, 1), (256, 1, 1),
+                    streams_t, block_t, inj_t, pend_t, weight, c256, n256, combine_flag, DEFAULT_EPS, m,
                 )
-                driver.launch(
-                    cn160_fn,
-                    (m, HC_STREAMS, 1),
-                    (HC_COMBINE_160_THREADS, 1, 1),
-                    0,
-                    [streams_t, block_t, inj_t, pend_t, weight, c160, n160, combine_flag, DEFAULT_EPS, m],
-                    stream,
+                launch(
+                    cn160_fn, (m, HC_STREAMS, 1), (HC_COMBINE_160_THREADS, 1, 1),
+                    streams_t, block_t, inj_t, pend_t, weight, c160, n160, combine_flag, DEFAULT_EPS, m,
                 )
                 torch.cuda.synchronize()
                 if combine_flag:
@@ -1591,22 +1356,16 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 inj_sk4 = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
                 lr_sk5 = torch.empty((m, HC_R), dtype=torch.bfloat16, device=device)
                 inj_sk5 = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
-                driver.launch(
-                    functions["hc_down_w8a16_repacked_fused_cuda"],
-                    down_grid(n_val),
-                    (256, 1, 1),
-                    0,
-                    [x_t, w_rep_t, w_sc_t, lr_sk4, inj_sk4 if n_val > 320 else 0, partials, split_counters, m, n_val, HC_STREAMS * HC_H],
-                    stream,
+                launch(
+                    'hc_down_w8a16_repacked_fused_cuda', down_grid(n_val), (256, 1, 1),
+                    x_t, w_rep_t, w_sc_t, lr_sk4, inj_sk4 if n_val > 320 else 0, partials,
+                    split_counters, m, n_val, HC_STREAMS * HC_H,
                 )
                 sk5_grid = (_cdiv(n_val, HC_DOWN_V5_N_TILE), HC_DOWN_SK5, 1)
-                driver.launch(
-                    sk5_fn,
-                    sk5_grid,
-                    (256, 1, 1),
-                    0,
-                    [x_t, w_rep_t, w_sc_t, lr_sk5, inj_sk5 if n_val > 320 else 0, partials, split_counters, m, n_val, HC_STREAMS * HC_H],
-                    stream,
+                launch(
+                    sk5_fn, sk5_grid, (256, 1, 1),
+                    x_t, w_rep_t, w_sc_t, lr_sk5, inj_sk5 if n_val > 320 else 0, partials,
+                    split_counters, m, n_val, HC_STREAMS * HC_H,
                 )
                 torch.cuda.synchronize()
                 assert torch.all(split_counters == 0), "sk5 split_counters not self-cleaned"
@@ -1624,22 +1383,16 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         lr_cur = torch.empty_like(lr_first)
         inj_cur = torch.empty_like(inj_first)
         sk5_grid_336 = (_cdiv(336, HC_DOWN_V5_N_TILE), HC_DOWN_SK5, 1)
-        driver.launch(
-            sk5_fn,
-            sk5_grid_336,
-            (256, 1, 1),
-            0,
-            [x_rep, w_q_rep_336, w_scales_336, lr_first, inj_first, partials, split_counters, 5, 336, HC_STREAMS * HC_H],
-            stream,
+        launch(
+            sk5_fn, sk5_grid_336, (256, 1, 1),
+            x_rep, w_q_rep_336, w_scales_336, lr_first, inj_first, partials, split_counters, 5, 336,
+            HC_STREAMS * HC_H,
         )
         for _ in range(REPLAY_ITERS):
-            driver.launch(
-                sk5_fn,
-                sk5_grid_336,
-                (256, 1, 1),
-                0,
-                [x_rep, w_q_rep_336, w_scales_336, lr_cur, inj_cur, partials, split_counters, 5, 336, HC_STREAMS * HC_H],
-                stream,
+            launch(
+                sk5_fn, sk5_grid_336, (256, 1, 1),
+                x_rep, w_q_rep_336, w_scales_336, lr_cur, inj_cur, partials, split_counters, 5, 336,
+                HC_STREAMS * HC_H,
             )
             torch.cuda.synchronize()
             v2a_sk5_replay_max_ulp = max(
@@ -1711,53 +1464,31 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             inj_out = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
             final_out = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
 
-            launch_cn = driver.prepare_launch(
-                functions["hc_combine_norm_cuda"],
-                (m, HC_STREAMS, 1),
-                (256, 1, 1),
-                0,
-                [streams, block, inj_in, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS, m],
-                stream,
+            launch_cn = prepare_launch(
+                'hc_combine_norm_cuda', (m, HC_STREAMS, 1), (256, 1, 1),
+                streams, block, inj_in, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS, m,
             )
-            launch_down_bf16 = driver.prepare_launch(
-                functions["hc_down_bf16_fused_cuda"],
-                down_grid(324),
-                (256, 1, 1),
-                0,
-                [norm_out, w_down_324, lr_out, inj_out, partials, split_counters, m, 324, HC_STREAMS * HC_H],
-                stream,
+            launch_down_bf16 = prepare_launch(
+                'hc_down_bf16_fused_cuda', down_grid(324), (256, 1, 1),
+                norm_out, w_down_324, lr_out, inj_out, partials, split_counters, m, 324,
+                HC_STREAMS * HC_H,
             )
-            launch_down_w8 = driver.prepare_launch(
-                functions["hc_down_w8a16_fused_cuda"],
-                down_grid(324),
-                (256, 1, 1),
-                0,
-                [norm_out, w_down_q, w_down_scales, lr_out, inj_out, partials, split_counters, m, 324, HC_STREAMS * HC_H],
-                stream,
+            launch_down_w8 = prepare_launch(
+                'hc_down_w8a16_fused_cuda', down_grid(324), (256, 1, 1),
+                norm_out, w_down_q, w_down_scales, lr_out, inj_out, partials, split_counters, m, 324,
+                HC_STREAMS * HC_H,
             )
-            launch_up_bf16 = driver.prepare_launch(
-                functions["hc_up_gated_mix_bf16_cuda"],
-                (up_grid_x, 1, 1),
-                (128, 1, 1),
-                0,
-                [lr_out, w_up_bf16, norm_out, final_out, m],
-                stream,
+            launch_up_bf16 = prepare_launch(
+                'hc_up_gated_mix_bf16_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+                lr_out, w_up_bf16, norm_out, final_out, m,
             )
-            launch_up_w8 = driver.prepare_launch(
-                functions["hc_up_gated_mix_w8a16_cuda"],
-                (up_grid_x, 1, 1),
-                (128, 1, 1),
-                0,
-                [lr_out, w_up_q, w_up_scales, norm_out, final_out, m],
-                stream,
+            launch_up_w8 = prepare_launch(
+                'hc_up_gated_mix_w8a16_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+                lr_out, w_up_q, w_up_scales, norm_out, final_out, m,
             )
-            launch_up_w8_repacked = driver.prepare_launch(
-                functions["hc_up_gated_mix_w8a16_repacked_cuda"],
-                (up_grid_x, 1, 1),
-                (128, 1, 1),
-                0,
-                [lr_out, w_up_q_repacked, w_up_scales, norm_out, final_out, m],
-                stream,
+            launch_up_w8_repacked = prepare_launch(
+                'hc_up_gated_mix_w8a16_repacked_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+                lr_out, w_up_q_repacked, w_up_scales, norm_out, final_out, m,
             )
 
             t_cn = _bench_cuda_fn(launch_cn)
@@ -1778,25 +1509,15 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 "total_w8a16_repacked_us": round(t_cn + t_down_w8 + t_up_w8_repacked, 3),
             }
             if m <= HC_V5_MAX_M:
-                launch_v5_down = driver.prepare_launch(
-                    functions["hc_combine_norm_down_w8a16_repacked_m8_cuda"],
-                    down_v5_grid(336),
-                    (256, 1, 1),
-                    0,
-                    [
-                        streams, block, inj_in, has_pending, weight, comb_out, norm_out,
-                        w_q_rep_336, w_scales_336, lr_out, stage_inj_ptr, partials,
-                        split_counters, 1, DEFAULT_EPS, m, 336,
-                    ],
-                    stream,
+                launch_v5_down = prepare_launch(
+                    'hc_combine_norm_down_w8a16_repacked_m8_cuda', down_v5_grid(336), (256, 1, 1),
+                    streams, block, inj_in, has_pending, weight, comb_out, norm_out, w_q_rep_336,
+                    w_scales_336, lr_out, stage_inj_ptr, partials, split_counters, 1, DEFAULT_EPS, m,
+                    336,
                 )
-                launch_v5_up = driver.prepare_launch(
-                    functions["hc_up_gated_mix_w8a16_repacked_m8_cuda"],
-                    (up_v5_grid_x, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    [lr_out, w_up_q_repacked, w_up_scales, norm_out, final_out, stage_inj_ptr, inj_out, m],
-                    stream,
+                launch_v5_up = prepare_launch(
+                    'hc_up_gated_mix_w8a16_repacked_m8_cuda', (up_v5_grid_x, 1, 1), (128, 1, 1),
+                    lr_out, w_up_q_repacked, w_up_scales, norm_out, final_out, stage_inj_ptr, inj_out, m,
                 )
                 t_v5_down = _bench_cuda_fn(launch_v5_down)
                 t_v5_up = _bench_cuda_fn(launch_v5_up)
@@ -1810,21 +1531,15 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                     "hc_combine_norm_160_cuda" in functions
                     and "hc_down_w8a16_repacked_n24_sk5_cuda" in functions
                 ):
-                    launch_cn160 = driver.prepare_launch(
-                        functions["hc_combine_norm_160_cuda"],
-                        (m, HC_STREAMS, 1),
-                        (HC_COMBINE_160_THREADS, 1, 1),
-                        0,
-                        [streams, block, inj_in, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS, m],
-                        stream,
+                    launch_cn160 = prepare_launch(
+                        'hc_combine_norm_160_cuda', (m, HC_STREAMS, 1), (HC_COMBINE_160_THREADS, 1, 1),
+                        streams, block, inj_in, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS,
+                        m,
                     )
-                    launch_sk5 = driver.prepare_launch(
-                        functions["hc_down_w8a16_repacked_n24_sk5_cuda"],
-                        (_cdiv(336, HC_DOWN_V5_N_TILE), HC_DOWN_SK5, 1),
-                        (256, 1, 1),
-                        0,
-                        [norm_out, w_q_rep_336, w_scales_336, lr_out, inj_out, partials, split_counters, m, 336, HC_STREAMS * HC_H],
-                        stream,
+                    launch_sk5 = prepare_launch(
+                        'hc_down_w8a16_repacked_n24_sk5_cuda', (_cdiv(336, HC_DOWN_V5_N_TILE), HC_DOWN_SK5, 1), (256, 1, 1),
+                        norm_out, w_q_rep_336, w_scales_336, lr_out, inj_out, partials, split_counters,
+                        m, 336, HC_STREAMS * HC_H,
                     )
                     t_cn160 = _bench_cuda_fn(launch_cn160)
                     t_sk5 = _bench_cuda_fn(launch_sk5)
@@ -1845,29 +1560,18 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             inj_out = torch.empty((m, HC_STREAMS), dtype=torch.bfloat16, device=device)
             final_out = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
 
-            launch_cn = driver.prepare_launch(
-                functions["hc_combine_norm_cuda"],
-                (m, HC_STREAMS, 1),
-                (256, 1, 1),
-                0,
-                [streams, block, inj_in, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS, m],
-                stream,
+            launch_cn = prepare_launch(
+                'hc_combine_norm_cuda', (m, HC_STREAMS, 1), (256, 1, 1),
+                streams, block, inj_in, has_pending, weight, comb_out, norm_out, 1, DEFAULT_EPS, m,
             )
-            launch_v6_down = driver.prepare_launch(
-                functions["hc_down_w8a16_repacked_fused_m64_cuda"],
-                down_grid(336),
-                (256, 1, 1),
-                0,
-                [norm_out, w_q_rep_336, w_scales_336, lr_out, inj_out, partials_m64, split_counters, m, 336, HC_STREAMS * HC_H],
-                stream,
+            launch_v6_down = prepare_launch(
+                'hc_down_w8a16_repacked_fused_m64_cuda', down_grid(336), (256, 1, 1),
+                norm_out, w_q_rep_336, w_scales_336, lr_out, inj_out, partials_m64, split_counters, m,
+                336, HC_STREAMS * HC_H,
             )
-            launch_v6_up = driver.prepare_launch(
-                functions["hc_up_gated_mix_w8a16_repacked_m64_cuda"],
-                (up_grid_x, 1, 1),
-                (128, 1, 1),
-                0,
-                [lr_out, w_up_q_repacked, w_up_scales, norm_out, final_out, m],
-                stream,
+            launch_v6_up = prepare_launch(
+                'hc_up_gated_mix_w8a16_repacked_m64_cuda', (up_grid_x, 1, 1), (128, 1, 1),
+                lr_out, w_up_q_repacked, w_up_scales, norm_out, final_out, m,
             )
             t_cn = _bench_cuda_fn(launch_cn)
             t_v6_down = _bench_cuda_fn(launch_v6_down)
@@ -1888,13 +1592,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                     (m, HC_STREAMS, HC_H), dtype=torch.bfloat16, device=device, generator=gen
                 )
                 out_t = torch.empty((m, HC_H), dtype=torch.bfloat16, device=device)
-                launch_mix = driver.prepare_launch(
-                    mix_fn,
-                    (m, HC_GATED_MIX_CHUNKS, 1),
-                    (HC_GATED_MIX_THREADS, 1, 1),
-                    0,
-                    [norm_t, gates_t, out_t, m],
-                    stream,
+                launch_mix = prepare_launch(
+                    mix_fn, (m, HC_GATED_MIX_CHUNKS, 1), (HC_GATED_MIX_THREADS, 1, 1),
+                    norm_t, gates_t, out_t, m,
                 )
                 t_mix_us = _bench_cuda_fn(launch_mix)
                 # 141.6 MB/mix at M=3072 -> bandwidth in GB/s: (2 * 4 + 1) * H * 2 * M / (t_us * 1e3)

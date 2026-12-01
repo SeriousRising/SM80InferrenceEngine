@@ -131,21 +131,41 @@ fn ple_tensors() -> Vec<(String, DType, Vec<u64>, Vec<u8>)> {
     tensors
 }
 
+type TestTensor = (String, DType, Vec<u64>, Vec<u8>);
+
+fn stub_tensor(name: String, spec: &TensorSpec) -> TestTensor {
+    (
+        name,
+        spec.dtype,
+        vec![1],
+        vec![0; spec.dtype.byte_width() as usize],
+    )
+}
+
+fn layer_tensors(layers: impl Iterator<Item = u32>, hybrid: bool) -> Vec<TestTensor> {
+    layers
+        .flat_map(|layer| {
+            let qsa = hybrid && layer % 4 == 3;
+            let mixer = if qsa { QSA_TENSOR_SPECS } else { &[] };
+            TENSOR_SPECS
+                .iter()
+                .filter(move |spec| !(qsa && spec.name.starts_with("linear_attn.")))
+                .chain(mixer)
+                .map(move |spec| stub_tensor(format!("layers.{layer}.{}", spec.name), spec))
+        })
+        .collect()
+}
+
+fn head_tensors() -> impl Iterator<Item = TestTensor> {
+    HEAD_TENSOR_SPECS
+        .iter()
+        .map(|spec| stub_tensor(spec.name.to_owned(), spec))
+}
+
 /// Layers 0..=last with `[1]` shapes (plus PLE on layer 1 when asked); the table lives in
 /// PLE_TABLE_FILE, which `ple_directory` writes.
 fn range_package(last: u32, ple: bool) -> Vec<u8> {
-    let mut tensors: Vec<_> = (0..=last)
-        .flat_map(|layer| {
-            TENSOR_SPECS.iter().map(move |spec| {
-                (
-                    format!("layers.{layer}.{}", spec.name),
-                    spec.dtype,
-                    vec![1],
-                    vec![0; spec.dtype.byte_width() as usize],
-                )
-            })
-        })
-        .collect();
+    let mut tensors = layer_tensors(0..=last, false);
     let mut extra = vec![format!("shape gdn_decode 0-{last} 1 16 4")];
     if ple {
         tensors.extend(ple_tensors());
@@ -331,6 +351,14 @@ fn write_manifest(directory: &Directory, manifest: &Value) {
     .unwrap();
 }
 
+fn cuda_manifest(entries: Vec<Value>) -> Value {
+    json!({
+        "format": "sm80-cuda-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "kernels": entries
+    })
+}
+
 fn mock_pack(write: impl FnOnce(&Path)) -> Directory {
     let directory = Directory::new();
     write(&directory.0);
@@ -454,16 +482,7 @@ fn marlin_kernels_with_dual_scale(dual_w13_global_scale: bool) -> Directory {
     }
     std::fs::write(directory.0.join("marlin_moe.cubin"), b"marlin mock cubin").unwrap();
     std::fs::write(directory.0.join("repack.cubin"), b"repack mock cubin").unwrap();
-    std::fs::write(
-        directory.0.join("manifest.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "format": "sm80-cuda-kernels/v1",
-            "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-            "kernels": entries
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    write_manifest(&directory, &cuda_manifest(entries));
     directory
 }
 
@@ -588,14 +607,12 @@ fn load_reports_a_kernel_set_built_before_the_commit_restore() {
     let ctx = context();
     let package = tiny_package();
     let directory = kernels();
-    let mut manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(directory.0.join("manifest.json")).unwrap())
-            .unwrap();
+    let mut manifest = read_manifest(&directory);
     manifest["kernels"]
         .as_array_mut()
         .unwrap()
         .retain(|kernel| kernel["name"] != "gdn_restore_conv");
-    std::fs::write(directory.0.join("manifest.json"), manifest.to_string()).unwrap();
+    write_manifest(&directory, &manifest);
     let error = load_with(&ctx, &package, &directory, &ExecutorOptions::default())
         .err()
         .unwrap();
@@ -613,14 +630,12 @@ fn load_reports_a_kernel_set_built_before_the_drafter_hidden_norm() {
     let (glue, records) = mtp_glue_directory();
     let package = mtp_package(&records);
     let (directory, qsa) = (kernels(), qsa_kernels());
-    let mut manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(directory.0.join("manifest.json")).unwrap())
-            .unwrap();
+    let mut manifest = read_manifest(&directory);
     manifest["kernels"]
         .as_array_mut()
         .unwrap()
         .retain(|kernel| kernel["name"] != "mtp_hidden_norm");
-    std::fs::write(directory.0.join("manifest.json"), manifest.to_string()).unwrap();
+    write_manifest(&directory, &manifest);
     let options = ExecutorOptions {
         qsa_kernels: Some(qsa.0.clone()),
         mtp_head: true,
@@ -1313,24 +1328,7 @@ fn embedding_table() -> Vec<u8> {
 /// Layers 0..=last in the real [linear x3, full] pattern (QSA at 3, 7, ...), PLE at layer 1, and
 /// optionally the token embedding as a host tensor.
 fn hybrid_package_through(last: u32, embedding: bool) -> Vec<u8> {
-    let qsa = |layer: u32| layer % 4 == 3;
-    let mut tensors: Vec<_> = (0..=last)
-        .flat_map(|layer| {
-            let mixer: &[TensorSpec] = if qsa(layer) { QSA_TENSOR_SPECS } else { &[] };
-            TENSOR_SPECS
-                .iter()
-                .filter(move |spec| !(qsa(layer) && spec.name.starts_with("linear_attn.")))
-                .chain(mixer)
-                .map(move |spec| {
-                    (
-                        format!("layers.{layer}.{}", spec.name),
-                        spec.dtype,
-                        vec![1],
-                        vec![0; spec.dtype.byte_width() as usize],
-                    )
-                })
-        })
-        .collect();
+    let mut tensors = layer_tensors(0..=last, true);
     tensors.extend(ple_tensors());
     let mut extra = vec![
         format!("shape hybrid_decode 0-{last} 1 16 4"),
@@ -1639,25 +1637,8 @@ fn load_refuses_a_range_that_does_not_fit_in_free_device_memory() {
 }
 
 fn head_package() -> Vec<u8> {
-    let mut tensors: Vec<_> = TENSOR_SPECS
-        .iter()
-        .map(|spec| {
-            (
-                format!("layers.47.{}", spec.name),
-                spec.dtype,
-                vec![1],
-                vec![0; spec.dtype.byte_width() as usize],
-            )
-        })
-        .collect();
-    for spec in HEAD_TENSOR_SPECS {
-        tensors.push((
-            spec.name.to_owned(),
-            spec.dtype,
-            vec![1],
-            vec![0; spec.dtype.byte_width() as usize],
-        ));
-    }
+    let mut tensors = layer_tensors(47..=47, false);
+    tensors.extend(head_tensors());
     build_package(&tensors, &["shape gdn_decode 47 1 16 4".to_owned()])
 }
 
@@ -1785,32 +1766,8 @@ fn max_context_must_be_a_page_multiple_before_anything_is_allocated() {
 
 /// Layers 24..=47 in the real [linear x3, full] pattern plus the final head; no PLE.
 fn rank1_package() -> Vec<u8> {
-    let qsa = |layer: u32| layer % 4 == 3;
-    let mut tensors: Vec<_> = (24..=47)
-        .flat_map(|layer| {
-            let mixer: &[TensorSpec] = if qsa(layer) { QSA_TENSOR_SPECS } else { &[] };
-            TENSOR_SPECS
-                .iter()
-                .filter(move |spec| !(qsa(layer) && spec.name.starts_with("linear_attn.")))
-                .chain(mixer)
-                .map(move |spec| {
-                    (
-                        format!("layers.{layer}.{}", spec.name),
-                        spec.dtype,
-                        vec![1],
-                        vec![0; spec.dtype.byte_width() as usize],
-                    )
-                })
-        })
-        .collect();
-    for spec in HEAD_TENSOR_SPECS {
-        tensors.push((
-            spec.name.to_owned(),
-            spec.dtype,
-            vec![1],
-            vec![0; spec.dtype.byte_width() as usize],
-        ));
-    }
+    let mut tensors = layer_tensors(24..=47, true);
+    tensors.extend(head_tensors());
     build_package(&tensors, &["shape hybrid_decode 24-47 1 16 4".to_owned()])
 }
 
@@ -2182,14 +2139,18 @@ fn overlapped_prefill_generator<'ctx>(
     overlapped_prefill_parts(ctx0, ctx1, peer, false).0
 }
 
-fn overlapped_prefill_parts<'ctx>(
+fn prefill_rank_pair<'ctx>(
     ctx0: &'ctx Context,
     ctx1: &'ctx Context,
-    peer: bool,
-    with_drafter: bool,
+    head_multi: bool,
+    cuda_graph: bool,
+    slots: Option<usize>,
+    max_context: Option<usize>,
 ) -> (
-    generate::TwoRankGenerator<'ctx, 'ctx>,
-    Option<super::mtp::MtpDrafter<'ctx>>,
+    Layer0Executor<'ctx>,
+    Layer0Executor<'ctx>,
+    Directory,
+    Directory,
 ) {
     let package0 = hybrid_package_through(23, true);
     let package1 = rank1_package();
@@ -2203,6 +2164,9 @@ fn overlapped_prefill_parts<'ctx>(
         &ExecutorOptions {
             pipeline_payload: true,
             qsa_kernels: Some(qsa.0.clone()),
+            cuda_graph,
+            slots,
+            max_context,
             ..ple_options(&package0, &ple_dir)
         },
     )
@@ -2214,11 +2178,28 @@ fn overlapped_prefill_parts<'ctx>(
         &ExecutorOptions {
             qsa_kernels: Some(qsa.0.clone()),
             final_head: true,
-            head_multi: true,
+            head_multi,
+            cuda_graph,
+            slots,
+            max_context,
             ..ExecutorOptions::default()
         },
     )
     .unwrap();
+    (executor0, executor1, directory, qsa)
+}
+
+fn overlapped_prefill_parts<'ctx>(
+    ctx0: &'ctx Context,
+    ctx1: &'ctx Context,
+    peer: bool,
+    with_drafter: bool,
+) -> (
+    generate::TwoRankGenerator<'ctx, 'ctx>,
+    Option<super::mtp::MtpDrafter<'ctx>>,
+) {
+    let (executor0, executor1, directory, qsa) =
+        prefill_rank_pair(ctx0, ctx1, true, false, None, None);
     let drafter = with_drafter.then(|| {
         let (glue, records) = mtp_glue_directory_with(TEST_VOCAB, true);
         let package_mtp = mtp_package(&records);
@@ -2355,40 +2336,8 @@ fn batched_test_generator_sized<'ctx>(
     slots: Option<usize>,
     max_context: Option<usize>,
 ) -> generate::BatchedGenerator<'ctx, 'ctx> {
-    let package0 = hybrid_package_through(23, true);
-    let package1 = rank1_package();
-    let directory = kernels();
-    let qsa = qsa_kernels();
-    let ple_dir = embedding_directory();
-    let executor0 = load_with(
-        ctx0,
-        &package0,
-        &directory,
-        &ExecutorOptions {
-            pipeline_payload: true,
-            qsa_kernels: Some(qsa.0.clone()),
-            cuda_graph,
-            slots,
-            max_context,
-            ..ple_options(&package0, &ple_dir)
-        },
-    )
-    .unwrap();
-    let executor1 = load_with(
-        ctx1,
-        &package1,
-        &directory,
-        &ExecutorOptions {
-            qsa_kernels: Some(qsa.0.clone()),
-            final_head: true,
-            head_multi,
-            cuda_graph,
-            slots,
-            max_context,
-            ..ExecutorOptions::default()
-        },
-    )
-    .unwrap();
+    let (executor0, executor1, _, _) =
+        prefill_rank_pair(ctx0, ctx1, head_multi, cuda_graph, slots, max_context);
     let mut generator = generate::BatchedGenerator::new(executor0, executor1).unwrap();
     let request = if peer {
         generate::PpPeerRequest::On
@@ -4242,9 +4191,7 @@ fn fast_startup_single_pass_matches_two_pass_and_rejects_single_flipped_byte() {
 
 fn kernels_with_k8() -> Directory {
     let directory = kernels();
-    let manifest_path = directory.0.join("manifest.json");
-    let mut doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let mut doc = read_manifest(&directory);
     let list = doc["kernels"].as_array_mut().unwrap();
     let find_clone = |list: &[serde_json::Value], name: &str| {
         list.iter()
@@ -4305,15 +4252,13 @@ fn kernels_with_k8() -> Directory {
         "ptx": "qsa_ring_snapshot_k8.ptx",
         "sha256": digest_hex(sha256(ring_image).as_bytes())
     }));
-    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    write_manifest(&directory, &doc);
     directory
 }
 
 fn gdn_cuda_kernels_k8() -> Directory {
     let directory = gdn_cuda_decode_pack();
-    let manifest_path = directory.0.join("manifest.json");
-    let mut doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let mut doc = read_manifest(&directory);
     let list = doc["kernels"].as_array_mut().unwrap();
     let mut rec_k8 = list
         .iter()
@@ -4339,7 +4284,7 @@ fn gdn_cuda_kernels_k8() -> Directory {
     conv_k8["constexprs"]["STRIDE_STATE_INDICES"] = serde_json::json!(8);
     list.push(conv_k8);
 
-    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    write_manifest(&directory, &doc);
     directory
 }
 
@@ -4957,9 +4902,7 @@ fn fresh_admission_zeroes_only_committed_recurrent_row_with_single_sync_and_reus
 
 fn gdn_cuda_kernels_k8_batch_commit() -> Directory {
     let directory = gdn_cuda_kernels_k8();
-    let manifest_path = directory.0.join("manifest.json");
-    let mut doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let mut doc = read_manifest(&directory);
     let list = doc["kernels"].as_array_mut().unwrap();
     let base = list[0].clone();
     list.push(serde_json::json!({
@@ -4996,7 +4939,7 @@ fn gdn_cuda_kernels_k8_batch_commit() -> Directory {
         "cubin": base["cubin"],
         "sha256": base["sha256"]
     }));
-    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    write_manifest(&directory, &doc);
     directory
 }
 
@@ -5118,49 +5061,38 @@ fn wave_d13b_batched_mtp_backend_c1_deep_drafts() {
                         deep_drafts: Option<usize>,
                         deep_context: usize|
      -> Result<BatchedMtpBackend, String> {
-        let r0 = load_with(
-            ctx0,
-            &r0_pkg,
-            &k8_layer0,
-            &ExecutorOptions {
-                pipeline_payload: true,
-                gdn_kernels: GdnKernels::CudaWarp,
-                gdn_decode_fast: true,
-                gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
-                qsa_kernels: Some(qsa_dir.0.clone()),
-                max_context: Some(256),
-                slots: Some(4),
-                max_decode_tokens: Some(8),
-                ..ple_options(&r0_pkg, &embed_dir)
-            },
-        )
-        .unwrap();
-        let r1 = load_with(
-            ctx1,
-            &r1_pkg,
-            &k8_layer0,
-            &ExecutorOptions {
-                final_head: true,
-                head_multi: true,
-                gdn_kernels: GdnKernels::CudaWarp,
-                gdn_decode_fast: true,
-                gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
-                qsa_kernels: Some(qsa_dir.0.clone()),
-                max_context: Some(256),
-                slots: Some(4),
-                max_decode_tokens: Some(8),
-                ..ExecutorOptions::default()
-            },
-        )
-        .unwrap();
-        let d_opts = ExecutorOptions {
-            mtp_head: true,
-            external_lm_head: true,
+        let sizes = ExecutorOptions {
             qsa_kernels: Some(qsa_dir.0.clone()),
             max_context: Some(256),
             slots: Some(4),
             max_decode_tokens: Some(8),
-            ..ple_options(&mtp_pkg, &glue_dir)
+            ..ExecutorOptions::default()
+        };
+        let target_options = ExecutorOptions {
+            gdn_kernels: GdnKernels::CudaWarp,
+            gdn_decode_fast: true,
+            gdn_cuda_kernels: Some(k8_gdn_cuda.0.clone()),
+            ..sizes.clone()
+        };
+        let r0_options = ExecutorOptions {
+            pipeline_payload: true,
+            host_dir: Some(embed_dir.0.clone()),
+            host_tensors: ple_options(&r0_pkg, &embed_dir).host_tensors,
+            ..target_options.clone()
+        };
+        let r1_options = ExecutorOptions {
+            final_head: true,
+            head_multi: true,
+            ..target_options
+        };
+        let r0 = load_with(ctx0, &r0_pkg, &k8_layer0, &r0_options).unwrap();
+        let r1 = load_with(ctx1, &r1_pkg, &k8_layer0, &r1_options).unwrap();
+        let d_opts = ExecutorOptions {
+            mtp_head: true,
+            external_lm_head: true,
+            host_dir: Some(glue_dir.0.clone()),
+            host_tensors: ple_options(&mtp_pkg, &glue_dir).host_tensors,
+            ..sizes
         };
         let d_host = d_opts.host_tensors.clone().unwrap();
         let mut d_exec = load_with(ctx1, &mtp_pkg, &k8_layer0, &d_opts).unwrap();
@@ -5641,19 +5573,13 @@ fn wave_v2a_gdn_linear_conv_window_commit_lifecycle() {
     let legacy_gdn_dir = Directory::new();
     gdn_cuda::write_mock_pack_with_fused_norm(&legacy_gdn_dir.0, false);
     {
-        let manifest_path = legacy_gdn_dir.0.join("manifest.json");
-        let mut manifest: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let mut manifest = read_manifest(&legacy_gdn_dir);
         manifest["kernels"].as_array_mut().unwrap().retain(|entry| {
             let name = entry["name"].as_str().unwrap_or("");
             name != gdn_cuda::CONV_PREPARE_BA_WINDOW_KERNEL
                 && name != gdn_cuda::CONV_PREPARE_BA_K8_WINDOW_KERNEL
         });
-        std::fs::write(
-            &manifest_path,
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
+        write_manifest(&legacy_gdn_dir, &manifest);
     }
     let legacy_err = load_with(
         &ctx,
@@ -5940,6 +5866,24 @@ fn wave_v3_pp_prefill_lossless_pack_vram_transfer_and_fallback() {
     let router_legacy_dir = Directory::new();
     super::router_cuda::write_mock_pack(&router_legacy_dir.0);
 
+    let pp_opts = ExecutorOptions {
+        moe_zero_copy_overlap: true,
+        qsa_kernels: Some(qsa_dir.0.clone()),
+        router_cuda_kernels: Some(router_v17_dir.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let rank0 = ExecutorOptions {
+        pipeline_payload: true,
+        moe_zero_copy_overlap: true,
+        qsa_kernels: pp_opts.qsa_kernels.clone(),
+        router_cuda_kernels: pp_opts.router_cuda_kernels.clone(),
+        ..ple_options(&r0_pkg, &embed_dir)
+    };
+    let rank1 = ExecutorOptions {
+        final_head: true,
+        ..pp_opts
+    };
+
     // 1) Fail-fast when router_cuda pack lacks bf16_pp_pack_cuda / bf16_pp_unpack_cuda.
     {
         let ctx0 = Context::with_driver(mock::driver(), 0).unwrap();
@@ -5948,12 +5892,9 @@ fn wave_v3_pp_prefill_lossless_pack_vram_transfer_and_fallback() {
             &r0_pkg,
             &directory,
             &ExecutorOptions {
-                pipeline_payload: true,
-                moe_zero_copy_overlap: true,
-                qsa_kernels: Some(qsa_dir.0.clone()),
                 router_cuda_kernels: Some(router_legacy_dir.0.clone()),
                 pp_prefill_lossless_pack: true,
-                ..ple_options(&r0_pkg, &embed_dir)
+                ..rank0.clone()
             },
         )
         .err()
@@ -5976,13 +5917,9 @@ fn wave_v3_pp_prefill_lossless_pack_vram_transfer_and_fallback() {
             &r0_pkg,
             &directory,
             &ExecutorOptions {
-                pipeline_payload: true,
-                moe_zero_copy_overlap: true,
-                qsa_kernels: Some(qsa_dir.0.clone()),
-                router_cuda_kernels: Some(router_v17_dir.0.clone()),
                 max_step_tokens: Some(flat),
                 pp_prefill_lossless_pack: false,
-                ..ple_options(&r0_pkg, &embed_dir)
+                ..rank0.clone()
             },
         )
         .unwrap();
@@ -5991,13 +5928,9 @@ fn wave_v3_pp_prefill_lossless_pack_vram_transfer_and_fallback() {
             &r0_pkg,
             &directory,
             &ExecutorOptions {
-                pipeline_payload: true,
-                moe_zero_copy_overlap: true,
-                qsa_kernels: Some(qsa_dir.0.clone()),
-                router_cuda_kernels: Some(router_v17_dir.0.clone()),
                 max_step_tokens: Some(flat),
                 pp_prefill_lossless_pack: true,
-                ..ple_options(&r0_pkg, &embed_dir)
+                ..rank0.clone()
             },
         )
         .unwrap();
@@ -6016,13 +5949,9 @@ fn wave_v3_pp_prefill_lossless_pack_vram_transfer_and_fallback() {
             &r1_pkg,
             &directory,
             &ExecutorOptions {
-                final_head: true,
-                moe_zero_copy_overlap: true,
-                qsa_kernels: Some(qsa_dir.0.clone()),
-                router_cuda_kernels: Some(router_v17_dir.0.clone()),
                 max_step_tokens: Some(flat),
                 pp_prefill_lossless_pack: false,
-                ..ExecutorOptions::default()
+                ..rank1.clone()
             },
         )
         .unwrap();
@@ -6031,13 +5960,9 @@ fn wave_v3_pp_prefill_lossless_pack_vram_transfer_and_fallback() {
             &r1_pkg,
             &directory,
             &ExecutorOptions {
-                final_head: true,
-                moe_zero_copy_overlap: true,
-                qsa_kernels: Some(qsa_dir.0.clone()),
-                router_cuda_kernels: Some(router_v17_dir.0.clone()),
                 max_step_tokens: Some(flat),
                 pp_prefill_lossless_pack: true,
-                ..ExecutorOptions::default()
+                ..rank1.clone()
             },
         )
         .unwrap();
@@ -6109,14 +6034,10 @@ fn wave_v3_pp_prefill_lossless_pack_vram_transfer_and_fallback() {
             &r0_pkg,
             &directory,
             &ExecutorOptions {
-                pipeline_payload: true,
-                moe_zero_copy_overlap: true,
-                qsa_kernels: Some(qsa_dir.0.clone()),
-                router_cuda_kernels: Some(router_v17_dir.0.clone()),
                 fast_pipeline_stage: true,
                 pp_peer_double_buffer: double_buffer,
                 pp_prefill_lossless_pack: true,
-                ..ple_options(&r0_pkg, &embed_dir)
+                ..rank0.clone()
             },
         )
         .unwrap();
@@ -6125,14 +6046,10 @@ fn wave_v3_pp_prefill_lossless_pack_vram_transfer_and_fallback() {
             &r1_pkg,
             &directory,
             &ExecutorOptions {
-                final_head: true,
-                moe_zero_copy_overlap: true,
-                qsa_kernels: Some(qsa_dir.0.clone()),
-                router_cuda_kernels: Some(router_v17_dir.0.clone()),
                 fast_pipeline_stage: true,
                 pp_peer_double_buffer: false,
                 pp_prefill_lossless_pack: true,
-                ..ExecutorOptions::default()
+                ..rank1.clone()
             },
         )
         .unwrap();
@@ -6732,8 +6649,15 @@ mod sampling;
 mod slots;
 mod tree_spec_e2e;
 
-pub(super) fn marlin_dense_kernels() -> Directory {
-    let directory = Directory::new();
+fn dense_gemm_entry(
+    m: u32,
+    k: u32,
+    n: u32,
+    threads: u32,
+    stages: u32,
+    shared: u32,
+    split_k: bool,
+) -> Value {
     let gemm_arguments = serde_json::json!([
         {"name":"A","type":"*bf16"}, {"name":"B","type":"*u8"},
         {"name":"C","type":"*bf16"}, {"name":"C_tmp","type":"*fp32"},
@@ -6745,157 +6669,47 @@ pub(super) fn marlin_dense_kernels() -> Directory {
         {"name":"has_bias","type":"i32"}, {"name":"use_atomic_add","type":"i32"},
         {"name":"use_fp32_reduce","type":"i32"}, {"name":"max_shared_mem","type":"i32"}
     ]);
-    let mut entries = Vec::new();
-    let dense_digest = digest_hex(sha256(b"marlin dense mock cubin").as_bytes());
-    // Every GEMM `tools/marlin_dense.py` emits, with its shared-memory size.
-    for (name, m8, m_blocks, k, n, threads, shared) in [
-        (
-            "marlin_dense_u8_m8_k128_n128_t256",
-            1,
-            1,
-            128,
-            128,
-            256,
-            82_944,
-        ),
-        (
-            "marlin_dense_u8_m8_k64_n128_t128",
-            1,
-            1,
-            64,
-            128,
-            128,
-            41_984,
-        ),
-        (
-            "marlin_dense_u8_m8_k128_n64_t128",
-            1,
-            1,
-            128,
-            64,
-            128,
-            49_664,
-        ),
-        (
-            "marlin_dense_u8_m16_k128_n128_t256",
-            0,
-            1,
-            128,
-            128,
-            256,
-            82_944,
-        ),
-        (
-            "marlin_dense_u8_m16_k64_n128_t128",
-            0,
-            1,
-            64,
-            128,
-            128,
-            41_984,
-        ),
-        (
-            "marlin_dense_u8_m16_k128_n64_t128",
-            0,
-            1,
-            128,
-            64,
-            128,
-            49_664,
-        ),
-        (
-            "marlin_dense_u8_m32_k64_n256_t256",
-            0,
-            2,
-            64,
-            256,
-            256,
-            83_968,
-        ),
-        (
-            "marlin_dense_u8_m32_k64_n128_t128",
-            0,
-            2,
-            64,
-            128,
-            128,
-            50_176,
-        ),
-        (
-            "marlin_dense_u8_m32_k128_n64_t128",
-            0,
-            2,
-            128,
-            64,
-            128,
-            66_048,
-        ),
-        (
-            "marlin_dense_u8_m48_k64_n256_t256",
-            0,
-            3,
-            64,
-            256,
-            256,
-            92_160,
-        ),
-        (
-            "marlin_dense_u8_m48_k64_n128_t128",
-            0,
-            3,
-            64,
-            128,
-            128,
-            58_368,
-        ),
-        (
-            "marlin_dense_u8_m48_k128_n64_t128",
-            0,
-            3,
-            128,
-            64,
-            128,
-            82_432,
-        ),
-        (
-            "marlin_dense_u8_m64_k64_n256_t256",
-            0,
-            4,
-            64,
-            256,
-            256,
-            100_352,
-        ),
-        (
-            "marlin_dense_u8_m64_k64_n128_t128",
-            0,
-            4,
-            64,
-            128,
-            128,
-            66_560,
-        ),
-        (
-            "marlin_dense_u8_m64_k128_n64_t128",
-            0,
-            4,
-            128,
-            64,
-            128,
-            98_816,
-        ),
-    ] {
-        entries.push(serde_json::json!({
-            "name": name, "entry_symbol": name, "arguments": gemm_arguments.clone(),
-            "hidden_arguments": [], "constexprs": {
-                "M_BLOCK_8": m8, "M_BLOCKS": m_blocks, "THREAD_K": k, "THREAD_N": n,
-                "THREADS": threads, "STAGES": 4, "PER_CHANNEL": 1
-            },
-            "num_warps": threads / 32, "num_stages": 4,
-            "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
-            "cubin": "marlin_dense.cubin", "sha256": dense_digest.clone()
-        }));
+    let mut name = format!("marlin_dense_u8_m{m}_k{k}_n{n}_t{threads}");
+    if stages == 3 {
+        name.push_str("_s3");
     }
+    if split_k {
+        name.push_str("_sk4");
+    }
+    json!({
+        "name": name, "entry_symbol": name, "arguments": gemm_arguments,
+        "hidden_arguments": [], "constexprs": {
+            "M_BLOCK_8": u32::from(m == 8), "M_BLOCKS": m.div_ceil(16),
+            "THREAD_K": k, "THREAD_N": n, "THREADS": threads, "STAGES": stages, "PER_CHANNEL": 1
+        },
+        "num_warps": threads / 32, "num_stages": stages,
+        "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
+        "cubin": "marlin_dense.cubin", "sha256": sha256(b"marlin dense mock cubin").hex()
+    })
+}
+
+pub(super) fn marlin_dense_kernels() -> Directory {
+    let directory = Directory::new();
+    let mut entries: Vec<_> = [
+        (8, 128, 128, 256, 82_944),
+        (8, 64, 128, 128, 41_984),
+        (8, 128, 64, 128, 49_664),
+        (16, 128, 128, 256, 82_944),
+        (16, 64, 128, 128, 41_984),
+        (16, 128, 64, 128, 49_664),
+        (32, 64, 256, 256, 83_968),
+        (32, 64, 128, 128, 50_176),
+        (32, 128, 64, 128, 66_048),
+        (48, 64, 256, 256, 92_160),
+        (48, 64, 128, 128, 58_368),
+        (48, 128, 64, 128, 82_432),
+        (64, 64, 256, 256, 100_352),
+        (64, 64, 128, 128, 66_560),
+        (64, 128, 64, 128, 98_816),
+    ]
+    .into_iter()
+    .map(|(m, k, n, threads, shared)| dense_gemm_entry(m, k, n, threads, 4, shared, false))
+    .collect();
     let repack_digest = digest_hex(sha256(b"dense repack mock cubin").as_bytes());
     for (name, arguments, warps, shared) in [
         (
@@ -6948,217 +6762,66 @@ pub(super) fn marlin_dense_kernels() -> Directory {
     )
     .unwrap();
     std::fs::write(directory.0.join("repack.cubin"), b"dense repack mock cubin").unwrap();
-    std::fs::write(
-        directory.0.join("manifest.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "format": "sm80-cuda-kernels/v1",
-            "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-            "kernels": entries
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    write_manifest(&directory, &cuda_manifest(entries));
+    directory
+}
+
+fn extend_dense_pack(
+    directory: Directory,
+    entries: impl IntoIterator<Item = Value>,
+    expected_count: usize,
+) -> Directory {
+    let mut manifest = read_manifest(&directory);
+    let kernels = manifest["kernels"].as_array_mut().unwrap();
+    kernels.extend(entries);
+    assert_eq!(kernels.len(), expected_count);
+    write_manifest(&directory, &manifest);
     directory
 }
 
 pub(super) fn marlin_dense_kernels_with_fast_decode() -> Directory {
-    let dir = marlin_dense_kernels_with_quantizer();
-    let path = dir.0.join("manifest.json");
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let entries = manifest["kernels"].as_array_mut().unwrap();
-    let dense_template = entries
-        .iter()
-        .find(|entry| entry["name"] == "marlin_dense_u8_m8_k64_n128_t128")
-        .unwrap()
-        .clone();
-    let gemm_arguments = dense_template["arguments"].clone();
-    let dense_digest = dense_template["sha256"].clone();
-    for (name, k, n, threads, shared) in [
-        ("marlin_dense_u8_m8_k64_n128_t128_s3", 64, 128, 128, 31_488),
-        ("marlin_dense_u8_m8_k64_n64_t128_s3", 64, 64, 128, 18_816),
-        ("marlin_dense_u8_m8_k64_n256_t128_s3", 64, 256, 128, 56_832),
-        ("marlin_dense_u8_m8_k128_n64_t128_s3", 128, 64, 128, 37_248),
-    ] {
-        entries.push(serde_json::json!({
-            "name": name,
-            "entry_symbol": name,
-            "arguments": gemm_arguments,
-            "hidden_arguments": [],
-            "constexprs": {
-                "M_BLOCK_8": 1,
-                "M_BLOCKS": 1,
-                "THREAD_K": k,
-                "THREAD_N": n,
-                "THREADS": threads,
-                "STAGES": 3,
-                "PER_CHANNEL": 1
-            },
-            "num_warps": threads / 32,
-            "num_stages": 3,
-            "shared_memory_bytes": shared,
-            "grid": "(1, 1, 1)",
-            "cubin": "marlin_dense.cubin",
-            "sha256": dense_digest
-        }));
-    }
-    assert_eq!(entries.len(), 24);
-    std::fs::write(&path, manifest.to_string()).unwrap();
-    dir
+    let variants = [
+        (64, 128, 31_488),
+        (64, 64, 18_816),
+        (64, 256, 56_832),
+        (128, 64, 37_248),
+    ];
+    extend_dense_pack(
+        marlin_dense_kernels_with_quantizer(),
+        variants.map(|(k, n, shared)| dense_gemm_entry(8, k, n, 128, 3, shared, false)),
+        24,
+    )
 }
 
 pub(super) fn marlin_dense_kernels_with_n32_decode() -> Directory {
-    let dir = marlin_dense_kernels_with_fast_decode();
-    let path = dir.0.join("manifest.json");
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let entries = manifest["kernels"].as_array_mut().unwrap();
-    let dense_template = entries
-        .iter()
-        .find(|entry| entry["name"] == "marlin_dense_u8_m8_k128_n64_t128_s3")
-        .unwrap()
-        .clone();
-    let gemm_arguments = dense_template["arguments"].clone();
-    let dense_digest = dense_template["sha256"].clone();
-    for (name, m8, m_blocks, shared) in [
-        ("marlin_dense_u8_m8_k128_n32_t128_s3", 1, 1, 24_768),
-        ("marlin_dense_u8_m16_k128_n32_t128_s3", 0, 1, 24_768),
-        ("marlin_dense_u8_m32_k128_n32_t128_s3", 0, 2, 37_056),
-    ] {
-        entries.push(serde_json::json!({
-            "name": name,
-            "entry_symbol": name,
-            "arguments": gemm_arguments,
-            "hidden_arguments": [],
-            "constexprs": {
-                "M_BLOCK_8": m8,
-                "M_BLOCKS": m_blocks,
-                "THREAD_K": 128,
-                "THREAD_N": 32,
-                "THREADS": 128,
-                "STAGES": 3,
-                "PER_CHANNEL": 1
-            },
-            "num_warps": 4,
-            "num_stages": 3,
-            "shared_memory_bytes": shared,
-            "grid": "(1, 1, 1)",
-            "cubin": "marlin_dense.cubin",
-            "sha256": dense_digest
-        }));
-    }
-    assert_eq!(entries.len(), 27);
-    std::fs::write(&path, manifest.to_string()).unwrap();
-    dir
+    let variants = [(8, 24_768), (16, 24_768), (32, 37_056)];
+    extend_dense_pack(
+        marlin_dense_kernels_with_fast_decode(),
+        variants.map(|(m, shared)| dense_gemm_entry(m, 128, 32, 128, 3, shared, false)),
+        27,
+    )
 }
 
 pub(super) fn marlin_dense_kernels_with_sk4_decode() -> Directory {
-    let dir = marlin_dense_kernels_with_n32_decode();
-    let path = dir.0.join("manifest.json");
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let entries = manifest["kernels"].as_array_mut().unwrap();
-    let dense_template = entries
-        .iter()
-        .find(|entry| entry["name"] == "marlin_dense_u8_m8_k128_n64_t128_s3")
-        .unwrap()
-        .clone();
-    let gemm_arguments = dense_template["arguments"].clone();
-    let dense_digest = dense_template["sha256"].clone();
-    let name = "marlin_dense_u8_m8_k128_n64_t128_s3_sk4";
-    entries.push(serde_json::json!({
-        "name": name,
-        "entry_symbol": name,
-        "arguments": gemm_arguments,
-        "hidden_arguments": [],
-        "constexprs": {
-            "M_BLOCK_8": 1,
-            "M_BLOCKS": 1,
-            "THREAD_K": 128,
-            "THREAD_N": 64,
-            "THREADS": 128,
-            "STAGES": 3,
-            "PER_CHANNEL": 1
-        },
-        "num_warps": 4,
-        "num_stages": 3,
-        "shared_memory_bytes": 37_248,
-        "grid": "(1, 1, 1)",
-        "cubin": "marlin_dense.cubin",
-        "sha256": dense_digest
-    }));
-    assert_eq!(entries.len(), 28);
-    std::fs::write(&path, manifest.to_string()).unwrap();
-    dir
+    extend_dense_pack(
+        marlin_dense_kernels_with_n32_decode(),
+        [dense_gemm_entry(8, 128, 64, 128, 3, 37_248, true)],
+        28,
+    )
 }
 
 pub(super) fn marlin_dense_kernels_with_p1() -> Directory {
-    let dir = marlin_dense_kernels_with_sk4_decode();
-    let path = dir.0.join("manifest.json");
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let entries = manifest["kernels"].as_array_mut().unwrap();
-    let dense_template = entries
-        .iter()
-        .find(|entry| entry["name"] == "marlin_dense_u8_m8_k128_n64_t128_s3")
-        .unwrap()
-        .clone();
-    let gemm_arguments = dense_template["arguments"].clone();
-    let dense_digest = dense_template["sha256"].clone();
-    let repack_digest = entries
-        .iter()
-        .find(|entry| entry["cubin"] == "repack.cubin")
-        .unwrap()["sha256"]
-        .clone();
-    for (name, k, n, m_blocks, shared) in [
-        ("marlin_dense_u8_m16_k64_n128_t128_s3", 64, 128, 1, 31_488),
-        ("marlin_dense_u8_m32_k64_n128_t128_s3", 64, 128, 2, 37_632),
-        ("marlin_dense_u8_m48_k64_n128_t128_s3", 64, 128, 3, 43_776),
-        (
-            "marlin_dense_u8_m16_k128_n64_t128_s3_sk4",
-            128,
-            64,
-            1,
-            37_248,
-        ),
-        (
-            "marlin_dense_u8_m32_k128_n64_t128_s3_sk4",
-            128,
-            64,
-            2,
-            49_536,
-        ),
-        (
-            "marlin_dense_u8_m48_k128_n64_t128_s3_sk4",
-            128,
-            64,
-            3,
-            61_824,
-        ),
-    ] {
-        entries.push(serde_json::json!({
-            "name": name,
-            "entry_symbol": name,
-            "arguments": gemm_arguments,
-            "hidden_arguments": [],
-            "constexprs": {
-                "M_BLOCK_8": 0,
-                "M_BLOCKS": m_blocks,
-                "THREAD_K": k,
-                "THREAD_N": n,
-                "THREADS": 128,
-                "STAGES": 3,
-                "PER_CHANNEL": 1
-            },
-            "num_warps": 4,
-            "num_stages": 3,
-            "shared_memory_bytes": shared,
-            "grid": "(1, 1, 1)",
-            "cubin": "marlin_dense.cubin",
-            "sha256": dense_digest
-        }));
-    }
-    entries.push(serde_json::json!({
+    let variants = [
+        (16, 64, 128, 31_488, false),
+        (32, 64, 128, 37_632, false),
+        (48, 64, 128, 43_776, false),
+        (16, 128, 64, 37_248, true),
+        (32, 128, 64, 49_536, true),
+        (48, 128, 64, 61_824, true),
+    ];
+    let entries = variants
+        .map(|(m, k, n, shared, split_k)| dense_gemm_entry(m, k, n, 128, 3, shared, split_k));
+    let dequant = json!({
         "name": marlin_dense::DEQUANT_BF16,
         "entry_symbol": marlin_dense::DEQUANT_BF16,
         "arguments": [
@@ -7176,11 +6839,13 @@ pub(super) fn marlin_dense_kernels_with_p1() -> Directory {
         "shared_memory_bytes": 0,
         "grid": "(1, 1, 1)",
         "cubin": "repack.cubin",
-        "sha256": repack_digest
-    }));
-    assert_eq!(entries.len(), 35);
-    std::fs::write(&path, manifest.to_string()).unwrap();
-    dir
+        "sha256": sha256(b"dense repack mock cubin").hex()
+    });
+    extend_dense_pack(
+        marlin_dense_kernels_with_sk4_decode(),
+        entries.into_iter().chain([dequant]),
+        35,
+    )
 }
 
 #[test]
@@ -7295,17 +6960,7 @@ fn v18_hc_down_epilogue_and_moe_silu_reduce_use_existing_device_scratch() {
 }
 
 fn marlin_dense_kernels_with_quantizer() -> Directory {
-    let dir = marlin_dense_kernels();
-    let path = dir.0.join("manifest.json");
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let entries = manifest["kernels"].as_array_mut().unwrap();
-    let digest = entries
-        .iter()
-        .find(|entry| entry["cubin"] == "repack.cubin")
-        .unwrap()["sha256"]
-        .clone();
-    entries.push(serde_json::json!({
+    let quantizer = json!({
         "name": marlin_dense::QUANTIZE_BF16_ROWS,
         "entry_symbol": marlin_dense::QUANTIZE_BF16_ROWS,
         "arguments": [
@@ -7322,8 +6977,7 @@ fn marlin_dense_kernels_with_quantizer() -> Directory {
         "shared_memory_bytes": 0,
         "grid": "(N, 1, 1)",
         "cubin": "repack.cubin",
-        "sha256": digest
-    }));
-    std::fs::write(&path, manifest.to_string()).unwrap();
-    dir
+        "sha256": sha256(b"dense repack mock cubin").hex()
+    });
+    extend_dense_pack(marlin_dense_kernels(), [quantizer], 20)
 }

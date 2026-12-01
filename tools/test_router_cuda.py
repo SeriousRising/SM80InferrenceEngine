@@ -670,143 +670,114 @@ def execute_device_checks(
                         ), f"{case} expert ids, unused sentinel, or guard mismatch"
                         align_fast_cases += 1
 
-    fused_cases = 0
-    fused_present = FUSED_ROUTER_ALIGN8_KERNEL in functions
-    if fused_present:
-        fused_spec, _ = functions[FUSED_ROUTER_ALIGN8_KERNEL]
+    def check_router_align_parity(kernel, label, logits, stride, m):
         align8_name = ALIGN_FAST_KERNELS[8]
-        assert align8_name in functions, (
-            f"{FUSED_ROUTER_ALIGN8_KERNEL} requires {align8_name} in the same pack"
-        )
-        align8_spec, _ = functions[align8_name]
+        assert align8_name in functions, f"{kernel} requires {align8_name} in the same pack"
+        bit_exact = kernel == FUSED_ROUTER_ALIGN8_KERNEL
 
-        def check_fused_parity(
-            label: str, logits_in: torch.Tensor, stride: int, m: int
-        ) -> None:
-            nonlocal fused_cases
-            if m == 0:
-                max_padded = 0
-                max_blocks = 4
-                ids_buf = torch.empty((0, TOPK), dtype=torch.int32, device=device)
-                w_buf = torch.empty((0, TOPK), dtype=torch.float32, device=device)
-                sorted_buf = torch.full((2,), guard, dtype=torch.int32, device=device)
-                expert_buf = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
-                total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
-                driver.launch(
-                    functions[FUSED_ROUTER_ALIGN8_KERNEL],
-                    (1, 1, 1),
-                    (fused_spec["num_warps"] * 32, 1, 1),
-                    fused_spec["shared_memory_bytes"],
-                    [
-                        logits_in,
-                        ids_buf,
-                        w_buf,
-                        sorted_buf[1:],
-                        expert_buf,
-                        total_buf,
-                        stride,
-                        0,
-                        max_padded,
-                        max_blocks,
-                    ],
-                    stream,
-                )
-                torch.cuda.synchronize(device)
-                assert total_buf.item() == 0, f"{label} M=0 total mismatch"
-                assert sorted_buf.cpu().tolist() == [guard, guard], f"{label} M=0 sorted guard mismatch"
-                assert expert_buf.cpu().tolist() == [-1] * max_blocks + [guard], (
-                    f"{label} M=0 expert_ids mismatch"
-                )
-                fused_cases += 1
-                return
+        def int_buffer(size):
+            return torch.full((size,), guard, dtype=torch.int32, device=device)
 
-            ref_ids, ref_w = run_router_cuda(logits_in, stride, m)
-            pairs = m * TOPK
-            ref_max_padded = pairs + EXPERTS * 7
-            ref_max_blocks = ref_max_padded // 8 + 1
-            ref_sorted = torch.full((ref_max_padded,), guard, dtype=torch.int32, device=device)
-            ref_experts = torch.full((ref_max_blocks,), guard, dtype=torch.int32, device=device)
-            ref_total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
-            driver.launch(
-                functions[align8_name],
-                (1, 1, 1),
-                (align8_spec["num_warps"] * 32, 1, 1),
-                align8_spec["shared_memory_bytes"],
-                [ref_ids, ref_sorted, ref_experts, ref_total_buf, m, ref_max_padded, ref_max_blocks],
-                stream,
+        if m == 0:
+            sorted_ids, experts, total = int_buffer(2), int_buffer(5), int_buffer(1)
+            ids = torch.empty((0, TOPK), dtype=torch.int32, device=device)
+            weights = torch.empty((0, TOPK), dtype=torch.float32, device=device)
+            driver.launch_manifest(
+                functions[kernel], (1, 1, 1),
+                [logits, ids, weights, sorted_ids[1:], experts, total, stride, 0, 0, 4], stream,
             )
             torch.cuda.synchronize(device)
-            ref_total = int(ref_total_buf.item())
-            ref_m_blocks = ref_total // 8
+            assert total.item() == 0, f"{kernel} {label} M=0 total mismatch"
+            assert sorted_ids.cpu().tolist() == [guard, guard], f"{kernel} M=0 sorted guard"
+            unused = -1 if bit_exact else guard
+            assert experts.cpu().tolist() == [unused] * 4 + [guard], f"{kernel} M=0 expert guard"
+            return 1, 0.0
 
-            for exact in (True, False):
-                max_padded = ref_total if exact else ref_max_padded
-                max_blocks = ref_m_blocks if exact else ref_max_blocks
-                head = int(exact)
-                got_ids = torch.full((m, TOPK), guard, dtype=torch.int32, device=device)
-                got_w = torch.full((m, TOPK), -123.0, dtype=torch.float32, device=device)
-                got_sorted = torch.full((head + max_padded + 1,), guard, dtype=torch.int32, device=device)
-                got_experts = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
-                got_total = torch.full((1,), guard, dtype=torch.int32, device=device)
-                driver.launch(
-                    functions[FUSED_ROUTER_ALIGN8_KERNEL],
-                    (1, 1, 1),
-                    (fused_spec["num_warps"] * 32, 1, 1),
-                    fused_spec["shared_memory_bytes"],
-                    [
-                        logits_in,
-                        got_ids,
-                        got_w,
-                        got_sorted[head:],
-                        got_experts,
-                        got_total,
-                        stride,
-                        m,
-                        max_padded,
-                        max_blocks,
-                    ],
-                    stream,
-                )
-                torch.cuda.synchronize(device)
-                case = f"{FUSED_ROUTER_ALIGN8_KERNEL} {label} M={m} stride={stride} exact={exact}"
-                assert torch.equal(got_ids, ref_ids), f"{case} topk_ids mismatch"
-                assert torch.equal(got_w.view(torch.int32), ref_w.view(torch.int32)), (
+        ref_ids, ref_weights = run_router_cuda(logits, stride, m)
+        padded = m * TOPK + EXPERTS * 7
+        blocks = padded // 8 + 1
+        ref_sorted, ref_experts, total = int_buffer(padded), int_buffer(blocks), int_buffer(1)
+        driver.launch_manifest(
+            functions[align8_name], (1, 1, 1),
+            [ref_ids, ref_sorted, ref_experts, total, m, padded, blocks], stream,
+        )
+        torch.cuda.synchronize(device)
+        ref_total = int(total.item())
+        ref_blocks = ref_total // 8
+        max_diff = 0.0
+
+        for exact in (True, False):
+            max_padded = ref_total if exact else padded
+            max_blocks = ref_blocks if exact else blocks
+            head = int(exact)
+            ids = torch.full_like(ref_ids, guard)
+            weights = torch.full_like(ref_weights, -123.0)
+            sorted_ids = int_buffer(head + max_padded + 1)
+            experts, total = int_buffer(max_blocks + 1), int_buffer(1)
+            driver.launch_manifest(
+                functions[kernel], (1, 1, 1),
+                [logits, ids, weights, sorted_ids[head:], experts, total,
+                 stride, m, max_padded, max_blocks], stream,
+            )
+            torch.cuda.synchronize(device)
+            case = f"{kernel} {label} M={m} stride={stride} exact={exact}"
+            assert torch.equal(ids, ref_ids), f"{case} topk_ids mismatch"
+            if bit_exact:
+                assert torch.equal(weights.view(torch.int32), ref_weights.view(torch.int32)), (
                     f"{case} topk_weights bit-exact mismatch"
                 )
-                assert int(got_total.item()) == ref_total, f"{case} total_tokens_post_pad mismatch"
-                assert torch.equal(got_sorted[:head], torch.full((head,), guard, dtype=torch.int32, device=device)), (
-                    f"{case} sorted_token_ids leading guard overwritten"
-                )
-                assert torch.equal(got_sorted[head : head + ref_total], ref_sorted[:ref_total]), (
-                    f"{case} sorted_token_ids mismatch"
-                )
-                assert torch.equal(
-                    got_sorted[head + ref_total :],
-                    torch.full((max_padded - ref_total + 1,), guard, dtype=torch.int32, device=device),
-                ), f"{case} sorted_token_ids trailing guard overwritten"
-                assert torch.equal(got_experts[:ref_m_blocks], ref_experts[:ref_m_blocks]), (
-                    f"{case} expert_ids mismatch"
-                )
-                assert torch.equal(
-                    got_experts[ref_m_blocks:max_blocks],
-                    torch.full((max_blocks - ref_m_blocks,), -1, dtype=torch.int32, device=device),
-                ), f"{case} expert_ids unused tail not -1"
-                assert int(got_experts[max_blocks].item()) == guard, (
-                    f"{case} expert_ids trailing guard overwritten"
-                )
-                fused_cases += 1
+            else:
+                nan = torch.isnan(ref_weights)
+                assert torch.equal(torch.isnan(weights), nan), f"{case} NaN mask mismatch"
+                if (~nan).any():
+                    diff = (weights[~nan] - ref_weights[~nan]).abs().max().item()
+                    max_diff = max(max_diff, diff)
+                    assert diff <= WEIGHT_TOL, f"{case} weight diff {diff}"
+            assert int(total.item()) == ref_total, f"{case} total_tokens_post_pad mismatch"
+            assert torch.all(sorted_ids[:head] == guard), f"{case} sorted leading guard"
+            assert torch.equal(sorted_ids[head:head + ref_total], ref_sorted[:ref_total]), (
+                f"{case} sorted_token_ids mismatch"
+            )
+            assert torch.all(sorted_ids[head + ref_total:] == guard), f"{case} sorted trailing guard"
+            assert torch.equal(experts[:ref_blocks], ref_experts[:ref_blocks]), (
+                f"{case} expert_ids mismatch"
+            )
+            unused = -1 if bit_exact else guard
+            assert torch.all(experts[ref_blocks:max_blocks] == unused), f"{case} expert unused tail"
+            assert int(experts[max_blocks].item()) == guard, f"{case} expert trailing guard"
+        return 2, max_diff
 
-        for m in FUSED_ROUTER_ALIGN8_TEST_MS:
+    def random_align_cases(check, sizes):
+        for m in sizes:
             if m == 0:
-                empty_logits = torch.empty((0, EXPERTS), dtype=torch.bfloat16, device=device)
-                check_fused_parity("empty", empty_logits, EXPERTS, 0)
+                empty = torch.empty((0, EXPERTS), dtype=torch.bfloat16, device=device)
+                check("empty", empty, EXPERTS, 0)
                 continue
             logits = torch.randn((m, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
-            check_fused_parity("random", logits, EXPERTS, m)
+            check("random", logits, EXPERTS, m)
             for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
                 strided = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
                 strided[:, :EXPERTS] = logits
-                check_fused_parity("random", strided, stride, m)
+                check("random", strided, stride, m)
+
+    def edge_align_cases(check):
+        for label, logits in (("ties", tie_logits), ("non_finite", non_finite)):
+            m = logits.shape[0]
+            check(label, logits, EXPERTS, m)
+            for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
+                strided = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
+                strided[:, :EXPERTS] = logits
+                check(label, strided, stride, m)
+
+    fused_cases = 0
+    fused_present = FUSED_ROUTER_ALIGN8_KERNEL in functions
+    if fused_present:
+        def check_fused_parity(label, logits, stride, m):
+            nonlocal fused_cases
+            count, _ = check_router_align_parity(FUSED_ROUTER_ALIGN8_KERNEL, label, logits, stride, m)
+            fused_cases += count
+
+        random_align_cases(check_fused_parity, FUSED_ROUTER_ALIGN8_TEST_MS)
 
         # Duplicate experts across tokens (M=9 -> count=9 spans 2 M=8 blocks; M=16 -> count=16 fills 2 M=8 blocks).
         base_row = torch.randn((1, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
@@ -818,14 +789,7 @@ def execute_device_checks(
             check_fused_parity("duplicate_experts", dup_strided, ODD_STRIDE, dup_m)
 
         # Tied logits and NaN/Inf logits (contiguous and strided).
-        for label, edge_logits in (("ties", tie_logits), ("non_finite", non_finite)):
-            check_fused_parity(label, edge_logits, EXPERTS, edge_logits.shape[0])
-            for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
-                edge_strided = torch.randn(
-                    (edge_logits.shape[0], stride), dtype=torch.bfloat16, device=device, generator=gen
-                )
-                edge_strided[:, :EXPERTS] = edge_logits
-                check_fused_parity(label, edge_strided, stride, edge_logits.shape[0])
+        edge_align_cases(check_fused_parity)
 
         # Mixed finite + tied + non-finite packed into M=16.
         mixed16 = torch.randn((16, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 2.5
@@ -839,144 +803,13 @@ def execute_device_checks(
     v2_max_weight_diff = 0.0
     v2_present = FUSED_ROUTER_ALIGN8_M8_V2_KERNEL in functions
     if v2_present:
-        v2_spec, _ = functions[FUSED_ROUTER_ALIGN8_M8_V2_KERNEL]
-        align8_name = ALIGN_FAST_KERNELS[8]
-        assert align8_name in functions, (
-            f"{FUSED_ROUTER_ALIGN8_M8_V2_KERNEL} requires {align8_name} in the same pack"
-        )
-        align8_spec, _ = functions[align8_name]
-
-        def check_v2_parity(
-            label: str, logits_in: torch.Tensor, stride: int, m: int
-        ) -> None:
+        def check_v2_parity(label, logits, stride, m):
             nonlocal v2_cases, v2_max_weight_diff
-            if m == 0:
-                max_padded = 0
-                max_blocks = 4
-                ids_buf = torch.empty((0, TOPK), dtype=torch.int32, device=device)
-                w_buf = torch.empty((0, TOPK), dtype=torch.float32, device=device)
-                sorted_buf = torch.full((2,), guard, dtype=torch.int32, device=device)
-                expert_buf = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
-                total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
-                driver.launch(
-                    functions[FUSED_ROUTER_ALIGN8_M8_V2_KERNEL],
-                    (1, 1, 1),
-                    (v2_spec["num_warps"] * 32, 1, 1),
-                    v2_spec["shared_memory_bytes"],
-                    [
-                        logits_in,
-                        ids_buf,
-                        w_buf,
-                        sorted_buf[1:],
-                        expert_buf,
-                        total_buf,
-                        stride,
-                        0,
-                        max_padded,
-                        max_blocks,
-                    ],
-                    stream,
-                )
-                torch.cuda.synchronize(device)
-                assert total_buf.item() == 0, f"{label} v2 M=0 total mismatch"
-                assert sorted_buf.cpu().tolist() == [guard, guard], (
-                    f"{label} v2 M=0 sorted guard mismatch"
-                )
-                assert expert_buf.cpu().tolist() == [guard] * (max_blocks + 1), (
-                    f"{label} v2 M=0 must not write expert_ids past num_unique"
-                )
-                v2_cases += 1
-                return
+            count, diff = check_router_align_parity(FUSED_ROUTER_ALIGN8_M8_V2_KERNEL, label, logits, stride, m)
+            v2_cases += count
+            v2_max_weight_diff = max(v2_max_weight_diff, diff)
 
-            ref_ids, ref_w = run_router_cuda(logits_in, stride, m)
-            pairs = m * TOPK
-            ref_max_padded = pairs + EXPERTS * 7
-            ref_max_blocks = ref_max_padded // 8 + 1
-            ref_sorted = torch.full((ref_max_padded,), guard, dtype=torch.int32, device=device)
-            ref_experts = torch.full((ref_max_blocks,), guard, dtype=torch.int32, device=device)
-            ref_total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
-            driver.launch(
-                functions[align8_name],
-                (1, 1, 1),
-                (align8_spec["num_warps"] * 32, 1, 1),
-                align8_spec["shared_memory_bytes"],
-                [ref_ids, ref_sorted, ref_experts, ref_total_buf, m, ref_max_padded, ref_max_blocks],
-                stream,
-            )
-            torch.cuda.synchronize(device)
-            ref_total = int(ref_total_buf.item())
-            ref_m_blocks = ref_total // 8
-
-            for exact in (True, False):
-                max_padded = ref_total if exact else ref_max_padded
-                max_blocks = ref_m_blocks if exact else ref_max_blocks
-                head = int(exact)
-                got_ids = torch.full((m, TOPK), guard, dtype=torch.int32, device=device)
-                got_w = torch.full((m, TOPK), -123.0, dtype=torch.float32, device=device)
-                got_sorted = torch.full((head + max_padded + 1,), guard, dtype=torch.int32, device=device)
-                got_experts = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
-                got_total = torch.full((1,), guard, dtype=torch.int32, device=device)
-                driver.launch(
-                    functions[FUSED_ROUTER_ALIGN8_M8_V2_KERNEL],
-                    (1, 1, 1),
-                    (v2_spec["num_warps"] * 32, 1, 1),
-                    v2_spec["shared_memory_bytes"],
-                    [
-                        logits_in,
-                        got_ids,
-                        got_w,
-                        got_sorted[head:],
-                        got_experts,
-                        got_total,
-                        stride,
-                        m,
-                        max_padded,
-                        max_blocks,
-                    ],
-                    stream,
-                )
-                torch.cuda.synchronize(device)
-                case = f"{FUSED_ROUTER_ALIGN8_M8_V2_KERNEL} {label} M={m} stride={stride} exact={exact}"
-                assert torch.equal(got_ids, ref_ids), f"{case} topk_ids mismatch"
-                nan_mask = torch.isnan(ref_w)
-                assert torch.equal(torch.isnan(got_w), nan_mask), f"{case} NaN mask mismatch"
-                if (~nan_mask).any():
-                    diff = (got_w[~nan_mask] - ref_w[~nan_mask]).abs().max().item()
-                    v2_max_weight_diff = max(v2_max_weight_diff, diff)
-                    assert diff <= WEIGHT_TOL, f"{case} weight diff {diff}"
-                assert int(got_total.item()) == ref_total, f"{case} total_tokens_post_pad mismatch"
-                assert torch.equal(
-                    got_sorted[:head],
-                    torch.full((head,), guard, dtype=torch.int32, device=device),
-                ), f"{case} sorted_token_ids leading guard overwritten"
-                assert torch.equal(got_sorted[head : head + ref_total], ref_sorted[:ref_total]), (
-                    f"{case} sorted_token_ids mismatch"
-                )
-                assert torch.equal(
-                    got_sorted[head + ref_total :],
-                    torch.full((max_padded - ref_total + 1,), guard, dtype=torch.int32, device=device),
-                ), f"{case} sorted_token_ids trailing guard overwritten"
-                assert torch.equal(got_experts[:ref_m_blocks], ref_experts[:ref_m_blocks]), (
-                    f"{case} expert_ids mismatch"
-                )
-                # Zero tail writes past num_unique: all unused expert_ids slots remain untouched!
-                assert torch.equal(
-                    got_experts[ref_m_blocks:],
-                    torch.full((max_blocks - ref_m_blocks + 1,), guard, dtype=torch.int32, device=device),
-                ), f"{case} expert_ids wrote past num_unique"
-                v2_cases += 1
-
-        for m in ROUTER_ALIGN_V2_TEST_MS:
-            if m == 0:
-                empty_logits = torch.empty((0, EXPERTS), dtype=torch.bfloat16, device=device)
-                check_v2_parity("empty", empty_logits, EXPERTS, 0)
-                continue
-            logits = torch.randn((m, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
-            check_v2_parity("random", logits, EXPERTS, m)
-            for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
-                strided = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
-                strided[:, :EXPERTS] = logits
-                check_v2_parity("random", strided, stride, m)
+        random_align_cases(check_v2_parity, ROUTER_ALIGN_V2_TEST_MS)
 
         # All tokens hitting the exact same 10 experts (count up to 8 -> full m8 block).
         same_row = torch.randn((1, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
@@ -1010,157 +843,20 @@ def execute_device_checks(
         signed_zero[1, 511] = -1.0
         check_v2_parity("signed_zero_and_partial_neg_inf", signed_zero, EXPERTS, 2)
 
-        for label, edge_logits in (("ties", tie_logits), ("non_finite", non_finite)):
-            check_v2_parity(label, edge_logits, EXPERTS, edge_logits.shape[0])
-            for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
-                edge_strided = torch.randn(
-                    (edge_logits.shape[0], stride), dtype=torch.bfloat16, device=device, generator=gen
-                )
-                edge_strided[:, :EXPERTS] = edge_logits
-                check_v2_parity(label, edge_strided, stride, edge_logits.shape[0])
+        edge_align_cases(check_v2_parity)
 
     # 5b. Wave V5B: router_top10_align8_m64_v2_e512_k10 parity across M = 0..64.
     m64_v2_cases = 0
     m64_v2_max_weight_diff = 0.0
     m64_v2_present = FUSED_ROUTER_ALIGN8_M64_V2_KERNEL in functions
     if m64_v2_present:
-        m64_v2_spec, _ = functions[FUSED_ROUTER_ALIGN8_M64_V2_KERNEL]
-        align8_name = ALIGN_FAST_KERNELS[8]
-        assert align8_name in functions, (
-            f"{FUSED_ROUTER_ALIGN8_M64_V2_KERNEL} requires {align8_name} in the same pack"
-        )
-        align8_spec, _ = functions[align8_name]
-
-        def check_m64_v2_parity(
-            label: str, logits_in: torch.Tensor, stride: int, m: int
-        ) -> None:
+        def check_m64_v2_parity(label, logits, stride, m):
             nonlocal m64_v2_cases, m64_v2_max_weight_diff
-            if m == 0:
-                max_padded = 0
-                max_blocks = 4
-                ids_buf = torch.empty((0, TOPK), dtype=torch.int32, device=device)
-                w_buf = torch.empty((0, TOPK), dtype=torch.float32, device=device)
-                sorted_buf = torch.full((2,), guard, dtype=torch.int32, device=device)
-                expert_buf = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
-                total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
-                driver.launch(
-                    functions[FUSED_ROUTER_ALIGN8_M64_V2_KERNEL],
-                    (1, 1, 1),
-                    (m64_v2_spec["num_warps"] * 32, 1, 1),
-                    m64_v2_spec["shared_memory_bytes"],
-                    [
-                        logits_in,
-                        ids_buf,
-                        w_buf,
-                        sorted_buf[1:],
-                        expert_buf,
-                        total_buf,
-                        stride,
-                        0,
-                        max_padded,
-                        max_blocks,
-                    ],
-                    stream,
-                )
-                torch.cuda.synchronize(device)
-                assert total_buf.item() == 0, f"{label} m64_v2 M=0 total mismatch"
-                assert sorted_buf.cpu().tolist() == [guard, guard], (
-                    f"{label} m64_v2 M=0 sorted guard mismatch"
-                )
-                assert expert_buf.cpu().tolist() == [guard] * (max_blocks + 1), (
-                    f"{label} m64_v2 M=0 must not write expert_ids past total_m_blocks"
-                )
-                m64_v2_cases += 1
-                return
+            count, diff = check_router_align_parity(FUSED_ROUTER_ALIGN8_M64_V2_KERNEL, label, logits, stride, m)
+            m64_v2_cases += count
+            m64_v2_max_weight_diff = max(m64_v2_max_weight_diff, diff)
 
-            ref_ids, ref_w = run_router_cuda(logits_in, stride, m)
-            pairs = m * TOPK
-            ref_max_padded = pairs + EXPERTS * 7
-            ref_max_blocks = ref_max_padded // 8 + 1
-            ref_sorted = torch.full((ref_max_padded,), guard, dtype=torch.int32, device=device)
-            ref_experts = torch.full((ref_max_blocks,), guard, dtype=torch.int32, device=device)
-            ref_total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
-            driver.launch(
-                functions[align8_name],
-                (1, 1, 1),
-                (align8_spec["num_warps"] * 32, 1, 1),
-                align8_spec["shared_memory_bytes"],
-                [ref_ids, ref_sorted, ref_experts, ref_total_buf, m, ref_max_padded, ref_max_blocks],
-                stream,
-            )
-            torch.cuda.synchronize(device)
-            ref_total = int(ref_total_buf.item())
-            ref_m_blocks = ref_total // 8
-
-            for exact in (True, False):
-                max_padded = ref_total if exact else ref_max_padded
-                max_blocks = ref_m_blocks if exact else ref_max_blocks
-                head = int(exact)
-                got_ids = torch.full((m, TOPK), guard, dtype=torch.int32, device=device)
-                got_w = torch.full((m, TOPK), -123.0, dtype=torch.float32, device=device)
-                got_sorted = torch.full((head + max_padded + 1,), guard, dtype=torch.int32, device=device)
-                got_experts = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
-                got_total = torch.full((1,), guard, dtype=torch.int32, device=device)
-                driver.launch(
-                    functions[FUSED_ROUTER_ALIGN8_M64_V2_KERNEL],
-                    (1, 1, 1),
-                    (m64_v2_spec["num_warps"] * 32, 1, 1),
-                    m64_v2_spec["shared_memory_bytes"],
-                    [
-                        logits_in,
-                        got_ids,
-                        got_w,
-                        got_sorted[head:],
-                        got_experts,
-                        got_total,
-                        stride,
-                        m,
-                        max_padded,
-                        max_blocks,
-                    ],
-                    stream,
-                )
-                torch.cuda.synchronize(device)
-                case = f"{FUSED_ROUTER_ALIGN8_M64_V2_KERNEL} {label} M={m} stride={stride} exact={exact}"
-                assert torch.equal(got_ids, ref_ids), f"{case} topk_ids mismatch"
-                nan_mask = torch.isnan(ref_w)
-                assert torch.equal(torch.isnan(got_w), nan_mask), f"{case} NaN mask mismatch"
-                if (~nan_mask).any():
-                    diff = (got_w[~nan_mask] - ref_w[~nan_mask]).abs().max().item()
-                    m64_v2_max_weight_diff = max(m64_v2_max_weight_diff, diff)
-                    assert diff <= WEIGHT_TOL, f"{case} weight diff {diff}"
-                assert int(got_total.item()) == ref_total, f"{case} total_tokens_post_pad mismatch"
-                assert torch.equal(
-                    got_sorted[:head],
-                    torch.full((head,), guard, dtype=torch.int32, device=device),
-                ), f"{case} sorted_token_ids leading guard overwritten"
-                assert torch.equal(got_sorted[head : head + ref_total], ref_sorted[:ref_total]), (
-                    f"{case} sorted_token_ids mismatch"
-                )
-                assert torch.equal(
-                    got_sorted[head + ref_total :],
-                    torch.full((max_padded - ref_total + 1,), guard, dtype=torch.int32, device=device),
-                ), f"{case} sorted_token_ids trailing guard overwritten"
-                assert torch.equal(got_experts[:ref_m_blocks], ref_experts[:ref_m_blocks]), (
-                    f"{case} expert_ids mismatch"
-                )
-                assert torch.equal(
-                    got_experts[ref_m_blocks:],
-                    torch.full((max_blocks - ref_m_blocks + 1,), guard, dtype=torch.int32, device=device),
-                ), f"{case} expert_ids wrote past total_m_blocks"
-                m64_v2_cases += 1
-
-        for m in ROUTER_ALIGN_M64_V2_TEST_MS:
-            if m == 0:
-                empty_logits = torch.empty((0, EXPERTS), dtype=torch.bfloat16, device=device)
-                check_m64_v2_parity("empty", empty_logits, EXPERTS, 0)
-                continue
-            logits = torch.randn((m, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
-            check_m64_v2_parity("random", logits, EXPERTS, m)
-            for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
-                strided = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
-                strided[:, :EXPERTS] = logits
-                check_m64_v2_parity("random", strided, stride, m)
+        random_align_cases(check_m64_v2_parity, ROUTER_ALIGN_M64_V2_TEST_MS)
 
         # All 64 tokens hitting the same 10 experts (64 tokens / 8 = 8 full m8 blocks per expert!).
         same_row64 = torch.randn((1, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
@@ -1208,181 +904,61 @@ def execute_device_checks(
 
     bench_results: dict[str, Any] = {}
     if bench and v2_present:
-        align8_name = ALIGN_FAST_KERNELS[8]
-        align8_spec, _ = functions[align8_name]
-        v2_spec, _ = functions[FUSED_ROUTER_ALIGN8_M8_V2_KERNEL]
-        iters = 200
-        warmup = 50
-        for m in (1, 5, 7, 8):
-            logits_b = torch.randn((m, FUSED_MLP_STRIDE), dtype=torch.bfloat16, device=device, generator=gen)
-            ids_b = torch.empty((m, TOPK), dtype=torch.int32, device=device)
-            w_b = torch.empty((m, TOPK), dtype=torch.float32, device=device)
+        def time_us(fn):
+            return time_batched_us(fn, warmup=50, iters=200)
+
+        def bench_align(kernel, m):
+            logits = torch.randn((m, FUSED_MLP_STRIDE), dtype=torch.bfloat16, device=device, generator=gen)
+            ids = torch.empty((m, TOPK), dtype=torch.int32, device=device)
+            weights = torch.empty((m, TOPK), dtype=torch.float32, device=device)
             max_padded = m * TOPK + EXPERTS * 7
             max_blocks = max_padded // 8 + 1
-            sorted_b = torch.empty((max_padded,), dtype=torch.int32, device=device)
-            experts_b = torch.empty((max_blocks,), dtype=torch.int32, device=device)
-            total_b = torch.empty((1,), dtype=torch.int32, device=device)
+            sorted_ids = torch.empty((max_padded,), dtype=torch.int32, device=device)
+            experts = torch.empty((max_blocks,), dtype=torch.int32, device=device)
+            total = torch.empty((1,), dtype=torch.int32, device=device)
+            router_args = [logits, ids, weights, FUSED_MLP_STRIDE, m]
+            align_args = [ids, sorted_ids, experts, total, m, max_padded, max_blocks]
+            fused_args = [
+                logits, ids, weights, sorted_ids, experts, total,
+                FUSED_MLP_STRIDE, m, max_padded, max_blocks,
+            ]
 
-            def time_us(fn) -> float:
-                for _ in range(warmup):
-                    fn()
-                torch.cuda.synchronize(device)
-                start = torch.cuda.Event(enable_timing=True)
-                end = torch.cuda.Event(enable_timing=True)
-                start.record()
-                for _ in range(iters):
-                    fn()
-                end.record()
-                torch.cuda.synchronize(device)
-                return start.elapsed_time(end) * 1000.0 / iters
+            def unfused():
+                driver.launch_manifest(functions["router_top10_cuda"], ((m + 3) // 4, 1, 1), router_args, stream)
+                driver.launch_manifest(functions[ALIGN_FAST_KERNELS[8]], (1, 1, 1), align_args, stream)
 
-            def run_unfused() -> None:
-                driver.launch(
-                    functions["router_top10_cuda"],
-                    ((m + 3) // 4, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    [logits_b, ids_b, w_b, FUSED_MLP_STRIDE, m],
-                    stream,
-                )
-                driver.launch(
-                    functions[align8_name],
-                    (1, 1, 1),
-                    (align8_spec["num_warps"] * 32, 1, 1),
-                    0,
-                    [ids_b, sorted_b, experts_b, total_b, m, max_padded, max_blocks],
-                    stream,
-                )
+            def fused():
+                driver.launch_manifest(functions[kernel], (1, 1, 1), fused_args, stream)
 
-            def run_v2() -> None:
-                driver.launch(
-                    functions[FUSED_ROUTER_ALIGN8_M8_V2_KERNEL],
-                    (1, 1, 1),
-                    (v2_spec["num_warps"] * 32, 1, 1),
-                    0,
-                    [
-                        logits_b,
-                        ids_b,
-                        w_b,
-                        sorted_b,
-                        experts_b,
-                        total_b,
-                        FUSED_MLP_STRIDE,
-                        m,
-                        max_padded,
-                        max_blocks,
-                    ],
-                    stream,
-                )
+            return time_us(unfused), time_us(fused), logits
 
-            entry_b: dict[str, float] = {
-                "unfused_router_plus_align8_us": round(time_us(run_unfused), 3),
-                "router_align_v2_us": round(time_us(run_v2), 3),
+        for m in (1, 5, 7, 8):
+            unfused_us, fused_us, logits = bench_align(FUSED_ROUTER_ALIGN8_M8_V2_KERNEL, m)
+            entry_b = {
+                "unfused_router_plus_align8_us": round(unfused_us, 3),
+                "router_align_v2_us": round(fused_us, 3),
             }
             if reduce_v2_present:
-                partial_b = torch.randn((m, TOPK, 2560), dtype=torch.bfloat16, device=device, generator=gen)
-                shared_b = torch.randn((m, 2560), dtype=torch.bfloat16, device=device, generator=gen)
-                out_b = torch.empty((m, 2560), dtype=torch.bfloat16, device=device)
-                gate_ptr = logits_b.data_ptr() + 1792 * 2
-                reduce_v2_spec, _ = functions[MOE_REDUCE_SHARED_GATE_V2_KERNEL]
-                entry_b["moe_reduce_v1_us"] = round(
-                    time_us(
-                        lambda: driver.launch(
-                            functions["moe_reduce_shared_gate_strided_bf16"],
-                            (m, 10, 1),
-                            (128, 1, 1),
-                            0,
-                            [partial_b, shared_b, gate_ptr, out_b, FUSED_MLP_STRIDE, m],
-                            stream,
-                        )
-                    ),
-                    3,
-                )
-                entry_b["moe_reduce_v2_us"] = round(
-                    time_us(
-                        lambda: driver.launch(
-                            functions[MOE_REDUCE_SHARED_GATE_V2_KERNEL],
-                            (m, 10, 1),
-                            (reduce_v2_spec["num_warps"] * 32, 1, 1),
-                            0,
-                            [partial_b, shared_b, gate_ptr, out_b, FUSED_MLP_STRIDE, m],
-                            stream,
-                        )
-                    ),
-                    3,
-                )
+                partial = torch.randn((m, TOPK, 2560), dtype=torch.bfloat16, device=device, generator=gen)
+                shared = torch.randn((m, 2560), dtype=torch.bfloat16, device=device, generator=gen)
+                out = torch.empty((m, 2560), dtype=torch.bfloat16, device=device)
+                args = [partial, shared, logits.data_ptr() + 1792 * 2, out, FUSED_MLP_STRIDE, m]
+                for version, name in (
+                    ("v1", "moe_reduce_shared_gate_strided_bf16"),
+                    ("v2", MOE_REDUCE_SHARED_GATE_V2_KERNEL),
+                ):
+                    entry_b[f"moe_reduce_{version}_us"] = round(time_us(
+                        lambda: driver.launch_manifest(functions[name], (m, 10, 1), args, stream)
+                    ), 3)
             bench_results[f"M={m}"] = entry_b
 
         if m64_v2_present:
-            m64_v2_spec, _ = functions[FUSED_ROUTER_ALIGN8_M64_V2_KERNEL]
             for m in (8, 16, 40, 64):
-                logits_b = torch.randn((m, FUSED_MLP_STRIDE), dtype=torch.bfloat16, device=device, generator=gen)
-                ids_b = torch.empty((m, TOPK), dtype=torch.int32, device=device)
-                w_b = torch.empty((m, TOPK), dtype=torch.float32, device=device)
-                max_padded = m * TOPK + EXPERTS * 7
-                max_blocks = max_padded // 8 + 1
-                sorted_b = torch.empty((max_padded,), dtype=torch.int32, device=device)
-                experts_b = torch.empty((max_blocks,), dtype=torch.int32, device=device)
-                total_b = torch.empty((1,), dtype=torch.int32, device=device)
-
-                def time_us_m64(fn) -> float:
-                    for _ in range(warmup):
-                        fn()
-                    torch.cuda.synchronize(device)
-                    start = torch.cuda.Event(enable_timing=True)
-                    end = torch.cuda.Event(enable_timing=True)
-                    start.record()
-                    for _ in range(iters):
-                        fn()
-                    end.record()
-                    torch.cuda.synchronize(device)
-                    return start.elapsed_time(end) * 1000.0 / iters
-
-                def run_unfused_m64() -> None:
-                    driver.launch(
-                        functions["router_top10_cuda"],
-                        ((m + 3) // 4, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        [logits_b, ids_b, w_b, FUSED_MLP_STRIDE, m],
-                        stream,
-                    )
-                    driver.launch(
-                        functions[align8_name],
-                        (1, 1, 1),
-                        (align8_spec["num_warps"] * 32, 1, 1),
-                        0,
-                        [ids_b, sorted_b, experts_b, total_b, m, max_padded, max_blocks],
-                        stream,
-                    )
-
-                def run_m64_v2() -> None:
-                    driver.launch(
-                        functions[FUSED_ROUTER_ALIGN8_M64_V2_KERNEL],
-                        (1, 1, 1),
-                        (m64_v2_spec["num_warps"] * 32, 1, 1),
-                        0,
-                        [
-                            logits_b,
-                            ids_b,
-                            w_b,
-                            sorted_b,
-                            experts_b,
-                            total_b,
-                            FUSED_MLP_STRIDE,
-                            m,
-                            max_padded,
-                            max_blocks,
-                        ],
-                        stream,
-                    )
-
-                t_unfused = time_us_m64(run_unfused_m64)
-                t_m64_v2 = time_us_m64(run_m64_v2)
+                unfused_us, fused_us, _ = bench_align(FUSED_ROUTER_ALIGN8_M64_V2_KERNEL, m)
                 bench_results[f"M={m}_m64_v2"] = {
-                    "unfused_router_plus_align8_us": round(t_unfused, 3),
-                    "router_align_m64_v2_us": round(t_m64_v2, 3),
-                    "speedup": round(t_unfused / t_m64_v2, 3) if t_m64_v2 > 0 else 0.0,
+                    "unfused_router_plus_align8_us": round(unfused_us, 3),
+                    "router_align_m64_v2_us": round(fused_us, 3),
+                    "speedup": round(unfused_us / fused_us, 3) if fused_us > 0 else 0.0,
                 }
 
     # 5. Wave V3: marlin_moe_align32_fast3072_e512_k10 single-pass parity up to M=3072.

@@ -2775,11 +2775,6 @@ impl<'ctx0, 'ctx1> TwoRankGenerator<'ctx0, 'ctx1> {
         self.request0
     }
 
-    #[cfg(test)]
-    pub(crate) fn rank1_executor(&self) -> &Layer0Executor<'ctx1> {
-        &self.rank1
-    }
-
     pub fn committed_positions(&self) -> Result<(i64, i64), ExecutorError> {
         Ok((
             self.rank0.committed_position(self.request0)?,
@@ -3111,11 +3106,6 @@ impl<'ctx0, 'ctx1> BatchedGenerator<'ctx0, 'ctx1> {
     /// lookahead cache entry (Wave Q16 Part B).
     pub fn prefill_lookahead_hits(&self) -> u64 {
         self.prefill_lookahead_hits
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_prefill_lookahead(&self) -> bool {
-        self.prefill_lookahead.is_some()
     }
 
     /// Whether a prefill step is currently staged on rank 0 waiting for

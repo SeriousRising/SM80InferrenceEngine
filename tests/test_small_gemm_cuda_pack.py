@@ -1,59 +1,27 @@
 import hashlib
-import json
-import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
 
-from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
+from _cuda_pack_fixtures import assert_build_dispatch, dry_run, ptxas_output, assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, small_gemm_cuda, test_small_gemm_cuda
 
 ROOT = Path(__file__).resolve().parents[1]
 
-SAMPLE_PTXAS_CLEAN = """\
-ptxas info    : 0 bytes gmem
-ptxas info    : Compiling entry function 'bf16_gemm_tc_m8_n8_cuda' for 'sm_80'
-ptxas info    : Function properties for bf16_gemm_tc_m8_n8_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 44 registers, 1152 bytes smem, 392 bytes cmem[0]
-ptxas info    : Compiling entry function 'bf16_gemm_tc_m8_n16_cuda' for 'sm_80'
-ptxas info    : Function properties for bf16_gemm_tc_m8_n16_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 56 registers, 2560 bytes smem, 392 bytes cmem[0]
-ptxas info    : Compiling entry function 'bf16_silu_mul_gemm_tc_m8_n8_cuda' for 'sm_80'
-ptxas info    : Function properties for bf16_silu_mul_gemm_tc_m8_n8_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 52 registers, 1152 bytes smem, 400 bytes cmem[0]
-ptxas info    : Compiling entry function 'bf16_silu_mul_gemm_tc_m8_n16_cuda' for 'sm_80'
-ptxas info    : Function properties for bf16_silu_mul_gemm_tc_m8_n16_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 60 registers, 2560 bytes smem, 400 bytes cmem[0]
-ptxas info    : Compiling entry function 'bf16_repack_b_tc_m8_cuda' for 'sm_80'
-ptxas info    : Function properties for bf16_repack_b_tc_m8_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 28 registers, 0 bytes smem, 376 bytes cmem[0]
-ptxas info    : Compiling entry function 'bf16_gemm_tc_m8_n8_prepacked_cuda' for 'sm_80'
-ptxas info    : Function properties for bf16_gemm_tc_m8_n8_prepacked_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 42 registers, 1152 bytes smem, 392 bytes cmem[0]
-ptxas info    : Compiling entry function 'bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda' for 'sm_80'
-ptxas info    : Function properties for bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 50 registers, 1152 bytes smem, 400 bytes cmem[0]
-ptxas info    : Compiling entry function 'bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda' for 'sm_80'
-ptxas info    : Function properties for bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 58 registers, 2560 bytes smem, 400 bytes cmem[0]
-ptxas info    : Compiling entry function 'bf16_gemm_tc_m8_small_n_sk_cuda' for 'sm_80'
-ptxas info    : Function properties for bf16_gemm_tc_m8_small_n_sk_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 54 registers, 1156 bytes smem, 412 bytes cmem[0]
-"""
+SAMPLE_PTXAS_CLEAN = ptxas_output([
+    ("bf16_gemm_tc_m8_n8_cuda", 44, 1152, 392),
+    ("bf16_gemm_tc_m8_n16_cuda", 56, 2560, 392),
+    ("bf16_silu_mul_gemm_tc_m8_n8_cuda", 52, 1152, 400),
+    ("bf16_silu_mul_gemm_tc_m8_n16_cuda", 60, 2560, 400),
+    ("bf16_repack_b_tc_m8_cuda", 28, 0, 376),
+    ("bf16_gemm_tc_m8_n8_prepacked_cuda", 42, 1152, 392),
+    ("bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda", 50, 1152, 400),
+    ("bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda", 58, 2560, 400),
+    ("bf16_gemm_tc_m8_small_n_sk_cuda", 54, 1156, 412),
+])
 
 
 def _simulate_tc_m8_kernel(
@@ -166,26 +134,7 @@ class SmallGemmCudaPackTest(unittest.TestCase):
 
             # Verify tools/build_kernels.py --set small_gemm_cuda dispatches cleanly.
             self.assertIn("small_gemm_cuda", build_kernels.KERNEL_SETS)
-            out_dir2 = tmp_path / "via_build_kernels"
-            env = {**os.environ, "NVCC": str(fake_nvcc)}
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "tools" / "build_kernels.py"),
-                    "--set",
-                    "small_gemm_cuda",
-                    "--out",
-                    str(out_dir2),
-                ],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("wrote 9 kernels", proc.stdout)
-            saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved, manifest)
+            assert_build_dispatch(self, "small_gemm_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 9)
 
     def test_ptxas_verifier_rejects_spills_stack_and_oversized_smem(self):
         parsed = small_gemm_cuda.parse_ptxas_v(SAMPLE_PTXAS_CLEAN)
@@ -214,37 +163,27 @@ class SmallGemmCudaPackTest(unittest.TestCase):
         assert_rejects_tampered_entry(self, small_gemm_cuda, 1)
 
     def test_default_dry_run_writes_no_files_and_covers_matrix(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "test_small_gemm_cuda.py"), "--bench"],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertEqual(list(Path(tmp).iterdir()), [])
-            plan = json.loads(proc.stdout)
-            self.assertEqual(plan["mode"], "dry-run")
-            self.assertEqual(
-                plan["kernels"],
-                [
-                    "bf16_gemm_tc_m8_n8_cuda",
-                    "bf16_gemm_tc_m8_n16_cuda",
-                    "bf16_silu_mul_gemm_tc_m8_n8_cuda",
-                    "bf16_silu_mul_gemm_tc_m8_n16_cuda",
-                    "bf16_repack_b_tc_m8_cuda",
-                    "bf16_gemm_tc_m8_n8_prepacked_cuda",
-                    "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
-                    "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda",
-                    "bf16_gemm_tc_m8_small_n_sk_cuda",
-                ],
-            )
-            self.assertEqual(plan["m_values"], [1, 2, 3, 4, 5, 6, 7, 8])
-            self.assertIn([1800, 2560], plan["shapes_nk"])
-            self.assertIn([2560, 640, 1800], plan["silu_mul_shapes_nklda"])
-            self.assertIn([1800, 2560], plan["bench_shapes_nk"])
-            self.assertIn([2560, 640, 1800], plan["bench_silu_mul_shapes_nklda"])
-            self.assertEqual(plan["bench_m_values"], [1, 5, 7, 8])
+        plan = dry_run(self, "test_small_gemm_cuda.py", "--bench")
+        self.assertEqual(
+            plan["kernels"],
+            [
+                "bf16_gemm_tc_m8_n8_cuda",
+                "bf16_gemm_tc_m8_n16_cuda",
+                "bf16_silu_mul_gemm_tc_m8_n8_cuda",
+                "bf16_silu_mul_gemm_tc_m8_n16_cuda",
+                "bf16_repack_b_tc_m8_cuda",
+                "bf16_gemm_tc_m8_n8_prepacked_cuda",
+                "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
+                "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda",
+                "bf16_gemm_tc_m8_small_n_sk_cuda",
+            ],
+        )
+        self.assertEqual(plan["m_values"], [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertIn([1800, 2560], plan["shapes_nk"])
+        self.assertIn([2560, 640, 1800], plan["silu_mul_shapes_nklda"])
+        self.assertIn([1800, 2560], plan["bench_shapes_nk"])
+        self.assertIn([2560, 640, 1800], plan["bench_silu_mul_shapes_nklda"])
+        self.assertEqual(plan["bench_m_values"], [1, 5, 7, 8])
 
     def test_cpu_simulation_matches_reference_across_n8_n16_tail_and_strided_ldc(self):
         rng = np.random.default_rng(47)

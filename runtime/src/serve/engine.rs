@@ -4304,16 +4304,6 @@ impl C1AdaptiveEma {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn ema(&self) -> f64 {
-        self.ema
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bucket(&self) -> C1EmaBucket {
-        self.bucket
-    }
-
     pub(crate) fn observe(&mut self, accepted: usize) {
         self.ema = (1.0 - Self::ALPHA) * self.ema + Self::ALPHA * (accepted as f64);
         self.bucket = match self.bucket {
@@ -4765,11 +4755,6 @@ impl<'ctx> BatchedMtpBackend<'ctx> {
         } else {
             self.draft_count
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn c1_ema_state(&self, slot: BatchedMtpSlot) -> Option<C1AdaptiveEma> {
-        self.c1_ema[slot.target.rank0.slot_index()]
     }
 
     /// Enables or disables confidence-adaptive uniform-batch MTP early-exit

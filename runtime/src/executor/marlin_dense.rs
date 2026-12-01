@@ -2754,51 +2754,31 @@ mod tests {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
         let stream = ctx.stream().unwrap();
-        assert!(
+
+        use MarlinDenseTiles::{Narrow, Wide};
+        let load = |directory: &Path, tiles, fast_decode, decode_config| {
             MarlinDenseBackend::load_with_fast_decode(
                 &ctx,
                 &stream,
-                &legacy_dir.0,
-                MarlinDenseTiles::Narrow,
-                false,
-                None,
+                directory,
+                tiles,
+                fast_decode,
+                decode_config,
             )
-            .is_ok()
-        );
+        };
+        assert!(load(&legacy_dir.0, Narrow, false, None).is_ok());
         assert!(matches!(
-            MarlinDenseBackend::load_with_fast_decode(
-                &ctx,
-                &stream,
-                &legacy_dir.0,
-                MarlinDenseTiles::Narrow,
-                true,
-                None,
-            ),
+            load(&legacy_dir.0, Narrow, true, None),
             Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-fast-decode")
         ));
         assert!(matches!(
-            MarlinDenseBackend::load_with_fast_decode(
-                &ctx,
-                &stream,
-                &legacy_dir.0,
-                MarlinDenseTiles::Narrow,
-                false,
-                Some("auto"),
-            ),
+            load(&legacy_dir.0, Narrow, false, Some("auto")),
             Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-decode-config")
         ));
 
         // 24-entry pack: fast_decode=false preserves exact legacy 1 CTA/SM + max_shared.
         let full_dir = super::super::tests::marlin_dense_kernels_with_fast_decode();
-        let off = MarlinDenseBackend::load_with_fast_decode(
-            &ctx,
-            &stream,
-            &full_dir.0,
-            MarlinDenseTiles::Narrow,
-            false,
-            None,
-        )
-        .unwrap();
+        let off = load(&full_dir.0, Narrow, false, None).unwrap();
         assert!(!off.fast_decode_enabled());
         assert_eq!(off.c_tmp_buffer().len(), 74 * 16 * 256);
         let off_sel = off.select(5, 12_288, 2_560).unwrap();
@@ -2807,15 +2787,7 @@ mod tests {
         assert_eq!(off_sel.shared_memory, 163_900);
 
         // fast_decode=true under Narrow sizes c_tmp for sms * 4 * 16 * 256 floats.
-        let on = MarlinDenseBackend::load_with_fast_decode(
-            &ctx,
-            &stream,
-            &full_dir.0,
-            MarlinDenseTiles::Narrow,
-            true,
-            Some("auto"),
-        )
-        .unwrap();
+        let on = load(&full_dir.0, Narrow, true, Some("auto")).unwrap();
         assert!(on.fast_decode_enabled());
         assert_eq!(on.c_tmp_buffer().len(), 74 * 4 * 16 * 256);
 
@@ -2856,11 +2828,9 @@ mod tests {
 
         // Diagnostic override: n256 runs on N%256==0 (n_tiles=48 < 74 -> grid=74, 56_832 B)
         // and falls back on 13952/65664.
-        let n256 = MarlinDenseBackend::load_with_fast_decode(
-            &ctx,
-            &stream,
+        let n256 = load(
             &full_dir.0,
-            MarlinDenseTiles::Wide,
+            Wide,
             true,
             Some("marlin_dense_u8_m8_k64_n256_t128_s3"),
         )
@@ -2881,11 +2851,9 @@ mod tests {
         assert_eq!(draft_fallback.spec.name, "marlin_dense_u8_m8_k64_n128_t128");
 
         // Diagnostic override: k128_n64_t128_s3 on narrow N=2560 caps grid at 74 (1 CTA/SM).
-        let k128_n64 = MarlinDenseBackend::load_with_fast_decode(
-            &ctx,
-            &stream,
+        let k128_n64 = load(
             &full_dir.0,
-            MarlinDenseTiles::Wide,
+            Wide,
             true,
             Some("marlin_dense_u8_m8_k128_n64_t128_s3"),
         )
@@ -2896,11 +2864,9 @@ mod tests {
         assert_eq!(launch.shared_memory, 37_248);
 
         // Legacy m8 diagnostic override under fast_decode uses exact zero-lock grid = N/128 = 96.
-        let legacy_s4 = MarlinDenseBackend::load_with_fast_decode(
-            &ctx,
-            &stream,
+        let legacy_s4 = load(
             &full_dir.0,
-            MarlinDenseTiles::Wide,
+            Wide,
             true,
             Some("marlin_dense_u8_m8_k64_n128_t128"),
         )
@@ -2928,45 +2894,29 @@ mod tests {
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
         let stream = ctx.stream().unwrap();
 
+        let load = |directory: &Path, fast_decode, n32_decode| {
+            MarlinDenseBackend::load_with_options(
+                &ctx,
+                &stream,
+                directory,
+                MarlinDenseTiles::Wide,
+                fast_decode,
+                None,
+                n32_decode,
+            )
+        };
+
         // Legacy 24-entry Wave Q18 pack loads cleanly with n32_decode=false, fails when true.
         let q18_dir = super::super::tests::marlin_dense_kernels_with_fast_decode();
-        assert!(
-            MarlinDenseBackend::load_with_options(
-                &ctx,
-                &stream,
-                &q18_dir.0,
-                MarlinDenseTiles::Wide,
-                true,
-                None,
-                false,
-            )
-            .is_ok()
-        );
+        assert!(load(&q18_dir.0, true, false).is_ok());
         assert!(matches!(
-            MarlinDenseBackend::load_with_options(
-                &ctx,
-                &stream,
-                &q18_dir.0,
-                MarlinDenseTiles::Wide,
-                true,
-                None,
-                true,
-            ),
+            load(&q18_dir.0, true, true),
             Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-n32-decode")
         ));
 
         // 27-entry Wave D5 pack: n32_decode=false preserves exact Wave Q18 selection.
         let d5_dir = super::super::tests::marlin_dense_kernels_with_n32_decode();
-        let off = MarlinDenseBackend::load_with_options(
-            &ctx,
-            &stream,
-            &d5_dir.0,
-            MarlinDenseTiles::Wide,
-            true,
-            None,
-            false,
-        )
-        .unwrap();
+        let off = load(&d5_dir.0, true, false).unwrap();
         assert!(!off.n32_decode_enabled());
         let off_gdn = off.select(5, 2_560, 6_144).unwrap();
         assert_eq!(off_gdn.spec.name, "marlin_dense_u8_m8_k128_n64_t128");
@@ -2974,16 +2924,7 @@ mod tests {
 
         // n32_decode=true: zero-lock N=32 tiles for narrow-N shapes at M=1..32,
         // while wide shapes (N/64 >= 74) keep Wave Q18 fast-decode selection.
-        let on = MarlinDenseBackend::load_with_options(
-            &ctx,
-            &stream,
-            &d5_dir.0,
-            MarlinDenseTiles::Wide,
-            true,
-            None,
-            true,
-        )
-        .unwrap();
+        let on = load(&d5_dir.0, true, true).unwrap();
         assert!(on.n32_decode_enabled());
         for (m, expected_name, expected_smem) in [
             (1, "marlin_dense_u8_m8_k128_n32_t128_s3", 24_768),
@@ -3023,16 +2964,7 @@ mod tests {
         assert_eq!(m48.grid, 74);
 
         // Standalone n32_decode without fast_decode also works for narrow N.
-        let standalone = MarlinDenseBackend::load_with_options(
-            &ctx,
-            &stream,
-            &d5_dir.0,
-            MarlinDenseTiles::Wide,
-            false,
-            None,
-            true,
-        )
-        .unwrap();
+        let standalone = load(&d5_dir.0, false, true).unwrap();
         let gdn = standalone.select(7, 2_560, 6_144).unwrap();
         assert_eq!(gdn.spec.name, "marlin_dense_u8_m8_k128_n32_t128_s3");
         assert_eq!(gdn.grid, 80);
@@ -3044,51 +2976,31 @@ mod tests {
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
         let stream = ctx.stream().unwrap();
 
+        let load = |directory: &Path, sk4_decode, aux_workspace| {
+            MarlinDenseBackend::load_with_d8_options(
+                &ctx,
+                &stream,
+                directory,
+                MarlinDenseTiles::Wide,
+                true,
+                None,
+                false,
+                sk4_decode,
+                aux_workspace,
+            )
+        };
+
         // Legacy 27-entry Wave D5 pack loads cleanly with sk4_decode=false, fails when true.
         let d5_dir = super::super::tests::marlin_dense_kernels_with_n32_decode();
-        assert!(
-            MarlinDenseBackend::load_with_d8_options(
-                &ctx,
-                &stream,
-                &d5_dir.0,
-                MarlinDenseTiles::Wide,
-                true,
-                None,
-                false,
-                false,
-                false,
-            )
-            .is_ok()
-        );
+        assert!(load(&d5_dir.0, false, false).is_ok());
         assert!(matches!(
-            MarlinDenseBackend::load_with_d8_options(
-                &ctx,
-                &stream,
-                &d5_dir.0,
-                MarlinDenseTiles::Wide,
-                true,
-                None,
-                false,
-                true,
-                false,
-            ),
+            load(&d5_dir.0, true, false),
             Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-sk4-decode")
         ));
 
         // 28-entry Wave D8 pack: sk4_decode=false preserves exact Wave Q18 selection (0 B delta).
         let d8_dir = super::super::tests::marlin_dense_kernels_with_sk4_decode();
-        let off = MarlinDenseBackend::load_with_d8_options(
-            &ctx,
-            &stream,
-            &d8_dir.0,
-            MarlinDenseTiles::Wide,
-            true,
-            None,
-            false,
-            false,
-            false,
-        )
-        .unwrap();
+        let off = load(&d8_dir.0, false, false).unwrap();
         assert!(!off.sk4_decode_enabled());
         assert!(!off.has_aux_workspace());
         let off_gdn = off.select(5, 2_560, 6_144).unwrap();
@@ -3103,18 +3015,7 @@ mod tests {
         assert!(MarlinDenseBackend::aux_workspace_bytes(74) < 400 * 1024);
 
         mock::clear_launches();
-        let on = MarlinDenseBackend::load_with_d8_options(
-            &ctx,
-            &stream,
-            &d8_dir.0,
-            MarlinDenseTiles::Wide,
-            true,
-            None,
-            false,
-            true,
-            true,
-        )
-        .unwrap();
+        let on = load(&d8_dir.0, true, true).unwrap();
         assert!(on.sk4_decode_enabled());
         assert!(on.has_aux_workspace());
         // Both primary `locks` and secondary `aux_locks` are zeroed at load.
@@ -3205,67 +3106,41 @@ mod tests {
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
         let stream = ctx.stream().unwrap();
 
+        let load =
+            |directory: &Path, aux_workspace, batch_decode, dequant_cublas, dequant_elems| {
+                MarlinDenseBackend::load_with_p1_options(
+                    &ctx,
+                    &stream,
+                    directory,
+                    MarlinDenseTiles::Wide,
+                    true,
+                    None,
+                    false,
+                    true,
+                    aux_workspace,
+                    batch_decode,
+                    dequant_cublas,
+                    dequant_elems,
+                    None,
+                    false,
+                )
+            };
+
         // 1. Backward compatibility: legacy 28-entry Wave D8 pack (`marlin_dense_q48`) loads
         //    cleanly when P1 flags are false, and reports clear errors when P1 flags are true.
         let d8_dir = super::super::tests::marlin_dense_kernels_with_sk4_decode();
-        let legacy = MarlinDenseBackend::load_with_p1_options(
-            &ctx,
-            &stream,
-            &d8_dir.0,
-            MarlinDenseTiles::Wide,
-            true,
-            None,
-            false,
-            true,
-            false,
-            false,
-            false,
-            0,
-            None,
-            false,
-        )
-        .unwrap();
+        let legacy = load(&d8_dir.0, false, false, false, 0).unwrap();
         assert!(!legacy.has_dequant_bf16());
         assert!(!legacy.batch_decode_enabled());
         assert!(!legacy.dequant_cublas_enabled());
         assert!(legacy.dequant_bf16_buffer().is_none());
 
         assert!(matches!(
-            MarlinDenseBackend::load_with_p1_options(
-                &ctx,
-                &stream,
-                &d8_dir.0,
-                MarlinDenseTiles::Wide,
-                true,
-                None,
-                false,
-                true,
-                false,
-                true,
-                false,
-                0,
-                None,
-            false,
-            ),
+            load(&d8_dir.0, false, true, false, 0),
             Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-batch-decode")
         ));
         assert!(matches!(
-            MarlinDenseBackend::load_with_p1_options(
-                &ctx,
-                &stream,
-                &d8_dir.0,
-                MarlinDenseTiles::Wide,
-                true,
-                None,
-                false,
-                true,
-                false,
-                false,
-                true,
-                DEQUANT_CUBLAS_MAX_ELEMS,
-                None,
-            false,
-            ),
+            load(&d8_dir.0, false, false, true, DEQUANT_CUBLAS_MAX_ELEMS),
             Err(ExecutorError::Manifest(msg)) if msg.contains("--marlin-dense-dequant-cublas")
         ));
 
@@ -3303,23 +3178,7 @@ mod tests {
 
         // 3. 35-entry Wave P1 pack with P1 flags OFF preserves exact Wave D8/Q18 behavior.
         let p1_dir = super::super::tests::marlin_dense_kernels_with_p1();
-        let off = MarlinDenseBackend::load_with_p1_options(
-            &ctx,
-            &stream,
-            &p1_dir.0,
-            MarlinDenseTiles::Wide,
-            true,
-            None,
-            false,
-            true,
-            true,
-            false,
-            false,
-            0,
-            None,
-            false,
-        )
-        .unwrap();
+        let off = load(&p1_dir.0, true, false, false, 0).unwrap();
         assert!(off.has_dequant_bf16());
         assert!(!off.batch_decode_enabled());
         assert!(!off.dequant_cublas_enabled());
@@ -3331,23 +3190,7 @@ mod tests {
 
         // 4. Wave P1 ON: verify dequant scratch + kernel launch + invalid-shape guards.
         let scratch_elems = 1_024 * 64;
-        let on = MarlinDenseBackend::load_with_p1_options(
-            &ctx,
-            &stream,
-            &p1_dir.0,
-            MarlinDenseTiles::Wide,
-            true,
-            None,
-            false,
-            true,
-            true,
-            true,
-            true,
-            scratch_elems,
-            None,
-            false,
-        )
-        .unwrap();
+        let on = load(&p1_dir.0, true, true, true, scratch_elems).unwrap();
         assert!(on.batch_decode_enabled());
         assert!(on.dequant_cublas_enabled());
         assert_eq!(on.dequant_bf16_buffer().unwrap().len(), scratch_elems);

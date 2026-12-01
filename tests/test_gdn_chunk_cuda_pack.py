@@ -1,55 +1,26 @@
 import hashlib
-import json
-import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
 
-from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
+from _cuda_pack_fixtures import assert_build_dispatch, dry_run, ptxas_output, assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, gdn_chunk_cuda, test_gdn_chunk_cuda
 
 ROOT = Path(__file__).resolve().parents[1]
 
-SAMPLE_PTXAS_OK = """\
-ptxas info    : 0 bytes gmem
-ptxas info    : Compiling entry function 'gdn_chunk64_wy_prep_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_chunk64_wy_prep_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 76 registers, 25360 bytes smem, 448 bytes cmem[0]
-ptxas info    : Compiling entry function 'gdn_chunk64_state_scan_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_chunk64_state_scan_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 92 registers, 29440 bytes smem, 464 bytes cmem[0]
-ptxas info    : Compiling entry function 'gdn_conv_prepare_ba_prefill_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_conv_prepare_ba_prefill_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 44 registers, 0 bytes smem, 512 bytes cmem[0]
-ptxas info    : Compiling entry function 'gdn_chunk64_state_scan_v4_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_chunk64_state_scan_v4_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 92 registers, 29440 bytes smem, 464 bytes cmem[0]
-ptxas info    : Compiling entry function 'gdn_conv_prepare_ba_prefill_v4_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_conv_prepare_ba_prefill_v4_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 44 registers, 0 bytes smem, 512 bytes cmem[0]
-ptxas info    : Compiling entry function 'gdn_chunk64_wy_prep_v5_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_chunk64_wy_prep_v5_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 80 registers, 25360 bytes smem, 464 bytes cmem[0]
-ptxas info    : Compiling entry function 'gdn_chunk64_state_scan_v5_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_chunk64_state_scan_v5_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 60 registers, 29440 bytes smem, 472 bytes cmem[0]
-ptxas info    : Compiling entry function 'gdn_conv_prepare_ba_prefill_v5_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_conv_prepare_ba_prefill_v5_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 44 registers, 0 bytes smem, 512 bytes cmem[0]
-"""
+SAMPLE_PTXAS_OK = ptxas_output([
+    ("gdn_chunk64_wy_prep_cuda", 76, 25360, 448),
+    ("gdn_chunk64_state_scan_cuda", 92, 29440, 464),
+    ("gdn_conv_prepare_ba_prefill_cuda", 44, 0, 512),
+    ("gdn_chunk64_state_scan_v4_cuda", 92, 29440, 464),
+    ("gdn_conv_prepare_ba_prefill_v4_cuda", 44, 0, 512),
+    ("gdn_chunk64_wy_prep_v5_cuda", 80, 25360, 464),
+    ("gdn_chunk64_state_scan_v5_cuda", 60, 29440, 472),
+    ("gdn_conv_prepare_ba_prefill_v5_cuda", 44, 0, 512),
+])
 
 
 def _write_fake_nvcc(path: Path, ptxas_stderr: str = SAMPLE_PTXAS_OK) -> None:
@@ -297,26 +268,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                 self.assertLessEqual(kernel["ptxas"]["smem_bytes"], 32 * 1024)
 
             self.assertIn("gdn_chunk_cuda", build_kernels.KERNEL_SETS)
-            out_dir2 = tmp_path / "via_build_kernels"
-            env = {**os.environ, "NVCC": str(fake_nvcc)}
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "tools" / "build_kernels.py"),
-                    "--set",
-                    "gdn_chunk_cuda",
-                    "--out",
-                    str(out_dir2),
-                ],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("wrote 8 kernels", proc.stdout)
-            saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved, manifest)
+            assert_build_dispatch(self, "gdn_chunk_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 8)
 
     def test_ptxas_spill_and_smem_verification(self):
         stats = gdn_chunk_cuda.parse_ptxas_v(SAMPLE_PTXAS_OK)
@@ -357,45 +309,35 @@ class GdnChunkCudaPackTest(unittest.TestCase):
             gdn_chunk_cuda.verify_ptxas_stats(missing, require_all_kernels=True)
 
     def test_test_gdn_chunk_cuda_default_dry_run_writes_no_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "test_gdn_chunk_cuda.py")],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            payload = json.loads(proc.stdout)
-            self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(
-                payload["kernels"],
-                [
-                    gdn_chunk_cuda.WY_PREP_KERNEL,
-                    gdn_chunk_cuda.STATE_SCAN_KERNEL,
-                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_KERNEL,
-                    gdn_chunk_cuda.STATE_SCAN_V4_KERNEL,
-                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V4_KERNEL,
-                    gdn_chunk_cuda.WY_PREP_V5_KERNEL,
-                    gdn_chunk_cuda.STATE_SCAN_V5_KERNEL,
-                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-                ],
-            )
-            self.assertEqual(
-                payload["single_seq_lengths"],
-                [1, 17, 63, 64, 65, 128, 257, 1024, 2048],
-            )
-            self.assertIn("single_t65_init_pos_final_null", payload["parity_cases"])
-            self.assertIn("conv_single_t1_chunk1_short", payload["conv_prepare_parity_cases"])
-            self.assertIn("conv_single_t2_chunk1_short", payload["conv_prepare_parity_cases"])
-            self.assertIn("conv_single_t3072_chunk1", payload["conv_prepare_parity_cases"])
-            self.assertEqual(payload["bench_lengths"], [1024, 2048, 3072])
-            self.assertEqual(payload["conv_prepare_bench_lengths"], [1024, 2048, 3072])
-            self.assertEqual(payload["tolerances"]["max_abs_o"], 1.5e-2)
-            self.assertEqual(payload["tolerances"]["max_abs_ht"], 1.5e-2)
-            self.assertEqual(payload["tolerances"]["min_cos_sim_o"], 0.9995)
-            self.assertEqual(payload["tolerances"]["min_cos_sim_ht"], 0.9998)
-            self.assertEqual(payload["tolerances"]["conv_prepare_max_abs"], 1e-3)
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+        payload = dry_run(self, "test_gdn_chunk_cuda.py")
+        self.assertEqual(
+            payload["kernels"],
+            [
+                gdn_chunk_cuda.WY_PREP_KERNEL,
+                gdn_chunk_cuda.STATE_SCAN_KERNEL,
+                gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_KERNEL,
+                gdn_chunk_cuda.STATE_SCAN_V4_KERNEL,
+                gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V4_KERNEL,
+                gdn_chunk_cuda.WY_PREP_V5_KERNEL,
+                gdn_chunk_cuda.STATE_SCAN_V5_KERNEL,
+                gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V5_KERNEL,
+            ],
+        )
+        self.assertEqual(
+            payload["single_seq_lengths"],
+            [1, 17, 63, 64, 65, 128, 257, 1024, 2048],
+        )
+        self.assertIn("single_t65_init_pos_final_null", payload["parity_cases"])
+        self.assertIn("conv_single_t1_chunk1_short", payload["conv_prepare_parity_cases"])
+        self.assertIn("conv_single_t2_chunk1_short", payload["conv_prepare_parity_cases"])
+        self.assertIn("conv_single_t3072_chunk1", payload["conv_prepare_parity_cases"])
+        self.assertEqual(payload["bench_lengths"], [1024, 2048, 3072])
+        self.assertEqual(payload["conv_prepare_bench_lengths"], [1024, 2048, 3072])
+        self.assertEqual(payload["tolerances"]["max_abs_o"], 1.5e-2)
+        self.assertEqual(payload["tolerances"]["max_abs_ht"], 1.5e-2)
+        self.assertEqual(payload["tolerances"]["min_cos_sim_o"], 0.9995)
+        self.assertEqual(payload["tolerances"]["min_cos_sim_ht"], 0.9998)
+        self.assertEqual(payload["tolerances"]["conv_prepare_max_abs"], 1e-3)
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
         assert_rejects_tampered_entry(self, gdn_chunk_cuda, 1)

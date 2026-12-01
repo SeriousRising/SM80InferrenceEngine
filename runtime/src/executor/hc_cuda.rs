@@ -1871,89 +1871,47 @@ mod tests {
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
         let stream = ctx.stream().unwrap();
 
+        use QwenHcCudaMode::{Bf16, Off, W8a16};
+
+        let load = |path: &Path, mode, [repacked, v5, gated_mix]: [bool; 3], max_m| {
+            HcCudaBackend::load(
+                &ctx, &stream, path, mode, repacked, v5, gated_mix, false, max_m,
+            )
+        };
+
         // Off mode rejected.
         let valid = TempDir::new("valid");
         write_mock_pack(&valid.0);
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &valid.0,
-            QwenHcCudaMode::Off,
-            false,
-            false,
-            false,
-            false,
-            HC_CUDA_DEFAULT_MAX_M,
-        )
-        .err()
-        .unwrap();
+        let err = load(&valid.0, Off, [false, false, false], HC_CUDA_DEFAULT_MAX_M)
+            .err()
+            .unwrap();
         assert!(matches!(err, ExecutorError::Manifest(_)), "{err}");
 
         // require_up_repacked or require_v5 with Bf16 mode rejected; max_m > 16 requires w8a16 + v5.
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &valid.0,
-            QwenHcCudaMode::Bf16,
-            true,
-            false,
-            false,
-            false,
-            HC_CUDA_DEFAULT_MAX_M,
-        )
-        .err()
-        .unwrap();
+        let err = load(&valid.0, Bf16, [true, false, false], HC_CUDA_DEFAULT_MAX_M)
+            .err()
+            .unwrap();
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qwen-hc-cuda w8a16")),
             "{err}"
         );
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &valid.0,
-            QwenHcCudaMode::Bf16,
-            false,
-            true,
-            false,
-            false,
-            HC_CUDA_DEFAULT_MAX_M,
-        )
-        .err()
-        .unwrap();
+        let err = load(&valid.0, Bf16, [false, true, false], HC_CUDA_DEFAULT_MAX_M)
+            .err()
+            .unwrap();
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qwen-hc-cuda w8a16")),
             "{err}"
         );
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &valid.0,
-            QwenHcCudaMode::Bf16,
-            false,
-            false,
-            false,
-            false,
-            64,
-        )
-        .err()
-        .unwrap();
+        let err = load(&valid.0, Bf16, [false, false, false], 64)
+            .err()
+            .unwrap();
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qwen-hc-cuda-max-m > 16")),
             "{err}"
         );
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &valid.0,
-            QwenHcCudaMode::W8a16,
-            true,
-            false,
-            false,
-            false,
-            64,
-        )
-        .err()
-        .unwrap();
+        let err = load(&valid.0, W8a16, [true, false, false], 64)
+            .err()
+            .unwrap();
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("--qwen-hc-cuda-v5")),
             "{err}"
@@ -1962,15 +1920,10 @@ mod tests {
         // Legacy 5-entry pack: loads with flags off, rejected with up_repacked or v5.
         let legacy5 = TempDir::new("legacy5");
         write_mock_pack_legacy5(&legacy5.0);
-        let legacy_backend = HcCudaBackend::load(
-            &ctx,
-            &stream,
+        let legacy_backend = load(
             &legacy5.0,
-            QwenHcCudaMode::W8a16,
-            false,
-            false,
-            false,
-            false,
+            W8a16,
+            [false, false, false],
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
@@ -1978,15 +1931,10 @@ mod tests {
         assert!(!legacy_backend.has_v5());
         assert!(!legacy_backend.has_v6_m64());
         assert!(!legacy_backend.has_gated_mix_chunks());
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
+        let err = load(
             &legacy5.0,
-            QwenHcCudaMode::W8a16,
-            true,
-            false,
-            false,
-            false,
+            W8a16,
+            [true, false, false],
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -1999,15 +1947,10 @@ mod tests {
         // Legacy 7-entry v4 pack: loads with v5=false, rejected cleanly with v5=true.
         let legacy7 = TempDir::new("legacy7");
         write_mock_pack_legacy7(&legacy7.0);
-        let legacy7_backend = HcCudaBackend::load(
-            &ctx,
-            &stream,
+        let legacy7_backend = load(
             &legacy7.0,
-            QwenHcCudaMode::W8a16,
-            true,
-            false,
-            false,
-            false,
+            W8a16,
+            [true, false, false],
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
@@ -2015,15 +1958,10 @@ mod tests {
         assert!(!legacy7_backend.has_v5());
         assert!(!legacy7_backend.has_v6_m64());
         assert!(!legacy7_backend.has_gated_mix_chunks());
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
+        let err = load(
             &legacy7.0,
-            QwenHcCudaMode::W8a16,
-            true,
-            true,
-            false,
-            false,
+            W8a16,
+            [true, true, false],
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -2036,34 +1974,19 @@ mod tests {
         // Legacy 11-entry v5 pack: loads cleanly with max_m=16, rejected cleanly with max_m=64.
         let legacy11 = TempDir::new("legacy11_v5");
         write_mock_pack_v5(&legacy11.0);
-        let legacy11_backend = HcCudaBackend::load(
-            &ctx,
-            &stream,
+        let legacy11_backend = load(
             &legacy11.0,
-            QwenHcCudaMode::W8a16,
-            true,
-            true,
-            false,
-            false,
+            W8a16,
+            [true, true, false],
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
         assert!(legacy11_backend.has_v5());
         assert!(!legacy11_backend.has_v6_m64());
         assert!(!legacy11_backend.has_gated_mix_chunks());
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &legacy11.0,
-            QwenHcCudaMode::W8a16,
-            true,
-            true,
-            false,
-            false,
-            64,
-        )
-        .err()
-        .unwrap();
+        let err = load(&legacy11.0, W8a16, [true, true, false], 64)
+            .err()
+            .unwrap();
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(DOWN_W8A16_REPACKED_FUSED_M64_KERNEL)),
             "{err}"
@@ -2072,33 +1995,12 @@ mod tests {
         // Legacy 13-entry v6 pack: loads cleanly with gated_mix_chunks=false, rejected cleanly when true.
         let legacy13 = TempDir::new("legacy13_v6");
         write_mock_pack_v6(&legacy13.0);
-        let legacy13_backend = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &legacy13.0,
-            QwenHcCudaMode::W8a16,
-            true,
-            true,
-            false,
-            false,
-            64,
-        )
-        .unwrap();
+        let legacy13_backend = load(&legacy13.0, W8a16, [true, true, false], 64).unwrap();
         assert!(legacy13_backend.has_v6_m64());
         assert!(!legacy13_backend.has_gated_mix_chunks());
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &legacy13.0,
-            QwenHcCudaMode::W8a16,
-            true,
-            true,
-            true,
-            false,
-            64,
-        )
-        .err()
-        .unwrap();
+        let err = load(&legacy13.0, W8a16, [true, true, true], 64)
+            .err()
+            .unwrap();
         assert!(
             matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(GATED_MIX_CHUNKS_KERNEL)),
             "{err}"
@@ -2108,15 +2010,10 @@ mod tests {
         let corrupt = TempDir::new("corrupt");
         write_mock_pack(&corrupt.0);
         std::fs::write(corrupt.0.join("hc_cuda.cubin"), b"corrupt").unwrap();
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
+        let err = load(
             &corrupt.0,
-            QwenHcCudaMode::Bf16,
-            false,
-            false,
-            false,
-            false,
+            Bf16,
+            [false, false, false],
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -2149,19 +2046,9 @@ mod tests {
             let pack = TempDir::new("invalid");
             write_mock_pack(&pack.0);
             edit_manifest(&pack.0, |manifest| mutate(kernel(manifest, name)));
-            let error = HcCudaBackend::load(
-                &ctx,
-                &stream,
-                &pack.0,
-                QwenHcCudaMode::Bf16,
-                false,
-                false,
-                false,
-                false,
-                HC_CUDA_DEFAULT_MAX_M,
-            )
-            .err()
-            .unwrap();
+            let error = load(&pack.0, Bf16, [false, false, false], HC_CUDA_DEFAULT_MAX_M)
+                .err()
+                .unwrap();
             assert!(
                 matches!(&error, ExecutorError::Manifest(msg) if msg.contains(failure)),
                 "{error}"
@@ -2171,18 +2058,7 @@ mod tests {
         // Valid 14-entry v7 pack at default max_m=16 allocates exact 86,184 B (0 B delta).
         let before_allocs = mock::allocated_bytes();
         mock::clear_calls();
-        let backend = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &valid.0,
-            QwenHcCudaMode::W8a16,
-            true,
-            true,
-            true,
-            false,
-            HC_CUDA_DEFAULT_MAX_M,
-        )
-        .unwrap();
+        let backend = load(&valid.0, W8a16, [true, true, true], HC_CUDA_DEFAULT_MAX_M).unwrap();
         assert!(backend.has_up_repacked());
         assert!(backend.has_v5());
         assert!(backend.has_v6_m64());
@@ -2195,22 +2071,11 @@ mod tests {
             mock::calls().contains(&mock::Operation::CopyHostToDevice),
             "HcCudaBackend::load must zero-initialize split_counters once via H2D copy"
         );
-        assert_eq!(backend.mode(), QwenHcCudaMode::W8a16);
+        assert_eq!(backend.mode(), W8a16);
 
         // Valid 14-entry v7 pack at max_m=64 allocates exact 344,232 B (+0.25 MiB).
         let before_m64_allocs = mock::allocated_bytes();
-        let backend_m64 = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &valid.0,
-            QwenHcCudaMode::W8a16,
-            true,
-            true,
-            true,
-            false,
-            64,
-        )
-        .unwrap();
+        let backend_m64 = load(&valid.0, W8a16, [true, true, true], 64).unwrap();
         assert_eq!(
             mock::allocated_bytes() - before_m64_allocs,
             HcCudaBackend::device_bytes_for_max_m(64)

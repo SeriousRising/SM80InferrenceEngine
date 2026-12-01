@@ -5,6 +5,7 @@
 | Unit | Scope & Verified Evidence | State | Model, effort and review rounds |
 |---|---|---|---|
 | **Wave S1** | Archived superseded receipts, reports, and vLLM overlays. Preserved all 8,609 Bend admission cases and 69,905 lifecycle sequences byte-for-byte. Bend proofs, 40 selected Rust tests, Python discovery, and the launcher dry run passed. | Local checks passed | `gpt-6.2-sol`, high, 0 review rounds |
+| **Wave S5** | Removed 3,607 active source lines by consolidating test fixtures and deleting unused Rust helpers. Cargo reported zero warnings. Rust, Python, Bend, the launcher dry run, both v18 CLI profiles, and the archived CUDA pack loader check passed locally. | Local checks passed | `gpt-6.2-sol`, high, 0 review rounds |
 
 ## November 30 Qwen 3.8 Flash Next NVFP4 v18 Latency Sprint (`t3/v18-latency-sprint`)
 

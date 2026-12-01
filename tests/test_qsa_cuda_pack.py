@@ -1,67 +1,29 @@
 import hashlib
-import json
-import os
 import random
 import struct
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from _cuda_pack_fixtures import write_fake_nvcc
+from _cuda_pack_fixtures import assert_build_dispatch, dry_run, ptxas_output, write_fake_nvcc
 
 from tools import build_kernels, qsa_cuda
 
 ROOT = Path(__file__).resolve().parents[1]
 
-SAMPLE_PTXAS_CLEAN = """\
-ptxas info    : 0 bytes gmem
-ptxas info    : Compiling entry function 'qsa_select_hist_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_select_hist_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 44 registers, 47296 bytes smem, 376 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_select_split_hist_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_select_split_hist_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 32 registers, 16384 bytes smem, 376 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_select_split_thresh_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_select_split_thresh_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 30 registers, 16520 bytes smem, 368 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_select_split_compact_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_select_split_compact_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 36 registers, 30856 bytes smem, 392 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_select_split_finalize_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_select_split_finalize_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 46 registers, 38028 bytes smem, 400 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_qk_norm_rope_cache_tree_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_qk_norm_rope_cache_tree_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 38 registers, 2048 bytes smem, 400 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_index_prep_tree_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_index_prep_tree_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 36 registers, 1024 bytes smem, 400 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_tree_block_scores_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_tree_block_scores_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 32 registers, 512 bytes smem, 392 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_tree_remap_selection_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_tree_remap_selection_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 24 registers, 0 bytes smem, 368 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_tree_commit_compact_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_tree_commit_compact_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 30 registers, 0 bytes smem, 416 bytes cmem[0]
-ptxas info    : Compiling entry function 'qsa_tree_short_selection_cuda' for 'sm_80'
-ptxas info    : Function properties for qsa_tree_short_selection_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 24 registers, 0 bytes smem, 368 bytes cmem[0]
-"""
+SAMPLE_PTXAS_CLEAN = ptxas_output([
+    ("qsa_select_hist_cuda", 44, 47296, 376),
+    ("qsa_select_split_hist_cuda", 32, 16384, 376),
+    ("qsa_select_split_thresh_cuda", 30, 16520, 368),
+    ("qsa_select_split_compact_cuda", 36, 30856, 392),
+    ("qsa_select_split_finalize_cuda", 46, 38028, 400),
+    ("qsa_qk_norm_rope_cache_tree_cuda", 38, 2048, 400),
+    ("qsa_index_prep_tree_cuda", 36, 1024, 400),
+    ("qsa_tree_block_scores_cuda", 32, 512, 392),
+    ("qsa_tree_remap_selection_cuda", 24, 0, 368),
+    ("qsa_tree_commit_compact_cuda", 30, 0, 416),
+    ("qsa_tree_short_selection_cuda", 24, 0, 368),
+])
 
 
 SAMPLE_PTXAS_CLEAN += """ptxas info : Compiling entry function 'qsa_prep_fused_cuda' for 'sm_80'
@@ -398,44 +360,15 @@ class QsaCudaPackTest(unittest.TestCase):
             self.assertEqual(prep["grid"], "(M, 33, 1)")
             self.assertEqual(prep["num_warps"], 1)
             self.assertEqual([(a["name"], a["type"]) for a in prep["arguments"]], list(qsa_cuda.PREP_ARGUMENTS))
-            out_dir2 = tmp_path / "via_build_kernels"
-            env = {**os.environ, "NVCC": str(fake_nvcc)}
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "tools" / "build_kernels.py"),
-                    "--set",
-                    "qsa_cuda",
-                    "--out",
-                    str(out_dir2),
-                ],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("wrote 12 kernels", proc.stdout)
-            saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved, manifest)
+            assert_build_dispatch(self, "qsa_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 12)
 
     def test_test_qsa_cuda_default_dry_run_lists_split_cases(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "test_qsa_cuda.py")],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            payload = json.loads(proc.stdout)
-            self.assertEqual(payload["mode"], "dry-run")
-            self.assertGreaterEqual(len(payload["cases"]), 9)
-            self.assertEqual(qsa_cuda.MAX_SPLIT_ROWS, 40)
-            self.assertIn(40, [c["m"] for c in payload["split_cases"]])
-            self.assertEqual({mode for mode, _ in payload["prep_lengths"]}, {0, 1, 2, 3})
-            self.assertEqual(payload["prep_contexts"], [120000, 170000, 262144])
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+        payload = dry_run(self, "test_qsa_cuda.py")
+        self.assertGreaterEqual(len(payload["cases"]), 9)
+        self.assertEqual(qsa_cuda.MAX_SPLIT_ROWS, 40)
+        self.assertIn(40, [c["m"] for c in payload["split_cases"]])
+        self.assertEqual({mode for mode, _ in payload["prep_lengths"]}, {0, 1, 2, 3})
+        self.assertEqual(payload["prep_contexts"], [120000, 170000, 262144])
 
     def test_qsa_cuda_source_invariants(self):
         src = qsa_cuda.SOURCE_FILE.read_text(encoding="utf-8")

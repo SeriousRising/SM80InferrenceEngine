@@ -131,127 +131,61 @@ def reference_qsa_index_scores_python(
 
 def parity_cases() -> list[dict[str, Any]]:
     """Structured parity test matrix covering singleton, varlen, paged, and partial tails."""
-    cases: list[dict[str, Any]] = []
-    # 1. Singleton across all required M values, both direct_pages=1 and direct_pages=0,
-    #    plus partial tail blocks (visible % 64 != 0).
+    def singleton(name, m, depth_name, depth_tokens, visible, direct_pages):
+        return dict(
+            name=name, kind="singleton", m=m, depth_name=depth_name, depth_tokens=depth_tokens,
+            base_visible_blocks=visible, direct_pages=direct_pages, requests=1,
+        )
+
+    cases = []
     tail_offsets = (1, 7, 17, 31, 33, 63, 19)
     for idx, m in enumerate(PARITY_MS):
-        depth_name, depth_toks = DEPTHS[idx % len(DEPTHS)]
-        tail_blocks = tail_offsets[idx % len(tail_offsets)]
-        base_blocks = (depth_toks // COMPRESS_RATIO) - 64 + tail_blocks
-        for direct_pages in (True, False):
-            cases.append(
-                {
-                    "name": f"singleton_m{m}_{depth_name}_dp{int(direct_pages)}",
-                    "kind": "singleton",
-                    "m": m,
-                    "depth_name": depth_name,
-                    "depth_tokens": depth_toks,
-                    "base_visible_blocks": base_blocks,
-                    "direct_pages": direct_pages,
-                    "requests": 1,
-                }
-            )
-    # 2. Full depth sweep at M=80 and M=256 (singleton, direct_pages=1 & 0) across 8k/96k/185k.
+        depth_name, depth = DEPTHS[idx % len(DEPTHS)]
+        visible = depth // COMPRESS_RATIO - 64 + tail_offsets[idx % len(tail_offsets)]
+        for direct in (True, False):
+            cases.append(singleton(f"singleton_m{m}_{depth_name}_dp{int(direct)}", m, depth_name, depth, visible, direct))
+
     for m in (80, 256):
-        for depth_name, depth_toks in DEPTHS:
-            cases.append(
-                {
-                    "name": f"depth_m{m}_{depth_name}_tail37_dp1",
-                    "kind": "singleton",
-                    "m": m,
-                    "depth_name": depth_name,
-                    "depth_tokens": depth_toks,
-                    "base_visible_blocks": (depth_toks // COMPRESS_RATIO) - 27,
-                    "direct_pages": True,
-                    "requests": 1,
-                }
-            )
-    # 3. Varlen multi-request batched prefill straddling BLOCK_M=16 and BLOCK_M=32 boundaries,
-    #    including non-contiguous request order and zero-visible rows.
-    for m, req_splits, direct_pages in (
-        (5, (2, 1, 2), True),
-        (5, (2, 1, 2), False),
-        (16, (5, 6, 5), True),
-        (16, (5, 6, 5), False),
-        (17, (3, 10, 4), True),
-        (17, (3, 10, 4), False),
-        (80, (11, 23, 19, 27), True),
-        (80, (11, 23, 19, 27), False),
-        (160, (37, 45, 31, 47), True),
-        (256, (19, 63, 81, 93), True),
-        (256, (19, 63, 81, 93), False),
-    ):
-        cases.append(
-            {
-                "name": f"varlen_m{m}_r{len(req_splits)}_dp{int(direct_pages)}",
-                "kind": "varlen",
-                "m": m,
-                "req_splits": list(req_splits),
-                "depth_name": "8k",
-                "depth_tokens": 8192,
-                "direct_pages": direct_pages,
-                "requests": len(req_splits),
-            }
+        for depth_name, depth in DEPTHS:
+            cases.append(singleton(
+                f"depth_m{m}_{depth_name}_tail37_dp1", m, depth_name, depth,
+                depth // COMPRESS_RATIO - 27, True,
+            ))
+
+    def varlen(prefix, m, req_splits, direct_pages):
+        return dict(
+            name=f"{prefix}_m{m}_r{len(req_splits)}_dp{int(direct_pages)}", kind="varlen",
+            m=m, req_splits=list(req_splits), depth_name="8k", depth_tokens=8192,
+            direct_pages=direct_pages, requests=len(req_splits),
         )
-    # 4. Edge case: non-contiguous request IDs inside one tile + zero-visible & tiny-visible rows.
-    cases.append(
-        {
-            "name": "edge_zero_visible_and_noncontig_req_dp0",
-            "kind": "edge_mixed",
-            "m": 33,
-            "depth_name": "8k",
-            "depth_tokens": 8192,
-            "direct_pages": False,
-            "requests": 3,
-        }
-    )
-    # 5. Wave Q31 decode m8 coverage: exact visible boundaries (0, 1, 63, 64, 513, 4096, 32768),
-    #    M in {1, 2, 5, 6, 7, 8}, direct_pages in {0, 1}, mixed requests, and bucketed
-    #    over-launched grid (launch_visible > max_visible) matching CUDA-graph decode buckets.
-    for m, vis_blocks, launch_blocks, direct_pages in (
-        (1, 0, 4096, True),
-        (1, 1, 4096, True),
-        (2, 63, 4096, False),
-        (5, 64, 4096, True),
-        (6, 513, 4096, True),
-        (6, 513, 4096, False),
-        (7, 4096, 8192, True),
-        (7, 4096, 8192, False),
-        (8, 32768, 36864, True),
-        (8, 32768, 36864, False),
+
+    for m, splits in (
+        (5, (2, 1, 2)), (16, (5, 6, 5)), (17, (3, 10, 4)), (80, (11, 23, 19, 27)),
+        (160, (37, 45, 31, 47)), (256, (19, 63, 81, 93)),
     ):
-        cases.append(
-            {
-                "name": f"decode_m8_m{m}_vis{vis_blocks}_grid{launch_blocks}_dp{int(direct_pages)}",
-                "kind": "decode_bucket",
-                "m": m,
-                "depth_name": "185k" if vis_blocks >= 4096 else "8k",
-                "depth_tokens": 189440 if vis_blocks >= 4096 else 8192,
-                "exact_visible_blocks": vis_blocks,
-                "launch_visible_blocks": launch_blocks,
-                "direct_pages": direct_pages,
-                "requests": 1,
-            }
-        )
-    for m, req_splits, direct_pages in (
-        (7, (3, 2, 2), True),
-        (7, (3, 2, 2), False),
-        (8, (2, 3, 1, 2), True),
-        (8, (2, 3, 1, 2), False),
+        for direct in ((True,) if m == 160 else (True, False)):
+            cases.append(varlen("varlen", m, splits, direct))
+    cases.append(dict(
+        name="edge_zero_visible_and_noncontig_req_dp0", kind="edge_mixed", m=33,
+        depth_name="8k", depth_tokens=8192, direct_pages=False, requests=3,
+    ))
+
+    # Over-launched grids reproduce the fixed buckets used for CUDA graph decode.
+    for m, visible, launch, direct_modes in (
+        (1, 0, 4096, (True,)), (1, 1, 4096, (True,)), (2, 63, 4096, (False,)),
+        (5, 64, 4096, (True,)), (6, 513, 4096, (True, False)),
+        (7, 4096, 8192, (True, False)), (8, 32768, 36864, (True, False)),
     ):
-        cases.append(
-            {
-                "name": f"varlen_decode_m{m}_r{len(req_splits)}_dp{int(direct_pages)}",
-                "kind": "varlen",
-                "m": m,
-                "req_splits": list(req_splits),
-                "depth_name": "8k",
-                "depth_tokens": 8192,
-                "direct_pages": direct_pages,
-                "requests": len(req_splits),
-            }
-        )
+        depth_name, depth = ("185k", 189440) if visible >= 4096 else ("8k", 8192)
+        for direct in direct_modes:
+            cases.append(dict(
+                name=f"decode_m8_m{m}_vis{visible}_grid{launch}_dp{int(direct)}", kind="decode_bucket",
+                m=m, depth_name=depth_name, depth_tokens=depth, exact_visible_blocks=visible,
+                launch_visible_blocks=launch, direct_pages=direct, requests=1,
+            ))
+    for m, splits in ((7, (3, 2, 2)), (8, (2, 3, 1, 2))):
+        for direct in (True, False):
+            cases.append(varlen("varlen_decode", m, splits, direct))
     return cases
 
 
@@ -565,94 +499,33 @@ def execute_device_checks(
                 stream,
             )
 
-        def run_triton_direct(
-            index_q,
-            compressed_k,
-            page_table,
-            page_stride: int,
-            positions,
-            token_request,
-            scores_out,
-            scores_stride: int,
-            num_tokens: int,
-            max_visible: int,
-        ) -> None:
-            grid_y = max(1, _cdiv(max_visible, BLOCK_N))
-            if triton_direct_cubin is not None:
+        def run_triton(
+            index_q, compressed_k, page_table, page_stride, positions, token_request,
+            scores_out, scores_stride, num_tokens, max_visible, *, direct_pages,
+        ):
+            grid = (num_tokens, max(1, _cdiv(max_visible, BLOCK_N)), 1)
+            args = [
+                index_q, compressed_k, page_table, page_stride, positions, token_request,
+                scores_out, scores_stride,
+            ]
+            if direct_pages and triton_direct_cubin is not None:
                 spec, _ = triton_direct_cubin
                 hidden_ptrs = [
                     buf.data_ptr() if isinstance(buf, torch.Tensor) else int(buf)
                     for buf in triton_direct_scratch
                 ]
                 driver.launch(
-                    triton_direct_cubin,
-                    (num_tokens, grid_y, 1),
-                    (int(spec["num_warps"]) * 32, 1, 1),
-                    int(spec["shared_memory_bytes"]),
-                    [
-                        index_q,
-                        compressed_k,
-                        page_table,
-                        page_stride,
-                        positions,
-                        token_request,
-                        scores_out,
-                        scores_stride,
-                    ],
-                    stream,
-                    hidden_ptrs=hidden_ptrs,
+                    triton_direct_cubin, grid, (int(spec["num_warps"]) * 32, 1, 1),
+                    int(spec["shared_memory_bytes"]), args, stream, hidden_ptrs=hidden_ptrs,
                 )
-            else:
-                qsa_index_scores_direct_kernel[(num_tokens, grid_y, 1)](
-                    index_q,
-                    compressed_k,
-                    page_table,
-                    page_stride,
-                    positions,
-                    token_request,
-                    scores_out,
-                    scores_stride,
-                    INDEX_HEADS=INDEX_HEADS,
-                    HEADS_PAD=16,
-                    D=INDEX_DIM,
-                    RATIO=COMPRESS_RATIO,
-                    PAGE=PAGE,
-                    BLOCK_N=BLOCK_N,
-                    num_warps=4,
-                    num_stages=2,
-                    enable_fp_fusion=False,
-                )
+                return
 
-        def run_triton_paged(
-            index_q,
-            compressed_k,
-            page_table,
-            page_stride: int,
-            positions,
-            token_request,
-            scores_out,
-            scores_stride: int,
-            num_tokens: int,
-            max_visible: int,
-        ) -> None:
-            grid_y = max(1, _cdiv(max_visible, BLOCK_N))
-            qsa_index_scores_kernel[(num_tokens, grid_y, 1)](
-                index_q,
-                compressed_k,
-                page_table,
-                page_stride,
-                positions,
-                token_request,
-                scores_out,
-                scores_stride,
-                INDEX_HEADS=INDEX_HEADS,
-                HEADS_PAD=16,
-                D=INDEX_DIM,
-                RATIO=COMPRESS_RATIO,
-                PAGE=PAGE,
-                BLOCK_N=BLOCK_N,
-                num_warps=4,
-                num_stages=2,
+            kernel = qsa_index_scores_direct_kernel if direct_pages else qsa_index_scores_kernel
+            options = {"enable_fp_fusion": False} if direct_pages else {}
+            kernel[grid](
+                *args, INDEX_HEADS=INDEX_HEADS, HEADS_PAD=16, D=INDEX_DIM,
+                RATIO=COMPRESS_RATIO, PAGE=PAGE, BLOCK_N=BLOCK_N, num_warps=4, num_stages=2,
+                **options,
             )
 
         gen = torch.Generator(device=device)
@@ -688,7 +561,7 @@ def execute_device_checks(
             direct_pages = case["direct_pages"]
             reqs = case["requests"]
 
-            if case["kind"] == "singleton":
+            if case["kind"] in ("singleton", "decode_bucket"):
                 depth_toks = case["depth_tokens"]
                 pages = depth_toks // PAGE
                 cblocks = depth_toks // COMPRESS_RATIO
@@ -696,38 +569,17 @@ def execute_device_checks(
                 if direct_pages:
                     page_table = torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0)
                 else:
-                    perm = torch.randperm(pages, device=device, generator=gen).to(torch.int32)
-                    page_table = perm.unsqueeze(0)
-                base_vis = case["base_visible_blocks"]
-                # Monotonic positions ending near base_vis, ensuring partial tail blocks.
-                base_pos = max(0, base_vis * COMPRESS_RATIO - m)
-                positions = torch.arange(base_pos, base_pos + m, dtype=torch.int32, device=device)
+                    page_table = torch.randperm(pages, device=device, generator=gen).to(torch.int32).unsqueeze(0)
                 token_request = torch.zeros((m,), dtype=torch.int32, device=device)
                 page_stride = pages
                 scores_stride = cblocks
-            elif case["kind"] == "decode_bucket":
-                depth_toks = case["depth_tokens"]
-                pages = depth_toks // PAGE
-                cblocks = depth_toks // COMPRESS_RATIO
-                k_buf = k_large[:cblocks]
-                if direct_pages:
-                    page_table = torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0)
+                if case["kind"] == "singleton":
+                    base_pos = max(0, case["base_visible_blocks"] * COMPRESS_RATIO - m)
+                    positions = torch.arange(base_pos, base_pos + m, dtype=torch.int32, device=device)
                 else:
-                    perm = torch.randperm(pages, device=device, generator=gen).to(torch.int32)
-                    page_table = perm.unsqueeze(0)
-                exact_vis = case["exact_visible_blocks"]
-                if exact_vis == 0:
-                    positions = torch.zeros((m,), dtype=torch.int32, device=device)
-                else:
-                    top_pos = exact_vis * COMPRESS_RATIO - 1
-                    positions = torch.tensor(
-                        [max(0, top_pos - (m - 1 - i)) for i in range(m)],
-                        dtype=torch.int32,
-                        device=device,
-                    )
-                token_request = torch.zeros((m,), dtype=torch.int32, device=device)
-                page_stride = pages
-                scores_stride = max(cblocks, case["launch_visible_blocks"])
+                    top_pos = case["exact_visible_blocks"] * COMPRESS_RATIO - 1
+                    positions = torch.arange(top_pos - m + 1, top_pos + 1, dtype=torch.int32, device=device).clamp_min_(0)
+                    scores_stride = max(cblocks, case["launch_visible_blocks"])
             elif case["kind"] == "varlen":
                 k_buf = k_varlen
                 page_stride = varlen_pages
@@ -800,41 +652,18 @@ def execute_device_checks(
                 index_q, k_buf, page_table, positions, token_request, scores_stride, direct_pages
             )
             scores_triton = torch.full((m, scores_stride), SENTINEL, dtype=torch.float32, device=device)
-            scores_m1 = torch.full((m, scores_stride), SENTINEL, dtype=torch.float32, device=device)
-            scores_m8 = torch.full((m, scores_stride), SENTINEL, dtype=torch.float32, device=device)
-            scores_m16 = torch.full((m, scores_stride), SENTINEL, dtype=torch.float32, device=device)
-            scores_m32 = torch.full((m, scores_stride), SENTINEL, dtype=torch.float32, device=device)
-
-            if direct_pages:
-                run_triton_direct(
-                    index_q, k_buf, page_table, page_stride, positions, token_request,
-                    scores_triton, scores_stride, m, launch_visible,
+            tile_sizes = (1, 8, 16, 32)
+            scores = {tile: torch.full_like(scores_triton, SENTINEL) for tile in tile_sizes}
+            inputs = (index_q, k_buf, page_table, page_stride, positions, token_request)
+            run_triton(
+                *inputs, scores_triton, scores_stride, m, launch_visible, direct_pages=direct_pages,
+            )
+            for tile in tile_sizes:
+                run_cuda_kernel(
+                    f"qsa_index_scores_m{tile}_cuda", tile, *inputs,
+                    scores[tile], scores_stride, m, launch_visible, direct_pages,
                 )
-            else:
-                run_triton_paged(
-                    index_q, k_buf, page_table, page_stride, positions, token_request,
-                    scores_triton, scores_stride, m, launch_visible,
-                )
-            run_cuda_kernel(
-                "qsa_index_scores_m1_cuda", 1,
-                index_q, k_buf, page_table, page_stride, positions, token_request,
-                scores_m1, scores_stride, m, launch_visible, direct_pages,
-            )
-            run_cuda_kernel(
-                "qsa_index_scores_m8_cuda", 8,
-                index_q, k_buf, page_table, page_stride, positions, token_request,
-                scores_m8, scores_stride, m, launch_visible, direct_pages,
-            )
-            run_cuda_kernel(
-                "qsa_index_scores_m16_cuda", 16,
-                index_q, k_buf, page_table, page_stride, positions, token_request,
-                scores_m16, scores_stride, m, launch_visible, direct_pages,
-            )
-            run_cuda_kernel(
-                "qsa_index_scores_m32_cuda", 32,
-                index_q, k_buf, page_table, page_stride, positions, token_request,
-                scores_m32, scores_stride, m, launch_visible, direct_pages,
-            )
+            scores_m1, scores_m8, scores_m16, scores_m32 = (scores[tile] for tile in tile_sizes)
             torch.cuda.synchronize(device)
 
             m1_vs_pt = float((scores_m1 - ref_pt).abs().max().item())
@@ -907,45 +736,20 @@ def execute_device_checks(
                 k_view = k_large[:cblocks]
                 pt_view = page_table_bench[:, :pages].contiguous()
 
-                def bench_triton_direct() -> None:
-                    run_triton_direct(
-                        index_q, k_view, pt_view, pages, positions, token_request,
-                        scores_out, cblocks, m, cblocks,
+                inputs = (index_q, k_view, pt_view, pages, positions, token_request)
+                triton_us = _median_us(
+                    lambda: run_triton(*inputs, scores_out, cblocks, m, cblocks, direct_pages=True),
+                    warmup=warmup, iters=iters,
+                )
+                cuda_us = {}
+                for tile in (1, 8, 16, 32):
+                    cuda_us[tile] = _median_us(
+                        lambda: run_cuda_kernel(
+                            f"qsa_index_scores_m{tile}_cuda", tile, *inputs, scores_out, cblocks, m, cblocks, True,
+                        ),
+                        warmup=warmup, iters=iters,
                     )
-
-                def bench_m1() -> None:
-                    run_cuda_kernel(
-                        "qsa_index_scores_m1_cuda", 1,
-                        index_q, k_view, pt_view, pages, positions, token_request,
-                        scores_out, cblocks, m, cblocks, True,
-                    )
-
-                def bench_m8() -> None:
-                    run_cuda_kernel(
-                        "qsa_index_scores_m8_cuda", 8,
-                        index_q, k_view, pt_view, pages, positions, token_request,
-                        scores_out, cblocks, m, cblocks, True,
-                    )
-
-                def bench_m16() -> None:
-                    run_cuda_kernel(
-                        "qsa_index_scores_m16_cuda", 16,
-                        index_q, k_view, pt_view, pages, positions, token_request,
-                        scores_out, cblocks, m, cblocks, True,
-                    )
-
-                def bench_m32() -> None:
-                    run_cuda_kernel(
-                        "qsa_index_scores_m32_cuda", 32,
-                        index_q, k_view, pt_view, pages, positions, token_request,
-                        scores_out, cblocks, m, cblocks, True,
-                    )
-
-                triton_us = _median_us(bench_triton_direct, warmup=warmup, iters=iters)
-                m1_us = _median_us(bench_m1, warmup=warmup, iters=iters)
-                m8_us = _median_us(bench_m8, warmup=warmup, iters=iters)
-                m16_us = _median_us(bench_m16, warmup=warmup, iters=iters)
-                m32_us = _median_us(bench_m32, warmup=warmup, iters=iters)
+                m1_us, m8_us, m16_us, m32_us = (cuda_us[tile] for tile in (1, 8, 16, 32))
                 bench_results.append(
                     {
                         "m": m,

@@ -302,11 +302,6 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
         prefill_splits(tokens, max_position, self.sm_count)
     }
 
-    #[cfg(test)]
-    pub fn decode_splits(&self, tokens: u32, mode: QsaDecodeCudaSplits) -> u32 {
-        self.decode_splits_with_v2(tokens, mode, false)
-    }
-
     pub fn decode_splits_with_v2(&self, tokens: u32, mode: QsaDecodeCudaSplits, v2: bool) -> u32 {
         mode.resolve_with_v2(tokens, self.sm_count, v2, self.max_splits)
     }
@@ -487,11 +482,6 @@ pub(crate) fn write_mock_pack(directory: &Path) {
 #[cfg(test)]
 pub(crate) fn write_mock_pack_legacy_16(directory: &Path) {
     write_mock_pack_inner(directory, qsa::MAX_SPLITS, false);
-}
-
-#[cfg(test)]
-pub(crate) fn write_mock_pack_without_tc(directory: &Path) {
-    write_mock_pack_inner(directory, CUDA_MAX_SPLITS, false);
 }
 
 #[cfg(test)]

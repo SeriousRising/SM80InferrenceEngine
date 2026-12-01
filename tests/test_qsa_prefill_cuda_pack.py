@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
+from _cuda_pack_fixtures import assert_build_dispatch, dry_run, assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, qsa_prefill_cuda, test_qsa_prefill_cuda
 
@@ -50,26 +50,7 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
                 self.assertEqual(kernel["sha256"], expected_sha)
             # Verify tools/build_kernels.py --set qsa_prefill_cuda dispatches properly.
             self.assertIn("qsa_prefill_cuda", build_kernels.KERNEL_SETS)
-            out_dir2 = tmp_path / "via_build_kernels"
-            env = {**os.environ, "NVCC": str(fake_nvcc)}
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "tools" / "build_kernels.py"),
-                    "--set",
-                    "qsa_prefill_cuda",
-                    "--out",
-                    str(out_dir2),
-                ],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("wrote 3 kernels", proc.stdout)
-            saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved, manifest)
+            assert_build_dispatch(self, "qsa_prefill_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 3)
 
     def test_fast_exp2_build_is_isolated_and_checks_spills(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -111,24 +92,14 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             self.assertIn("requires --set qsa_prefill_cuda", invalid.stderr)
 
     def test_test_qsa_prefill_cuda_default_dry_run_writes_no_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "test_qsa_prefill_cuda.py")],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            payload = json.loads(proc.stdout)
-            self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(payload["m_values"], [1, 16, 64, 80])
-            self.assertEqual(payload["visible_blocks"], [20, 512, 2048, 46080])
-            self.assertEqual(payload["decode_sweep_ms"], [1, 5, 7, 20, 40])
-            self.assertEqual(payload["decode_sweep_splits"], [1, 2, 4, 8, 16, 32])
-            self.assertEqual(len(payload["decode_sweep"]), 5)
-            self.assertEqual(len(payload["kernels"]), 3)
-            self.assertEqual(len(payload["matrix"]), 16)
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+        payload = dry_run(self, "test_qsa_prefill_cuda.py")
+        self.assertEqual(payload["m_values"], [1, 16, 64, 80])
+        self.assertEqual(payload["visible_blocks"], [20, 512, 2048, 46080])
+        self.assertEqual(payload["decode_sweep_ms"], [1, 5, 7, 20, 40])
+        self.assertEqual(payload["decode_sweep_splits"], [1, 2, 4, 8, 16, 32])
+        self.assertEqual(len(payload["decode_sweep"]), 5)
+        self.assertEqual(len(payload["kernels"]), 3)
+        self.assertEqual(len(payload["matrix"]), 16)
 
     def test_decode_splits_static_wave_balancing_on_74_sms(self):
         self.assertEqual(test_qsa_prefill_cuda.decode_splits(1, 74), 8)

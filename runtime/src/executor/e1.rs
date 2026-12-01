@@ -117,21 +117,6 @@ pub fn run_e1_comparison_with_bench(
     run_e1_with_executor_and_bench(executor, input_path, expected_path, benchmark_steps, timing)
 }
 
-#[cfg(test)]
-pub(super) fn run_e1_with_executor(
-    executor: Layer0Executor<'_>,
-    input_path: impl AsRef<Path>,
-    expected_path: impl AsRef<Path>,
-) -> Result<E1Report, ExecutorError> {
-    run_e1_with_executor_and_bench(
-        executor,
-        input_path,
-        expected_path,
-        0,
-        PhaseTiming::default(),
-    )
-}
-
 fn run_e1_with_executor_and_bench(
     mut executor: Layer0Executor<'_>,
     input_path: impl AsRef<Path>,

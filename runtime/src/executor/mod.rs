@@ -2892,17 +2892,6 @@ pub(crate) struct FlattenedInjections {
     pub has_pending: Vec<i32>,
 }
 
-/// Validates `injections` (one per layer after the first) against the batch's token
-/// counts and flattens them for upload. Pure: no driver calls.
-#[cfg(test)]
-pub(crate) fn flatten_injections(
-    token_counts: &[usize],
-    layers: usize,
-    injections: &[LayerInjection],
-) -> Result<FlattenedInjections, ExecutorError> {
-    flatten_injections_with_flat(token_counts, layers, injections, MAX_FLAT_ROWS)
-}
-
 pub(crate) fn flatten_injections_with_flat(
     token_counts: &[usize],
     layers: usize,
@@ -3599,16 +3588,6 @@ struct MtpBatchChainBuffers<'ctx> {
 }
 
 impl<'ctx> MtpBatchChainBuffers<'ctx> {
-    #[cfg(test)]
-    fn device_bytes() -> usize {
-        let slots = MTP_SINGLE_GRAPH_MAX_STEPS * MAX_MTP_BATCH_CHAIN;
-        MAX_MTP_BATCH_CHAIN * size_of::<i32>()
-            + slots * size_of::<f64>()
-            + MAX_MTP_BATCH_CHAIN * 4 * size_of::<f32>()
-            + 2 * slots * size_of::<i32>()
-            + slots * sample::TOP_K_MAX * (size_of::<f32>() + size_of::<i32>())
-    }
-
     fn allocate(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
         let slots = MTP_SINGLE_GRAPH_MAX_STEPS * MAX_MTP_BATCH_CHAIN;
         let k_elems = slots * sample::TOP_K_MAX;
@@ -3793,14 +3772,6 @@ struct BatchPresenceTopkBuffers<'ctx> {
 }
 
 impl<'ctx> BatchPresenceTopkBuffers<'ctx> {
-    #[cfg(test)]
-    fn device_bytes() -> usize {
-        MAX_REQUESTS * topk_cuda::PRESENCE_MASK_WORDS * size_of::<u32>()
-            + 2 * topk_cuda::MAX_BATCH_TOPK_ROWS * size_of::<i32>()
-            + MAX_REQUESTS * topk_cuda::MAX_PRESENCE_STEP_TOKENS * size_of::<i32>()
-            + topk_cuda::MAX_BATCH_TOPK_ROWS * size_of::<f32>()
-    }
-
     fn allocate(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
         let mut masks_host = Vec::with_capacity(MAX_REQUESTS);
         for _ in 0..MAX_REQUESTS {
@@ -9390,11 +9361,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             .map(|pool| PlePrefetcher::from_pool(Arc::clone(pool)))
     }
 
-    #[cfg(test)]
-    pub(crate) fn ple_pool(&self) -> Option<&Arc<PleGatherPool>> {
-        self.ple_pool.as_ref()
-    }
-
     pub fn tolerance(&self, name: &str) -> Option<Tolerance> {
         self.tolerances.get(name).copied()
     }
@@ -11611,14 +11577,6 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     #[cfg(test)]
-    pub(crate) fn peer_staging_raw_address(&self) -> Option<u64> {
-        self.scratch
-            .peer_staging
-            .as_ref()
-            .map(DeviceBuffer::raw_address)
-    }
-
-    #[cfg(test)]
     pub(crate) fn streams_a_raw_address(&self) -> u64 {
         self.scratch.streams_a.raw_address()
     }
@@ -12083,41 +12041,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             main_res?;
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn peer_recv_staging_raw_address(&self) -> Option<u64> {
-        self.scratch
-            .peer_recv_staging
-            .as_ref()
-            .map(DeviceBuffer::raw_address)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn peer_dma_stream_raw_handle(&self) -> Option<usize> {
-        self.peer_dma.as_ref().map(|dma| dma.stream.raw_handle())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mtp_embed_device_raw_address(&self) -> Option<u64> {
-        self.scratch
-            .mtp_embed_device
-            .as_ref()
-            .map(DeviceBuffer::raw_address)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mtp_embed_dma_stream_raw_handle(&self) -> Option<usize> {
-        self.mtp_embed_dma
-            .as_ref()
-            .map(|dma| dma.stream.raw_handle())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_preloaded_peer_payload(&self) -> bool {
-        self.peer_dma
-            .as_ref()
-            .is_some_and(|dma| dma.preloaded.borrow().is_some())
     }
 
     pub fn bench_step(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
@@ -21719,33 +21642,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.launch_spec_on(&self.stream, name, spec, m, b, n, arguments)
     }
 
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn launch_qsa_prep_overlap(
-        &self,
-        position: usize,
-        layer: u32,
-        aux: &MoeAuxStream<'ctx>,
-        qk_op: (&str, u32, u32, u32, &[qsa::Operand]),
-        prep_op: (&str, u32, u32, u32, &[qsa::Operand]),
-    ) -> Result<(), ExecutorError> {
-        self.launch_qsa_prep_overlap_with(position, layer, aux, qk_op, prep_op, false)
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn launch_qsa_prep_overlap_with(
-        &self,
-        position: usize,
-        layer: u32,
-        aux: &MoeAuxStream<'ctx>,
-        qk_op: (&str, u32, u32, u32, &[qsa::Operand]),
-        prep_op: (&str, u32, u32, u32, &[qsa::Operand]),
-        extended_ring: bool,
-    ) -> Result<(), ExecutorError> {
-        self.launch_qsa_prep_overlap_for(position, layer, aux, qk_op, prep_op, extended_ring, false)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn launch_qsa_prep_overlap_for(
         &self,
@@ -23994,15 +23890,6 @@ impl<'a, 'ctx> QsaOperand<'a, 'ctx> {
             Self::F32(buffer) => buffer.as_arg(),
         }
     }
-
-    #[cfg(test)]
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Bf16(_) => "*bf16",
-            Self::I32(_) => "*i32",
-            Self::F32(_) => "*fp32",
-        }
-    }
 }
 
 const GDN_DELTA_BANKS: usize = 2;
@@ -25084,23 +24971,6 @@ struct DeviceGroupUploader<'ctx> {
 }
 
 impl<'ctx> DeviceGroupUploader<'ctx> {
-    #[cfg(test)]
-    fn new(
-        ctx: &'ctx Context,
-        device_total: u64,
-        device_largest: u64,
-        max_staged_bytes: usize,
-    ) -> Result<Self, ExecutorError> {
-        Self::new_with_options(
-            ctx,
-            device_total,
-            device_largest,
-            max_staged_bytes,
-            false,
-            None,
-        )
-    }
-
     fn new_with_options(
         ctx: &'ctx Context,
         device_total: u64,
@@ -25142,11 +25012,6 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
 
     fn staging_capacity(&self) -> usize {
         self.staging_bytes
-    }
-
-    #[cfg(test)]
-    fn slot_count(&self) -> usize {
-        self.staging_buffers.len()
     }
 
     fn enqueue_inline_group(

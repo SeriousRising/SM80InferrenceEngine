@@ -1259,6 +1259,7 @@ impl<'ctx> Stream<'ctx> {
         self.inner.record()
     }
 
+    #[cfg(test)]
     pub(crate) fn raw_handle(&self) -> usize {
         self.inner.handle.get() as usize
     }

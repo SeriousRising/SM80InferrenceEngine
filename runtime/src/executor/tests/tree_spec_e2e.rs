@@ -273,9 +273,7 @@ fn mtp_tree_rank0_verify_and_commit_tree_launches_tree_kernels_and_tracks_branch
     );
 }
 
-#[test]
-fn mtp_tree_rank1_presence_penalized_verify_launches_tree_topk_and_compacts_streams() {
-    let ctx = context();
+fn tree_rank1(ctx: &Context, mtp_tree: MtpTreeConfig) -> Layer0Executor<'_> {
     let k8_layer0 = kernels_with_k8();
     let (gdn_dir, qsa_cuda_dir, topk_dir) = tree_pack_dirs();
     let qsa_triton = qsa_kernels();
@@ -298,15 +296,24 @@ fn mtp_tree_rank1_presence_penalized_verify_launches_tree_topk_and_compacts_stre
         slots: Some(4),
         max_decode_tokens: Some(8),
         c1_shared_recurrent_k8: true,
-        mtp_tree: MtpTreeConfig {
+        mtp_tree,
+        ..ExecutorOptions::default()
+    };
+    load_with(ctx, &pkg, &k8_layer0, &opts).unwrap()
+}
+
+#[test]
+fn mtp_tree_rank1_presence_penalized_verify_launches_tree_topk_and_compacts_streams() {
+    let ctx = context();
+    let mut exec = tree_rank1(
+        &ctx,
+        MtpTreeConfig {
             enabled: true,
             topology: MtpTreeTopology::DeepAsym,
             branch_threshold: 0.80,
             ..MtpTreeConfig::default()
         },
-        ..ExecutorOptions::default()
-    };
-    let mut exec = load_with(&ctx, &pkg, &k8_layer0, &opts).unwrap();
+    );
     let req = exec.acquire().unwrap();
     exec.initialize_fresh(req).unwrap();
     let sampling = Sampling {
@@ -646,29 +653,9 @@ fn mtp_prefill_cache_only_stops_after_qsa_index_ring_write() {
 #[test]
 fn commit_tree_records_sync_event_for_streams_compaction() {
     let ctx = context();
-    let k8_layer0 = kernels_with_k8();
-    let (gdn_dir, qsa_cuda_dir, topk_dir) = tree_pack_dirs();
-    let qsa_triton = qsa_kernels();
-    let pkg = rank1_package();
-
-    let opts = ExecutorOptions {
-        final_head: true,
-        head_multi: true,
-        fast_commit: true,
-        gdn_kernels: GdnKernels::CudaWarp,
-        gdn_decode_fast: true,
-        gdn_cuda_kernels: Some(gdn_dir.0.clone()),
-        qsa_kernels: Some(qsa_triton.0.clone()),
-        qsa_cuda_select: true,
-        qsa_cuda_kernels: Some(qsa_cuda_dir.0.clone()),
-        fast_draft_sampling: true,
-        fast_presence_topk20: true,
-        topk_cuda_kernels: Some(topk_dir.0.clone()),
-        max_context: Some(8192),
-        slots: Some(4),
-        max_decode_tokens: Some(8),
-        c1_shared_recurrent_k8: true,
-        mtp_tree: MtpTreeConfig {
+    let mut exec = tree_rank1(
+        &ctx,
+        MtpTreeConfig {
             enabled: true,
             topology: MtpTreeTopology::Fork5,
             branch_threshold: 0.80,
@@ -676,9 +663,7 @@ fn commit_tree_records_sync_event_for_streams_compaction() {
             deep_sampled: true,
             ..MtpTreeConfig::default()
         },
-        ..ExecutorOptions::default()
-    };
-    let mut exec = load_with(&ctx, &pkg, &k8_layer0, &opts).unwrap();
+    );
     let req = exec.acquire().unwrap();
     exec.initialize_fresh(req).unwrap();
 

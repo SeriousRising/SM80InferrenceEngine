@@ -8,7 +8,6 @@ ties, -0.0, NaNs, pruned 65536 vocab, and full 248320 vocab, and time each shape
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 from pathlib import Path
 import sys
@@ -18,11 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools._cuda_test_common import Driver, argument_pointers as _arg_array, parse_ptxas_v, verify_ptxas
+from tools._cuda_test_common import Driver, parse_ptxas_v, time_batched_us, verify_ptxas
 from tools.topk_cuda import (
     CHAIN_HC_STREAMS,
     CHAIN_HIDDEN_SIZE,
-    CHAIN_LINK_THREADS,
     TOPK_CANDIDATES,
     TOPK_FAST_CANDIDATES,
     TOPK_MAX_SPLITS,
@@ -48,71 +46,18 @@ TOPK20_CASES = [
     {"name": "topk20_nan_row", "m": 3, "v": 65664, "mapped": 1, "special": "nan"},
 ]
 
+def penalized_case(name, m, *, penalty=1.5, has_step_tokens=1, special="normal"):
+    return dict(
+        name=name, m=m, v=248320, penalty=penalty, has_step_tokens=has_step_tokens, special=special,
+    )
+
+
 PENALIZED_TOPK20_CASES = [
-    {
-        "name": "penalized_topk20_m1_v248320",
-        "m": 1,
-        "v": 248320,
-        "penalty": 1.5,
-        "has_step_tokens": 1,
-        "special": "normal",
-    },
-    {
-        "name": "penalized_topk20_m5_v248320",
-        "m": 5,
-        "v": 248320,
-        "penalty": 1.5,
-        "has_step_tokens": 1,
-        "special": "normal",
-    },
-    {
-        "name": "penalized_topk20_m7_v248320",
-        "m": 7,
-        "v": 248320,
-        "penalty": 1.5,
-        "has_step_tokens": 1,
-        "special": "normal",
-    },
-    {
-        "name": "penalized_topk20_m8_v248320",
-        "m": 8,
-        "v": 248320,
-        "penalty": 1.5,
-        "has_step_tokens": 1,
-        "special": "normal",
-    },
-    {
-        "name": "penalized_topk20_m5_non_dyadic_0p7",
-        "m": 5,
-        "v": 248320,
-        "penalty": 0.7,
-        "has_step_tokens": 1,
-        "special": "normal",
-    },
-    {
-        "name": "penalized_topk20_m5_no_step_tokens",
-        "m": 5,
-        "v": 248320,
-        "penalty": 1.5,
-        "has_step_tokens": 0,
-        "special": "normal",
-    },
-    {
-        "name": "penalized_topk20_ties_and_neg_zero",
-        "m": 5,
-        "v": 248320,
-        "penalty": 1.5,
-        "has_step_tokens": 1,
-        "special": "ties",
-    },
-    {
-        "name": "penalized_topk20_nan_row",
-        "m": 3,
-        "v": 248320,
-        "penalty": 1.5,
-        "has_step_tokens": 1,
-        "special": "nan",
-    },
+    *(penalized_case(f"penalized_topk20_m{m}_v248320", m) for m in (1, 5, 7, 8)),
+    penalized_case("penalized_topk20_m5_non_dyadic_0p7", 5, penalty=0.7),
+    penalized_case("penalized_topk20_m5_no_step_tokens", 5, has_step_tokens=0),
+    penalized_case("penalized_topk20_ties_and_neg_zero", 5, special="ties"),
+    penalized_case("penalized_topk20_nan_row", 3, special="nan"),
 ]
 
 ARGMAX_CASES = [
@@ -133,41 +78,18 @@ GATHER_LAST_ROWS_CASES = [
     {"name": "gather_b8_uneven", "lens": [2, 5, 1, 3, 4, 2, 5, 3]},
 ]
 
+def chain_batch_case(name, step_idx, req_greedy, *, is_greedy=0, advance=1, **edge):
+    return dict(
+        name=name, batch=len(req_greedy), step_idx=step_idx, is_greedy=is_greedy,
+        req_greedy=req_greedy, advance=advance, **edge,
+    )
+
+
 CHAIN_LINK_BATCH_CASES = [
-    {
-        "name": "chain_batch_b4_all_greedy_step0",
-        "batch": 4,
-        "step_idx": 0,
-        "is_greedy": 1,
-        "req_greedy": [1, 1, 1, 1],
-        "advance": 1,
-    },
-    {
-        "name": "chain_batch_b8_all_greedy_step2",
-        "batch": 8,
-        "step_idx": 2,
-        "is_greedy": 1,
-        "req_greedy": [1] * 8,
-        "advance": 1,
-    },
-    {
-        "name": "chain_batch_b8_mixed_sampled_greedy_step0",
-        "batch": 8,
-        "step_idx": 0,
-        "is_greedy": 0,
-        "req_greedy": [0, 1, 0, 0, 1, 0, 1, 0],
-        "advance": 1,
-        "ties": True,
-    },
-    {
-        "name": "chain_batch_b4_sampled_nan_final",
-        "batch": 4,
-        "step_idx": 3,
-        "is_greedy": 0,
-        "req_greedy": [0, 0, 0, 0],
-        "advance": 0,
-        "nan_req": 2,
-    },
+    chain_batch_case("chain_batch_b4_all_greedy_step0", 0, [1] * 4, is_greedy=1),
+    chain_batch_case("chain_batch_b8_all_greedy_step2", 2, [1] * 8, is_greedy=1),
+    chain_batch_case("chain_batch_b8_mixed_sampled_greedy_step0", 0, [0, 1, 0, 0, 1, 0, 1, 0], ties=True),
+    chain_batch_case("chain_batch_b4_sampled_nan_final", 3, [0] * 4, advance=0, nan_req=2),
 ]
 
 PENALIZED_BATCH_TOPK20_CASES = [
@@ -200,138 +122,53 @@ CHAIN_LINK_CASES = [
     {"name": "chain_sampled_nan_fallback", "step_idx": 2, "src_row": 0, "is_greedy": 0, "advance": 0},
 ]
 
+def chain_link_case(name, row, *, is_greedy, step_idx=0, src_row=-1, advance=1, **edge):
+    return dict(
+        name=name, step_idx=step_idx, src_row=src_row, absorb_last_row=row,
+        is_greedy=is_greedy, advance=advance, **edge,
+    )
+
+
 CHAIN_LINK_V2_CASES = [
-    *[
-        {
-            "name": f"chain_v2_greedy_absorb_row{row}",
-            "step_idx": 0,
-            "src_row": -1,
-            "absorb_last_row": row,
-            "is_greedy": 1,
-            "advance": 1,
-        }
+    *(chain_link_case(f"chain_v2_greedy_absorb_row{row}", row, is_greedy=1) for row in range(7)),
+    *(
+        chain_link_case(f"chain_v2_sampled_absorb_row{row}", row, is_greedy=0, ties=row == 2)
         for row in range(7)
-    ],
-    *[
-        {
-            "name": f"chain_v2_sampled_absorb_row{row}",
-            "step_idx": 0,
-            "src_row": -1,
-            "absorb_last_row": row,
-            "is_greedy": 0,
-            "advance": 1,
-            "ties": row == 2,
-        }
-        for row in range(7)
-    ],
-    {
-        "name": "chain_v2_greedy_advance0_untouched",
-        "step_idx": 0,
-        "src_row": -1,
-        "absorb_last_row": 5,
-        "is_greedy": 1,
-        "advance": 0,
-    },
-    {
-        "name": "chain_v2_sampled_step1_direct",
-        "step_idx": 1,
-        "src_row": 0,
-        "absorb_last_row": 5,
-        "is_greedy": 0,
-        "advance": 1,
-    },
+    ),
+    chain_link_case("chain_v2_greedy_advance0_untouched", 5, is_greedy=1, advance=0),
+    chain_link_case("chain_v2_sampled_step1_direct", 5, is_greedy=0, step_idx=1, src_row=0),
 ]
 
 CHAIN_LINK_V3_CASES = [
-    *[
-        {
-            "name": f"chain_v3_greedy_absorb_row{row}",
-            "step_idx": 0,
-            "src_row": -1,
-            "absorb_last_row": row,
-            "is_greedy": 1,
-            "advance": 1,
-            "top_k": 20,
-        }
+    *(
+        chain_link_case(f"chain_v3_greedy_absorb_row{row}", row, is_greedy=1, top_k=20)
         for row in range(7)
-    ],
-    *[
-        {
-            "name": f"chain_v3_sampled_topk{top_k}_absorb_row{row}",
-            "step_idx": 0,
-            "src_row": -1,
-            "absorb_last_row": row,
-            "is_greedy": 0,
-            "advance": 1,
-            "top_k": top_k,
-            "ties": row == 2,
-        }
+    ),
+    *(
+        chain_link_case(
+            f"chain_v3_sampled_topk{top_k}_absorb_row{row}", row, is_greedy=0, top_k=top_k, ties=row == 2,
+        )
         for top_k in (1, 5, 20, 64)
         for row in (0, 2, 6)
-    ],
-    {
-        "name": "chain_v3_sampled_topk20_nan_fallback",
-        "step_idx": 1,
-        "src_row": 0,
-        "absorb_last_row": 3,
-        "is_greedy": 0,
-        "advance": 0,
-        "top_k": 20,
-        "nan": True,
-    },
-    {
-        "name": "chain_v3_sampled_topk20_padded_tail",
-        "step_idx": 2,
-        "src_row": 0,
-        "absorb_last_row": 4,
-        "is_greedy": 0,
-        "advance": 1,
-        "top_k": 20,
-        "topk20_padded": True,
-    },
+    ),
+    chain_link_case(
+        "chain_v3_sampled_topk20_nan_fallback", 3, is_greedy=0, step_idx=1, src_row=0,
+        advance=0, top_k=20, nan=True,
+    ),
+    chain_link_case(
+        "chain_v3_sampled_topk20_padded_tail", 4, is_greedy=0, step_idx=2, src_row=0,
+        top_k=20, topk20_padded=True,
+    ),
 ]
 
 CHAIN_LINK_V4_CASES = [
-    *[
-        {
-            "name": f"chain_v4_greedy_fused_norm_row{row}",
-            "step_idx": 0,
-            "src_row": -1,
-            "absorb_last_row": row,
-            "is_greedy": 1,
-            "advance": 1,
-            "top_k": 20,
-        }
+    *(
+        chain_link_case(f"chain_v4_greedy_fused_norm_row{row}", row, is_greedy=1, top_k=20)
         for row in (0, 2, 6)
-    ],
-    {
-        "name": "chain_v4_sampled_fused_norm_row3",
-        "step_idx": 0,
-        "src_row": -1,
-        "absorb_last_row": 3,
-        "is_greedy": 0,
-        "advance": 1,
-        "top_k": 20,
-        "ties": True,
-    },
-    {
-        "name": "chain_v4_step2_fused_norm",
-        "step_idx": 2,
-        "src_row": 0,
-        "absorb_last_row": 5,
-        "is_greedy": 1,
-        "advance": 1,
-        "top_k": 20,
-    },
-    {
-        "name": "chain_v4_advance0_skips_norm",
-        "step_idx": 5,
-        "src_row": 0,
-        "absorb_last_row": 5,
-        "is_greedy": 1,
-        "advance": 0,
-        "top_k": 20,
-    },
+    ),
+    chain_link_case("chain_v4_sampled_fused_norm_row3", 3, is_greedy=0, top_k=20, ties=True),
+    chain_link_case("chain_v4_step2_fused_norm", 5, is_greedy=1, step_idx=2, src_row=0, top_k=20),
+    chain_link_case("chain_v4_advance0_skips_norm", 5, is_greedy=1, step_idx=5, src_row=0, advance=0, top_k=20),
 ]
 
 
@@ -377,6 +214,19 @@ def reference_draft_pick(
     return picked, out_vals, out_ids
 
 
+def reference_topk_row(row, count):
+    import torch
+
+    row = torch.where(row == 0.0, torch.zeros_like(row), row)
+    values, _ = torch.topk(row, count, largest=True, sorted=True)
+    cutoff = float(values[-1].item())
+    above = (row > cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
+    tied = (row == cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
+    ordered = sorted(above, key=lambda i: (-float(row[i].item()), i))
+    indices = ordered + tied[:count - len(ordered)]
+    return indices, [float(row[i].item()) for i in indices]
+
+
 def splits_for_v(v: int) -> int:
     return 32 if v <= 131072 else 64
 
@@ -391,11 +241,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _check_cu(status: int, label: str) -> None:
-    if status != 0:
-        raise RuntimeError(f"CUDA driver call {label} failed with status {status}")
-
-
 def run_gpu(args: argparse.Namespace) -> dict:
     import torch
 
@@ -404,7 +249,6 @@ def run_gpu(args: argparse.Namespace) -> dict:
     device = torch.device(f"cuda:{args.device}")
 
     driver = Driver()
-    cu_launch = driver.lib.cuLaunchKernel
     modules = []
 
     tmp_ctx = tempfile.TemporaryDirectory() if args.out_dir is None else None
@@ -413,22 +257,22 @@ def run_gpu(args: argparse.Namespace) -> dict:
         build_topk_cuda(build_dir)
         modules, functions = driver.load_modules(build_dir)
 
-        fn_split = functions["lm_topk_split_cuda"][1]
-        fn_merge = functions["lm_topk_merge_cuda"][1]
-        fn_split20 = functions["lm_topk20_split_cuda"][1]
-        fn_merge20 = functions["lm_topk20_merge_cuda"][1]
-        fn_pen_split20 = functions["lm_topk20_penalized_split_cuda"][1]
-        fn_pen_merge20 = functions["lm_topk20_penalized_merge_cuda"][1]
-        fn_pen_batch_split20 = functions["lm_topk20_penalized_batch_split_cuda"][1]
-        fn_pen_tree_split20 = functions["lm_topk20_penalized_tree_split_cuda"][1]
-        fn_argmax_split = functions["lm_argmax_split_cuda"][1]
-        fn_argmax_merge = functions["lm_argmax_merge_cuda"][1]
-        fn_chain = functions["mtp_chain_step_link_cuda"][1]
-        fn_chain_v2 = functions["mtp_chain_step_link_v2_cuda"][1]
-        fn_chain_v3 = functions["mtp_chain_step_link_v3_cuda"][1]
-        fn_chain_v4 = functions["mtp_chain_step_link_v4_cuda"][1]
-        fn_gather_last = functions["mtp_gather_last_rows_cuda"][1]
-        fn_chain_batch = functions["mtp_chain_step_link_batch_cuda"][1]
+        fn_split = functions["lm_topk_split_cuda"]
+        fn_merge = functions["lm_topk_merge_cuda"]
+        fn_split20 = functions["lm_topk20_split_cuda"]
+        fn_merge20 = functions["lm_topk20_merge_cuda"]
+        fn_pen_split20 = functions["lm_topk20_penalized_split_cuda"]
+        fn_pen_merge20 = functions["lm_topk20_penalized_merge_cuda"]
+        fn_pen_batch_split20 = functions["lm_topk20_penalized_batch_split_cuda"]
+        fn_pen_tree_split20 = functions["lm_topk20_penalized_tree_split_cuda"]
+        fn_argmax_split = functions["lm_argmax_split_cuda"]
+        fn_argmax_merge = functions["lm_argmax_merge_cuda"]
+        fn_chain = functions["mtp_chain_step_link_cuda"]
+        fn_chain_v2 = functions["mtp_chain_step_link_v2_cuda"]
+        fn_chain_v3 = functions["mtp_chain_step_link_v3_cuda"]
+        fn_chain_v4 = functions["mtp_chain_step_link_v4_cuda"]
+        fn_gather_last = functions["mtp_gather_last_rows_cuda"]
+        fn_chain_batch = functions["mtp_chain_step_link_batch_cuda"]
 
         # Verify 0 B spills / stack frame via ptxas verbose compile check.
         import os
@@ -459,9 +303,18 @@ def run_gpu(args: argparse.Namespace) -> dict:
                 expected_names=functions,
             )
 
-        stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream)
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
         part_keys = torch.empty(80 * TOPK_MAX_SPLITS * TOPK_CANDIDATES, dtype=torch.int64, device=device)
         part_nan = torch.empty(80 * TOPK_MAX_SPLITS, dtype=torch.int32, device=device)
+        def split(entry, logits, m, v, splits):
+            driver.launch_manifest(entry, (splits, m, 1), [logits, part_keys, part_nan, v], stream_ptr)
+
+        def merge(entry, m, v, splits, outputs, id_map, mapped):
+            driver.launch_manifest(
+                entry, (m, 1, 1),
+                [part_keys, part_nan, *outputs, id_map, splits, v, mapped], stream_ptr,
+            )
+
         results = []
 
         for case in DEFAULT_CASES:
@@ -484,21 +337,9 @@ def run_gpu(args: argparse.Namespace) -> dict:
             splits = splits_for_v(v)
 
             def launch() -> None:
-                p_l = ctypes.c_void_p(logits.data_ptr())
-                p_pk = ctypes.c_void_p(part_keys.data_ptr())
-                p_pn = ctypes.c_void_p(part_nan.data_ptr())
-                c_v = ctypes.c_int32(v)
-                a1 = _arg_array(p_l, p_pk, p_pn, c_v)
-                _check_cu(cu_launch(fn_split, splits, m, 1, 256, 1, 1, 0, stream_ptr, a1, None), "split")
+                split(fn_split, logits, m, v, splits)
 
-                p_ol = ctypes.c_void_p(out_logits.data_ptr())
-                p_oi = ctypes.c_void_p(out_ids.data_ptr())
-                p_oa = ctypes.c_void_p(out_argmax.data_ptr())
-                p_map = ctypes.c_void_p(id_map.data_ptr())
-                c_sp = ctypes.c_int32(splits)
-                c_mp = ctypes.c_int32(mapped)
-                a2 = _arg_array(p_pk, p_pn, p_ol, p_oi, p_oa, p_map, c_sp, c_v, c_mp)
-                _check_cu(cu_launch(fn_merge, m, 1, 1, 256, 1, 1, 0, stream_ptr, a2, None), "merge")
+                merge(fn_merge, m, v, splits, [out_logits, out_ids, out_argmax], id_map, mapped)
 
             launch()
             torch.cuda.synchronize(device)
@@ -520,33 +361,13 @@ def run_gpu(args: argparse.Namespace) -> dict:
                     exp_am = int(map_cpu[first_nan].item()) if mapped else first_nan
                     assert int(oa_cpu[r].item()) == exp_am
                 else:
-                    # Stable sort: descending value, ascending index (-0.0 == +0.0 -> +0.0)
-                    row_pos0 = torch.where(row == 0.0, torch.zeros_like(row), row)
-                    # Build exact sort key on CPU
-                    vals, idxs = torch.topk(row_pos0, TOPK_CANDIDATES, largest=True, sorted=True)
-                    # Re-check tie order via Python for the top-64 cutoff value
-                    cutoff = float(vals[-1].item())
-                    gt_idx = (row_pos0 > cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
-                    eq_idx = (row_pos0 == cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
-                    gt_pairs = sorted([(-float(row_pos0[i].item()), i) for i in gt_idx])
-                    need_eq = TOPK_CANDIDATES - len(gt_pairs)
-                    exp_ids = [i for _, i in gt_pairs] + eq_idx[:need_eq]
-                    exp_vals = [float(row_pos0[i].item()) for i in exp_ids]
+                    exp_ids, exp_vals = reference_topk_row(row, TOPK_CANDIDATES)
                     assert oi_cpu[r].tolist() == exp_ids, f"{case['name']} row {r}: ids mismatch"
                     assert ol_cpu[r].tolist() == exp_vals, f"{case['name']} row {r}: logits mismatch"
                     exp_am = int(map_cpu[exp_ids[0]].item()) if mapped else exp_ids[0]
                     assert int(oa_cpu[r].item()) == exp_am
 
-            for _ in range(args.warmup):
-                launch()
-            torch.cuda.synchronize(device)
-            ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            ev0.record()
-            for _ in range(args.iters):
-                launch()
-            ev1.record()
-            torch.cuda.synchronize(device)
-            us = ev0.elapsed_time(ev1) * 1000.0 / args.iters
+            us = time_batched_us(launch, args.warmup, args.iters)
             rec = {"case": case["name"], "m": m, "v": v, "splits": splits, "cuda_us": round(us, 2), "exact": True}
             results.append(rec)
             print(json.dumps(rec))
@@ -577,50 +398,12 @@ def run_gpu(args: argparse.Namespace) -> dict:
             splits = splits_for_v(v)
 
             def launch_ref() -> None:
-                p_l = ctypes.c_void_p(logits.data_ptr())
-                p_pk = ctypes.c_void_p(part_keys.data_ptr())
-                p_pn = ctypes.c_void_p(part_nan.data_ptr())
-                c_v = ctypes.c_int32(v)
-                a1 = _arg_array(p_l, p_pk, p_pn, c_v)
-                _check_cu(cu_launch(fn_split, splits, m, 1, 256, 1, 1, 0, stream_ptr, a1, None), "split")
-                a2 = _arg_array(
-                    p_pk,
-                    p_pn,
-                    ctypes.c_void_p(ref_logits.data_ptr()),
-                    ctypes.c_void_p(ref_ids.data_ptr()),
-                    ctypes.c_void_p(ref_argmax.data_ptr()),
-                    ctypes.c_void_p(id_map.data_ptr()),
-                    ctypes.c_int32(splits),
-                    c_v,
-                    ctypes.c_int32(mapped),
-                )
-                _check_cu(cu_launch(fn_merge, m, 1, 1, 256, 1, 1, 0, stream_ptr, a2, None), "merge")
+                split(fn_split, logits, m, v, splits)
+                merge(fn_merge, m, v, splits, [ref_logits, ref_ids, ref_argmax], id_map, mapped)
 
             def launch_fast20() -> None:
-                p_l = ctypes.c_void_p(logits.data_ptr())
-                p_pk = ctypes.c_void_p(part_keys.data_ptr())
-                p_pn = ctypes.c_void_p(part_nan.data_ptr())
-                c_v = ctypes.c_int32(v)
-                a1 = _arg_array(p_l, p_pk, p_pn, c_v)
-                _check_cu(
-                    cu_launch(fn_split20, splits, m, 1, 256, 1, 1, 0, stream_ptr, a1, None),
-                    "split20",
-                )
-                a2 = _arg_array(
-                    p_pk,
-                    p_pn,
-                    ctypes.c_void_p(fast_logits.data_ptr()),
-                    ctypes.c_void_p(fast_ids.data_ptr()),
-                    ctypes.c_void_p(fast_argmax.data_ptr()),
-                    ctypes.c_void_p(id_map.data_ptr()),
-                    ctypes.c_int32(splits),
-                    c_v,
-                    ctypes.c_int32(mapped),
-                )
-                _check_cu(
-                    cu_launch(fn_merge20, m, 1, 1, 256, 1, 1, 0, stream_ptr, a2, None),
-                    "merge20",
-                )
+                split(fn_split20, logits, m, v, splits)
+                merge(fn_merge20, m, v, splits, [fast_logits, fast_ids, fast_argmax], id_map, mapped)
 
             launch_ref()
             launch_fast20()
@@ -648,16 +431,7 @@ def run_gpu(args: argparse.Namespace) -> dict:
                     f"{case['name']} row {r}: expected 0 in tail id slots 20..64"
                 )
 
-            for _ in range(args.warmup):
-                launch_fast20()
-            torch.cuda.synchronize(device)
-            ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            ev0.record()
-            for _ in range(args.iters):
-                launch_fast20()
-            ev1.record()
-            torch.cuda.synchronize(device)
-            us20 = ev0.elapsed_time(ev1) * 1000.0 / args.iters
+            us20 = time_batched_us(launch_fast20, args.warmup, args.iters)
             rec20 = {
                 "case": case["name"],
                 "m": m,
@@ -736,38 +510,16 @@ def run_gpu(args: argparse.Namespace) -> dict:
             chain_am_dev = torch.full((max_chain,), -99, dtype=torch.int32, device=device)
 
             def launch_chain() -> None:
-                args_c = _arg_array(
-                    ctypes.c_void_p(topk_vals_dev.data_ptr()),
-                    ctypes.c_void_p(topk_ids_dev.data_ptr()),
-                    ctypes.c_void_p(argmax_dev.data_ptr()),
-                    ctypes.c_void_p(id_map_dev.data_ptr()),
-                    ctypes.c_void_p(uniform_u_dev.data_ptr()),
-                    ctypes.c_void_p(sampling_params_dev.data_ptr()),
-                    ctypes.c_void_p(vocab_to_local_dev.data_ptr()),
-                    ctypes.c_void_p(pre_normed_dev.data_ptr()),
-                    ctypes.c_void_p(attn_out_dev.data_ptr()),
-                    ctypes.c_void_p(pend_inj_dev.data_ptr()),
-                    ctypes.c_void_p(qsa_pos_dev.data_ptr()),
-                    ctypes.c_void_p(chain_tok_dev.data_ptr()),
-                    ctypes.c_void_p(chain_vals_dev.data_ptr()),
-                    ctypes.c_void_p(chain_ids_dev.data_ptr()),
-                    ctypes.c_void_p(chain_am_dev.data_ptr()),
-                    ctypes.c_int32(step_idx),
-                    ctypes.c_int32(src_row),
-                    ctypes.c_int32(is_greedy),
-                    ctypes.c_int32(1),
-                    ctypes.c_int32(vocab_size),
-                    ctypes.c_int32(vocab_len),
-                    ctypes.c_int32(advance),
-                )
-                _check_cu(
-                    cu_launch(
-                        fn_chain,
-                        1, 1, 1,
-                        CHAIN_LINK_THREADS, 1, 1,
-                        0, stream_ptr, args_c, None,
-                    ),
-                    "chain_link",
+                driver.launch_manifest(
+                    fn_chain, (1, 1, 1),
+                    [
+                        topk_vals_dev, topk_ids_dev, argmax_dev, id_map_dev, uniform_u_dev,
+                        sampling_params_dev, vocab_to_local_dev, pre_normed_dev, attn_out_dev,
+                        pend_inj_dev, qsa_pos_dev, chain_tok_dev, chain_vals_dev, chain_ids_dev,
+                        chain_am_dev, step_idx, src_row, is_greedy, 1, vocab_size, vocab_len,
+                        advance,
+                    ],
+                    stream_ptr,
                 )
 
             launch_chain()
@@ -875,40 +627,16 @@ def run_gpu(args: argparse.Namespace) -> dict:
             absorb_row_dev = torch.tensor([absorb_last_row], dtype=torch.int32, device=device)
             streams_a_dev = streams_a_cpu.clone().to(device)
 
-            args_v2 = _arg_array(
-                ctypes.c_void_p(topk_vals_dev.data_ptr()),
-                ctypes.c_void_p(topk_ids_dev.data_ptr()),
-                ctypes.c_void_p(argmax_dev.data_ptr()),
-                ctypes.c_void_p(id_map_dev.data_ptr()),
-                ctypes.c_void_p(uniform_u_dev.data_ptr()),
-                ctypes.c_void_p(sampling_params_dev.data_ptr()),
-                ctypes.c_void_p(vocab_to_local_dev.data_ptr()),
-                ctypes.c_void_p(pre_normed_dev.data_ptr()),
-                ctypes.c_void_p(attn_out_dev.data_ptr()),
-                ctypes.c_void_p(pend_inj_dev.data_ptr()),
-                ctypes.c_void_p(qsa_pos_dev.data_ptr()),
-                ctypes.c_void_p(chain_tok_dev.data_ptr()),
-                ctypes.c_void_p(chain_vals_dev.data_ptr()),
-                ctypes.c_void_p(chain_ids_dev.data_ptr()),
-                ctypes.c_void_p(chain_am_dev.data_ptr()),
-                ctypes.c_int32(step_idx),
-                ctypes.c_int32(src_row),
-                ctypes.c_int32(is_greedy),
-                ctypes.c_int32(1),
-                ctypes.c_int32(vocab_size),
-                ctypes.c_int32(vocab_len),
-                ctypes.c_int32(advance),
-                ctypes.c_void_p(absorb_row_dev.data_ptr()),
-                ctypes.c_void_p(streams_a_dev.data_ptr()),
-            )
-            _check_cu(
-                cu_launch(
-                    fn_chain_v2,
-                    1, 1, 1,
-                    CHAIN_LINK_THREADS, 1, 1,
-                    0, stream_ptr, args_v2, None,
-                ),
-                "chain_link_v2",
+            driver.launch_manifest(
+                fn_chain_v2, (1, 1, 1),
+                [
+                    topk_vals_dev, topk_ids_dev, argmax_dev, id_map_dev, uniform_u_dev,
+                    sampling_params_dev, vocab_to_local_dev, pre_normed_dev, attn_out_dev,
+                    pend_inj_dev, qsa_pos_dev, chain_tok_dev, chain_vals_dev, chain_ids_dev,
+                    chain_am_dev, step_idx, src_row, is_greedy, 1, vocab_size, vocab_len, advance,
+                    absorb_row_dev, streams_a_dev,
+                ],
+                stream_ptr,
             )
             torch.cuda.synchronize(device)
 
@@ -1033,7 +761,7 @@ def run_gpu(args: argparse.Namespace) -> dict:
             argmax_dev = argmax_cpu.to(device)
             absorb_row_dev = torch.tensor([absorb_last_row], dtype=torch.int32, device=device)
 
-            def run_link(fn_handle, label: str):
+            def run_link(entry):
                 attn_out = torch.full((CHAIN_HIDDEN_SIZE,), -7.0, dtype=torch.bfloat16, device=device)
                 pend_inj = torch.full((CHAIN_HC_STREAMS,), 3.5, dtype=torch.bfloat16, device=device)
                 qsa_pos = torch.tensor([100 + r for r in range(rows)], dtype=torch.int32, device=device)
@@ -1042,35 +770,15 @@ def run_gpu(args: argparse.Namespace) -> dict:
                 chain_ids = torch.full((max_chain, TOPK_CANDIDATES), -99, dtype=torch.int32, device=device)
                 chain_am = torch.full((max_chain,), -99, dtype=torch.int32, device=device)
                 streams_a = streams_a_cpu.clone().to(device)
-                a = _arg_array(
-                    ctypes.c_void_p(topk_vals_dev.data_ptr()),
-                    ctypes.c_void_p(topk_ids_dev.data_ptr()),
-                    ctypes.c_void_p(argmax_dev.data_ptr()),
-                    ctypes.c_void_p(id_map_dev.data_ptr()),
-                    ctypes.c_void_p(uniform_u_dev.data_ptr()),
-                    ctypes.c_void_p(params_dev.data_ptr()),
-                    ctypes.c_void_p(vocab_to_local_dev.data_ptr()),
-                    ctypes.c_void_p(pre_normed_dev.data_ptr()),
-                    ctypes.c_void_p(attn_out.data_ptr()),
-                    ctypes.c_void_p(pend_inj.data_ptr()),
-                    ctypes.c_void_p(qsa_pos.data_ptr()),
-                    ctypes.c_void_p(chain_tok.data_ptr()),
-                    ctypes.c_void_p(chain_vals.data_ptr()),
-                    ctypes.c_void_p(chain_ids.data_ptr()),
-                    ctypes.c_void_p(chain_am.data_ptr()),
-                    ctypes.c_int32(step_idx),
-                    ctypes.c_int32(src_row),
-                    ctypes.c_int32(is_greedy),
-                    ctypes.c_int32(1),
-                    ctypes.c_int32(vocab_size),
-                    ctypes.c_int32(vocab_len),
-                    ctypes.c_int32(advance),
-                    ctypes.c_void_p(absorb_row_dev.data_ptr()),
-                    ctypes.c_void_p(streams_a.data_ptr()),
-                )
-                _check_cu(
-                    cu_launch(fn_handle, 1, 1, 1, CHAIN_LINK_THREADS, 1, 1, 0, stream_ptr, a, None),
-                    label,
+                driver.launch_manifest(
+                    entry, (1, 1, 1),
+                    [
+                        topk_vals_dev, topk_ids_dev, argmax_dev, id_map_dev, uniform_u_dev,
+                        params_dev, vocab_to_local_dev, pre_normed_dev, attn_out, pend_inj, qsa_pos,
+                        chain_tok, chain_vals, chain_ids, chain_am, step_idx, src_row, is_greedy, 1,
+                        vocab_size, vocab_len, advance, absorb_row_dev, streams_a,
+                    ],
+                    stream_ptr,
                 )
                 torch.cuda.synchronize(device)
                 return (
@@ -1084,8 +792,8 @@ def run_gpu(args: argparse.Namespace) -> dict:
                     streams_a.cpu(),
                 )
 
-            ref_out = run_link(fn_chain_v2, "chain_link_v2_ref")
-            v3_out = run_link(fn_chain_v3, "chain_link_v3")
+            ref_out = run_link(fn_chain_v2)
+            v3_out = run_link(fn_chain_v3)
             for field_name, a_t, b_t in zip(
                 (
                     "attn_input",
@@ -1144,48 +852,19 @@ def run_gpu(args: argparse.Namespace) -> dict:
             ref_argmax = torch.empty((m,), dtype=torch.int32, device=device)
             fast_argmax = torch.empty((m,), dtype=torch.int32, device=device)
 
-            p_log = ctypes.c_void_p(logits.data_ptr())
-            p_pk = ctypes.c_void_p(part_keys.data_ptr())
-            p_pn = ctypes.c_void_p(part_nan.data_ptr())
-            c_v = ctypes.c_int32(v)
 
-            a_ref1 = _arg_array(p_log, p_pk, p_pn, c_v)
-            _check_cu(cu_launch(fn_split, ref_splits, m, 1, 256, 1, 1, 0, stream_ptr, a_ref1, None), "ref_split_am")
-            a_ref2 = _arg_array(
-                p_pk, p_pn,
-                ctypes.c_void_p(ref_logits.data_ptr()),
-                ctypes.c_void_p(ref_ids.data_ptr()),
-                ctypes.c_void_p(ref_argmax.data_ptr()),
-                ctypes.c_void_p(id_map.data_ptr()),
-                ctypes.c_int32(ref_splits), c_v, ctypes.c_int32(mapped),
-            )
-            _check_cu(cu_launch(fn_merge, m, 1, 1, 256, 1, 1, 0, stream_ptr, a_ref2, None), "ref_merge_am")
+            split(fn_split, logits, m, v, ref_splits)
+            merge(fn_merge, m, v, ref_splits, [ref_logits, ref_ids, ref_argmax], id_map, mapped)
 
             def launch_argmax():
-                a1 = _arg_array(p_log, p_pk, p_pn, c_v)
-                _check_cu(cu_launch(fn_argmax_split, splits, m, 1, 256, 1, 1, 0, stream_ptr, a1, None), "argmax_split")
-                a2 = _arg_array(
-                    p_pk, p_pn,
-                    ctypes.c_void_p(fast_argmax.data_ptr()),
-                    ctypes.c_void_p(id_map.data_ptr()),
-                    ctypes.c_int32(splits), c_v, ctypes.c_int32(mapped),
-                )
-                _check_cu(cu_launch(fn_argmax_merge, m, 1, 1, 256, 1, 1, 0, stream_ptr, a2, None), "argmax_merge")
+                split(fn_argmax_split, logits, m, v, splits)
+                merge(fn_argmax_merge, m, v, splits, [fast_argmax], id_map, mapped)
 
             launch_argmax()
             torch.cuda.synchronize(device)
             assert torch.equal(fast_argmax.cpu(), ref_argmax.cpu()), f"{case['name']}: lm_argmax mismatch"
 
-            for _ in range(args.warmup):
-                launch_argmax()
-            torch.cuda.synchronize(device)
-            ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            ev0.record()
-            for _ in range(args.iters):
-                launch_argmax()
-            ev1.record()
-            torch.cuda.synchronize(device)
-            us_am = ev0.elapsed_time(ev1) * 1000.0 / args.iters
+            us_am = time_batched_us(launch_argmax, args.warmup, args.iters)
             rec_am = {
                 "case": case["name"],
                 "m": m,
@@ -1244,38 +923,16 @@ def run_gpu(args: argparse.Namespace) -> dict:
             streams_a = streams_a_cpu.clone().to(device)
             v4_norm_out = torch.full((1, hc_width), -3.25, dtype=torch.bfloat16, device=device)
 
-            a_v4 = _arg_array(
-                ctypes.c_void_p(topk_vals_dev.data_ptr()),
-                ctypes.c_void_p(topk_ids_dev.data_ptr()),
-                ctypes.c_void_p(argmax_dev.data_ptr()),
-                ctypes.c_void_p(id_map_dev.data_ptr()),
-                ctypes.c_void_p(uniform_u_dev.data_ptr()),
-                ctypes.c_void_p(params_dev.data_ptr()),
-                ctypes.c_void_p(vocab_to_local_dev.data_ptr()),
-                ctypes.c_void_p(pre_normed_dev.data_ptr()),
-                ctypes.c_void_p(attn_out.data_ptr()),
-                ctypes.c_void_p(pend_inj.data_ptr()),
-                ctypes.c_void_p(qsa_pos.data_ptr()),
-                ctypes.c_void_p(chain_tok.data_ptr()),
-                ctypes.c_void_p(chain_vals.data_ptr()),
-                ctypes.c_void_p(chain_ids.data_ptr()),
-                ctypes.c_void_p(chain_am.data_ptr()),
-                ctypes.c_int32(step_idx),
-                ctypes.c_int32(src_row),
-                ctypes.c_int32(is_greedy),
-                ctypes.c_int32(1),
-                ctypes.c_int32(vocab_size),
-                ctypes.c_int32(vocab_len),
-                ctypes.c_int32(advance),
-                ctypes.c_void_p(absorb_row_dev.data_ptr()),
-                ctypes.c_void_p(streams_a.data_ptr()),
-                ctypes.c_void_p(norm_weight_dev.data_ptr()),
-                ctypes.c_void_p(v4_norm_out.data_ptr()),
-                ctypes.c_float(1e-6),
-            )
-            _check_cu(
-                cu_launch(fn_chain_v4, 1, 1, 1, CHAIN_LINK_THREADS, 1, 1, 0, stream_ptr, a_v4, None),
-                "chain_link_v4",
+            driver.launch_manifest(
+                fn_chain_v4, (1, 1, 1),
+                [
+                    topk_vals_dev, topk_ids_dev, argmax_dev, id_map_dev, uniform_u_dev, params_dev,
+                    vocab_to_local_dev, pre_normed_dev, attn_out, pend_inj, qsa_pos, chain_tok,
+                    chain_vals, chain_ids, chain_am, step_idx, src_row, is_greedy, 1, vocab_size,
+                    vocab_len, advance, absorb_row_dev, streams_a, norm_weight_dev, v4_norm_out,
+                    1e-06,
+                ],
+                stream_ptr,
             )
             torch.cuda.synchronize(device)
 
@@ -1360,37 +1017,15 @@ def run_gpu(args: argparse.Namespace) -> dict:
             out_argmax = torch.full((m,), -1, dtype=torch.int32, device=device)
 
             def launch_penalized() -> None:
-                a1 = _arg_array(
-                    ctypes.c_void_p(logits.data_ptr()),
-                    ctypes.c_void_p(part_keys.data_ptr()),
-                    ctypes.c_void_p(part_nan.data_ptr()),
-                    ctypes.c_void_p(mask_u32_dev.data_ptr()),
-                    ctypes.c_void_p(step_tokens_dev.data_ptr()),
-                    ctypes.c_void_p(penalty_dev.data_ptr()),
-                    ctypes.c_int32(has_step_tokens),
-                    ctypes.c_int32(v),
+                driver.launch_manifest(
+                    fn_pen_split20, (splits, m, 1),
+                    [
+                        logits, part_keys, part_nan, mask_u32_dev, step_tokens_dev, penalty_dev,
+                        has_step_tokens, v,
+                    ],
+                    stream_ptr,
                 )
-                _check_cu(
-                    cu_launch(
-                        fn_pen_split20, splits, m, 1, 256, 1, 1, 0, stream_ptr, a1, None
-                    ),
-                    "penalized_split20",
-                )
-                a2 = _arg_array(
-                    ctypes.c_void_p(part_keys.data_ptr()),
-                    ctypes.c_void_p(part_nan.data_ptr()),
-                    ctypes.c_void_p(out_logits.data_ptr()),
-                    ctypes.c_void_p(out_ids.data_ptr()),
-                    ctypes.c_void_p(out_argmax.data_ptr()),
-                    ctypes.c_void_p(out_argmax.data_ptr()),
-                    ctypes.c_int32(splits),
-                    ctypes.c_int32(v),
-                    ctypes.c_int32(0),
-                )
-                _check_cu(
-                    cu_launch(fn_pen_merge20, m, 1, 1, 256, 1, 1, 0, stream_ptr, a2, None),
-                    "penalized_merge20",
-                )
+                merge(fn_pen_merge20, m, v, splits, [out_logits, out_ids, out_argmax], out_argmax, 0)
 
             launch_penalized()
             torch.cuda.synchronize(device)
@@ -1420,15 +1055,7 @@ def run_gpu(args: argparse.Namespace) -> dict:
                             if 0 <= st < v:
                                 row_present[st] = True
                     pen_row = torch.where(row_present, raw_row - penalty_f32, raw_row)
-                    pen_pos0 = torch.where(pen_row == 0.0, torch.zeros_like(pen_row), pen_row)
-                    vals, _ = torch.topk(pen_pos0, TOPK_FAST_CANDIDATES, largest=True, sorted=True)
-                    cutoff = float(vals[-1].item())
-                    gt_idx = (pen_pos0 > cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
-                    eq_idx = (pen_pos0 == cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
-                    gt_pairs = sorted([(-float(pen_pos0[i].item()), i) for i in gt_idx])
-                    need_eq = TOPK_FAST_CANDIDATES - len(gt_pairs)
-                    exp_ids = [i for _, i in gt_pairs] + eq_idx[:need_eq]
-                    exp_vals = [float(pen_pos0[i].item()) for i in exp_ids]
+                    exp_ids, exp_vals = reference_topk_row(pen_row, TOPK_FAST_CANDIDATES)
                     assert oi_cpu[r, :TOPK_FAST_CANDIDATES].tolist() == exp_ids, (
                         f"{case['name']} row {r}: penalized top20 ids mismatch"
                     )
@@ -1445,16 +1072,7 @@ def run_gpu(args: argparse.Namespace) -> dict:
                     f"{case['name']} row {r}: expected 0 in tail id slots 20..64"
                 )
 
-            for _ in range(args.warmup):
-                launch_penalized()
-            torch.cuda.synchronize(device)
-            ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            ev0.record()
-            for _ in range(args.iters):
-                launch_penalized()
-            ev1.record()
-            torch.cuda.synchronize(device)
-            us_pen = ev0.elapsed_time(ev1) * 1000.0 / args.iters
+            us_pen = time_batched_us(launch_penalized, args.warmup, args.iters)
             rec_pen = {
                 "case": case["name"],
                 "m": m,
@@ -1488,18 +1106,12 @@ def run_gpu(args: argparse.Namespace) -> dict:
             out_b = torch.full((b_cnt, CHAIN_HIDDEN_SIZE), -9.0, dtype=torch.bfloat16, device=device)
             out_i = torch.full((b_cnt, CHAIN_HC_STREAMS), -9.0, dtype=torch.bfloat16, device=device)
 
-            a_g = _arg_array(
-                ctypes.c_void_p(streams_b_dev.data_ptr()),
-                ctypes.c_void_p(block_dev.data_ptr()),
-                ctypes.c_void_p(inj_dev.data_ptr()),
-                ctypes.c_void_p(qs_dev.data_ptr()),
-                ctypes.c_void_p(out_s.data_ptr()),
-                ctypes.c_void_p(out_b.data_ptr()),
-                ctypes.c_void_p(out_i.data_ptr()),
-            )
-            _check_cu(
-                cu_launch(fn_gather_last, b_cnt, 1, 1, CHAIN_LINK_THREADS, 1, 1, 0, stream_ptr, a_g, None),
-                "gather_last_rows",
+            driver.launch_manifest(
+                fn_gather_last, (b_cnt, 1, 1),
+                [
+                    streams_b_dev, block_dev, inj_dev, qs_dev, out_s, out_b, out_i,
+                ],
+                stream_ptr,
             )
             torch.cuda.synchronize(device)
             last_idx = [q_starts[i + 1] - 1 for i in range(b_cnt)]
@@ -1568,40 +1180,16 @@ def run_gpu(args: argparse.Namespace) -> dict:
             streams_a_b = streams_a_cpu.to(device)
             norm_out_b = torch.full((b_cnt, hc_width), -3.25, dtype=torch.bfloat16, device=device)
 
-            a_cb = _arg_array(
-                ctypes.c_void_p(topk_vals_dev.data_ptr()),
-                ctypes.c_void_p(topk_ids_dev.data_ptr()),
-                ctypes.c_void_p(argmax_dev.data_ptr()),
-                ctypes.c_void_p(id_map_dev.data_ptr()),
-                ctypes.c_void_p(u_batch_dev.data_ptr()),
-                ctypes.c_void_p(params_dev.data_ptr()),
-                ctypes.c_void_p(vocab_to_local_dev.data_ptr()),
-                ctypes.c_void_p(pre_normed_dev.data_ptr()),
-                ctypes.c_void_p(attn_out_b.data_ptr()),
-                ctypes.c_void_p(pend_inj_b.data_ptr()),
-                ctypes.c_void_p(qsa_pos_dev.data_ptr()),
-                ctypes.c_void_p(init_pos_dev.data_ptr()),
-                ctypes.c_void_p(tok_req_b_dev.data_ptr()),
-                ctypes.c_void_p(q_starts_b_dev.data_ptr()),
-                ctypes.c_void_p(chain_tok_b.data_ptr()),
-                ctypes.c_void_p(chain_vals_b.data_ptr()),
-                ctypes.c_void_p(chain_ids_b.data_ptr()),
-                ctypes.c_void_p(chain_am_b.data_ptr()),
-                ctypes.c_int32(step_idx),
-                ctypes.c_int32(b_cnt),
-                ctypes.c_int32(is_greedy),
-                ctypes.c_int32(1),
-                ctypes.c_int32(vocab_size),
-                ctypes.c_int32(vocab_len),
-                ctypes.c_int32(advance),
-                ctypes.c_void_p(streams_a_b.data_ptr()),
-                ctypes.c_void_p(norm_weight_dev.data_ptr()),
-                ctypes.c_void_p(norm_out_b.data_ptr()),
-                ctypes.c_float(1e-6),
-            )
-            _check_cu(
-                cu_launch(fn_chain_batch, b_cnt, 1, 1, CHAIN_LINK_THREADS, 1, 1, 0, stream_ptr, a_cb, None),
-                "chain_link_batch",
+            driver.launch_manifest(
+                fn_chain_batch, (b_cnt, 1, 1),
+                [
+                    topk_vals_dev, topk_ids_dev, argmax_dev, id_map_dev, u_batch_dev, params_dev,
+                    vocab_to_local_dev, pre_normed_dev, attn_out_b, pend_inj_b, qsa_pos_dev,
+                    init_pos_dev, tok_req_b_dev, q_starts_b_dev, chain_tok_b, chain_vals_b,
+                    chain_ids_b, chain_am_b, step_idx, b_cnt, is_greedy, 1, vocab_size, vocab_len,
+                    advance, streams_a_b, norm_weight_dev, norm_out_b, 1e-06,
+                ],
+                stream_ptr,
             )
             torch.cuda.synchronize(device)
 
@@ -1737,38 +1325,15 @@ def run_gpu(args: argparse.Namespace) -> dict:
             out_argmax = torch.full((m,), -1, dtype=torch.int32, device=device)
 
             def launch_penalized_batch() -> None:
-                a1 = _arg_array(
-                    ctypes.c_void_p(logits.data_ptr()),
-                    ctypes.c_void_p(part_keys.data_ptr()),
-                    ctypes.c_void_p(part_nan.data_ptr()),
-                    ctypes.c_void_p(masks_dev.data_ptr()),
-                    ctypes.c_void_p(r2s_dev.data_ptr()),
-                    ctypes.c_void_p(r2o_dev.data_ptr()),
-                    ctypes.c_void_p(st_dev.data_ptr()),
-                    ctypes.c_void_p(pen_dev.data_ptr()),
-                    ctypes.c_int32(vocab_words),
-                    ctypes.c_int32(1),
-                    ctypes.c_int32(v),
+                driver.launch_manifest(
+                    fn_pen_batch_split20, (splits, m, 1),
+                    [
+                        logits, part_keys, part_nan, masks_dev, r2s_dev, r2o_dev, st_dev, pen_dev,
+                        vocab_words, 1, v,
+                    ],
+                    stream_ptr,
                 )
-                _check_cu(
-                    cu_launch(fn_pen_batch_split20, splits, m, 1, 256, 1, 1, 0, stream_ptr, a1, None),
-                    "penalized_batch_split20",
-                )
-                a2 = _arg_array(
-                    ctypes.c_void_p(part_keys.data_ptr()),
-                    ctypes.c_void_p(part_nan.data_ptr()),
-                    ctypes.c_void_p(out_logits.data_ptr()),
-                    ctypes.c_void_p(out_ids.data_ptr()),
-                    ctypes.c_void_p(out_argmax.data_ptr()),
-                    ctypes.c_void_p(out_argmax.data_ptr()),
-                    ctypes.c_int32(splits),
-                    ctypes.c_int32(v),
-                    ctypes.c_int32(0),
-                )
-                _check_cu(
-                    cu_launch(fn_pen_merge20, m, 1, 1, 256, 1, 1, 0, stream_ptr, a2, None),
-                    "penalized_batch_merge20",
-                )
+                merge(fn_pen_merge20, m, v, splits, [out_logits, out_ids, out_argmax], out_argmax, 0)
 
             launch_penalized_batch()
             torch.cuda.synchronize(device)
@@ -1805,15 +1370,7 @@ def run_gpu(args: argparse.Namespace) -> dict:
                         pen_row = torch.where(row_present, raw_row - pen_f32, raw_row)
                     else:
                         pen_row = raw_row
-                    pen_pos0 = torch.where(pen_row == 0.0, torch.zeros_like(pen_row), pen_row)
-                    vals, _ = torch.topk(pen_pos0, TOPK_FAST_CANDIDATES, largest=True, sorted=True)
-                    cutoff = float(vals[-1].item())
-                    gt_idx = (pen_pos0 > cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
-                    eq_idx = (pen_pos0 == cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
-                    gt_pairs = sorted([(-float(pen_pos0[i].item()), i) for i in gt_idx])
-                    need_eq = TOPK_FAST_CANDIDATES - len(gt_pairs)
-                    exp_ids = [i for _, i in gt_pairs] + eq_idx[:need_eq]
-                    exp_vals = [float(pen_pos0[i].item()) for i in exp_ids]
+                    exp_ids, exp_vals = reference_topk_row(pen_row, TOPK_FAST_CANDIDATES)
                     assert oi_cpu[r, :TOPK_FAST_CANDIDATES].tolist() == exp_ids, (
                         f"{case['name']} row {r}: batch penalized top20 ids mismatch"
                     )
@@ -1826,16 +1383,7 @@ def run_gpu(args: argparse.Namespace) -> dict:
                 assert torch.all(torch.isneginf(ol_cpu[r, TOPK_FAST_CANDIDATES:]))
                 assert torch.all(oi_cpu[r, TOPK_FAST_CANDIDATES:] == 0)
 
-            for _ in range(args.warmup):
-                launch_penalized_batch()
-            torch.cuda.synchronize(device)
-            ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            ev0.record()
-            for _ in range(args.iters):
-                launch_penalized_batch()
-            ev1.record()
-            torch.cuda.synchronize(device)
-            us_pb = ev0.elapsed_time(ev1) * 1000.0 / args.iters
+            us_pb = time_batched_us(launch_penalized_batch, args.warmup, args.iters)
             rec_pb = {
                 "case": case["name"],
                 "m": m,
@@ -1883,36 +1431,14 @@ def run_gpu(args: argparse.Namespace) -> dict:
             out_argmax = torch.empty((m,), dtype=torch.int32, device=device)
 
             def launch_penalized_tree() -> None:
-                a1 = _arg_array(
-                    ctypes.c_void_p(logits.data_ptr()),
-                    ctypes.c_void_p(part_keys.data_ptr()),
-                    ctypes.c_void_p(part_nan.data_ptr()),
-                    ctypes.c_void_p(mask_dev.data_ptr()),
-                    ctypes.c_void_p(st_dev.data_ptr()),
-                    ctypes.c_void_p(pen_dev.data_ptr()),
-                    ctypes.c_int32(1),
-                    ctypes.c_int32(v),
-                    ctypes.c_void_p(anc_dev.data_ptr()),
+                driver.launch_manifest(
+                    fn_pen_tree_split20, (splits, m, 1),
+                    [
+                        logits, part_keys, part_nan, mask_dev, st_dev, pen_dev, 1, v, anc_dev,
+                    ],
+                    stream_ptr,
                 )
-                _check_cu(
-                    cu_launch(fn_pen_tree_split20, splits, m, 1, 256, 1, 1, 0, stream_ptr, a1, None),
-                    "penalized_tree_split20",
-                )
-                a2 = _arg_array(
-                    ctypes.c_void_p(part_keys.data_ptr()),
-                    ctypes.c_void_p(part_nan.data_ptr()),
-                    ctypes.c_void_p(out_logits.data_ptr()),
-                    ctypes.c_void_p(out_ids.data_ptr()),
-                    ctypes.c_void_p(out_argmax.data_ptr()),
-                    ctypes.c_void_p(out_argmax.data_ptr()),
-                    ctypes.c_int32(splits),
-                    ctypes.c_int32(v),
-                    ctypes.c_int32(0),
-                )
-                _check_cu(
-                    cu_launch(fn_pen_merge20, m, 1, 1, 256, 1, 1, 0, stream_ptr, a2, None),
-                    "penalized_tree_merge20",
-                )
+                merge(fn_pen_merge20, m, v, splits, [out_logits, out_ids, out_argmax], out_argmax, 0)
 
             launch_penalized_tree()
             torch.cuda.synchronize(device)
@@ -1938,14 +1464,7 @@ def run_gpu(args: argparse.Namespace) -> dict:
                             row_present[step_tokens[k]] = True
                     pen_f32 = torch.tensor(penalty, dtype=torch.float32)
                     pen_row = torch.where(row_present, raw_row - pen_f32, raw_row)
-                    pen_pos0 = torch.where(pen_row == 0.0, torch.zeros_like(pen_row), pen_row)
-                    vals, _ = torch.topk(pen_pos0, TOPK_FAST_CANDIDATES, largest=True, sorted=True)
-                    cutoff = float(vals[-1].item())
-                    gt_idx = (pen_pos0 > cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
-                    eq_idx = (pen_pos0 == cutoff).nonzero(as_tuple=False).squeeze(-1).tolist()
-                    gt_pairs = sorted([(-float(pen_pos0[i].item()), i) for i in gt_idx])
-                    exp_ids = [i for _, i in gt_pairs] + eq_idx[: TOPK_FAST_CANDIDATES - len(gt_pairs)]
-                    exp_vals = [float(pen_pos0[i].item()) for i in exp_ids]
+                    exp_ids, exp_vals = reference_topk_row(pen_row, TOPK_FAST_CANDIDATES)
                     assert oi_cpu[r, :TOPK_FAST_CANDIDATES].tolist() == exp_ids
                     assert ol_cpu[r, :TOPK_FAST_CANDIDATES].tolist() == exp_vals
                     assert int(oa_cpu[r].item()) == exp_ids[0]

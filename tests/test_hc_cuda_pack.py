@@ -1,6 +1,5 @@
 import hashlib
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -9,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
+from _cuda_pack_fixtures import dry_run, assert_build_dispatch, assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, hc_cuda, test_hc_cuda
 
@@ -138,229 +137,86 @@ class HcCudaPackTest(unittest.TestCase):
                 ],
             )
 
+            combine_args = [
+                ("streams", "*bf16"), ("block", "*bf16"), ("injection", "*bf16"),
+                ("has_pending", "*i32"), ("weight", "*bf16"), ("combined_out", "*bf16"),
+                ("normed_out", "*bf16"), ("combine", "i32"), ("eps", "fp32"), ("tokens", "i32"),
+            ]
+            repacked_down_args = [
+                ("x", "*bf16"), ("w_q_repacked", "*i8"), ("w_scales", "*fp32"),
+                ("lowrank_out", "*bf16"), ("injection_out", "*bf16"), ("partials", "*fp32"),
+                ("split_counters", "*u32"), ("m", "i32"), ("n", "i32"), ("k", "i32"),
+            ]
+            repacked_up_args = [
+                ("lowrank", "*bf16"), ("w_up_q_repacked", "*i8"), ("w_up_scales", "*fp32"),
+                ("normed", "*bf16"), ("out", "*bf16"), ("m", "i32"),
+            ]
             expected_specs = {
-                "hc_combine_norm_cuda": (
-                    [
-                        ("streams", "*bf16"),
-                        ("block", "*bf16"),
-                        ("injection", "*bf16"),
-                        ("has_pending", "*i32"),
-                        ("weight", "*bf16"),
-                        ("combined_out", "*bf16"),
-                        ("normed_out", "*bf16"),
-                        ("combine", "i32"),
-                        ("eps", "fp32"),
-                        ("tokens", "i32"),
-                    ],
-                    8,
-                    "(M, 4, 1)",
-                ),
+                "hc_combine_norm_cuda": (combine_args, 8, "(M, 4, 1)"),
                 "hc_down_bf16_fused_cuda": (
                     [
-                        ("x", "*bf16"),
-                        ("w", "*bf16"),
-                        ("lowrank_out", "*bf16"),
-                        ("injection_out", "*bf16"),
-                        ("partials", "*fp32"),
-                        ("split_counters", "*u32"),
-                        ("m", "i32"),
-                        ("n", "i32"),
-                        ("k", "i32"),
-                    ],
-                    8,
-                    "(cdiv(N, 8), 4, 1)",
+                        ("x", "*bf16"), ("w", "*bf16"), ("lowrank_out", "*bf16"),
+                        ("injection_out", "*bf16"), ("partials", "*fp32"), ("split_counters", "*u32"),
+                        ("m", "i32"), ("n", "i32"), ("k", "i32"),
+                    ], 8, "(cdiv(N, 8), 4, 1)",
                 ),
                 "hc_down_w8a16_fused_cuda": (
                     [
-                        ("x", "*bf16"),
-                        ("w_q", "*i8"),
-                        ("w_scales", "*fp32"),
-                        ("lowrank_out", "*bf16"),
-                        ("injection_out", "*bf16"),
-                        ("partials", "*fp32"),
-                        ("split_counters", "*u32"),
-                        ("m", "i32"),
-                        ("n", "i32"),
-                        ("k", "i32"),
-                    ],
-                    8,
-                    "(cdiv(N, 8), 4, 1)",
+                        ("x", "*bf16"), ("w_q", "*i8"), ("w_scales", "*fp32"), ("lowrank_out", "*bf16"),
+                        ("injection_out", "*bf16"), ("partials", "*fp32"), ("split_counters", "*u32"),
+                        ("m", "i32"), ("n", "i32"), ("k", "i32"),
+                    ], 8, "(cdiv(N, 8), 4, 1)",
                 ),
                 "hc_up_gated_mix_bf16_cuda": (
                     [
-                        ("lowrank", "*bf16"),
-                        ("w_up", "*bf16"),
-                        ("normed", "*bf16"),
-                        ("out", "*bf16"),
+                        ("lowrank", "*bf16"), ("w_up", "*bf16"), ("normed", "*bf16"), ("out", "*bf16"),
                         ("m", "i32"),
-                    ],
-                    4,
-                    "(cdiv(2560, 8), 1, 1)",
+                    ], 4, "(cdiv(2560, 8), 1, 1)",
                 ),
                 "hc_up_gated_mix_w8a16_cuda": (
                     [
-                        ("lowrank", "*bf16"),
-                        ("w_up_q", "*i8"),
-                        ("w_up_scales", "*fp32"),
-                        ("normed", "*bf16"),
-                        ("out", "*bf16"),
-                        ("m", "i32"),
-                    ],
-                    4,
-                    "(cdiv(2560, 8), 1, 1)",
+                        ("lowrank", "*bf16"), ("w_up_q", "*i8"), ("w_up_scales", "*fp32"),
+                        ("normed", "*bf16"), ("out", "*bf16"), ("m", "i32"),
+                    ], 4, "(cdiv(2560, 8), 1, 1)",
                 ),
                 "hc_up_repack_w8a16_cuda": (
                     [
-                        ("w_up_q", "*i8"),
-                        ("w_up_q_repacked", "*i8"),
-                    ],
-                    4,
-                    "(cdiv(2560, 8), 1, 1)",
+                        ("w_up_q", "*i8"), ("w_up_q_repacked", "*i8"),
+                    ], 4, "(cdiv(2560, 8), 1, 1)",
                 ),
-                "hc_up_gated_mix_w8a16_repacked_cuda": (
-                    [
-                        ("lowrank", "*bf16"),
-                        ("w_up_q_repacked", "*i8"),
-                        ("w_up_scales", "*fp32"),
-                        ("normed", "*bf16"),
-                        ("out", "*bf16"),
-                        ("m", "i32"),
-                    ],
-                    4,
-                    "(cdiv(2560, 8), 1, 1)",
-                ),
+                "hc_up_gated_mix_w8a16_repacked_cuda": (repacked_up_args, 4, "(cdiv(2560, 8), 1, 1)"),
                 "hc_repack_down_w8a16_cuda": (
                     [
-                        ("w_down_q", "*i8"),
-                        ("n", "i32"),
-                        ("k", "i32"),
-                    ],
-                    8,
-                    "(cdiv(N, 8), 1, 1)",
+                        ("w_down_q", "*i8"), ("n", "i32"), ("k", "i32"),
+                    ], 8, "(cdiv(N, 8), 1, 1)",
                 ),
                 "hc_combine_norm_down_w8a16_repacked_m8_cuda": (
                     [
-                        ("streams", "*bf16"),
-                        ("block", "*bf16"),
-                        ("injection", "*bf16"),
-                        ("has_pending", "*i32"),
-                        ("norm_weight", "*bf16"),
-                        ("combined_out", "*bf16"),
-                        ("normed_out", "*bf16"),
-                        ("w_down_q_repacked", "*i8"),
-                        ("w_down_scales", "*fp32"),
-                        ("lowrank_out", "*bf16"),
-                        ("injection_out", "*bf16"),
-                        ("partials", "*fp32"),
-                        ("split_counters", "*u32"),
-                        ("combine", "i32"),
-                        ("eps", "fp32"),
-                        ("m", "i32"),
-                        ("n", "i32"),
-                    ],
-                    8,
-                    "(cdiv(N, 24), 4, 1)",
+                        ("streams", "*bf16"), ("block", "*bf16"), ("injection", "*bf16"),
+                        ("has_pending", "*i32"), ("norm_weight", "*bf16"), ("combined_out", "*bf16"),
+                        ("normed_out", "*bf16"), ("w_down_q_repacked", "*i8"),
+                        ("w_down_scales", "*fp32"), ("lowrank_out", "*bf16"),
+                        ("injection_out", "*bf16"), ("partials", "*fp32"), ("split_counters", "*u32"),
+                        ("combine", "i32"), ("eps", "fp32"), ("m", "i32"), ("n", "i32"),
+                    ], 8, "(cdiv(N, 24), 4, 1)",
                 ),
-                "hc_down_w8a16_repacked_fused_cuda": (
-                    [
-                        ("x", "*bf16"),
-                        ("w_q_repacked", "*i8"),
-                        ("w_scales", "*fp32"),
-                        ("lowrank_out", "*bf16"),
-                        ("injection_out", "*bf16"),
-                        ("partials", "*fp32"),
-                        ("split_counters", "*u32"),
-                        ("m", "i32"),
-                        ("n", "i32"),
-                        ("k", "i32"),
-                    ],
-                    8,
-                    "(cdiv(N, 8), 4, 1)",
-                ),
+                "hc_down_w8a16_repacked_fused_cuda": (repacked_down_args, 8, "(cdiv(N, 8), 4, 1)"),
                 "hc_up_gated_mix_w8a16_repacked_m8_cuda": (
                     [
-                        ("lowrank", "*bf16"),
-                        ("w_up_q_repacked", "*i8"),
-                        ("w_up_scales", "*fp32"),
-                        ("normed", "*bf16"),
-                        ("out", "*bf16"),
-                        ("staged_injection", "*bf16"),
-                        ("injection_out", "*bf16"),
-                        ("m", "i32"),
-                    ],
-                    4,
-                    "(cdiv(2560, 16), 1, 1)",
+                        ("lowrank", "*bf16"), ("w_up_q_repacked", "*i8"), ("w_up_scales", "*fp32"),
+                        ("normed", "*bf16"), ("out", "*bf16"), ("staged_injection", "*bf16"),
+                        ("injection_out", "*bf16"), ("m", "i32"),
+                    ], 4, "(cdiv(2560, 16), 1, 1)",
                 ),
-                "hc_down_w8a16_repacked_fused_m64_cuda": (
-                    [
-                        ("x", "*bf16"),
-                        ("w_q_repacked", "*i8"),
-                        ("w_scales", "*fp32"),
-                        ("lowrank_out", "*bf16"),
-                        ("injection_out", "*bf16"),
-                        ("partials", "*fp32"),
-                        ("split_counters", "*u32"),
-                        ("m", "i32"),
-                        ("n", "i32"),
-                        ("k", "i32"),
-                    ],
-                    8,
-                    "(cdiv(N, 8), 4, 1)",
-                ),
-                "hc_up_gated_mix_w8a16_repacked_m64_cuda": (
-                    [
-                        ("lowrank", "*bf16"),
-                        ("w_up_q_repacked", "*i8"),
-                        ("w_up_scales", "*fp32"),
-                        ("normed", "*bf16"),
-                        ("out", "*bf16"),
-                        ("m", "i32"),
-                    ],
-                    4,
-                    "(cdiv(2560, 8), 1, 1)",
-                ),
+                "hc_down_w8a16_repacked_fused_m64_cuda": (repacked_down_args, 8, "(cdiv(N, 8), 4, 1)"),
+                "hc_up_gated_mix_w8a16_repacked_m64_cuda": (repacked_up_args, 4, "(cdiv(2560, 8), 1, 1)"),
                 "hc_gated_mix_chunks_cuda": (
                     [
-                        ("normed", "*bf16"),
-                        ("gates", "*bf16"),
-                        ("out", "*bf16"),
-                        ("tokens", "i32"),
-                    ],
-                    2,
-                    "(M, 5, 1)",
+                        ("normed", "*bf16"), ("gates", "*bf16"), ("out", "*bf16"), ("tokens", "i32"),
+                    ], 2, "(M, 5, 1)",
                 ),
-                "hc_down_w8a16_repacked_n24_sk5_cuda": (
-                    [
-                        ("x", "*bf16"),
-                        ("w_q_repacked", "*i8"),
-                        ("w_scales", "*fp32"),
-                        ("lowrank_out", "*bf16"),
-                        ("injection_out", "*bf16"),
-                        ("partials", "*fp32"),
-                        ("split_counters", "*u32"),
-                        ("m", "i32"),
-                        ("n", "i32"),
-                        ("k", "i32"),
-                    ],
-                    8,
-                    "(cdiv(N, 24), 5, 1)",
-                ),
-                "hc_combine_norm_160_cuda": (
-                    [
-                        ("streams", "*bf16"),
-                        ("block", "*bf16"),
-                        ("injection", "*bf16"),
-                        ("has_pending", "*i32"),
-                        ("weight", "*bf16"),
-                        ("combined_out", "*bf16"),
-                        ("normed_out", "*bf16"),
-                        ("combine", "i32"),
-                        ("eps", "fp32"),
-                        ("tokens", "i32"),
-                    ],
-                    5,
-                    "(M, 4, 1)",
-                ),
+                "hc_down_w8a16_repacked_n24_sk5_cuda": (repacked_down_args, 8, "(cdiv(N, 24), 5, 1)"),
+                "hc_combine_norm_160_cuda": (combine_args, 5, "(M, 4, 1)"),
             }
 
             for name, (args, warps, grid) in expected_specs.items():
@@ -393,26 +249,7 @@ class HcCudaPackTest(unittest.TestCase):
             )
             self.assertIn("hc_cuda", help_proc.stdout)
 
-            out_dir2 = tmp_path / "via_build_kernels"
-            env = {**os.environ, "NVCC": str(fake_nvcc)}
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "tools" / "build_kernels.py"),
-                    "--set",
-                    "hc_cuda",
-                    "--out",
-                    str(out_dir2),
-                ],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("wrote 17 kernels", proc.stdout)
-            saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved, manifest)
+            assert_build_dispatch(self, "hc_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 17)
 
             # Unconditional verify_ptxas_stats must fail when nvcc emits no ptxas stats.
             silent_nvcc = tmp_path / "silent_nvcc.sh"
@@ -486,57 +323,38 @@ class HcCudaPackTest(unittest.TestCase):
             self.assertNotIn(removed, src)
 
     def test_test_hc_cuda_default_dry_run_writes_no_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "test_hc_cuda.py")],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            payload = json.loads(proc.stdout)
-            self.assertEqual(payload["mode"], "dry-run")
-            self.assertEqual(payload["m_values"], [0, 1, 3, 5, 8, 15, 16])
-            self.assertEqual(payload["down_n_values"], [320, 324, 336])
-            self.assertEqual(payload["down_n_tile"], 8)
-            self.assertEqual(payload["split_k"], 4)
-            self.assertGreaterEqual(payload["replay_iters"], 10)
-            self.assertTrue(
-                any("n=324_null_injection" in g for g in payload["guard_cases"])
-            )
-            self.assertTrue(
-                any("hc_up_gated_mix_w8a16_repacked_cuda" in g for g in payload["guard_cases"])
-            )
-            self.assertTrue(
-                any("hc_combine_norm_down_w8a16_repacked_m8_cuda" in g for g in payload["guard_cases"])
-            )
-            self.assertEqual(payload["repacked_parity_m_values"], [1, 5, 8, 9, 16])
-            self.assertEqual(payload["v5_parity_m_values"], [1, 5, 7, 8])
-            self.assertEqual(payload["v5_down_n_values"], [320, 336])
-            self.assertEqual(payload["v5_down_n_tile"], 24)
-            self.assertEqual(payload["v5_up_n_tile"], 16)
-            self.assertEqual(
-                payload["v6_m64_parity_m_values"], [1, 16, 17, 20, 25, 32, 40, 48, 63, 64]
-            )
-            self.assertEqual(
-                payload["v7_gated_mix_parity_m_values"], [0, 1, 5, 16, 64, 65, 257, 1024, 3072]
-            )
-            self.assertEqual(len(payload["kernels"]), 17)
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+        payload = dry_run(self, "test_hc_cuda.py")
+        self.assertEqual(payload["m_values"], [0, 1, 3, 5, 8, 15, 16])
+        self.assertEqual(payload["down_n_values"], [320, 324, 336])
+        self.assertEqual(payload["down_n_tile"], 8)
+        self.assertEqual(payload["split_k"], 4)
+        self.assertGreaterEqual(payload["replay_iters"], 10)
+        self.assertTrue(
+            any("n=324_null_injection" in g for g in payload["guard_cases"])
+        )
+        self.assertTrue(
+            any("hc_up_gated_mix_w8a16_repacked_cuda" in g for g in payload["guard_cases"])
+        )
+        self.assertTrue(
+            any("hc_combine_norm_down_w8a16_repacked_m8_cuda" in g for g in payload["guard_cases"])
+        )
+        self.assertEqual(payload["repacked_parity_m_values"], [1, 5, 8, 9, 16])
+        self.assertEqual(payload["v5_parity_m_values"], [1, 5, 7, 8])
+        self.assertEqual(payload["v5_down_n_values"], [320, 336])
+        self.assertEqual(payload["v5_down_n_tile"], 24)
+        self.assertEqual(payload["v5_up_n_tile"], 16)
+        self.assertEqual(
+            payload["v6_m64_parity_m_values"], [1, 16, 17, 20, 25, 32, 40, 48, 63, 64]
+        )
+        self.assertEqual(
+            payload["v7_gated_mix_parity_m_values"], [0, 1, 5, 16, 64, 65, 257, 1024, 3072]
+        )
+        self.assertEqual(len(payload["kernels"]), 17)
 
-            proc_bench = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "test_hc_cuda.py"), "--bench"],
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            payload_bench = json.loads(proc_bench.stdout)
-            self.assertEqual(payload_bench["mode"], "dry-run")
-            self.assertTrue(payload_bench["bench"])
-            self.assertEqual(payload_bench["bench_warmup"], 20)
-            self.assertEqual(payload_bench["bench_iters"], 200)
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+        payload_bench = dry_run(self, "test_hc_cuda.py", "--bench")
+        self.assertTrue(payload_bench["bench"])
+        self.assertEqual(payload_bench["bench_warmup"], 20)
+        self.assertEqual(payload_bench["bench_iters"], 200)
 
     def test_numpy_reference_math_and_edge_cases(self):
         rng = np.random.default_rng(20261126)
