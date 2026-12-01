@@ -5408,6 +5408,96 @@ fn qsa_golden(m: u32, batch: u32, attention: &[(&str, [u32; 3])]) -> Vec<(String
 }
 
 #[test]
+fn qsa_stable_splits_keep_buckets_fixed_across_attention_tiles() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa_kernels) = (kernels(), ple_directory(), qsa_kernels());
+    let options = hybrid_options(&package, &table, &qsa_kernels);
+    assert!(!options.qsa_stable_splits);
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    assert_eq!(executor.qsa_decode_bucket_for_pos(1, 31).0, 1);
+    assert_eq!(executor.qsa_decode_bucket_for_pos(1, 32).0, 2);
+
+    executor.qsa_stable_splits = true;
+    let first_scored_pos = ((qsa::BLOCK_TOPK + 1) * qsa::COMPRESS_RATIO - 1) as u32;
+    let partial_slots = executor.qsa.as_ref().unwrap().partial_slots;
+    for tokens in 1..=64 {
+        let short_bucket = executor.qsa_decode_bucket_for_pos(tokens, 0);
+        let scored_bucket = executor.qsa_decode_bucket_for_pos(tokens, first_scored_pos);
+        assert_eq!(short_bucket.0, qsa::stable_splits(tokens));
+        assert!((1..=qsa::MAX_SPLITS).contains(&short_bucket.0));
+        assert!(tokens as usize * short_bucket.0 as usize <= partial_slots);
+        assert_eq!(scored_bucket.0, short_bucket.0);
+        assert_ne!(scored_bucket.1, short_bucket.1);
+        for position in 0..qsa_prefill_cuda::DECODE_CUDA_MIN_POS {
+            let expected = if position < first_scored_pos {
+                short_bucket
+            } else {
+                scored_bucket
+            };
+            assert_eq!(
+                executor.qsa_decode_bucket_for_pos(tokens, position),
+                expected,
+                "tokens={tokens}, position={position}"
+            );
+        }
+    }
+    assert_eq!(executor.qsa_decode_bucket_for_pos(1, 4096).0, 16);
+
+    for (slots, expected) in [(23, 7), (11, 3), (5, 1)] {
+        executor.qsa.as_mut().unwrap().partial_slots = slots;
+        assert_eq!(executor.qsa_decode_bucket_for_pos(3, 0).0, expected);
+        assert_eq!(executor.qsa_decode_bucket_for_pos(3, 32).0, expected);
+        assert!(3 * expected as usize <= slots);
+    }
+}
+
+#[test]
+fn qsa_stable_splits_replay_decode_graph_and_preserve_prefill_splits() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa_kernels) = (kernels(), ple_directory(), qsa_kernels());
+    let options = ExecutorOptions {
+        cuda_graph: true,
+        qsa_stable_splits: true,
+        ..hybrid_options(&package, &table, &qsa_kernels)
+    };
+    let mut executor = load_range(&ctx, &package, &directory, &options).unwrap();
+    let request = executor.acquire().unwrap();
+    executor.initialize_fresh(request).unwrap();
+    executor.slots[request.slot_index()].position = 30;
+    let batch = [decode(request, 1)];
+
+    mock::clear_launches();
+    executor.step(&batch).unwrap();
+    assert_eq!(executor.qsa.as_ref().unwrap().max_position, 31);
+    assert!(
+        mock::launches()
+            .iter()
+            .any(|launch| { launch.name == "qsa_attention_kernel" && launch.grid == [1, 2, 8] })
+    );
+    assert_eq!(executor.graph_bucket_count(), 1);
+    executor.commit(request, 0).unwrap();
+
+    mock::clear_calls();
+    executor.step(&batch).unwrap();
+    assert_eq!(executor.qsa.as_ref().unwrap().max_position, 32);
+    assert!(mock::calls().contains(&Operation::GraphLaunch));
+    assert_eq!(executor.graph_bucket_count(), 1);
+    executor.commit(request, 0).unwrap();
+
+    executor.step_kind.set(StepKind::GenerationPrefill);
+    let staged = executor.stage_inputs(&batch).unwrap();
+    mock::clear_launches();
+    executor.launch_qsa(3, 3, staged, 1).unwrap();
+    assert!(
+        mock::launches()
+            .iter()
+            .any(|launch| { launch.name == "qsa_attention_kernel" && launch.grid == [1, 2, 2] })
+    );
+}
+
+#[test]
 fn hybrid_step_runs_layers_0_to_3_with_the_qsa_attention_section() {
     let ctx = context();
     let package = hybrid_package();

@@ -2652,6 +2652,17 @@ mod tests {
     }
 
     #[test]
+    fn qsa_stable_splits_defaults_off_and_can_be_enabled() {
+        let default = parse(&["--mock-engine"]).unwrap().unwrap();
+        assert!(!default.engine.options.qsa_stable_splits);
+
+        let enabled = parse(&["--mock-engine", "--qsa-stable-splits"])
+            .unwrap()
+            .unwrap();
+        assert!(enabled.engine.options.qsa_stable_splits);
+    }
+
+    #[test]
     fn qsa_decode_cuda_flags_default_off_and_validate() {
         use sm80_runtime::executor::QsaDecodeCudaSplits;
         use std::path::PathBuf;

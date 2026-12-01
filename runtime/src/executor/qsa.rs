@@ -270,7 +270,7 @@ pub struct QsaStep {
     pub max_position: u32,
     /// Capacity in positions of one request's page table (a multiple of PAGE).
     pub max_context: u32,
-    /// Attention split-K factor; [`default_splits`] picks one.
+    /// Attention split-K factor.
     pub splits: u32,
     /// Fully committed long prefill: defer all index-ring writes until pooling completes.
     pub prefill: bool,
@@ -285,6 +285,15 @@ pub fn default_splits(tokens: u32, max_position: u32) -> u32 {
         .div_ceil(ATTENTION_TILE) as u32;
     let programs = tokens * KV_HEADS as u32;
     128_u32.div_ceil(programs).clamp(1, MAX_SPLITS.min(tiles))
+}
+
+/// Position-independent split-K for short decode. Empty splits carry zero weight.
+pub fn stable_splits(tokens: u32) -> u32 {
+    if tokens >= 16 {
+        1
+    } else {
+        128_u32.div_ceil(tokens * KV_HEADS as u32).clamp(1, 8)
+    }
 }
 
 /// Graph-bucketed score row count for `--qsa-decode-fast`: rounds visible

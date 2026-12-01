@@ -1565,6 +1565,8 @@ pub struct ExecutorOptions {
     /// Optional split-K override for `--qsa-decode-cuda`
     /// (`--qsa-decode-cuda-splits auto|1|2|4|8|16|32`). `None` uses `Auto`.
     pub qsa_decode_cuda_splits: Option<QsaDecodeCudaSplits>,
+    /// Use position-independent Triton attention splits for decode below position 4096.
+    pub qsa_stable_splits: bool,
     /// Wave D3 opt-in balanced deep-context decode split-K heuristic (`--qsa-decode-splits-v2`,
     /// requires `--qsa-decode-cuda`, 0 B extra VRAM, default off): `M == 1 -> 32` splits,
     /// `2 <= M <= 8 -> 16` splits, `M > 8` identical to v1; clamped to pack `MAX_SPLITS`
@@ -1963,6 +1965,7 @@ impl Default for ExecutorOptions {
             qsa_prefill_fast: false,
             qsa_decode_cuda: false,
             qsa_decode_cuda_splits: None,
+            qsa_stable_splits: false,
             qsa_decode_splits_v2: false,
             qsa_coarse_graph_buckets: false,
             qsa_prefill_cuda_kernels: None,
@@ -4597,6 +4600,7 @@ pub struct Layer0Executor<'ctx> {
     qsa_prefill_fast: bool,
     qsa_decode_cuda: bool,
     qsa_decode_cuda_splits: QsaDecodeCudaSplits,
+    qsa_stable_splits: bool,
     qsa_decode_splits_v2: bool,
     qsa_coarse_graph_buckets: bool,
     qsa_scores_cuda_decode: bool,
@@ -8671,6 +8675,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa_prefill_fast: options.qsa_prefill_fast,
                 qsa_decode_cuda: options.qsa_decode_cuda,
                 qsa_decode_cuda_splits: options.qsa_decode_cuda_splits.unwrap_or_default(),
+                qsa_stable_splits: options.qsa_stable_splits,
                 qsa_decode_splits_v2: options.qsa_decode_splits_v2,
                 qsa_coarse_graph_buckets: options.qsa_coarse_graph_buckets,
                 qsa_scores_cuda_decode: options.qsa_scores_cuda_decode,
@@ -12982,6 +12987,21 @@ impl<'ctx> Layer0Executor<'ctx> {
             && qsa_prefill_cuda::decode_cuda_active(self.qsa_decode_cuda, max_position)
     }
 
+    fn qsa_triton_decode_splits(
+        &self,
+        tokens: u32,
+        max_position: u32,
+        partial_slots: usize,
+    ) -> u32 {
+        if self.qsa_stable_splits && max_position < qsa_prefill_cuda::DECODE_CUDA_MIN_POS {
+            // Each split writes one partial slot per token. Direct attention needs none.
+            let cap = (partial_slots / tokens as usize).clamp(1, qsa::MAX_SPLITS as usize);
+            qsa::stable_splits(tokens).min(cap as u32)
+        } else {
+            qsa::default_splits(tokens, max_position)
+        }
+    }
+
     fn decode_cuda_splits(
         &self,
         prefill_cuda: &qsa_prefill_cuda::QsaPrefillCudaBackend<'ctx>,
@@ -13044,7 +13064,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let splits = if use_decode_cuda && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
                     self.decode_cuda_splits(prefill_cuda, tokens, qsa.partial_slots)
                 } else {
-                    qsa::default_splits(tokens, qsa.max_position)
+                    self.qsa_triton_decode_splits(tokens, qsa.max_position, qsa.partial_slots)
                 };
                 let scores_tokens =
                     self.qsa_decode_scores_tokens(max_visible, qsa.max_context as u32, true);
@@ -13313,7 +13333,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let splits = if use_decode_cuda && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
                     self.decode_cuda_splits(prefill_cuda, tokens, qsa.partial_slots)
                 } else {
-                    qsa::default_splits(tokens, max_position)
+                    self.qsa_triton_decode_splits(tokens, max_position, qsa.partial_slots)
                 };
                 let scores_tokens =
                     self.qsa_decode_scores_tokens(max_visible, qsa.max_context as u32, true);
@@ -18787,13 +18807,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         let tokens = staged.tokens;
         self.set_timing_section(perf::TimingSection::QsaAttention);
         let scratch = self.qsa.as_ref().expect("QSA scratch");
+        let prefill = self.step_kind.get().is_prefill();
         let step = QsaStep {
             tokens,
             requests: batch,
             max_position: scratch.max_position,
             max_context: scratch.max_context as u32,
-            splits: qsa::default_splits(tokens, scratch.max_position),
-            prefill: self.step_kind.get().is_prefill(),
+            splits: if prefill {
+                qsa::default_splits(tokens, scratch.max_position)
+            } else {
+                self.qsa_triton_decode_splits(tokens, scratch.max_position, scratch.partial_slots)
+            },
+            prefill,
             cuda_graph: self.cuda_graph,
         };
         let selector = if self.qsa_cuda.as_ref().is_some_and(|pack| pack.has_select()) {

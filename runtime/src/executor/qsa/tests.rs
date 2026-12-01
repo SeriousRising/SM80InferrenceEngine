@@ -72,6 +72,28 @@ fn short_context_skips_scoring_and_splits_attention() {
 }
 
 #[test]
+fn stable_splits_plan_empty_splits_and_single_launch_attention() {
+    for (tokens, expected) in [(1, 8), (8, 8), (9, 8), (10, 7), (15, 5), (16, 1), (64, 1)] {
+        assert_eq!(stable_splits(tokens), expected, "tokens={tokens}");
+    }
+
+    for (tokens, expected) in [
+        (
+            1,
+            vec![("qsa_attention_split", 8), ("qsa_attention_merge", 1)],
+        ),
+        (16, vec![("qsa_attention", 1)]),
+    ] {
+        let ops = attention_ops(&step(tokens, 1, 0, stable_splits(tokens))).unwrap();
+        let attention: Vec<_> = launches(&ops)
+            .into_iter()
+            .filter(|(kernel, _)| kernel.starts_with("qsa_attention"))
+            .collect();
+        assert_eq!(attention, expected);
+    }
+}
+
+#[test]
 fn over_budget_context_scores_every_visible_block() {
     let ops = plan(&step(80, 16, 3000, 1)).unwrap();
     assert_eq!(
