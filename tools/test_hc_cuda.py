@@ -557,7 +557,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     if has_down_epilogue:
         check_down_epilogue_abi(manifest_data)
     if "ptxas" in manifest_data:
-        verify_ptxas_stats(manifest_data["ptxas"])
+        verify_ptxas_stats(manifest_data["ptxas"], require_all_kernels=has_down_epilogue)
     functions = driver.load_pack(kernels_dir)
     expected_names = [
         name

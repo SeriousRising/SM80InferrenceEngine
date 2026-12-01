@@ -289,8 +289,8 @@ pub fn default_splits(tokens: u32, max_position: u32) -> u32 {
 
 /// Position-independent split-K for short decode (`max_position < 4096`).
 /// Empty splits carry zero weight; like `--qsa-decode-splits-v2`, changing split-K
-/// count is mathematically exact in real arithmetic with `<= 1 ULP` BF16 associative
-/// reduction-order difference versus `default_splits`.
+/// count is exact in real arithmetic but alters BF16 local-max softmax rounding
+/// according to the split partitioning versus `default_splits`.
 pub fn stable_splits(tokens: u32) -> u32 {
     if tokens >= 16 {
         1

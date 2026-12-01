@@ -3226,6 +3226,19 @@ fn mtp_drafter_options(
         mtp_tree_implicit_short_selection: batched_drafter
             && config.options.mtp_tree_implicit_short_selection,
         fast_packed_lookahead: config.pp_overlap_prefill && config.options.fast_packed_lookahead,
+        router_cuda_kernels: if config.options.moe_zero_copy_overlap
+            || ((config.prefill_chunk > MAX_STEP_TOKENS
+                || config.options.qwen_moe_block_size.max_block_size() > 8
+                || config.options.qwen_fast_moe_align
+                || config.options.qwen_fast_moe_align_decode)
+                && config.options.moe_backend.uses_marlin())
+            || config.options.pp_prefill_lossless_pack
+            || (config.pp_overlap_prefill && config.options.fast_packed_lookahead)
+        {
+            config.options.router_cuda_kernels.clone()
+        } else {
+            None
+        },
         ..config.options.clone()
     }
 }
@@ -3441,6 +3454,19 @@ fn load_engine_with<'ctx>(
         fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
         startup_hash_workers: rank_hash_workers.or(config.options.startup_hash_workers),
         fast_packed_lookahead: config.pp_overlap_prefill && config.options.fast_packed_lookahead,
+        router_cuda_kernels: if config.options.moe_zero_copy_overlap
+            || ((config.prefill_chunk > MAX_STEP_TOKENS
+                || config.options.qwen_moe_block_size.max_block_size() > 8
+                || config.options.qwen_fast_moe_align
+                || config.options.qwen_fast_moe_align_decode)
+                && config.options.moe_backend.uses_marlin())
+            || config.options.pp_prefill_lossless_pack
+            || (config.pp_overlap_prefill && config.options.fast_packed_lookahead)
+        {
+            config.options.router_cuda_kernels.clone()
+        } else {
+            None
+        },
         ..config.options.clone()
     };
     let prevalidate_rank1 = (!fast_startup_parallel).then_some(rank1_package);
@@ -3570,6 +3596,18 @@ fn load_engine_with<'ctx>(
                         startup_hash_workers: rank_hash_workers
                             .or(config.options.startup_hash_workers),
                         fast_packed_lookahead: false,
+                        router_cuda_kernels: if config.options.moe_zero_copy_overlap
+                            || ((config.prefill_chunk > MAX_STEP_TOKENS
+                                || config.options.qwen_moe_block_size.max_block_size() > 8
+                                || config.options.qwen_fast_moe_align
+                                || config.options.qwen_fast_moe_align_decode)
+                                && config.options.moe_backend.uses_marlin())
+                            || config.options.pp_prefill_lossless_pack
+                        {
+                            config.options.router_cuda_kernels.clone()
+                        } else {
+                            None
+                        },
                         ..config.options.clone()
                     };
                     let mut rank1 = if fast_startup_parallel {
