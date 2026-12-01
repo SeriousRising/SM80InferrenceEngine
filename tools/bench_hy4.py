@@ -1,0 +1,1414 @@
+#!/usr/bin/env python3
+"""Measure one frozen Hy4 configuration. The default prints a plan without opening a connection.
+
+On the service host, freeze the running native Hy4 process, then collect one leg:
+  python3 tools/bench_hy4.py --freeze-pid PID --base-url http://127.0.0.1:18431/v1 --output .local/frozen.json
+  python3 tools/bench_hy4.py --execute --service .local/frozen.json --pid PID --tokenizer-dir DIR --profile A --k 0 --leg control-before --output .local/before.json
+Repeat with the candidate and restored control, using the same workload and seed.
+Select a subset with --cells (comma-separated names from the dry run). Use a
+separate, actually configured service for each k/profile. No service is launched.
+  python3 tools/bench_hy4.py --prepare decode-math-greedy --profile A --tokenizer-dir DIR --output .local/prompt.json
+  python3 tools/bench_hy4.py --analyze .local/before.json --trace .local/rounds.jsonl --reference .local/oracle.json --metadata .local/measurements.json --output .local/before-checked.json
+  python3 tools/bench_hy4.py --compare .local/before-checked.json .local/candidate-checked.json .local/after-checked.json
+  python3 tools/bench_hy4.py --formats
+
+Collection and offline prompt preparation need local tokenizers and jinja2.
+"""
+
+import argparse
+import ast
+from array import array
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
+import hashlib
+import http.client
+import json
+import math
+from pathlib import Path
+import re
+import statistics
+import sys
+import tempfile
+import threading
+import time
+from urllib import parse, request
+import uuid
+
+if __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bench_chat
+from bench_suite import summarize
+import stage_hy4
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL, REVISION = stage_hy4.CHECKPOINT
+TOKENIZER, TOKENIZER_REV = stage_hy4.UPSTREAM
+SERVED_ID = "Hy4-flash-NVFP4"
+TOKENIZER_PINS = {
+    "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
+    "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
+    "chat_template.jinja": "63ddd5de294df36f10c8f2c8e5f7b2a9dc2011c8481335422f04554256aee4ad",
+}
+PROFILES = {"A": (262_144, 5, 3), "1M": (1_048_576, 1, 1), "B": (16_384, 16, 16)}
+TEMPS = {"greedy": 0.0, "t09": 0.9, "t06": 0.6}
+DOMAINS = ("json", "code", "math", "prose")
+LEGS = ("control-before", "candidate", "control-after")
+SCHEMA = "hy4-bench-v1"
+MIN_REPS = 6
+VOCAB = 120_832
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def digest(obj):
+    return sha(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                          allow_nan=False).encode())
+
+
+def ids_digest(ids):
+    data = array("I", ids)
+    require(data.itemsize == 4, "uint32 required for ID hashes")
+    if sys.byteorder != "little":
+        data.byteswap()
+    return sha(data.tobytes())
+
+
+def read_json(path):
+    return json.loads(Path(path).read_bytes())
+
+
+def write_json(path, value):
+    if path is None:
+        print(json.dumps(value, indent=2, allow_nan=False))
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(value, f, indent=2, allow_nan=False)
+            f.write("\n")
+            f.flush()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def service_url(url):
+    url = bench_chat.normalize_base_url(url)
+    parts = parse.urlsplit(url)
+    require(parts.port and parts.path == "/v1" and parts.port not in (18420, 18421),
+            "use an explicitly ported, dedicated Hy4 endpoint and /v1")
+    return url
+
+
+def verify_files(directory, expected):
+    for name, expected_hash in expected.items():
+        require(sha((directory / name).read_bytes()) == expected_hash, f"wrong pinned {name}")
+
+
+def file_digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def launch_shape(args):
+    def value(name):
+        return args[args.index(name)+1] if name in args else None
+
+    draft_args = ("--dfly2-package", "--dfly2-manifest-sha256", "--dfly2-cubin")
+    enabled = [name in args for name in draft_args]
+    require(all(enabled) or not any(enabled), "incomplete DFly2 launch artifacts")
+    k = 5 if all(enabled) else 0
+    for option in ("--dfly-k", "--mtp"):
+        require(value(option) is None or int(value(option)) == k, "configured k disagrees with DFly2 artifacts")
+    geometry = [value(name) for name in ("--max-context", "--slots", "--max-batch")]
+    profile = value("--profile")
+    for name, shape in PROFILES.items():
+        if (profile is None or profile.upper() == name) and all(v is None or int(v) == n for v, n in zip(geometry, shape)):
+            return k, shape
+    raise ValueError("unsupported native Hy4 geometry")
+
+
+def check_dfly2_arithmetic(k, arithmetic):
+    allowed = (None,) if k == 0 else ("ordered", "tensor-core")
+    require(arithmetic in allowed, f"invalid DFly2 arithmetic for k={k}")
+
+
+def process_info(pid, url, procfs=Path("/proc")):
+    """Tie the listening socket, argv, package pins and executable to the same local process."""
+    parts = parse.urlsplit(service_url(url))
+    require(parts.hostname == "127.0.0.1", "native PID attestation requires its local IPv4 loopback listener")
+    port = parts.port
+    proc = procfs / str(pid)
+    require((proc / "ns/net").samefile(procfs / "self/ns/net"), "PID listener is in a different network namespace")
+    start = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+    sockets = set()
+    for fd in (proc / "fd").iterdir():
+        try:
+            sockets.add(str(fd.readlink()))
+        except FileNotFoundError:
+            continue
+    require(any(fields[1] == f"0100007F:{port:04X}" and fields[3] == "0A"
+                and f"socket:[{fields[9]}]" in sockets
+                for line in (proc / "net/tcp").read_text().splitlines()[1:]
+                if (fields := line.split())), "PID does not own the dedicated Hy4 listener")
+    argv = (proc / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
+    require(len(argv) >= 2 and argv[1] in ("hy4", "hy4-replay") and "--execute" in argv and "--mock-engine" not in argv,
+            "PID is not an executing native Hy4 service")
+    require(len(set(a for a in argv if a.startswith("--"))) == sum(a.startswith("--") for a in argv),
+            "ambiguous repeated launch flag")
+
+    def flag(name, default=None):
+        return argv[argv.index(name) + 1] if name in argv else default
+
+    def path(name):
+        value = flag(name)
+        require(value is not None, f"missing launch flag {name}")
+        target = Path(value)
+        return proc / "root" / target.relative_to("/") if target.is_absolute() else proc / "cwd" / target
+
+    pins = read_json(ROOT / "runtime/src/package/hy4_pins.json")
+    require((pins["model"], pins["revision"]) == (MODEL, REVISION), "unexpected checkpoint pins")
+    verify_files(path("--checkpoint-dir"), {"config.json": pins["config_sha256"],
+                                             "model.safetensors.index.json": pins["index_sha256"]})
+    verify_files(path("--tokenizer-dir"), TOKENIZER_PINS)
+    artifacts = {}
+    if argv[1] == "hy4-replay":
+        k, shape = 0, (int(flag("--max-context", 128)), 1, 1)
+    else:
+        k, shape = launch_shape(argv[2:])
+        root = path("--packs" if "--packs" in argv else "--kernels")
+        for pack in ("fp8", "engram_ihc", "mla", "moe"):
+            directory = root / pack
+            cubins = sorted(directory.glob("*.cubin"))
+            require(cubins, f"no cubins in the resident {pack} pack")
+            for artifact in [directory / "manifest.json", *cubins]:
+                artifacts[str(artifact.relative_to(root))] = file_digest(artifact)
+        if k:
+            artifacts["dfly2_cubin"] = file_digest(path("--dfly2-cubin"))
+        if "--cublaslt" in argv:
+            artifacts["cublaslt"] = file_digest(path("--cublaslt"))
+    draft_math = flag("--dfly2-arithmetic", "ordered" if k else None)
+    check_dfly2_arithmetic(k, draft_math)
+    parts = ("rank0", "rank1", "dfly2") if k else ("rank0", "rank1")
+    manifests = {}
+    for part in parts:
+        expected = flag(f"--{part}-manifest-sha256")
+        require(isinstance(expected, str) and re.fullmatch("[0-9a-f]{64}", expected),
+                f"missing trusted {part} manifest digest")
+        header = hashlib.sha256()
+        model_ok = shape_ok = False
+        with path(f"--{part}-package").open("rb") as f:
+            magic = f.readline(64)
+            require(magic == b"sm80-exec/v2\n", f"invalid {part} package header")
+            header.update(magic)
+            for line in f:
+                header.update(line)
+                model_ok |= line == f"model {MODEL}@{REVISION}\n".encode()
+                shape_ok |= line.startswith(f"shape hy4_flash {part} ".encode())
+                if line == b"end\n":
+                    break
+            else:
+                raise ValueError(f"incomplete {part} manifest")
+        require(model_ok and shape_ok and header.hexdigest() == expected, f"wrong {part} package")
+        manifests[part] = expected
+    epoch = f"{(procfs / 'sys/kernel/random/boot_id').read_text().strip()}/{pid}/{start}"
+    instance = {"instance_id": flag("--instance-id", epoch), "process_epoch": epoch, "launch_argv_sha256": digest(argv[1:])}
+    # Trace destinations and instance names often change on restart. Preserve the exact argv
+    # hash in the run and retain instrumentation flags in the comparable configuration.
+    comparable = ["<per-launch value>" if i and argv[i-1] in ("--round-trace", "--instance-id") else arg
+                  for i, arg in enumerate(argv) if i]
+    frozen = {"name": f"sm80-serve {argv[1]}", "base_url": url, "provider": "sm80-native",
+              "model": flag("--model", SERVED_ID), "checkpoint": [MODEL, REVISION],
+              "tokenizer": [TOKENIZER, TOKENIZER_REV], "binary_sha256": file_digest(proc / "exe"),
+              "argv_sha256": digest(comparable), "manifests": manifests, "artifacts": artifacts,
+              "round_trace": "--round-trace" in argv, "trace_experts": "--trace-experts" in argv,
+              "tiled_prefill": "--hy4-tiled-prefill" in argv,
+              "fidelity": "--hy4-fidelity" in argv,
+              "dfly2_arithmetic": draft_math,
+              "hardware_id": sha(Path("/etc/machine-id").read_bytes()), "k": k,
+              "max_context": int(shape[0]), "slots": int(shape[1]), "max_batch": int(shape[2])}
+    return frozen, instance
+
+
+def validate_service(frozen, k):
+    service_url(frozen["base_url"])
+    require(frozen["model"] in (MODEL, SERVED_ID) and "hy4" in frozen["name"].lower()
+            and isinstance(frozen["provider"], str) and frozen["provider"], "expected named Hy4 model/provider")
+    require(frozen["checkpoint"] == [MODEL, REVISION] and frozen["tokenizer"] == [TOKENIZER, TOKENIZER_REV],
+            "frozen checkpoint or tokenizer revision differs")
+    require(type(k) is int and k in (0, 5) and type(frozen["k"]) is int and frozen["k"] == k,
+            "requested k differs from the frozen service")
+    parts = {"rank0", "rank1"} | ({"dfly2"} if k else set())
+    require(set(frozen["manifests"]) == parts, "frozen manifest set differs from requested k")
+    for v in [frozen[key] for key in ("binary_sha256", "argv_sha256", "hardware_id")] + list(frozen["manifests"].values()):
+        require(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v), "invalid frozen SHA-256")
+    for field in ("max_context", "slots", "max_batch"):
+        require(type(frozen[field]) is int and frozen[field] > 0, f"invalid frozen {field}")
+    for field in ("fidelity", "tiled_prefill"):
+        if field in frozen:
+            require(type(frozen[field]) is bool, f"invalid frozen {field}")
+    require(not (frozen.get("fidelity") and frozen.get("tiled_prefill")),
+            "ordered fidelity and tiled prefill are incompatible")
+    if "dfly2_arithmetic" in frozen:
+        check_dfly2_arithmetic(k, frozen["dfly2_arithmetic"])
+
+
+def opener():
+    # An ambient proxy or redirect would bypass the checked listener.
+    return request.build_opener(request.ProxyHandler({}), bench_chat.NoRedirects())
+
+
+def attest(frozen, pid, timeout):
+    validate_service(frozen, frozen["k"])
+    instance = None
+    observed = frozen
+    if pid is not None:
+        observed, instance = process_info(pid, frozen["base_url"])
+        # Older freezes already include the complete comparable argv digest. Recover
+        # the explicit arithmetic settings from that same launch when its digest matches.
+        modes = {key: observed[key] for key in ("fidelity", "dfly2_arithmetic")}
+        require(observed == {**modes, **frozen}, "running process differs from frozen service")
+    with opener().open(frozen["base_url"] + "/models", timeout=timeout) as reply:
+        listing = json.load(reply)["data"]
+    require(isinstance(listing, list) and len(listing) == 1 and listing[0].get("id") == frozen["model"]
+            and listing[0].get("owned_by") == frozen["provider"], "wrong live model/provider")
+    if pid is None:
+        entry = listing[0]
+        require(digest(entry.get("hy4_benchmark")) == digest(frozen),
+                "model listing lacks frozen pins and k. Supply --pid locally.")
+        instance = {"instance_id": entry.get("instance_id")}
+    elif "instance_id" in listing[0]:
+        require(listing[0]["instance_id"] == instance["instance_id"], "PID and HTTP instance identities disagree")
+    require(isinstance(instance["instance_id"], str) and instance["instance_id"], "missing live service instance ID")
+    return observed, instance
+
+
+@dataclass(frozen=True)
+class Cell:
+    name: str
+    kind: str
+    domain: str = "prose"
+    sampling: str = "greedy"
+    depth: int = 0
+    lanes: int = 1
+    fraction: float = 0.0
+    max_tokens: int = 192
+
+
+def verify_reserve(k, max_tokens):
+    # Keep the actual server admission contract in runtime/src/serve/engine.rs:mtp_context_reserve.
+    return k - 1 if k and max_tokens > 1 else 0
+
+
+def matrix(profile, k=0):
+    cells = []
+    if profile == "A":
+        for domain in DOMAINS:
+            for mode in TEMPS:
+                cells.append(Cell(f"decode-{domain}-{mode}", "decode", domain, mode))
+    if profile == "B":
+        for lanes, label in [(1, "c1"), (4, "c1-to-c4"), (8, "c8"), (16, "c16")]:
+            for mode in TEMPS:
+                cells.append(Cell(f"{label}-{mode}", "transition" if lanes == 4 else "concurrent",
+                                  sampling=mode, lanes=lanes))
+    context, slots, _ = PROFILES[profile]
+    if profile == "B":
+        for pct in (50, 99):
+            cells.append(Cell(f"needle-{context}-{pct}", "needle", depth=context, fraction=pct / 100, max_tokens=32))
+    if profile != "B":
+        depths = (14_000, 114_000, 174_000, 244_000, context) if profile == "A" else (524_288, context)
+        for depth in depths:
+            cells.append(Cell(f"deep-{depth}", "deep", depth=depth))
+            for pct in (50, 99):
+                cells.append(Cell(f"needle-{depth}-{pct}", "needle", depth=depth, fraction=pct / 100, max_tokens=32))
+        cache_depths = sorted({32, 52, 81_000, *depths}) if profile == "A" else depths
+        for depth in cache_depths:
+            for kind in ("cold", "warm"):
+                cells.append(Cell(f"{kind}-{depth}", kind, depth=depth, max_tokens=64))
+    cells.append(Cell(f"capacity-{context}x{slots}", "capacity", depth=context,
+                      lanes=slots, fraction=.5, max_tokens=32))
+    # The full-capacity cache pair needs an aligned input and a 64-token tail even at k=5.
+    return [replace(c, max_tokens=c.max_tokens-verify_reserve(k, c.max_tokens))
+            if c.kind in ("cold", "warm") and c.depth == context else c for c in cells]
+
+
+SITES = ("Alder Creek", "North Ridge", "Cedar Spit", "Fern Basin", "South Inlet", "Oak Meadow", "Fir Gap")
+NOTES = (
+    " At {site}, survey {i} recorded {a} mm of rain. The observer checked gauge {b} before copying the reading.",
+    " Log {i} from {site} shows the wind fell from {a} to {b} knots after the tide turned.",
+    " In trial {i} the {site} sensor wrote {a} packets to its buffer. Only {b} were ready when the reader woke.",
+    " Entry {i} assigns {a} samples collected near {site} to tray {b}. Two labels were rewritten after the crossing.",
+    " Route {i} passes {site} at kilometer {a}. The crew photographed a second trail marker {b} meters beyond the fork.",
+    " Test {i} at {site} compares a direct sum with one taken in batches of {b}. The final checksum is {a}.",
+)
+
+
+def field_note(i):
+    value = (i*1103515245 + 12345) & 0x7fffffff
+    return NOTES[(value >> 8) % len(NOTES)].format(i=i, site=SITES[value % len(SITES)],
+                                                   a=value % 149, b=1+(value >> 16) % 37)
+
+
+class Codec:
+    def __init__(self, directory):
+        verify_files(directory, TOKENIZER_PINS)
+        from jinja2 import Environment
+        from tokenizers import Tokenizer
+        self.bpe = Tokenizer.from_file(str(directory / "tokenizer.json"))
+        self.template = Environment(trim_blocks=True, lstrip_blocks=True).from_string(
+            (directory / "chat_template.jinja").read_text())
+        self.notes = []
+        self.note_ends = [0]
+
+    def render(self, text):
+        return self.template.render(messages=[{"role": "user", "content": text}], tools=[],
+                                    reasoning_effort="no_think", add_generation_prompt=True)
+
+    def encode(self, text):
+        return self.bpe.encode(text, add_special_tokens=False).ids
+
+    def token_position(self, rendered, char_offset):
+        return self.bpe.encode(rendered, add_special_tokens=False).char_to_token(char_offset)
+
+    def filler(self, n):
+        # Size varying, numbered records once. The final template is always re-encoded
+        # after choosing a cut, including any merges at the two new boundaries.
+        while self.note_ends[-1] < n:
+            note = field_note(len(self.notes))
+            self.notes.append(note)
+            self.note_ends.append(self.note_ends[-1] + len(self.encode(note)))
+        end = bisect_right(self.note_ends, n)-1
+        return "".join(self.notes[:end]) + " x" * (n - self.note_ends[end])
+
+
+def corpus(domain, n):
+    if domain == "json":
+        obj = [{"id": n+i, "square": (n+i)**2} for i in range(8)]
+        return (f"Return only a JSON array of eight objects, in ascending order from {n} through {n+7}. "
+                'Give each object the keys "id" and "square" with integer values for the number and its square.', obj)
+    if domain == "math":
+        values = [(n+i)*(n+i+1)//2 for i in range(14)]
+        return (f"Compute triangular numbers T({n}) through T({n+13}), inclusive, where T(j)=j*(j+1)/2. "
+                "Reply with just the fourteen integers separated by commas.", values)
+    if domain == "code":
+        values = [(n+i, (n+i)**2) for i in range(12)]
+        return (f"Write a Python function named lookup with no arguments. Return a literal dict mapping "
+                f"each integer {n} through {n+11} to its square. Only the function, with no markdown.", dict(values))
+    start, end = ("At first light", "the lamp went out")
+    return (f'Write a 45 to 80 word story about a harbor. Begin "{start}" and end "{end}." '
+            f'Mention buoy {n} and a gull. Give just the story.', [start, end + ".", str(n), "gull"])
+
+
+def answer_ok(kind, expected, text):
+    text = text.strip()
+    try:
+        if kind == "json":
+            return json.dumps(json.loads(text), sort_keys=True) == json.dumps(expected, sort_keys=True)
+        if kind == "math":
+            return re.fullmatch(r"\d+(?:\s*,\s*\d+)*", text) is not None and [int(v) for v in text.split(",")] == expected
+        if kind == "code":
+            tree = ast.parse(text).body
+            if len(tree) != 1 or not isinstance(fn := tree[0], ast.FunctionDef) or fn.name != "lookup":
+                return False
+            if fn.decorator_list or any((fn.args.posonlyargs, fn.args.args, fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg)):
+                return False
+            return (len(fn.body) == 1 and isinstance(fn.body[0], ast.Return)
+                    and ast.literal_eval(fn.body[0].value) == {int(k): v for k, v in expected.items()})
+        if kind == "prose":
+            words = text.split()
+            return (45 <= len(words) <= 80 and text.startswith(expected[0]) and text.endswith(expected[1])
+                    and re.search(r"\bbuoy\s+" + expected[2] + r"\b", text, re.I) is not None
+                    and re.search(r"\bgull\b", text, re.I) is not None and len(set(words)) >= 25)
+        return text == expected
+    except (ValueError, TypeError, SyntaxError, RecursionError):
+        return False
+
+
+@dataclass
+class Prompt:
+    text: str
+    ids: list
+    answer_kind: str
+    expected: object
+    needle_token: int | None = None
+    expected_cached: int | None = 0
+    prime: object = None
+
+
+def fit(codec, before, after, target):
+    count = target - len(codec.encode(codec.render(before + after)))
+    for _ in range(8):
+        require(count >= 0, "requested depth cannot fit the template and task")
+        text = before + codec.filler(count) + after
+        ids = codec.encode(codec.render(text))
+        if len(ids) == target:
+            return text, ids
+        count += target - len(ids)
+    raise ValueError(f"cannot construct exact {target}-token prompt")
+
+
+def prefix_length(a, b):
+    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
+
+def prepare(codec, cell, context, rep, lane, seed, k=0):
+    key = digest([seed, cell.name, rep, lane])
+    task_key = digest([seed, rep, lane])
+    n = 3 + int(task_key[:5], 16) % 28
+    # The nonce comes before all shared prose. A cold hit is still rejected using measured usage.
+    header = str(int(key[:8], 16) % 900 + 100) if cell.depth == 32 else key[:10] + "\n"
+    max_input = context - cell.max_tokens - verify_reserve(k, cell.max_tokens)
+    if cell.kind in ("decode", "concurrent", "transition", "deep"):
+        domain = DOMAINS[lane % 4] if cell.kind in ("concurrent", "transition") else cell.domain
+        task, expected = corpus(domain, n)
+        if cell.depth:
+            text, ids = fit(codec, header, "\n\n" + task, min(cell.depth, max_input))
+        else:
+            text = header + task
+            ids = codec.encode(codec.render(text))
+        return Prompt(text, ids, domain, expected)
+
+    size = min(cell.depth, max_input)
+    if cell.kind in ("needle", "capacity"):
+        code = "HY-" + key[12:24].upper()
+        marker = "\nThe recovery code is " + code + "."
+        # At full context the marker position includes the chat template and the output reservation.
+        intro_len = len(codec.encode(codec.render(header).split(header)[0] + header))
+        before = header + codec.filler(max(0, round(size*cell.fraction) - intro_len))
+        text, ids = fit(codec, before + marker, "\nReply with only the recovery code.", size)
+        rendered = codec.render(text)
+        pos = codec.token_position(rendered, rendered.index(code))
+        require(pos is not None and abs(pos / size - cell.fraction) < .01, "needle outside its planned token position")
+        return Prompt(text, ids, "exact", code, needle_token=pos)
+
+    if cell.kind == "cold":
+        text, ids = fit(codec, header, "\nSay OAK.", size)
+        return Prompt(text, ids, "exact", "OAK")
+
+    # Leave exactly one uncached 64-token tail at long lengths with a 64-token fine-cut cache.
+    if size >= 128:
+        size -= size % 64
+        prefix_size = size - 64
+        rendered_header = codec.render(header)
+        offset = len(codec.encode(rendered_header[:rendered_header.index(header)] + header))
+        header += codec.filler(prefix_size + 3 - offset)
+    warm_text, warm = fit(codec, header + " Blue", "\nSay ELM.", size)
+    prime_text, prime = fit(codec, header + " Gold", "\nSay OAK.", size)
+    shared = prefix_length(warm, prime)
+    if size >= 128:
+        require(shared // 64 * 64 == size - 64, "prime and query do not share the exact cache block boundary")
+        expected_cached = size - 64
+    else:
+        expected_cached = None  # Sub-block prompts can only count as hits when the server reports one.
+    prompt = Prompt(warm_text, warm, "exact", "ELM", expected_cached=expected_cached,
+                    prime=Prompt(prime_text, prime, "exact", "OAK"))
+    return prompt
+
+
+def generation(cell, seed):
+    return {"temperature": TEMPS[cell.sampling], "top_p": 1.0, "top_k": -1, "seed": seed,
+            "chat_template_kwargs": {"reasoning_effort": "no_think"}, "max_tokens": cell.max_tokens,
+            "stream": True, "stream_options": {"include_usage": True}, "return_token_ids": True}
+
+
+def token_ids(value):
+    require(isinstance(value, list) and all(type(v) is int and 0 <= v < VOCAB for v in value),
+            "invalid model token IDs")
+    return value
+
+
+def count(value, label):
+    require(type(value) is int and value >= 0, f"invalid or missing {label}")
+    return value
+
+
+def stream(lines, model, first_content=lambda: None):
+    response_id = finish = usage = None
+    content, ids = [], []
+    have_ids = False
+    first_at = None
+    for event in bench_chat.sse_events(lines):
+        if event == "[DONE]":
+            require(finish in ("stop", "length") and first_at is not None, "incomplete or empty completion")
+            require(isinstance(usage, dict), "missing final token usage")
+            prompt_n = count(usage.get("prompt_tokens"), "prompt_tokens")
+            output_n = count(usage.get("completion_tokens"), "completion_tokens")
+            require(output_n > 0 and count(usage.get("total_tokens"), "total_tokens") == prompt_n+output_n,
+                    "inconsistent token usage")
+            details = usage.get("prompt_tokens_details")
+            cached = details.get("cached_tokens") if isinstance(details, dict) else None
+            if cached is not None:
+                require(count(cached, "cached_tokens") <= prompt_n, "cached_tokens exceed prompt_tokens")
+            if have_ids:
+                require(len(ids) == output_n, "partial stream token IDs")
+            return {"response_id": response_id, "content": "".join(content), "finish_reason": finish,
+                    "prompt_tokens": prompt_n, "completion_tokens": output_n, "cached_tokens": cached,
+                    "first_content_at": first_at, "output_ids": ids if have_ids else None}
+        chunk = json.loads(event)
+        require(isinstance(chunk, dict) and "error" not in chunk, "stream error")
+        require(chunk.get("model") == model, "wrong model in stream")
+        require(isinstance(chunk.get("id"), str) and chunk["id"] and response_id in (None, chunk["id"]),
+                "missing or changed response ID")
+        response_id = chunk["id"]
+        choices = chunk.get("choices")
+        require(isinstance(choices, list) and len(choices) <= 1, "invalid choices")
+        if choices:
+            choice = choices[0]
+            require(isinstance(choice, dict) and type(choice.get("index")) is int and choice["index"] == 0
+                    and finish is None, "unexpected choice or data after finish")
+            delta = choice.get("delta")
+            require(isinstance(delta, dict) and delta.get("role") in (None, "assistant")
+                    and not any(delta.get(k) for k in ("reasoning_content", "reasoning", "tool_calls", "refusal")),
+                    "unexpected delta in no_think text benchmark")
+            value = delta.get("content")
+            require(value is None or isinstance(value, str), "invalid content delta")
+            if value:
+                if first_at is None:
+                    first_at = time.perf_counter()
+                    first_content()
+                content.append(value)
+            batch_ids = choice.get("token_ids", delta.get("token_ids"))
+            if batch_ids is not None:
+                have_ids = True
+                ids.extend(token_ids(batch_ids))
+            finish = choice.get("finish_reason")
+            require(finish in (None, "stop", "length"), "unexpected finish reason")
+        if chunk.get("usage") is not None:
+            require(usage is None and finish is not None, "duplicate or premature final usage")
+            usage = chunk["usage"]
+    raise ValueError("stream ended before [DONE]")
+
+
+def prepare_request(frozen, prompt, params, lane):
+    body = {**params, "model": frozen["model"], "messages": [{"role": "user", "content": prompt.text}]}
+    encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+    client_id = uuid.uuid4().hex
+    req = request.Request(frozen["base_url"] + "/chat/completions", data=encoded,
+                          headers={"Content-Type": "application/json", "Accept": "text/event-stream",
+                                   "X-Request-Id": client_id})
+    sample = {"client_id": client_id, "lane": lane, "parameters": params, "model": frozen["model"],
+              "request_sha256": sha(encoded), "prompt_sha256": sha(prompt.text.encode()),
+              "prompt_ids_sha256": ids_digest(prompt.ids), "input_tokens": len(prompt.ids),
+              "verify_reserve_tokens": verify_reserve(frozen["k"], params["max_tokens"]),
+              "needle_token_index": prompt.needle_token, "expected_cached_tokens": prompt.expected_cached,
+              "max_shared_tokens": (prefix_length(prompt.ids, prompt.prime.ids) if prompt.prime else 0),
+              "answer_kind": prompt.answer_kind, "expected_answer": prompt.expected, "errors": []}
+    sample["reference_key"] = reference_key(sample)
+    return req, sample
+
+
+def send(prepared, timeout, first_content=lambda: None):
+    req, sample = prepared
+    sample["started_at_utc"] = utc()
+    start = time.perf_counter()
+    try:
+        with opener().open(req, timeout=timeout) as reply:
+            require(reply.headers.get_content_type() == "text/event-stream", "expected text/event-stream")
+            result = stream(reply, sample["model"], first_content)
+        end = time.perf_counter()
+        sample.update(result)
+        first = sample.pop("first_content_at")
+        sample["first_content_seconds"] = first - start
+        sample["output_ids_sha256"] = ids_digest(result["output_ids"]) if result["output_ids"] is not None else None
+        sample["output_ids_sha16"] = sample["output_ids_sha256"][:16] if sample["output_ids_sha256"] else None
+        sample["output_ids_source"] = "stream" if result["output_ids"] is not None else None
+        sample["output_text_sha256"] = sha(result["content"].encode())
+        if result["prompt_tokens"] != sample["input_tokens"]:
+            sample["errors"].append("server prompt usage disagrees with pinned tokenizer")
+        if result["completion_tokens"] > sample["parameters"]["max_tokens"] or (
+                result["finish_reason"] == "length" and result["completion_tokens"] != sample["parameters"]["max_tokens"]):
+            sample["errors"].append("unexpected completion length")
+        if not answer_ok(sample["answer_kind"], sample["expected_answer"], result["content"]):
+            sample["errors"].append("answer failed the workload check")
+        cached, expected = result["cached_tokens"], sample["expected_cached_tokens"]
+        if cached is None:
+            sample["errors"].append("missing cached_tokens")
+        elif expected is not None and cached != expected:
+            sample["errors"].append(f"expected {expected} cached tokens, observed {cached}")
+        elif expected is None and not 0 < cached <= sample["max_shared_tokens"]:
+            sample["errors"].append(f"sub-block warm prompt requires a proven prefix hit, observed {cached} cached tokens")
+        sample["uncached_prompt_tokens"] = None if cached is None else result["prompt_tokens"] - cached
+        # SSE may coalesce many tokens into the first text event. This is bench_suite's
+        # client-side convention, never a device decode rate or an exact token TTFT.
+        sample["stream_decode_estimate_tok_s"] = (
+            (result["completion_tokens"]-1)/(end-first) if result["completion_tokens"] > 1 and end > first else None)
+        sample["prompt_to_first_content_tok_s"] = (
+            sample["uncached_prompt_tokens"] / (first-start)
+            if cached is not None and first > start else None)
+    except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException) as exc:
+        end = time.perf_counter()
+        sample["errors"].append(str(exc))
+    sample.update(completed_at_utc=utc(), elapsed_seconds=end-start, start_clock=start, end_clock=end)
+    if "completion_tokens" in sample and end > start:
+        sample["end_to_end_tok_s"] = sample["completion_tokens"] / (end-start)
+    return sample
+
+
+def wave(frozen, codec, cell, rep, seed, timeout, context):
+    calls, primes = [], []
+    for lane in range(cell.lanes):
+        prompt = prepare(codec, cell, context, rep, lane, seed, frozen["k"])
+        require(len(prompt.ids) + cell.max_tokens + verify_reserve(frozen["k"], cell.max_tokens) <= frozen["max_context"],
+                "prompt plus generation and verify headroom exceeds service capacity")
+        params = generation(cell, seed + rep*16 + lane)
+        if prompt.prime is not None:
+            primes.append(prepare_request(frozen, prompt.prime, params, lane))
+        calls.append(prepare_request(frozen, prompt, params, lane))
+    prime_results = [send(p, timeout) for p in primes]
+    errors = ["cache prime failed"] if any(p["errors"] for p in prime_results) else []
+    samples = []
+    if not errors:
+        with ThreadPoolExecutor(cell.lanes) as pool:
+            if cell.kind == "transition":
+                ready = threading.Event()
+
+                def leader():
+                    try:
+                        return send(calls[0], timeout, ready.set)
+                    finally:
+                        ready.set()
+
+                first = pool.submit(leader)
+                ready.wait()
+                futures = [first] + [pool.submit(send, c, timeout) for c in calls[1:]]
+            else:
+                gate = threading.Barrier(cell.lanes)
+
+                def together(c):
+                    gate.wait()
+                    return send(c, timeout)
+
+                futures = [pool.submit(together, c) for c in calls]
+            samples = [f.result() for f in futures]
+    wall = aggregate = None
+    if samples:
+        begin = min(s["start_clock"] for s in samples)
+        wall = max(s["end_clock"] for s in samples) - begin
+        if cell.lanes > 1 and max(s["start_clock"] for s in samples) >= min(s["end_clock"] for s in samples):
+            errors.append("requested client streams did not overlap")
+        if cell.kind == "transition":
+            head = samples[0]
+            first_at = head.get("first_content_seconds")
+            if first_at is None or any(s["start_clock"] < head["start_clock"] + first_at for s in samples[1:]):
+                errors.append("followers started outside the live c1 to c4 transition")
+        if not errors and not any(s["errors"] for s in samples) and wall > 0:
+            aggregate = sum(s["completion_tokens"] for s in samples) / wall
+        for s in samples:
+            s["start_offset_seconds"] = s.pop("start_clock") - begin
+            s["end_offset_seconds"] = s.pop("end_clock") - begin
+    for s in prime_results:
+        s.pop("start_clock")
+        s.pop("end_clock")
+    return {"repetition": rep, "primes": prime_results, "samples": samples, "wall_seconds": wall,
+            "aggregate_end_to_end_tok_s": aggregate, "errors": errors}
+
+
+def timed(value):
+    require(type(value) in (int, float) and math.isfinite(value) and value > 0, "expected a positive finite measurement")
+    return value
+
+
+def decode_trace(row, s, run):
+    """Only the linear DFly2 verify path. Group-wide and process-wide counters cannot populate these fields."""
+    require(row.get("schema") == "hy4-rounds-v1" and row.get("instance_id") == run["instance_id"]
+            and row.get("response_id") == s["response_id"] and row.get("prompt_ids_sha256") == s["prompt_ids_sha256"]
+            and type(row.get("k")) is int and row["k"] == run["service"]["k"], "trace provenance or k mismatch")
+    ids = token_ids(row["output_ids"])
+    require(len(ids) == s["completion_tokens"] and (s["output_ids"] is None or s["output_ids"] == ids),
+            "trace completion IDs disagree with stream usage or IDs")
+    if row.get("rounds") is None:
+        return ids, None
+    prefix = token_ids(row["prefill_output_ids"])
+    require(len(prefix) <= 1 and row.get("expert_scope") == "request", "unsupported prefill or expert accounting")
+    emitted, rounds = prefix.copy(), []
+    for index, r in enumerate(row["rounds"]):
+        proposed, committed = token_ids(r["proposed_ids"]), token_ids(r["emitted_ids"])
+        accepted = r.get("accepted")
+        require(type(r["index"]) is int and r["index"] == index and len(proposed) <= row["k"]
+                and 0 < len(committed) <= len(proposed)+1, "invalid draft round accounting")
+        if accepted is not None:
+            require(count(accepted, "accepted proposals") <= len(proposed)
+                    and accepted <= len(committed) <= accepted+1 and committed[:accepted] == proposed[:accepted],
+                    "invalid accepted draft prefix")
+            if len(committed) == accepted:
+                require(index == len(row["rounds"])-1, "nonterminal round has no target token")
+        rows = count(r["verify_rows"], "verify_rows")
+        require(1 <= rows <= len(proposed)+1 and len(committed) <= rows,
+                "wrong verify width for the linear DFly2 trace")
+        # Each of the 41 MoE layers records the actual expert IDs used by this request
+        # across all target-verify rows. L0 is dense. DFly2's dense layers are excluded.
+        layers = r.get("expert_ids_by_layer")
+        unions = None
+        if layers is not None:
+            require(isinstance(layers, list) and len(layers) == 41, "expected expert IDs for layers 1..41")
+            unions = []
+            for layer in layers:
+                require(isinstance(layer, list) and all(type(e) is int and 0 <= e < 512 for e in layer)
+                        and len(layer) == len(set(layer)) and 16 <= len(layer) <= min(rows*16, 512),
+                        "invalid per-layer distinct expert IDs")
+                unions.append(len(layer))
+        group = r.get("group_timing")
+        if group is not None:
+            members = group["response_ids"]
+            require(isinstance(group["group_id"], str) and group["group_id"] and isinstance(members, list)
+                    and all(isinstance(v, str) and v for v in members) and len(members) == len(set(members))
+                    and len(members) > 1 and row["response_id"] in members, "invalid grouped round identity")
+            timed(group["elapsed_ms"])
+            require(group.get("expert_batch", "unspecified") in ("separate", "fused", "unspecified"),
+                    "unknown expert batch scope")
+        rounds.append({"index": index, "proposed": len(proposed), "accepted": accepted,
+                       "emitted": len(committed), "elapsed_ms": timed(r["elapsed_ms"]) if r.get("elapsed_ms") is not None else None,
+                       "group_id": group["group_id"] if group is not None else None,
+                       "verify_rows": rows, "distinct_experts_L1_L41": unions,
+                       "E_eff": statistics.mean(unions) if unions is not None else None})
+        emitted.extend(committed)
+    require(emitted == ids, "rounds do not account for the complete emitted ID sequence")
+    return ids, {"rounds": rounds, "prefill_output_tokens": len(prefix),
+                 "round_count": len(rounds), "mean_accepted_proposals": mean_field(rounds, "accepted"),
+                 "mean_emitted_per_round": mean_field(rounds, "emitted"),
+                 "mean_round_ms": mean_field(rounds, "elapsed_ms"),
+                 "mean_E_eff": mean_field(rounds, "E_eff")}
+
+
+def mean_field(rows, name):
+    values = [row[name] for row in rows]
+    return statistics.mean(values) if values and all(v is not None for v in values) else None
+
+
+def sample_iter(run, primes=False):
+    for cell in run["cells"]:
+        for w in cell["waves"]:
+            yield from w["samples"]
+            if primes:
+                yield from w["primes"]
+
+
+def reference_key(s):
+    return digest([s["prompt_ids_sha256"], s["parameters"]["max_tokens"],
+                   s["parameters"]["chat_template_kwargs"]])
+
+
+def join_group(groups, rid, r):
+    """A paired wall time does not establish a shared MoE weight read."""
+    info = r["group_timing"]
+    gid, members, elapsed = info["group_id"], sorted(info["response_ids"]), info["elapsed_ms"]
+    expert_batch = info.get("expert_batch", "unspecified")
+    if gid not in groups:
+        groups[gid] = {"response_ids": members, "elapsed_ms": elapsed, "seen": set(),
+                       "expert_batch": expert_batch,
+                       "unions": [set() for _ in range(41)] if expert_batch == "fused" else None}
+    group = groups[gid]
+    require(group["response_ids"] == members and group["elapsed_ms"] == elapsed and rid not in group["seen"],
+            "inconsistent or duplicate grouped verify step")
+    require(group["expert_batch"] == expert_batch, "inconsistent expert batch scope")
+    group["seen"].add(rid)
+    layers = r.get("expert_ids_by_layer")
+    if layers is None:
+        group["unions"] = None
+    elif group["unions"] is not None:
+        for union, experts in zip(group["unions"], layers, strict=True):
+            union.update(experts)
+    # Discard the temporary sets as soon as all peers have arrived.
+    if group["seen"] == set(members) and group["unions"] is not None:
+        group["distinct_experts_L1_L41"] = [len(u) for u in group["unions"]]
+        group["unions"] = None
+
+
+def enrich(run, trace_path, reference_path):
+    samples = list(sample_iter(run))
+    if trace_path:
+        by_id = {s["response_id"]: s for s in samples if "response_id" in s}
+        for s in samples:
+            for field in ("trace", "residency", "traced_decode_tok_s", "mean_round_ms", "mean_E_eff", "mean_accepted_proposals"):
+                s.pop(field, None)
+            if s.get("output_ids_source") == "trace":
+                s.update(output_ids=None, output_ids_sha256=None, output_ids_sha16=None,
+                         output_ids_source=None, greedy_id_parity=None)
+        seen, groups = set(), {}
+        run.pop("trace_conditions", None)
+        with trace_path.open() as f:
+            for line in f:
+                row = json.loads(line)
+                rid = row["response_id"]
+                if rid not in by_id:
+                    continue  # Other runs and unmeasured cache primes can share the log.
+                require(rid not in seen, "duplicate response ID in trace")
+                s = by_id[rid]
+                ids, summary = decode_trace(row, s, run)
+                for r in row.get("rounds") or ():
+                    if r.get("group_timing") is not None:
+                        join_group(groups, rid, r)
+                s.update(output_ids=ids, output_ids_sha256=ids_digest(ids), trace=summary)
+                s["output_ids_sha16"] = s["output_ids_sha256"][:16]
+                if s.get("output_ids_source") is None:
+                    s["output_ids_source"] = "trace"
+                if "residency" in row:
+                    resident = row["residency"]
+                    slot = count(resident["slot"], "resident slot")
+                    start = count(resident["start_ns"], "residency start_ns")
+                    end = count(resident["end_ns"], "residency end_ns")
+                    require(slot < run["service"]["slots"] and start < end
+                            and count(resident["prompt_tokens"], "resident prompt tokens") == s["input_tokens"],
+                            "invalid full-prompt residency interval")
+                    s["residency"] = resident
+                seen.add(rid)
+                if "seed" in row:
+                    require(type(row["seed"]) is int and row["seed"] == s["parameters"]["seed"], "trace seed mismatch")
+                if "checkpoint_revision" in row:
+                    require(row["checkpoint_revision"] == REVISION, "trace checkpoint mismatch")
+                conditions = {k: row[k] for k in ("timing_scope", "routing_capture_in_timing", "target_math",
+                                                   "arithmetic", "tiled_prefill", "dfly2_arithmetic") if k in row}
+                if "dfly2_arithmetic" in conditions:
+                    draft_math = conditions["dfly2_arithmetic"]
+                    check_dfly2_arithmetic(row["k"], draft_math)
+                    if "dfly2_arithmetic" in run["service"]:
+                        require(draft_math == run["service"]["dfly2_arithmetic"],
+                                "trace dfly2_arithmetic differs from frozen launch")
+                if "arithmetic" in conditions:
+                    require(conditions["arithmetic"] in ("native", "ordered-fidelity"), "unknown trace arithmetic")
+                    if "fidelity" in run["service"]:
+                        expected = "ordered-fidelity" if run["service"]["fidelity"] else "native"
+                        require(conditions["arithmetic"] == expected, "trace arithmetic differs from frozen launch")
+                if "tiled_prefill" in conditions:
+                    tiled = conditions["tiled_prefill"]
+                    require(type(tiled) is bool and ("tiled_prefill" not in run["service"]
+                            or tiled is run["service"]["tiled_prefill"]), "trace tiled_prefill differs from frozen launch")
+                    require(not tiled or conditions.get("arithmetic") != "ordered-fidelity",
+                            "ordered fidelity and tiled prefill are incompatible")
+                require(conditions == run.setdefault("trace_conditions", conditions),
+                        "trace instrumentation or target math changed during the run")
+                if "routing_capture_in_timing" in conditions and "trace_experts" in run["service"]:
+                    require(conditions["routing_capture_in_timing"] is run["service"]["trace_experts"],
+                            "trace routing capture differs from frozen launch")
+        for group in groups.values():
+            group["complete"] = group.pop("seen") == set(group["response_ids"])
+            group.pop("unions")
+            counts = group.get("distinct_experts_L1_L41")
+            group["E_eff"] = statistics.mean(counts) if counts is not None else None
+        run["decode_groups"] = groups
+        with trace_path.open("rb") as f:
+            run["trace_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
+    if reference_path:
+        oracle = read_json(reference_path)
+        require(oracle["schema"] == "hy4-greedy-reference-v1" and oracle["checkpoint"] == [MODEL, REVISION]
+                and oracle["tokenizer"] == [TOKENIZER, TOKENIZER_REV] and oracle["target_head"] == "native-bf16"
+                and isinstance(oracle["source"], str) and oracle["source"], "wrong greedy reference identity")
+        for s in samples:
+            if s["parameters"]["temperature"] != 0:
+                continue
+            known = oracle["cases"].get(reference_key(s))
+            s["greedy_id_parity"] = (token_ids(known) == s.get("output_ids")
+                                     if known is not None and s.get("output_ids") is not None else None)
+        run["reference_sha256"] = sha(reference_path.read_bytes())
+
+
+METADATA_UNITS = {"cold_start_seconds": "s", "warm_start_seconds": "s", "idle_vram_bytes": "bytes/rank",
+                  "post_long_peak_vram_bytes": "bytes/rank", "stream_detok_ms": "ms"}
+
+
+def workload_digest(run, name):
+    samples = [[s.get("response_id"), s["request_sha256"], s.get("output_ids_sha256"), s.get("cached_tokens")]
+               for c in run["cells"] if c["spec"]["name"] == name for w in c["waves"] for s in w["samples"]]
+    return digest([run["run_id"], run["service_sha256"], name, run.get("trace_sha256"), samples])
+
+
+def read_metadata(run, path):
+    meta = read_json(path)
+    require(meta["schema"] == "hy4-measurements-v1" and meta["service_sha256"] == digest(run["service"])
+            and meta["run_id"] == run["run_id"], "external measurements belong to another run/configuration")
+    sources = {}
+
+    def observation(ref):
+        artifact = path.parent / ref["file"]
+        if artifact not in sources:
+            raw = artifact.read_bytes()
+            sources[artifact] = sha(raw), json.loads(raw)
+        actual, value = sources[artifact]
+        require(actual == ref["sha256"] and ref.get("method") and str(ref["pointer"]).startswith("/"),
+                "external measurement source digest, method or JSON pointer missing")
+        for key in ref["pointer"][1:].split("/"):
+            key = key.replace("~1", "/").replace("~0", "~")
+            value = value[int(key)] if isinstance(value, list) else value[key]
+        return {**ref, "value": value}
+
+    measurements = {}
+    for name, ref in meta.get("measurements", {}).items():
+        require(name in METADATA_UNITS and ref["unit"] == METADATA_UNITS[name], "unknown metadata field or unit")
+        result = observation(ref)
+        value = result["value"]
+        if ref["unit"] == "bytes/rank":
+            require(isinstance(value, list) and len(value) == 2 and all(type(n) is int and n > 0 for n in value),
+                    "expected positive measured bytes for both GPU ranks")
+        else:
+            timed(value)
+        measurements[name] = result
+    run["measurements"] = measurements
+    # These must be workload-specific rates or latency floors already derived by a hardware tool.
+    # A scalar HBM bandwidth or an assumed expert count is not an application tok/s ceiling.
+    ceilings = {}
+    for name, entry in meta.get("ceilings", {}).items():
+        require(name in {c["spec"]["name"] for c in run["cells"]} | {"cold_start_seconds", "warm_start_seconds"},
+                "ceiling for unknown workload")
+        require(entry["metric"] in ("aggregate_end_to_end_tok_s", "first_content_seconds",
+                                    "prompt_to_first_content_tok_s", "traced_decode_tok_s",
+                                    "cold_start_seconds", "warm_start_seconds"), "unsupported calibrated metric")
+        require((name == entry["metric"]) if name in METADATA_UNITS else entry["metric"] not in METADATA_UNITS,
+                "startup ceiling must match the startup observation")
+        unit = "s" if entry["metric"].endswith("seconds") else "tok/s"
+        data = {k: observation(entry[k]) for k in ("peak", "sustained_175w")}
+        for regime, r in data.items():
+            calibration = r["value"]
+            require(isinstance(calibration, dict) and calibration.get("workload_sha256") == workload_digest(run, name)
+                    and calibration.get("regime") == regime and calibration.get("metric") == entry["metric"]
+                    and calibration.get("unit") == r["unit"] == unit and calibration.get("method"),
+                    "calibration does not identify this observed workload, metric and regime")
+            if regime == "sustained_175w":
+                require(calibration.get("power_limit_w") == 175, "missing 175 W sustained calibration")
+            r["value"] = timed(calibration["value"])
+        peak, sustained = data["peak"]["value"], data["sustained_175w"]["value"]
+        require(peak <= sustained if unit == "s" else peak >= sustained, "peak and sustained calibrations disagree")
+        ceilings[name] = {**data, "metric": entry["metric"], "workload_sha256": workload_digest(run, name)}
+    run["measured_ceilings"] = ceilings
+    run["metadata_sha256"] = sha(path.read_bytes())
+
+
+def six(values, expected):
+    if len(values) != expected or expected < MIN_REPS or any(v is None for v in values):
+        return None
+    return summarize(values)
+
+
+def summarize_run(run):
+    require(run.get("schema") == SCHEMA, "unsupported benchmark receipt")
+    reps = run["repetitions"]
+    errors = list(run["errors"])
+    if not run.get("profile_matches"):
+        errors.append("actual launch differs from the selected qualification profile")
+    if [c["spec"] for c in run["cells"]] != run["planned_cells"]:
+        errors.append("planned cells missing or reordered")
+    all_requests = list(sample_iter(run, primes=True))
+    for field in ("client_id", "response_id"):
+        seen = [s[field] for s in all_requests if s.get(field)]
+        if len(seen) != len(set(seen)):
+            errors.append(f"duplicate {field}")
+    summary = {}
+    for cell in run["cells"]:
+        spec, waves = cell["spec"], cell["waves"]
+        issues, missing = set(), set()
+        cell_group_ids = set()
+        users = {i: [] for i in range(spec["lanes"])}
+        if [w["repetition"] for w in waves] != list(range(reps)) or reps < MIN_REPS:
+            issues.add("incomplete independent repetitions")
+        for w in waves:
+            issues.update(w["errors"])
+            if [s["lane"] for s in w["samples"]] != list(users):
+                issues.add("incomplete client wave")
+            if spec["kind"] == "capacity" and spec["lanes"] > 1:
+                residents = [s.get("residency") for s in w["samples"]]
+                if len(residents) != spec["lanes"] or not all(residents):
+                    missing.add("overlapping full-prompt residency on distinct server slots")
+                elif (len({r["slot"] for r in residents}) != spec["lanes"]
+                      or max(r["start_ns"] for r in residents) >= min(r["end_ns"] for r in residents)):
+                    issues.add("full prompts were not simultaneously resident")
+            for s in w["samples"]:
+                issues.update(s["errors"])
+                users[s["lane"]].append(s)
+                if s.get("output_ids") is None:
+                    missing.add("actual generated token IDs")
+                if spec["sampling"] == "greedy" and s.get("greedy_id_parity") is not True:
+                    if s.get("greedy_id_parity") is False:
+                        issues.add("greedy IDs differ from pinned reference")
+                    else:
+                        missing.add("pinned greedy ID reference")
+                if spec["kind"] in ("decode", "deep", "transition", "concurrent"):
+                    trace = s.get("trace")
+                    if not trace or not trace["rounds"]:
+                        missing.add("per-request decode rounds, acceptance and expert unions")
+                    elif run["service"]["k"] == 5 and not any(r["proposed"] for r in trace["rounds"]):
+                        issues.add("DFly2 proposed no tokens in a decode sample")
+                    else:
+                        rounds = trace["rounds"]
+                        if trace["mean_round_ms"] is not None:
+                            s["traced_decode_tok_s"] = 1000 * sum(r["emitted"] for r in rounds) / sum(r["elapsed_ms"] for r in rounds)
+                        s["mean_round_ms"] = trace["mean_round_ms"]
+                        s["mean_E_eff"] = trace["mean_E_eff"]
+                        s["mean_accepted_proposals"] = trace["mean_accepted_proposals"]
+                        missing.update(field for field in ("mean_E_eff", "mean_accepted_proposals")
+                                       if s[field] is None)
+                        for r in rounds:
+                            gid = r.get("group_id")
+                            if gid:
+                                cell_group_ids.add(gid)
+                                group = run.get("decode_groups", {}).get(gid, {})
+                                if not group.get("complete") or not set(group["response_ids"]) <= {
+                                        lane.get("response_id") for lane in w["samples"]}:
+                                    missing.add("all members of the same measured verify group")
+                                if group.get("expert_batch") == "fused" and group.get("E_eff") is None:
+                                    missing.add("group expert unions")
+                            if r["elapsed_ms"] is None and (spec["lanes"] == 1 or gid is None):
+                                missing.add("individual or shared decode-round elapsed time")
+        user_metrics = ("end_to_end_tok_s", "stream_decode_estimate_tok_s", "first_content_seconds",
+                        "prompt_to_first_content_tok_s", "traced_decode_tok_s", "mean_round_ms",
+                        "mean_E_eff", "mean_accepted_proposals")
+        per_user = [{k: six([s.get(k) if not s["errors"] else None for s in samples], reps) for k in user_metrics}
+                    for samples in users.values()]
+        agg = six([w["aggregate_end_to_end_tok_s"] for w in waves], reps)
+        if agg is None:
+            issues.add("incomplete aggregate measurements")
+        summary[spec["name"]] = {"scheduled_waves": reps, "observed_waves": len(waves),
+                                 "workload_sha256": workload_digest(run, spec["name"]),
+                                 "observed_verify_groups": len(cell_group_ids),
+                                 "completed_streams": sum("completion_tokens" in s for ss in users.values() for s in ss),
+                                 "aggregate_end_to_end_tok_s": agg, "per_user": per_user,
+                                 "errors": sorted(issues), "missing": sorted(missing),
+                                 "measurement_qualified": not issues and not missing}
+    run["summary"] = summary
+    run["measurement_qualified"] = bool(summary and not errors and len(summary) == len(run["planned_cells"])
+                                        and all(c["measurement_qualified"] for c in summary.values()))
+    run["run_errors"] = errors
+    run["missing_external_measurements"] = sorted(METADATA_UNITS.keys() - run.get("measurements", {}).keys())
+    run["startup_workload_sha256"] = {name: workload_digest(run, name)
+                                     for name in ("cold_start_seconds", "warm_start_seconds")}
+    run["ceiling_percent"] = {}
+    for name, proof in run.get("measured_ceilings", {}).items():
+        if proof.get("workload_sha256") != workload_digest(run, name):
+            continue
+        metric = proof["metric"]
+        if name in METADATA_UNITS:
+            observed = run.get("measurements", {}).get(name, {}).get("value")
+        else:
+            cell = summary[name]
+            val = cell.get(metric) if metric == "aggregate_end_to_end_tok_s" else (
+                cell["per_user"][0][metric] if len(cell["per_user"]) == 1 else None)
+            observed = val["median"] if val and cell["measurement_qualified"] else None
+        if observed and not errors:
+            pct = {t: 100*(proof[t]["value"]/observed if metric.endswith("seconds") else observed/proof[t]["value"])
+                   for t in ("peak", "sustained_175w")}
+            run["ceiling_percent"][name] = {"metric": metric, **pct}
+    required_ceilings = {"cold_start_seconds": "cold_start_seconds", "warm_start_seconds": "warm_start_seconds"}
+    for c in run["planned_cells"]:
+        if c["kind"] in ("decode", "deep"):
+            required_ceilings[c["name"]] = "traced_decode_tok_s"
+        elif c["kind"] in ("concurrent", "transition"):
+            required_ceilings[c["name"]] = "aggregate_end_to_end_tok_s"
+        elif c["kind"] == "cold":
+            required_ceilings[c["name"]] = "prompt_to_first_content_tok_s"
+        elif c["kind"] == "warm":
+            required_ceilings[c["name"]] = "first_content_seconds"
+    measured = run["ceiling_percent"]
+    run["missing_measured_ceilings"] = [name for name, metric in required_ceilings.items()
+                                        if measured.get(name, {}).get("metric") != metric]
+    run["ceiling_95_qualified"] = bool(run["measurement_qualified"] and not run["missing_external_measurements"]
+        and not run["missing_measured_ceilings"]
+        and run["planned_cells"] == [asdict(c) for c in matrix(run["profile"], run["service"]["k"])]
+        and all(95 <= v["sustained_175w"] <= 100 and v["peak"] <= 100 for v in measured.values()))
+    return run
+
+
+def choose_cells(profile, selected, k=0):
+    available = matrix(profile, k)
+    if not selected:
+        return available
+    names = selected.split(",")
+    cells = [c for c in available if c.name in names]
+    require(len(names) == len(cells), "unknown or duplicate cell for this profile")
+    return cells
+
+
+def collect(args):
+    require(args.service and args.tokenizer_dir and args.output and args.profile and args.k is not None and args.leg,
+            "--execute needs --service, --tokenizer-dir, --output, --profile, --k and --leg")
+    require(not args.output.exists(), "measurement output already exists")
+    frozen = read_json(args.service)
+    validate_service(frozen, args.k)
+    require(not args.base_url or service_url(args.base_url) == frozen["base_url"], "URL differs from frozen service")
+    cells = choose_cells(args.profile, args.cells, args.k)
+    context, slots, batch = PROFILES[args.profile]
+    exact_profile = (frozen["max_context"], frozen["slots"], frozen["max_batch"]) == (context, slots, batch)
+    require(exact_profile or args.cells, "full profile requires the matching context, slots and batch size")
+    codec = Codec(args.tokenizer_dir)
+    frozen, instance = attest(frozen, args.pid, args.timeout)
+    run = {"schema": SCHEMA, "run_id": uuid.uuid4().hex, "service": frozen, **instance,
+           "git": bench_chat.git_state(), "harness_sha256": sha(Path(__file__).read_bytes()), "leg": args.leg,
+           "profile": args.profile, "profile_matches": exact_profile, "seed": args.seed, "repetitions": args.repetitions,
+           "service_sha256": digest(frozen),
+           "planned_cells": [asdict(c) for c in cells], "started_at_utc": utc(), "completed_at_utc": None,
+           "cells": [], "errors": [], "measurement_qualified": False, "ceiling_95_qualified": False}
+    started = time.perf_counter()
+    write_json(args.output, run)
+    try:
+        for cell in cells:
+            result = {"spec": asdict(cell), "waves": []}
+            run["cells"].append(result)
+            for rep in range(args.repetitions):
+                w = wave(frozen, codec, cell, rep, args.seed, args.timeout, context)
+                result["waves"].append(w)
+                if w["errors"] or any(s["errors"] for s in w["samples"]):
+                    break
+            write_json(args.output, run)
+            if any("wrong model in stream" in s["errors"] for w in result["waves"] for s in w["primes"] + w["samples"]):
+                raise ValueError("stopped after stream identity changed")
+        require(attest(frozen, args.pid, args.timeout) == (frozen, instance), "service instance changed during collection")
+    except (ValueError, OSError, RuntimeError, KeyError, IndexError, http.client.HTTPException) as exc:
+        run["errors"].append(str(exc))
+    run["completed_at_utc"] = utc()
+    run["elapsed_seconds"] = time.perf_counter() - started
+    summarize_run(run)
+    write_json(args.output, run)
+    # Raw measurements can be collected before an offline trace or oracle is available.
+    return int(bool(run["errors"] or any(c["errors"] for c in run["summary"].values())))
+
+
+def compare(runs):
+    require(len(runs) == 3 and [r["leg"] for r in runs] == list(LEGS), "expected control-before, candidate, control-after")
+    for r in runs:
+        summarize_run(r)
+        require(r["completed_at_utc"] and r["measurement_qualified"], "a flanking leg has incomplete evidence")
+    first, cand, last = runs
+    require(len({r["run_id"] for r in runs}) == 3, "reused measurement leg")
+    for a, b in zip(runs, runs[1:]):
+        require(datetime.fromisoformat(a["completed_at_utc"]) <= datetime.fromisoformat(b["started_at_utc"]),
+                "flanks are out of order or overlap")
+    require(first["service"] == last["service"], "control service pins changed between flanks")
+    require(first.get("trace_conditions", {}) == last.get("trace_conditions", {}),
+            "control trace conditions changed between flanks")
+    for r in runs[1:]:
+        require(all(r[f] == first[f] for f in ("planned_cells", "seed", "profile", "repetitions", "harness_sha256")),
+                "workload, sampling, repetitions or harness changed between flanks")
+        require(all(r["service"][f] == first["service"][f] for f in
+                    ("k", "provider", "model", "hardware_id", "checkpoint", "tokenizer", "slots", "max_context", "max_batch")),
+                "incomparable model, hardware, k or serving profile")
+        require(r.get("reference_sha256") == first.get("reference_sha256"), "greedy oracle changed between flanks")
+        require(all(r["service"].get(f) == first["service"].get(f) for f in ("round_trace", "trace_experts")),
+                "trace instrumentation changed between flanks")
+        require(all(r.get("trace_conditions", {}).get(f) == first.get("trace_conditions", {}).get(f)
+                    for f in ("timing_scope", "routing_capture_in_timing")), "round timing scope changed between flanks")
+
+    def workload(r):
+        return [(s["request_sha256"], s["prompt_ids_sha256"], s["lane"], s["cached_tokens"])
+                for s in sample_iter(r, primes=True)]
+
+    expected = workload(first)
+    require(all(workload(r) == expected for r in runs[1:]), "request content, order, seeds or cache hits changed")
+    clients = [s["client_id"] for r in runs for s in sample_iter(r, primes=True)]
+    require(len(set(clients)) == len(clients), "requests reused between flanks")
+    responses = [(r.get("process_epoch", r["instance_id"]), s["response_id"]) for r in runs for s in sample_iter(r, primes=True)]
+    require(len(set(responses)) == len(responses), "server responses reused between flanks")
+    def flanked(values):
+        if any(v is None for v in values):
+            return None
+        a, b, c = values
+        return {"control_before": a, "candidate": b, "control_after": c,
+                "change_vs_before_pct": 100*(b/a-1) if a else None,
+                "change_vs_after_pct": 100*(b/c-1) if c else None}
+
+    deltas = {}
+    for name in first["summary"]:
+        summary = [r["summary"][name] for r in runs]
+        users = [{metric: flanked([u[metric]["median"] if u[metric] else None for u in lanes])
+                  for metric in lanes[0]} for lanes in zip(*(s["per_user"] for s in summary), strict=True)]
+        deltas[name] = {"aggregate_end_to_end_tok_s": flanked([s["aggregate_end_to_end_tok_s"]["median"] for s in summary]),
+                        "per_user": users}
+    measurements = {}
+    for field, unit in METADATA_UNITS.items():
+        refs = [r.get("measurements", {}).get(field) for r in runs]
+        if not all(refs) or len({p["method"] for p in refs}) != 1:
+            continue
+        values = [p["value"] for p in refs]
+        measurements[field] = ([flanked(v) for v in zip(*values, strict=True)] if unit == "bytes/rank" else flanked(values))
+    return {"schema": "hy4-flanks-v1", "run_ids": [r["run_id"] for r in runs], "profile": first["profile"],
+            "k": first["service"]["k"], "comparable": True, "cells": deltas, "measurements": measurements,
+            "ceiling_percent": {r["leg"]: r["ceiling_percent"] for r in runs},
+            "leg_ceiling_95_qualified": {r["leg"]: r["ceiling_95_qualified"] for r in runs}}
+
+
+FORMATS = """Hy4 service
+  --freeze-pid reads a native process on this host, its bound socket, binary,
+  checkpoint config/index, tokenizer bytes, argv and trusted package manifests.
+  Use that frozen JSON with --service and the live --pid when collecting.
+  Alternatively a dedicated benchmark service may expose that identical frozen
+  object under data[0].hy4_benchmark and a stable data[0].instance_id at /v1/models.
+  The normal native model listing needs --pid. k is a server setting.
+  PID freezes record --hy4-fidelity and --hy4-tiled-prefill as separate booleans.
+  Request traces can attest target arithmetic ("native" or "ordered-fidelity") and
+  tiled_prefill independently. dfly2_arithmetic is null at k=0 and defaults to
+  "ordered" at k=5. The draft option --dfly2-arithmetic tensor-core is independent
+  of target fidelity. The frozen modes identify the launch configuration.
+  DFly2 requires --dfly2-package, --dfly2-manifest-sha256 and --dfly2-cubin.
+  --dfly-k or --mtp must agree with the artifact set when supplied. The original
+  hy4-replay diagnostic has a 128-token limit. A selected short cell can run there
+  with its actual geometry recorded.
+
+Workloads
+  Each process runs one k (0 or 5) and profile. A = 262144 x 5 (max batch 3),
+  B = 16384 x 16, 1M = 1048576 x 1. Domain seeds, lane prompts and generation
+  parameters are deterministic across flanks. K-labelled intermediate depths use
+  decimal token counts except 512K = 524288. The template is included in every count.
+  Full depths reserve the requested completion cap and the four extra verify
+  positions at k=5. Full cache cells have a 60-token output cap at k=5, 64 at k=0.
+  Long warm prompts round down
+  to a 64-token boundary, use a different suffix from the unmeasured cold prime
+  and require exactly 64 uncached tokens. Short warm prompts require a reported
+  positive hit within the actual common prefix. Each repetition is one client wave.
+  c1-to-c4 adds three streams only after the leader's first text. Overlap is
+  observed at the client. Server-slot residency needs the matching device trace.
+  The first-content time includes HTTP/prefill/detokenization. The stream decode
+  estimate uses (completion_tokens - 1)/(DONE - first content), which is approximate
+  for coalesced SSE. The traced decode rate counts emitted decode IDs per trace time.
+  Generated ID SHA-256 uses little-endian uint32 bytes. SHA16 is its first 16 hex digits.
+  output_text_sha256 uses UTF-8. Prose checks cover length, opening, ending and required
+  details. Pinned greedy parity compares the actual token sequences in all domains.
+
+--trace FILE, one JSON object per request per line
+  {"schema":"hy4-rounds-v1","instance_id":"...","response_id":"...",
+   "prompt_ids_sha256":"...","k":5,"output_ids":[...],"prefill_output_ids":[...],
+   "expert_scope":"request","rounds":[{"index":0,"verify_rows":6,
+   "proposed_ids":[...],"accepted":3,"emitted_ids":[...],"elapsed_ms":...,
+   "expert_ids_by_layer":[[...], ...]}]}
+  Associate the server's actual streaming response ID and prompt-ID digest. The
+  41 arrays contain the union of actually routed expert IDs in L1 through L41 over
+  this request's verify rows. Keep the original trace as evidence. E_eff is the
+  arithmetic mean of those 41 counts within a round. elapsed_ms is the actual
+  duration of the complete decode round, including draft, verify and commit.
+  If elapsed_ms, accepted or expert_ids_by_layer is unavailable, omit it. Its
+  metric remains null. An IDs-only trace can omit rounds and prefill_output_ids.
+  The final round may be cut
+  at the output limit. Accepted proposals, target/bonus IDs and prefill are distinct.
+  For a measured pair/group, use round.group_timing with group_id, response_ids
+  and elapsed_ms. Omit individual elapsed_ms unless actually measured. A group
+  duration appears once under decode_groups. expert_batch="separate" describes
+  independently dispatched requests. Only expert_batch="fused" on a genuinely
+  shared MoE launch permits combining the members' expert sets.
+  A multi-slot capacity check also needs a residency object per request with slot,
+  prompt_tokens, start_ns and end_ns on the same server monotonic clock. It describes
+  the interval the entire prefilled prompt was resident on its assigned slot.
+  Unrecognized trace formats cannot qualify. No global counter or SSE chunk count is substituted.
+
+--reference FILE
+  {"schema":"hy4-greedy-reference-v1","checkpoint":["repo","revision"],
+   "tokenizer":["repo","revision"],"target_head":"native-bf16","source":"oracle build or capture",
+   "cases":{"<reference key>":[actual generated IDs including any EOS counted in usage]}}
+  reference_key is recorded on every sample. --prepare CELL --profile PROFILE
+  --rep INDEX --lane INDEX --tokenizer-dir DIR reproduces exact model input IDs offline.
+  Supply independently generated greedy
+  IDs from the pinned native-BF16 reference for the exact prompt IDs and output cap.
+
+--metadata FILE
+  {"schema":"hy4-measurements-v1","service_sha256":"...","run_id":"...",
+   "measurements":{"cold_start_seconds":{"file":"startup.json","sha256":"...",
+   "pointer":"/cold/seconds","unit":"s","method":"observed I/O state and readiness probe"}},
+   "ceilings":{"decode-json-greedy":{"metric":"traced_decode_tok_s",
+   "peak":{"file":"...","sha256":"...","pointer":"/...","unit":"tok/s","method":"..."},
+   "sustained_175w":{"file":"...","sha256":"...","pointer":"/...","unit":"tok/s","method":"..."}}}}
+  Metadata names and units: cold_start_seconds, warm_start_seconds (s), idle_vram_bytes,
+  post_long_peak_vram_bytes (two-element arrays, bytes/rank), stream_detok_ms (ms).
+  A ceiling pointer locates a calibration record containing value, unit, method,
+  metric, regime (peak or sustained_175w), and workload_sha256 from the measured
+  cell summary or startup_workload_sha256. A sustained record also needs
+  power_limit_w = 175. Bind the calibration after joining the actual trace.
+  Point to actual tool output. Each ceiling must measure or derive the floor for
+  this exact workload and observed routing, bytes/shape, device grouping, and power.
+  Never supply raw GB/s as tok/s. The client cannot independently calibrate hardware.
+  A per-leg receipt is never whole-campaign 95% qualification.
+"""
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--freeze-pid", type=bench_chat.positive_int)
+    mode.add_argument("--analyze", type=Path, metavar="RAW_JSON")
+    mode.add_argument("--compare", type=Path, nargs=3, metavar=("BEFORE", "CANDIDATE", "AFTER"))
+    mode.add_argument("--formats", action="store_true")
+    mode.add_argument("--prepare", metavar="CELL", help="emit one exact prompt for a CPU-side reference capture")
+    parser.add_argument("--base-url", help="explicit dedicated loopback /v1 URL for --freeze-pid")
+    parser.add_argument("--service", type=Path, help="frozen Hy4 service JSON")
+    parser.add_argument("--pid", type=bench_chat.positive_int)
+    parser.add_argument("--tokenizer-dir", type=Path)
+    parser.add_argument("--profile", choices=PROFILES)
+    parser.add_argument("--k", type=int, choices=(0, 5))
+    parser.add_argument("--leg", choices=LEGS)
+    parser.add_argument("--cells")
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--rep", type=int, default=0, help="zero-based repetition for --prepare")
+    parser.add_argument("--lane", type=int, default=0, help="zero-based user for --prepare")
+    parser.add_argument("--repetitions", type=int, default=MIN_REPS)
+    parser.add_argument("--timeout", type=bench_chat.positive_float, default=600)
+    parser.add_argument("--trace", type=Path)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--metadata", type=Path)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        require(args.repetitions >= MIN_REPS and 0 <= args.seed <= 2**31, "need at least six repetitions and a nonnegative seed")
+        if args.formats:
+            print(FORMATS)
+        elif args.prepare:
+            require(args.profile and args.tokenizer_dir, "--prepare needs --profile and --tokenizer-dir")
+            k = args.k or 0
+            cell, = choose_cells(args.profile, args.prepare, k)
+            require(0 <= args.lane < cell.lanes and 0 <= args.rep < args.repetitions, "lane or repetition out of range")
+            prompt = prepare(Codec(args.tokenizer_dir), cell, PROFILES[args.profile][0], args.rep, args.lane, args.seed, k)
+            params = generation(cell, args.seed + args.rep*16 + args.lane)
+            ref_key = reference_key({"prompt_ids_sha256": ids_digest(prompt.ids), "parameters": params})
+            output = {"checkpoint": [MODEL, REVISION], "tokenizer": [TOKENIZER, TOKENIZER_REV],
+                      "cell": asdict(cell), "rep": args.rep, "lane": args.lane, "parameters": params,
+                      "k": k, "verify_reserve_tokens": verify_reserve(k, cell.max_tokens),
+                      "reference_key": ref_key, "prompt_ids_sha256": ids_digest(prompt.ids),
+                      "input_tokens": len(prompt.ids), "prompt_ids": prompt.ids, "prompt": prompt.text,
+                      "needle_token_index": prompt.needle_token, "expected_cached_tokens": prompt.expected_cached}
+            if prompt.prime:
+                output.update(prime=prompt.prime.text, prime_ids=prompt.prime.ids)
+            write_json(args.output, output)
+        elif args.freeze_pid:
+            require(args.base_url, "--freeze-pid needs --base-url")
+            frozen, _ = process_info(args.freeze_pid, service_url(args.base_url))
+            validate_service(frozen, frozen["k"])
+            write_json(args.output, frozen)
+        elif args.analyze:
+            run = read_json(args.analyze)
+            require(run.get("schema") == SCHEMA and run.get("completed_at_utc"), "incomplete raw Hy4 receipt")
+            require(not args.output or args.output.resolve() != args.analyze.resolve(), "preserve the original raw receipt")
+            enrich(run, args.trace, args.reference)
+            if args.metadata:
+                read_metadata(run, args.metadata)
+            write_json(args.output, summarize_run(run))
+            return int(not run["measurement_qualified"])
+        elif args.compare:
+            write_json(args.output, compare([read_json(p) for p in args.compare]))
+        elif args.execute:
+            require(not any((args.trace, args.reference, args.metadata)), "use --analyze for offline evidence")
+            return collect(args)
+        else:
+            require(not args.cells or args.profile, "select a profile with --cells")
+            plan = {p: [asdict(c) for c in choose_cells(p, args.cells, args.k or 0)]
+                    for p in ([args.profile] if args.profile else PROFILES)}
+            write_json(args.output, {"dry_run": True, "checkpoint": [MODEL, REVISION],
+                                     "tokenizer": [TOKENIZER, TOKENIZER_REV], "profiles": PROFILES,
+                                     "k": [0, 5] if args.k is None else [args.k], "temperatures": TEMPS,
+                                     "headroom": "Full contexts reserve max_tokens plus 4 verify positions at k=5. Full cold/warm cells use 60 output tokens at k=5 and 64 at k=0.",
+                                     "repetitions": args.repetitions, "seed": args.seed, "cells": plan})
+    except (KeyError, IndexError, ValueError, TypeError, OSError, ImportError,
+            http.client.HTTPException) as exc:
+        print(f"Hy4 benchmark: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
