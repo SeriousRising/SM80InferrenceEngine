@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import hashlib
-import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -16,82 +14,12 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools._cuda_test_common import Driver
+
 E, TOPK, K, N = 512, 10, 2560, 640
 MAX_PAIRS = 800
 MAX_PADDED = MAX_PAIRS + E * 7
 MAX_BLOCKS = MAX_PADDED // 8
-
-
-class Driver:
-    def __init__(self):
-        self.lib = ctypes.CDLL("libcuda.so.1")
-        self.lib.cuInit(0)
-        self.lib.cuModuleGetFunction.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p
-        ]
-        self.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint]
-        self.lib.cuFuncGetAttribute.argtypes = [
-            ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p
-        ]
-        self.lib.cuDeviceGetAttribute.argtypes = [
-            ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int
-        ]
-        self.lib.cuLaunchKernel.argtypes = [
-            ctypes.c_void_p,
-            *([ctypes.c_uint] * 7),  # grid xyz, block xyz, shared bytes
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-
-    @staticmethod
-    def check(result):
-        if result:
-            raise RuntimeError(f"CUDA driver error {result}")
-
-    def modules(self, directory):
-        modules = {}
-        functions = {}
-        manifest = json.loads((directory / "manifest.json").read_text())
-        for spec in manifest["kernels"]:
-            if spec["cubin"] not in modules:
-                image = (directory / spec["cubin"]).read_bytes()
-                assert hashlib.sha256(image).hexdigest() == spec["sha256"]
-                module = ctypes.c_void_p()
-                self.check(self.lib.cuModuleLoadData(ctypes.byref(module), image))
-                modules[spec["cubin"]] = module
-            function = ctypes.c_void_p()
-            self.check(self.lib.cuModuleGetFunction(
-                ctypes.byref(function), modules[spec["cubin"]], spec["entry_symbol"].encode()
-            ))
-            functions[spec["name"]] = (spec, function)
-        return manifest["kernels"], functions
-
-    def attribute(self, device, attribute):
-        value = ctypes.c_int()
-        self.check(self.lib.cuDeviceGetAttribute(ctypes.byref(value), attribute, device))
-        return value.value
-
-    def registers(self, function):
-        value = ctypes.c_int()
-        self.check(self.lib.cuFuncGetAttribute(ctypes.byref(value), 4, function))
-        return value.value
-
-    def launch(self, entry, grid, block, shared, arguments, stream):
-        spec, function = entry
-        assert len(arguments) == len(spec["arguments"])
-        values = []
-        for value, argument in zip(arguments, spec["arguments"], strict=True):
-            if argument["type"].startswith("*"):
-                pointer = value.data_ptr() if isinstance(value, torch.Tensor) else int(value)
-                values.append(ctypes.c_uint64(pointer))
-            else:
-                assert argument["type"] == "i32"
-                values.append(ctypes.c_int32(int(value)))
-        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(value) for value in values])
-        self.check(self.lib.cuLaunchKernel(
-            function, *grid, *block, shared, stream, pointers, None
-        ))
 
 
 def launch(driver, functions, name, grid, block, shared, arguments, stream):
@@ -179,7 +107,7 @@ def choose(driver, functions, prob_m, prob_n, prob_k, top_k, sms, max_shared):
         if prob_k % thread_k or prob_n % thread_n:
             continue
         threads = spec["constexprs"]["THREADS"]
-        registers = driver.registers(function)
+        registers = driver.num_registers(function)
         cache = spec["shared_memory_bytes"]
         reg_size = max(registers, 1) * threads * 4
         allow = max(1, min(255 * 1024 // reg_size, max_shared // (cache + 1536), 4))
@@ -421,9 +349,10 @@ def main():
     torch.cuda.init()
     assert torch.cuda.get_device_capability(args.device) == (8, 0)
     driver = Driver()
-    _, functions = driver.modules(args.kernels)
-    sms = driver.attribute(args.device, 16)
-    max_shared = driver.attribute(args.device, 97)
+    _, functions = driver.load_modules(args.kernels, expected_format=None)
+    _ = [spec for spec, _ in functions.values()]
+    sms = driver.device_attribute(args.device, 16)
+    max_shared = driver.device_attribute(args.device, 97)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
     check_preprocessing(driver, functions, sms, stream, args.device)
     check_align(driver, functions, stream, args.device)

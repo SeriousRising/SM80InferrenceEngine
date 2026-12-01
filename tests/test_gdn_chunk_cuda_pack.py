@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import stat
 import subprocess
 import sys
 import tempfile
@@ -9,6 +8,8 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+
+from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, gdn_chunk_cuda, test_gdn_chunk_cuda
 
@@ -52,20 +53,7 @@ ptxas info    : Used 44 registers, 0 bytes smem, 512 bytes cmem[0]
 
 
 def _write_fake_nvcc(path: Path, ptxas_stderr: str = SAMPLE_PTXAS_OK) -> None:
-    path.write_text(
-        "#!/bin/sh\n"
-        "out=''\n"
-        "while [ $# -gt 0 ]; do\n"
-        "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
-        "  shift\n"
-        "done\n"
-        "printf 'FAKE_SM80_CUBIN_GDN_CHUNK_CUDA' > \"$out\"\n"
-        "cat >&2 <<'EOF'\n"
-        f"{ptxas_stderr}"
-        "EOF\n",
-        encoding="utf-8",
-    )
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    write_fake_nvcc(path, 'FAKE_SM80_CUBIN_GDN_CHUNK_CUDA', ptxas_stderr)
 
 
 def _swz_col_f32(r: int, c: int) -> int:
@@ -410,28 +398,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
-        class FakeLib:
-            def cuModuleLoadData(self, _mod_ptr, _buf):
-                return 0
-
-            def cuModuleGetFunction(self, _fn_ptr, _mod, _sym):
-                return 0
-
-        with tempfile.TemporaryDirectory() as tmp:
-            pack_dir = Path(tmp)
-            cubin_bytes = b"FAKE_SM80_CUBIN_GDN_CHUNK_CUDA"
-            (pack_dir / gdn_chunk_cuda.CUBIN_NAME).write_bytes(cubin_bytes)
-            digest = hashlib.sha256(cubin_bytes).hexdigest()
-            manifest = gdn_chunk_cuda.manifest_for_digest(digest)
-            manifest["kernels"][1]["sha256"] = "0" * 64
-            (pack_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-
-            driver = gdn_chunk_cuda.GdnChunkCudaDriver.__new__(
-                gdn_chunk_cuda.GdnChunkCudaDriver
-            )
-            driver.lib = FakeLib()
-            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
-                driver.load_pack(pack_dir)
+        assert_rejects_tampered_entry(self, gdn_chunk_cuda, 1)
 
     def test_cuda_source_contract(self):
         src = gdn_chunk_cuda.SOURCE_FILE.read_text(encoding="utf-8")

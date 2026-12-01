@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools._cuda_test_common import Driver, argument_pointers as _arg_array, parse_ptxas_v, verify_ptxas
 from tools.topk_cuda import (
     CHAIN_HC_STREAMS,
     CHAIN_HIDDEN_SIZE,
@@ -395,10 +396,6 @@ def _check_cu(status: int, label: str) -> None:
         raise RuntimeError(f"CUDA driver call {label} failed with status {status}")
 
 
-def _arg_array(*vals):
-    return (ctypes.c_void_p * len(vals))(*[ctypes.addressof(v) for v in vals])
-
-
 def run_gpu(args: argparse.Namespace) -> dict:
     import torch
 
@@ -406,123 +403,35 @@ def run_gpu(args: argparse.Namespace) -> dict:
     torch.manual_seed(20261119)
     device = torch.device(f"cuda:{args.device}")
 
-    libcuda = ctypes.CDLL("libcuda.so.1")
-    cu_module_load = libcuda.cuModuleLoad
-    cu_module_load.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p]
-    cu_module_get_fn = libcuda.cuModuleGetFunction
-    cu_module_get_fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
-    cu_launch = libcuda.cuLaunchKernel
-    cu_launch.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
-        ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
-        ctypes.c_uint, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
-    ]
+    driver = Driver()
+    cu_launch = driver.lib.cuLaunchKernel
+    modules = []
 
     tmp_ctx = tempfile.TemporaryDirectory() if args.out_dir is None else None
     build_dir = Path(tmp_ctx.name) if tmp_ctx is not None else args.out_dir
     try:
         build_topk_cuda(build_dir)
-        module = ctypes.c_void_p()
-        _check_cu(
-            cu_module_load(ctypes.byref(module), str(build_dir / "lm_topk_splitv.cubin").encode()),
-            "cuModuleLoad",
-        )
-        fn_split = ctypes.c_void_p()
-        fn_merge = ctypes.c_void_p()
-        fn_split20 = ctypes.c_void_p()
-        fn_merge20 = ctypes.c_void_p()
-        fn_chain = ctypes.c_void_p()
-        fn_chain_v2 = ctypes.c_void_p()
-        fn_chain_v3 = ctypes.c_void_p()
-        fn_chain_v4 = ctypes.c_void_p()
-        fn_argmax_split = ctypes.c_void_p()
-        fn_argmax_merge = ctypes.c_void_p()
-        fn_pen_split20 = ctypes.c_void_p()
-        fn_pen_merge20 = ctypes.c_void_p()
-        fn_gather_last = ctypes.c_void_p()
-        fn_chain_batch = ctypes.c_void_p()
-        fn_pen_batch_split20 = ctypes.c_void_p()
-        fn_pen_tree_split20 = ctypes.c_void_p()
-        _check_cu(cu_module_get_fn(ctypes.byref(fn_split), module, b"lm_topk_split_cuda"), "split")
-        _check_cu(cu_module_get_fn(ctypes.byref(fn_merge), module, b"lm_topk_merge_cuda"), "merge")
-        _check_cu(
-            cu_module_get_fn(ctypes.byref(fn_split20), module, b"lm_topk20_split_cuda"),
-            "split20",
-        )
-        _check_cu(
-            cu_module_get_fn(ctypes.byref(fn_merge20), module, b"lm_topk20_merge_cuda"),
-            "merge20",
-        )
-        _check_cu(
-            cu_module_get_fn(
-                ctypes.byref(fn_pen_split20), module, b"lm_topk20_penalized_split_cuda"
-            ),
-            "penalized_split20",
-        )
-        _check_cu(
-            cu_module_get_fn(
-                ctypes.byref(fn_pen_merge20), module, b"lm_topk20_penalized_merge_cuda"
-            ),
-            "penalized_merge20",
-        )
-        _check_cu(
-            cu_module_get_fn(
-                ctypes.byref(fn_pen_batch_split20),
-                module,
-                b"lm_topk20_penalized_batch_split_cuda",
-            ),
-            "penalized_batch_split20",
-        )
-        _check_cu(
-            cu_module_get_fn(
-                ctypes.byref(fn_pen_tree_split20),
-                module,
-                b"lm_topk20_penalized_tree_split_cuda",
-            ),
-            "penalized_tree_split20",
-        )
-        _check_cu(
-            cu_module_get_fn(ctypes.byref(fn_argmax_split), module, b"lm_argmax_split_cuda"),
-            "argmax_split",
-        )
-        _check_cu(
-            cu_module_get_fn(ctypes.byref(fn_argmax_merge), module, b"lm_argmax_merge_cuda"),
-            "argmax_merge",
-        )
-        _check_cu(
-            cu_module_get_fn(ctypes.byref(fn_chain), module, b"mtp_chain_step_link_cuda"),
-            "chain_link",
-        )
-        _check_cu(
-            cu_module_get_fn(ctypes.byref(fn_chain_v2), module, b"mtp_chain_step_link_v2_cuda"),
-            "chain_link_v2",
-        )
-        _check_cu(
-            cu_module_get_fn(ctypes.byref(fn_chain_v3), module, b"mtp_chain_step_link_v3_cuda"),
-            "chain_link_v3",
-        )
-        _check_cu(
-            cu_module_get_fn(ctypes.byref(fn_chain_v4), module, b"mtp_chain_step_link_v4_cuda"),
-            "chain_link_v4",
-        )
-        _check_cu(
-            cu_module_get_fn(
-                ctypes.byref(fn_gather_last), module, b"mtp_gather_last_rows_cuda"
-            ),
-            "gather_last_rows",
-        )
-        _check_cu(
-            cu_module_get_fn(
-                ctypes.byref(fn_chain_batch), module, b"mtp_chain_step_link_batch_cuda"
-            ),
-            "chain_link_batch",
-        )
+        modules, functions = driver.load_modules(build_dir)
+
+        fn_split = functions["lm_topk_split_cuda"][1]
+        fn_merge = functions["lm_topk_merge_cuda"][1]
+        fn_split20 = functions["lm_topk20_split_cuda"][1]
+        fn_merge20 = functions["lm_topk20_merge_cuda"][1]
+        fn_pen_split20 = functions["lm_topk20_penalized_split_cuda"][1]
+        fn_pen_merge20 = functions["lm_topk20_penalized_merge_cuda"][1]
+        fn_pen_batch_split20 = functions["lm_topk20_penalized_batch_split_cuda"][1]
+        fn_pen_tree_split20 = functions["lm_topk20_penalized_tree_split_cuda"][1]
+        fn_argmax_split = functions["lm_argmax_split_cuda"][1]
+        fn_argmax_merge = functions["lm_argmax_merge_cuda"][1]
+        fn_chain = functions["mtp_chain_step_link_cuda"][1]
+        fn_chain_v2 = functions["mtp_chain_step_link_v2_cuda"][1]
+        fn_chain_v3 = functions["mtp_chain_step_link_v3_cuda"][1]
+        fn_chain_v4 = functions["mtp_chain_step_link_v4_cuda"][1]
+        fn_gather_last = functions["mtp_gather_last_rows_cuda"][1]
+        fn_chain_batch = functions["mtp_chain_step_link_batch_cuda"][1]
 
         # Verify 0 B spills / stack frame via ptxas verbose compile check.
         import os
-        import re
         import shutil
         import subprocess
 
@@ -544,35 +453,11 @@ def run_gpu(args: argparse.Namespace) -> dict:
                 text=True,
                 check=True,
             )
-            ptxas_out = proc.stdout + "\n" + proc.stderr
-            for entry_name in (
-                "lm_topk_split_cuda",
-                "lm_topk_merge_cuda",
-                "lm_topk20_split_cuda",
-                "lm_topk20_merge_cuda",
-                "lm_topk20_penalized_split_cuda",
-                "lm_topk20_penalized_merge_cuda",
-                "lm_topk20_penalized_batch_split_cuda",
-                "lm_argmax_split_cuda",
-                "lm_argmax_merge_cuda",
-                "mtp_chain_step_link_cuda",
-                "mtp_chain_step_link_v2_cuda",
-                "mtp_chain_step_link_v3_cuda",
-                "mtp_chain_step_link_v4_cuda",
-                "mtp_gather_last_rows_cuda",
-                "mtp_chain_step_link_batch_cuda",
-            ):
-                m_chain = re.search(
-                    rf"Compiling entry function '{entry_name}'[\s\S]*?"
-                    r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
-                    ptxas_out,
-                )
-                assert m_chain is not None, f"ptxas report missing {entry_name}:\n{ptxas_out}"
-                stack_b, spill_st, spill_ld = (int(m_chain.group(i)) for i in (1, 2, 3))
-                assert (stack_b, spill_st, spill_ld) == (0, 0, 0), (
-                    f"{entry_name} must have 0 B stack/spills, got "
-                    f"stack={stack_b}, spill_stores={spill_st}, spill_loads={spill_ld}"
-                )
+            stats = parse_ptxas_v(proc.stdout + "\n" + proc.stderr)
+            verify_ptxas(
+                {name: stats[name] for name in functions if name in stats},
+                expected_names=functions,
+            )
 
         stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream)
         part_keys = torch.empty(80 * TOPK_MAX_SPLITS * TOPK_CANDIDATES, dtype=torch.int64, device=device)
@@ -2084,6 +1969,7 @@ def run_gpu(args: argparse.Namespace) -> dict:
             "chain_link_batch_results": chain_batch_results,
         }
     finally:
+        driver.unload(modules)
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 

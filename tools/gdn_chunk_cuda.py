@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 from typing import Any
+
+if __package__:
+    from ._cuda_test_common import parse_ptxas_v, verify_ptxas
+else:
+    from _cuda_test_common import parse_ptxas_v, verify_ptxas
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "gdn_chunk_cuda"
@@ -251,76 +254,9 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
 ]
 
-_RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
-_RE_PROPS = re.compile(r"Function properties for\s+(\S+)")
-_RE_SPILLS = re.compile(
-    r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads"
-)
-_RE_REGS = re.compile(r"Used\s+(\d+)\s+registers")
-_RE_SMEM = re.compile(r"(\d+)\s+bytes smem")
-_RE_CMEM = re.compile(r"(\d+)\s+bytes cmem\[\d+\]")
-
 
 def _arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
-
-
-def parse_ptxas_v(output: str) -> dict[str, dict[str, int]]:
-    """Parse `nvcc --ptxas-options=-v` / `-Xptxas=-v` output into per-entry resource stats."""
-    stats: dict[str, dict[str, int]] = {}
-    current: str | None = None
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        m_entry = _RE_ENTRY.search(line)
-        if m_entry:
-            current = m_entry.group(1)
-            stats.setdefault(
-                current,
-                {
-                    "registers": 0,
-                    "smem_bytes": 0,
-                    "cmem_bytes": 0,
-                    "stack_frame_bytes": 0,
-                    "spill_stores_bytes": 0,
-                    "spill_loads_bytes": 0,
-                },
-            )
-            continue
-        m_props = _RE_PROPS.search(line)
-        if m_props:
-            current = m_props.group(1)
-            stats.setdefault(
-                current,
-                {
-                    "registers": 0,
-                    "smem_bytes": 0,
-                    "cmem_bytes": 0,
-                    "stack_frame_bytes": 0,
-                    "spill_stores_bytes": 0,
-                    "spill_loads_bytes": 0,
-                },
-            )
-            continue
-        if current is None:
-            continue
-        m_spills = _RE_SPILLS.search(line)
-        if m_spills:
-            stats[current]["stack_frame_bytes"] = int(m_spills.group(1))
-            stats[current]["spill_stores_bytes"] = int(m_spills.group(2))
-            stats[current]["spill_loads_bytes"] = int(m_spills.group(3))
-            continue
-        m_regs = _RE_REGS.search(line)
-        if m_regs:
-            stats[current]["registers"] = int(m_regs.group(1))
-            m_smem = _RE_SMEM.search(line)
-            if m_smem:
-                stats[current]["smem_bytes"] = int(m_smem.group(1))
-            cmem_total = sum(int(m.group(1)) for m in _RE_CMEM.finditer(line))
-            if cmem_total:
-                stats[current]["cmem_bytes"] = cmem_total
-    return stats
 
 
 def verify_ptxas_stats(
@@ -329,30 +265,12 @@ def verify_ptxas_stats(
     max_smem_bytes: int = MAX_STATIC_SMEM_BYTES,
     require_all_kernels: bool = True,
 ) -> None:
-    """Assert 0 B stack frame, 0 B register spills, and <= 32 KiB static smem per kernel."""
-    expected_names = [cfg[0] for cfg in KERNEL_CONFIGS]
-    if require_all_kernels:
-        missing = [name for name in expected_names if name not in ptxas_stats]
-        if missing:
-            raise RuntimeError(f"missing ptxas -v stats for kernels: {missing}")
+    expected = [entry[0] for entry in KERNEL_CONFIGS] if require_all_kernels else ()
+    verify_ptxas(ptxas_stats, expected_names=expected, max_smem_bytes=max_smem_bytes)
     for name, info in ptxas_stats.items():
-        stack = info.get("stack_frame_bytes", 0)
-        stores = info.get("spill_stores_bytes", 0)
-        loads = info.get("spill_loads_bytes", 0)
-        smem = info.get("smem_bytes", 0)
-        if stack != 0 or stores != 0 or loads != 0:
-            raise RuntimeError(
-                f"{name}: non-zero register spills detected "
-                f"(stack={stack} B, spill_stores={stores} B, spill_loads={loads} B)"
-            )
-        if smem > max_smem_bytes:
-            raise RuntimeError(
-                f"{name}: static shared memory {smem} B exceeds {max_smem_bytes} B limit"
-            )
-        if not 0 < info.get("registers", 0) <= 168:
-            raise RuntimeError(
-                f"{name}: expected register count in 1..168, got {info.get('registers', 0)}"
-            )
+        registers = info.get("registers", 0)
+        if not 0 < registers <= 168:
+            raise RuntimeError(f"{name}: expected register count in 1..168, got {registers}")
 
 
 def compile_cubin(nvcc: str, source: Path, output: Path) -> tuple[str, dict[str, dict[str, int]]]:
@@ -434,136 +352,6 @@ def build_gdn_chunk_cuda(
         newline="\n",
     )
     return manifest
-
-
-class GdnChunkCudaDriver:
-    """Minimal ctypes CUDA driver loader for `sm80-cuda-kernels/v1` packs."""
-
-    def __init__(self) -> None:
-        self.lib = ctypes.CDLL("libcuda.so.1")
-        self.check(self.lib.cuInit(0))
-        self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        self.lib.cuModuleUnload.argtypes = [ctypes.c_void_p]
-        self.lib.cuModuleGetFunction.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-        ]
-        self.lib.cuFuncGetAttribute.argtypes = [
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        self.lib.cuLaunchKernel.argtypes = [
-            ctypes.c_void_p,
-            *([ctypes.c_uint] * 7),
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-
-    @staticmethod
-    def check(result: int) -> None:
-        if result:
-            raise RuntimeError(f"CUDA driver error {result}")
-
-    def load_pack(
-        self, directory: Path
-    ) -> tuple[list[ctypes.c_void_p], dict[str, tuple[dict[str, Any], ctypes.c_void_p]]]:
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("format") != "sm80-cuda-kernels/v1":
-            raise RuntimeError(f"unexpected manifest format: {manifest.get('format')}")
-        modules: dict[str, ctypes.c_void_p] = {}
-        digests: dict[str, str] = {}
-        functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
-        try:
-            for spec in manifest["kernels"]:
-                cubin_name = spec["cubin"]
-                if cubin_name not in modules:
-                    image = (directory / cubin_name).read_bytes()
-                    actual = hashlib.sha256(image).hexdigest()
-                    digests[cubin_name] = actual
-                    if actual != spec["sha256"]:
-                        raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
-                    module = ctypes.c_void_p()
-                    buf = ctypes.create_string_buffer(image)
-                    self.check(self.lib.cuModuleLoadData(ctypes.byref(module), buf))
-                    modules[cubin_name] = module
-                elif digests[cubin_name] != spec["sha256"]:
-                    raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
-                fn = ctypes.c_void_p()
-                self.check(
-                    self.lib.cuModuleGetFunction(
-                        ctypes.byref(fn), modules[cubin_name], spec["entry_symbol"].encode()
-                    )
-                )
-                functions[spec["name"]] = (spec, fn)
-        except Exception:
-            for module in modules.values():
-                try:
-                    self.lib.cuModuleUnload(module)
-                except Exception:
-                    pass
-            raise
-        return list(modules.values()), functions
-
-    def unload(self, modules: list[ctypes.c_void_p]) -> None:
-        for module in modules:
-            self.check(self.lib.cuModuleUnload(module))
-
-    def local_size_bytes(self, entry: tuple[dict[str, Any], ctypes.c_void_p]) -> int:
-        _, fn = entry
-        val = ctypes.c_int(-1)
-        # CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 2
-        self.check(self.lib.cuFuncGetAttribute(ctypes.byref(val), 2, fn))
-        return int(val.value)
-
-    def launch(
-        self,
-        entry: tuple[dict[str, Any], ctypes.c_void_p],
-        grid: tuple[int, int, int],
-        arguments: list[Any],
-        stream_ptr: int,
-    ) -> None:
-        import torch
-
-        spec, fn = entry
-        if len(arguments) != len(spec["arguments"]):
-            raise RuntimeError(
-                f"{spec['name']}: expected {len(spec['arguments'])} args, got {len(arguments)}"
-            )
-        values = []
-        for value, arg in zip(arguments, spec["arguments"], strict=True):
-            kind = arg["type"]
-            if kind.startswith("*"):
-                ptr = value.data_ptr() if isinstance(value, torch.Tensor) else int(value)
-                values.append(ctypes.c_uint64(ptr))
-            elif kind == "fp32":
-                values.append(ctypes.c_float(float(value)))
-            elif kind == "i64":
-                values.append(ctypes.c_int64(int(value)))
-            elif kind == "i32":
-                values.append(ctypes.c_int32(int(value)))
-            else:
-                raise RuntimeError(f"unsupported arg type {kind}")
-        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
-        block_x = int(spec["num_warps"]) * 32
-        shared = int(spec["shared_memory_bytes"])
-        self.check(
-            self.lib.cuLaunchKernel(
-                fn,
-                grid[0],
-                grid[1],
-                grid[2],
-                block_x,
-                1,
-                1,
-                shared,
-                ctypes.c_void_p(stream_ptr),
-                pointers,
-                None,
-            )
-        )
 
 
 def main(argv: list[str] | None = None) -> int:

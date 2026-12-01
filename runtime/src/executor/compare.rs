@@ -247,206 +247,14 @@ pub const VLLM_ENVELOPE_LAYERS_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
     ),
 ];
 
-/// Decode-only isolated reference-vs-vLLM envelopes: each layer fed vLLM's own captured
-/// inputs, same capture and revision as the chained table above
-/// (`.local/captures/compare-range0-3-ties-decode-20261102.json`, `vllm_envelope_layers.*.isolated`).
-pub const VLLM_ENVELOPE_ISOLATED_2026_11_02: &[(u32, &[(&str, Envelope)])] = &[
-    (
-        1,
-        &[
-            (
-                "streams",
-                Envelope {
-                    p99: 0.0001201578602194787,
-                    max: 0.002460658550262451,
-                },
-            ),
-            (
-                "pending_block",
-                Envelope {
-                    p99: 0.0005159906484186649,
-                    max: 0.0012698210775852203,
-                },
-            ),
-            (
-                "pending_injection",
-                Envelope {
-                    p99: 0.15117500305175777,
-                    max: 0.15853309631347656,
-                },
-            ),
-            (
-                "conv_history",
-                Envelope {
-                    p99: 0.006362438201904297,
-                    max: 0.05567359924316406,
-                },
-            ),
-            (
-                "recurrent",
-                Envelope {
-                    p99: 2.5438860757276676e-05,
-                    max: 0.0010062754154205322,
-                },
-            ),
-            (
-                "router_weights",
-                Envelope {
-                    p99: 0.0034344477206468575,
-                    max: 0.0037119686603546143,
-                },
-            ),
-            (
-                "ple_conv",
-                Envelope {
-                    p99: 0.0037760138511657715,
-                    max: 0.1490316390991211,
-                },
-            ),
-        ],
-    ),
-    (
-        2,
-        &[
-            (
-                "streams",
-                Envelope {
-                    p99: 0.00010462176054716125,
-                    max: 0.000446908175945282,
-                },
-            ),
-            (
-                "pending_block",
-                Envelope {
-                    p99: 0.0006764438003301625,
-                    max: 0.0029414892196655273,
-                },
-            ),
-            (
-                "pending_injection",
-                Envelope {
-                    p99: 0.1215565109252929,
-                    max: 0.13152313232421875,
-                },
-            ),
-            (
-                "conv_history",
-                Envelope {
-                    p99: 0.006309032440185547,
-                    max: 0.035843849182128906,
-                },
-            ),
-            (
-                "recurrent",
-                Envelope {
-                    p99: 3.3915823441930124e-05,
-                    max: 0.0014594495296478271,
-                },
-            ),
-            (
-                "router_weights",
-                Envelope {
-                    p99: 0.0030114740133285506,
-                    max: 0.0034529268741607666,
-                },
-            ),
-        ],
-    ),
-    (
-        3,
-        &[
-            (
-                "streams",
-                Envelope {
-                    p99: 0.000124700926244259,
-                    max: 0.0008133202791213989,
-                },
-            ),
-            (
-                "pending_block",
-                Envelope {
-                    p99: 0.000348726793890819,
-                    max: 0.0009293556213378906,
-                },
-            ),
-            (
-                "pending_injection",
-                Envelope {
-                    p99: 0.08957324981689449,
-                    max: 0.09630584716796875,
-                },
-            ),
-            (
-                "router_weights",
-                Envelope {
-                    p99: 0.003849194198846815,
-                    max: 0.00438334047794342,
-                },
-            ),
-            (
-                "qsa_attention",
-                Envelope {
-                    p99: 0.0010931694507598888,
-                    max: 0.004922926425933838,
-                },
-            ),
-            (
-                "kv_key",
-                Envelope {
-                    p99: 0.015625,
-                    max: 0.03125,
-                },
-            ),
-            (
-                "kv_value",
-                Envelope {
-                    p99: 0.00390625,
-                    max: 0.015625,
-                },
-            ),
-        ],
-    ),
-];
-
-/// Whether a comparison feeds each layer its own captured inputs (isolated) or the
-/// previous layer's outputs (chained). Layer 0 has no predecessor: the modes agree there.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum EnvelopeMode {
-    Isolated,
-    #[default]
-    Chained,
-}
-
-impl EnvelopeMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Isolated => "isolated",
-            Self::Chained => "chained",
-        }
-    }
-}
-
 pub const P99_MIN_SAMPLES: usize = 1000;
 
-pub fn envelope(name: &str) -> Option<Envelope> {
-    envelope_for(0, name)
-}
-
-/// The chained envelope of one output of one layer; None for layers or outputs never measured.
+/// The chained envelope of one output of one layer. Unmeasured layers and outputs return None.
 pub fn envelope_for(layer: u32, name: &str) -> Option<Envelope> {
-    envelope_for_mode(EnvelopeMode::Chained, layer, name)
-}
-
-/// The envelope of one output of one layer under `mode`; layer 0 is mode-independent.
-pub fn envelope_for_mode(mode: EnvelopeMode, layer: u32, name: &str) -> Option<Envelope> {
-    let layers = match mode {
-        EnvelopeMode::Chained => VLLM_ENVELOPE_LAYERS_2026_11_02,
-        EnvelopeMode::Isolated => VLLM_ENVELOPE_ISOLATED_2026_11_02,
-    };
     let table = if layer == 0 {
         VLLM_ENVELOPE_2026_11_02
     } else {
-        layers
+        VLLM_ENVELOPE_LAYERS_2026_11_02
             .iter()
             .find_map(|(candidate, table)| (*candidate == layer).then_some(*table))?
     };
@@ -567,11 +375,7 @@ impl ErrorStats {
     }
 
     pub fn envelope_pass(&self, layer: u32, name: &str) -> bool {
-        self.envelope_pass_mode(EnvelopeMode::Chained, layer, name)
-    }
-
-    pub fn envelope_pass_mode(&self, mode: EnvelopeMode, layer: u32, name: &str) -> bool {
-        let Some(envelope) = envelope_for_mode(mode, layer, name) else {
+        let Some(envelope) = envelope_for(layer, name) else {
             return false;
         };
         let (_, failed) = self.over_limit(name, ENVELOPE_SCALE * envelope.max);
@@ -1326,67 +1130,6 @@ mod tests {
             router_set_exception(&far_actual, &expected, Some(&far_below), &far_below, 10),
             None
         );
-    }
-
-    #[test]
-    fn isolated_envelopes_cover_layers_1_to_3_and_layer_0_is_mode_independent() {
-        for (layer, names) in [
-            (
-                1,
-                &[
-                    "streams",
-                    "pending_block",
-                    "pending_injection",
-                    "conv_history",
-                    "recurrent",
-                    "router_weights",
-                    "ple_conv",
-                ][..],
-            ),
-            (
-                2,
-                &[
-                    "streams",
-                    "pending_block",
-                    "pending_injection",
-                    "conv_history",
-                    "recurrent",
-                    "router_weights",
-                ][..],
-            ),
-            (
-                3,
-                &[
-                    "streams",
-                    "pending_block",
-                    "pending_injection",
-                    "router_weights",
-                    "qsa_attention",
-                    "kv_key",
-                    "kv_value",
-                ][..],
-            ),
-        ] {
-            for name in names {
-                let isolated = envelope_for_mode(EnvelopeMode::Isolated, layer, name)
-                    .unwrap_or_else(|| panic!("isolated layer {layer} {name}"));
-                assert!(isolated.p99 > 0.0 && isolated.max >= isolated.p99);
-            }
-        }
-        // Measured decode values (compare-range0-3-ties-decode-20261102.json).
-        let conv2 = envelope_for_mode(EnvelopeMode::Isolated, 2, "conv_history").unwrap();
-        assert_eq!(
-            (conv2.p99, conv2.max),
-            (0.006309032440185547, 0.035843849182128906)
-        );
-        let key3 = envelope_for_mode(EnvelopeMode::Isolated, 3, "kv_key").unwrap();
-        assert_eq!((key3.p99, key3.max), (0.015625, 0.03125));
-        for name in ["streams", "recurrent", "router_weights"] {
-            let chained = envelope_for(0, name).unwrap();
-            let isolated = envelope_for_mode(EnvelopeMode::Isolated, 0, name).unwrap();
-            assert_eq!((chained.p99, chained.max), (isolated.p99, isolated.max));
-        }
-        assert!(envelope_for_mode(EnvelopeMode::Isolated, 4, "streams").is_none());
     }
 
     #[test]

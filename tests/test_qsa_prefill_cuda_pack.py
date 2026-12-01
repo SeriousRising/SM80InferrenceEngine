@@ -1,12 +1,13 @@
 import hashlib
 import json
 import os
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, qsa_prefill_cuda, test_qsa_prefill_cuda
 
@@ -18,17 +19,7 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_nvcc = tmp_path / "fake_nvcc.sh"
-            fake_nvcc.write_text(
-                "#!/bin/sh\n"
-                "out=''\n"
-                "while [ $# -gt 0 ]; do\n"
-                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
-                "  shift\n"
-                "done\n"
-                "printf 'FAKE_SM80_CUBIN_QSA_PREFILL_CUDA' > \"$out\"\n",
-                encoding="utf-8",
-            )
-            fake_nvcc.chmod(fake_nvcc.stat().st_mode | stat.S_IEXEC)
+            write_fake_nvcc(fake_nvcc, 'FAKE_SM80_CUBIN_QSA_PREFILL_CUDA')
 
             out_dir = tmp_path / "qsa_prefill_cuda"
             manifest = qsa_prefill_cuda.build_qsa_prefill_cuda(out_dir, nvcc=str(fake_nvcc))
@@ -40,36 +31,23 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / qsa_prefill_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 5)
+            self.assertEqual(len(manifest["kernels"]), 3)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
                     "qsa_prefill_attn_direct_cuda",
                     "qsa_prefill_attn_split_cuda",
                     "qsa_prefill_attn_merge_cuda",
-                    "qsa_prefill_attn_merge_one_head_cuda",
-                    "qsa_prefill_attn_tc_cuda",
                 ],
             )
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
-                if kernel["name"] == "qsa_prefill_attn_merge_one_head_cuda":
-                    expected_warps = 1
-                elif kernel["name"] == "qsa_prefill_attn_tc_cuda":
-                    expected_warps = 6
-                else:
-                    expected_warps = 4
-                self.assertEqual(kernel["num_warps"], expected_warps)
+                self.assertEqual(kernel["num_warps"], 4)
                 self.assertEqual(kernel["num_stages"], 1)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["cubin"], qsa_prefill_cuda.CUBIN_NAME)
                 self.assertEqual(kernel["sha256"], expected_sha)
-            tc_spec = manifest["kernels"][4]
-            self.assertEqual(tc_spec["grid"], "(cdiv(M, 4), 2, 1)")
-            self.assertEqual(tc_spec["constexprs"]["QM"], 4)
-            self.assertEqual(tc_spec["arguments"][-1], {"name": "num_tokens", "type": "i32"})
-
             # Verify tools/build_kernels.py --set qsa_prefill_cuda dispatches properly.
             self.assertIn("qsa_prefill_cuda", build_kernels.KERNEL_SETS)
             out_dir2 = tmp_path / "via_build_kernels"
@@ -89,7 +67,7 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 5 kernels", proc.stdout)
+            self.assertIn("wrote 3 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -144,14 +122,11 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["m_values"], [1, 16, 64, 80])
-            self.assertEqual(payload["tc_parity_ms"], [1, 16, 64, 80, 512, 3072])
-            self.assertEqual(payload["tc_bench_m"], 3072)
             self.assertEqual(payload["visible_blocks"], [20, 512, 2048, 46080])
             self.assertEqual(payload["decode_sweep_ms"], [1, 5, 7, 20, 40])
             self.assertEqual(payload["decode_sweep_splits"], [1, 2, 4, 8, 16, 32])
             self.assertEqual(len(payload["decode_sweep"]), 5)
-            self.assertEqual(len(payload["kernels"]), 5)
-            self.assertIn("qsa_prefill_attn_tc_cuda", payload["kernels"])
+            self.assertEqual(len(payload["kernels"]), 3)
             self.assertEqual(len(payload["matrix"]), 16)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
@@ -189,26 +164,7 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
         self.assertEqual(test_qsa_prefill_cuda.prefill_splits(1, 4095, 74), 16)
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
-        class FakeLib:
-            def cuModuleLoadData(self, _mod_ptr, _buf):
-                return 0
-
-            def cuModuleGetFunction(self, _fn_ptr, _mod, _sym):
-                return 0
-
-        with tempfile.TemporaryDirectory() as tmp:
-            pack_dir = Path(tmp)
-            cubin_bytes = b"FAKE_SM80_CUBIN_QSA_PREFILL_CUDA"
-            (pack_dir / qsa_prefill_cuda.CUBIN_NAME).write_bytes(cubin_bytes)
-            digest = hashlib.sha256(cubin_bytes).hexdigest()
-            manifest = qsa_prefill_cuda.manifest_for_digest(digest)
-            manifest["kernels"][1]["sha256"] = "0" * 64
-            (pack_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-
-            driver = test_qsa_prefill_cuda.Driver.__new__(test_qsa_prefill_cuda.Driver)
-            driver.lib = FakeLib()
-            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
-                driver.load_pack(pack_dir)
+        assert_rejects_tampered_entry(self, qsa_prefill_cuda, 1)
 
 
 if __name__ == "__main__":

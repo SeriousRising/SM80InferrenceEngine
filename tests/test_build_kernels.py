@@ -646,7 +646,6 @@ class MarlinKernelBuildTest(unittest.TestCase):
             GDN_PREFILL_WARPS_PER_BLOCK,
             PREFILL_PREPARE_ARGUMENTS,
             RECURRENT_ARGUMENTS,
-            RECURRENT_FUSED_NORM_ARGUMENTS,
             build_gdn_cuda,
             v_tiles_for,
         )
@@ -681,13 +680,10 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "gdn_gated_rms_norm_cuda",
                     "gdn_gated_rms_norm_v2_cuda",
                     "gdn_batch_commit_restore_cuda",
-                    "gdn_recurrent_warp_k8_fused_norm",
                     "gdn_recurrent_warp_tree_k8",
                     "gdn_conv_prepare_ba_tree_k8_cuda",
                     "ple_short_conv_tree_k8_cuda",
                     "gdn_recurrent_delta_replay_k8",
-                    "gdn_recurrent_delta_replay_k8_v2",
-                    "gdn_recurrent_delta_replay_k8_fused_norm",
                     "gdn_recurrent_delta_replay_tree_k8",
                     "gdn_flush_delta_replay_cuda",
                 },
@@ -772,18 +768,6 @@ class MarlinKernelBuildTest(unittest.TestCase):
             self.assertEqual(
                 by_name["gdn_batch_commit_restore_cuda"]["constexprs"],
                 {"CONV_DIM": 10240, "STATE_LEN": 7, "INDEX_DIM": 128, "RING": 8},
-            )
-            fused_norm = by_name["gdn_recurrent_warp_k8_fused_norm"]
-            self.assertEqual(len(fused_norm["arguments"]), len(RECURRENT_FUSED_NORM_ARGUMENTS))
-            self.assertEqual(fused_norm["num_warps"], GDN_DECODE_WARPS_PER_BLOCK)
-            self.assertEqual(fused_norm["constexprs"]["VALUE_DIM"], 6144)
-            self.assertEqual(
-                fused_norm["constexprs"]["V_TILES"],
-                v_tiles_for(
-                    GDN_DECODE_LANES_PER_ROW,
-                    GDN_DECODE_R_V,
-                    GDN_DECODE_WARPS_PER_BLOCK,
-                ),
             )
             for name, lanes, r_v, warps, stride_indices in (
                 (

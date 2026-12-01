@@ -19,8 +19,6 @@ microbenchmarks reporting true GPU kernel microseconds.
 from __future__ import annotations
 
 import argparse
-import ctypes
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -31,6 +29,15 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from tools._cuda_test_common import (
+    Driver,
+    bf16_bits_to_f32_np,
+    bf16_max_ulp as _bf16_ulp_diff_torch,
+    f32_to_bf16_bits_np,
+    f32_to_bf16_rn_np,
+    time_batched_us,
+)
 
 from tools.hc_cuda import (
     CUBIN_NAME,
@@ -74,33 +81,10 @@ V7_GATED_MIX_BENCH_MS = (1024, 2048, 3072)
 BENCH_WARMUP = 20
 BENCH_ITERS = 200
 DEFAULT_EPS = 1e-6
-CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 2
 
 
 def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
-
-
-def f32_to_bf16_bits_np(arr: np.ndarray) -> np.ndarray:
-    """Round FP32 array to IEEE-754 BF16 uint16 using round-to-nearest-even."""
-    f32 = np.asarray(arr, dtype=np.float32)
-    bits = f32.view(np.uint32)
-    is_nan = (bits & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
-    rounding_bias = np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))
-    rounded = ((bits + rounding_bias) >> np.uint32(16)).astype(np.uint16)
-    nan_bits = ((bits >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16)
-    return np.where(is_nan, nan_bits, rounded)
-
-
-def bf16_bits_to_f32_np(bits: np.ndarray) -> np.ndarray:
-    return (np.asarray(bits, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(
-        np.float32
-    )
-
-
-def f32_to_bf16_rn_np(arr: np.ndarray) -> np.ndarray:
-    """Quantize FP32 values to exact BF16-representable FP32 values (RNE)."""
-    return bf16_bits_to_f32_np(f32_to_bf16_bits_np(arr))
 
 
 def bf16_ulp_diff_np(a_f32: np.ndarray, b_f32: np.ndarray) -> int:
@@ -349,138 +333,6 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
     }
 
 
-class Driver:
-    def __init__(self) -> None:
-        self.lib = ctypes.CDLL("libcuda.so.1")
-        self.check(self.lib.cuInit(0))
-        self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        self.lib.cuModuleGetFunction.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-        ]
-        self.lib.cuFuncGetAttribute.argtypes = [
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        self.lib.cuLaunchKernel.argtypes = [
-            ctypes.c_void_p,
-            *([ctypes.c_uint] * 7),
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-
-    @staticmethod
-    def check(result: int) -> None:
-        if result:
-            raise RuntimeError(f"CUDA driver error {result}")
-
-    def load_pack(self, directory: Path) -> dict[str, tuple[dict[str, Any], ctypes.c_void_p]]:
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("format") != "sm80-cuda-kernels/v1":
-            raise RuntimeError(f"unexpected manifest format: {manifest.get('format')}")
-        digests: dict[str, str] = {}
-        modules: dict[str, ctypes.c_void_p] = {}
-        functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
-        for spec in manifest["kernels"]:
-            cubin_name = spec["cubin"]
-            if cubin_name not in modules:
-                image = (directory / cubin_name).read_bytes()
-                actual = hashlib.sha256(image).hexdigest()
-                digests[cubin_name] = actual
-                if actual != spec["sha256"]:
-                    raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
-                module = ctypes.c_void_p()
-                buf = ctypes.create_string_buffer(image)
-                self.check(self.lib.cuModuleLoadData(ctypes.byref(module), buf))
-                modules[cubin_name] = module
-            elif digests[cubin_name] != spec["sha256"]:
-                raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
-            fn = ctypes.c_void_p()
-            self.check(
-                self.lib.cuModuleGetFunction(
-                    ctypes.byref(fn), modules[cubin_name], spec["entry_symbol"].encode()
-                )
-            )
-            functions[spec["name"]] = (spec, fn)
-        return functions
-
-    def local_size_bytes(self, fn: ctypes.c_void_p) -> int:
-        value = ctypes.c_int(0)
-        self.check(
-            self.lib.cuFuncGetAttribute(
-                ctypes.byref(value), CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn
-            )
-        )
-        return int(value.value)
-
-    def prepare_launch(
-        self,
-        entry: tuple[dict[str, Any], ctypes.c_void_p],
-        grid: tuple[int, int, int],
-        block: tuple[int, int, int],
-        shared: int,
-        arguments: list[Any],
-        stream: int,
-    ):
-        import torch
-
-        spec, fn = entry
-        assert len(arguments) == len(spec["arguments"]), (
-            f"{spec['name']}: got {len(arguments)} args, expected {len(spec['arguments'])}"
-        )
-        values = []
-        for value, arg in zip(arguments, spec["arguments"], strict=True):
-            kind = arg["type"]
-            if kind.startswith("*"):
-                ptr = value.data_ptr() if isinstance(value, torch.Tensor) else int(value)
-                values.append(ctypes.c_uint64(ptr))
-            elif kind == "i32":
-                values.append(ctypes.c_int32(int(value)))
-            elif kind == "fp32":
-                values.append(ctypes.c_float(float(value)))
-            else:
-                raise RuntimeError(f"unsupported arg type {kind}")
-        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
-        gx, gy, gz = grid
-        bx, by, bz = block
-        cu_launch = self.lib.cuLaunchKernel
-        check = self.check
-
-        def _launch() -> None:
-            _ = values
-            check(cu_launch(fn, gx, gy, gz, bx, by, bz, shared, stream, pointers, None))
-
-        return _launch
-
-    def launch(
-        self,
-        entry: tuple[dict[str, Any], ctypes.c_void_p],
-        grid: tuple[int, int, int],
-        block: tuple[int, int, int],
-        shared: int,
-        arguments: list[Any],
-        stream: int,
-    ) -> None:
-        self.prepare_launch(entry, grid, block, shared, arguments, stream)()
-
-
-def _bf16_ulp_diff_torch(a, b) -> int:
-    import torch
-
-    if a.numel() == 0:
-        return 0
-    a_u16 = a.view(torch.uint16).to(torch.int32)
-    b_u16 = b.view(torch.uint16).to(torch.int32)
-    a_ord = torch.where((a_u16 & 0x8000) != 0, 0x8000 - (a_u16 & 0x7FFF), 0x8000 + a_u16)
-    b_ord = torch.where((b_u16 & 0x8000) != 0, 0x8000 - (b_u16 & 0x7FFF), 0x8000 + b_u16)
-    a_ord = torch.where(a_u16 == 0x8000, torch.full_like(a_ord, 0x8000), a_ord)
-    b_ord = torch.where(b_u16 == 0x8000, torch.full_like(b_ord, 0x8000), b_ord)
-    return int((a_ord - b_ord).abs().max().item())
-
-
 def _quantize_w8a16_torch(w_bf16):
     import torch
 
@@ -492,20 +344,7 @@ def _quantize_w8a16_torch(w_bf16):
 
 
 def _bench_cuda_fn(fn, *, warmup: int = BENCH_WARMUP, iters: int = BENCH_ITERS) -> float:
-    """Batch `iters` back-to-back GPU launches between one start and one stop event."""
-    import torch
-
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(iters):
-        fn()
-    end.record()
-    torch.cuda.synchronize()
-    return (float(start.elapsed_time(end)) * 1000.0) / float(iters)  # microseconds/launch
+    return time_batched_us(fn, warmup, iters)
 
 
 def check_down_epilogue(driver, entry, stream, gen, bench: bool) -> dict[str, Any]:

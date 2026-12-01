@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools._cuda_test_common import Driver, argument_pointers, time_batched_us
+
 from tools.qsa_cuda import (
     BLOCK_TOPK,
     CAND_CAP,
@@ -95,49 +97,8 @@ SPLIT_CASES = (
 )
 
 
-def _load_cu():
-    libcuda = ctypes.CDLL("libcuda.so.1")
-    libcuda.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-    libcuda.cuModuleGetFunction.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.c_void_p,
-        ctypes.c_char_p,
-    ]
-    libcuda.cuLaunchKernel.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_uint,
-        ctypes.c_uint,
-        ctypes.c_uint,
-        ctypes.c_uint,
-        ctypes.c_uint,
-        ctypes.c_uint,
-        ctypes.c_uint,
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.c_void_p,
-    ]
-    return libcuda
-
-
-def _check(rc: int, what: str) -> None:
-    if rc != 0:
-        raise RuntimeError(f"{what} failed with CUDA error {rc}")
-
-
 def _time_us(fn, warmup: int = 10, iters: int = 40) -> float:
-    import torch
-
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(iters):
-        fn()
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) * 1000.0 / iters
+    return time_batched_us(fn, warmup, iters)
 
 
 PREP_LENGTHS = (
@@ -159,7 +120,6 @@ def check_fused_prep(pack_dir, device):
 
     import torch
     from tools import build_kernels
-    from tools.test_qsa_scores_cuda import Driver
 
     driver = Driver()
     prep = driver.load_pack(pack_dir)["qsa_prep_fused_cuda"]
@@ -252,104 +212,39 @@ def run_gpu(device: int, cubin_path: Path) -> dict:
     torch.manual_seed(0)
     dev = f"cuda:{device}"
 
-    libcuda = _load_cu()
-    cubin_bytes = cubin_path.read_bytes()
-    mod = ctypes.c_void_p()
-    _check(libcuda.cuModuleLoadData(ctypes.byref(mod), cubin_bytes), "cuModuleLoadData")
+    driver = Driver()
+    module = driver.load_cubin(cubin_path.read_bytes())
+    hist = driver.get_function(module, "qsa_select_hist_cuda")
+    split_hist, split_thresh, split_compact, split_finalize = [
+        driver.get_function(module, f"qsa_select_split_{name}_cuda")
+        for name in ("hist", "thresh", "compact", "finalize")
+    ]
+    stream = torch.cuda.current_stream(dev).cuda_stream
 
-    def get_fn(symbol: bytes) -> ctypes.c_void_p:
-        fn = ctypes.c_void_p()
-        _check(libcuda.cuModuleGetFunction(ctypes.byref(fn), mod, symbol), f"cuModuleGetFunction({symbol!r})")
-        return fn
+    def launch(function, m, splits, *values):
+        driver.check(driver.lib.cuLaunchKernel(
+            function, m, splits, 1, 512, 1, 1, 0, stream, argument_pointers(*values), None,
+        ))
 
-    fn_hist = get_fn(b"qsa_select_hist_cuda")
-    fn_split_hist = get_fn(b"qsa_select_split_hist_cuda")
-    fn_split_thresh = get_fn(b"qsa_select_split_thresh_cuda")
-    fn_split_compact = get_fn(b"qsa_select_split_compact_cuda")
-    fn_split_finalize = get_fn(b"qsa_select_split_finalize_cuda")
+    def ptr(tensor):
+        return ctypes.c_void_p(tensor.data_ptr())
 
-    stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+    def launch_hist(scores, stride, positions, selection, m):
+        launch(hist, m, 1, ptr(scores), ctypes.c_int(stride), ptr(positions), ptr(selection))
 
-    def launch_hist(scores, stride: int, positions, selection, m: int) -> None:
-        p_scores = ctypes.c_void_p(scores.data_ptr())
-        c_stride = ctypes.c_int(stride)
-        p_pos = ctypes.c_void_p(positions.data_ptr())
-        p_sel = ctypes.c_void_p(selection.data_ptr())
-        params = (ctypes.c_void_p * 4)(
-            ctypes.addressof(p_scores),
-            ctypes.addressof(c_stride),
-            ctypes.addressof(p_pos),
-            ctypes.addressof(p_sel),
-        )
-        _check(
-            libcuda.cuLaunchKernel(fn_hist, m, 1, 1, 512, 1, 1, 0, stream_ptr, params, None),
-            "cuLaunchKernel(qsa_select_hist_cuda)",
-        )
-
-    # Shared persistent split scratch zeroed ONCE at initialization (just like runtime),
-    # so back-to-back split tests prove Kernel 2 self-zeroes global_hist cleanly.
+    # Reuse scratch to exercise self-zeroing of global_hist on consecutive dispatches.
     global_hist = torch.zeros((MAX_SPLIT_ROWS, HIST12_BINS), dtype=torch.int32, device=dev)
     meta = torch.empty((MAX_SPLIT_ROWS, SPLIT_META_STRIDE), dtype=torch.int32, device=dev)
     cand_keys = torch.empty((MAX_SPLIT_ROWS, CAND_CAP), dtype=torch.int32, device=dev)
     cand_idx = torch.empty((MAX_SPLIT_ROWS, CAND_CAP), dtype=torch.int32, device=dev)
 
-    def launch_split(scores, stride: int, positions, selection, m: int, splits: int) -> None:
-        p_scores = ctypes.c_void_p(scores.data_ptr())
-        c_stride = ctypes.c_int(stride)
-        p_pos = ctypes.c_void_p(positions.data_ptr())
-        p_ghist = ctypes.c_void_p(global_hist.data_ptr())
-        p_meta = ctypes.c_void_p(meta.data_ptr())
-        p_ckeys = ctypes.c_void_p(cand_keys.data_ptr())
-        p_cidx = ctypes.c_void_p(cand_idx.data_ptr())
-        p_sel = ctypes.c_void_p(selection.data_ptr())
-
-        p1 = (ctypes.c_void_p * 4)(
-            ctypes.addressof(p_scores),
-            ctypes.addressof(c_stride),
-            ctypes.addressof(p_pos),
-            ctypes.addressof(p_ghist),
-        )
-        _check(
-            libcuda.cuLaunchKernel(fn_split_hist, m, splits, 1, 512, 1, 1, 0, stream_ptr, p1, None),
-            "cuLaunchKernel(qsa_select_split_hist_cuda)",
-        )
-
-        p2 = (ctypes.c_void_p * 3)(
-            ctypes.addressof(p_pos),
-            ctypes.addressof(p_ghist),
-            ctypes.addressof(p_meta),
-        )
-        _check(
-            libcuda.cuLaunchKernel(fn_split_thresh, m, 1, 1, 512, 1, 1, 0, stream_ptr, p2, None),
-            "cuLaunchKernel(qsa_select_split_thresh_cuda)",
-        )
-
-        p3 = (ctypes.c_void_p * 6)(
-            ctypes.addressof(p_scores),
-            ctypes.addressof(c_stride),
-            ctypes.addressof(p_pos),
-            ctypes.addressof(p_meta),
-            ctypes.addressof(p_ckeys),
-            ctypes.addressof(p_cidx),
-        )
-        _check(
-            libcuda.cuLaunchKernel(fn_split_compact, m, splits, 1, 512, 1, 1, 0, stream_ptr, p3, None),
-            "cuLaunchKernel(qsa_select_split_compact_cuda)",
-        )
-
-        p4 = (ctypes.c_void_p * 7)(
-            ctypes.addressof(p_scores),
-            ctypes.addressof(c_stride),
-            ctypes.addressof(p_pos),
-            ctypes.addressof(p_meta),
-            ctypes.addressof(p_ckeys),
-            ctypes.addressof(p_cidx),
-            ctypes.addressof(p_sel),
-        )
-        _check(
-            libcuda.cuLaunchKernel(fn_split_finalize, m, 1, 1, 512, 1, 1, 0, stream_ptr, p4, None),
-            "cuLaunchKernel(qsa_select_split_finalize_cuda)",
-        )
+    def launch_split(scores, stride, positions, selection, m, splits):
+        scores_args = (ptr(scores), ctypes.c_int(stride), ptr(positions))
+        scratch_args = (ptr(meta), ptr(cand_keys), ptr(cand_idx))
+        launch(split_hist, m, splits, *scores_args, ptr(global_hist))
+        launch(split_thresh, m, 1, ptr(positions), ptr(global_hist), ptr(meta))
+        launch(split_compact, m, splits, *scores_args, *scratch_args)
+        launch(split_finalize, m, 1, *scores_args, *scratch_args, ptr(selection))
 
     results = []
     for case in CASES:
@@ -522,6 +417,7 @@ def run_gpu(device: int, cubin_path: Path) -> dict:
             }
         )
 
+    driver.unload([module])
     return {
         "mode": "execute",
         "device": device,

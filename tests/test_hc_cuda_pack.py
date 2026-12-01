@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import stat
 import subprocess
 import sys
 import tempfile
@@ -9,6 +8,8 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+
+from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, hc_cuda, test_hc_cuda
 
@@ -72,10 +73,6 @@ ptxas info    : Compiling entry function 'hc_gated_mix_chunks_cuda' for 'sm_80'
 ptxas info    : Function properties for hc_gated_mix_chunks_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 32 registers, 0 bytes smem, 376 bytes cmem[0]
-ptxas info    : Compiling entry function 'hc_up_gated_mix_bf16_large_m_cuda' for 'sm_80'
-ptxas info    : Function properties for hc_up_gated_mix_bf16_large_m_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 96 registers, 28672 bytes smem, 384 bytes cmem[0]
 ptxas info    : Compiling entry function 'hc_down_w8a16_repacked_n24_sk5_cuda' for 'sm_80'
 ptxas info    : Function properties for hc_down_w8a16_repacked_n24_sk5_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
@@ -92,20 +89,7 @@ ptxas info    : Used 18 registers, 380 bytes cmem[0]
 
 
 def _write_fake_nvcc(path: Path, ptxas_stderr: str) -> None:
-    ptxas_file = path.with_suffix(".ptxas.txt")
-    ptxas_file.write_text(ptxas_stderr, encoding="utf-8")
-    path.write_text(
-        "#!/bin/sh\n"
-        "out=''\n"
-        "while [ $# -gt 0 ]; do\n"
-        "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
-        "  shift\n"
-        "done\n"
-        "printf 'FAKE_SM80_CUBIN_HC_CUDA' > \"$out\"\n"
-        f"cat '{ptxas_file}' >&2\n",
-        encoding="utf-8",
-    )
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    write_fake_nvcc(path, 'FAKE_SM80_CUBIN_HC_CUDA', ptxas_stderr)
 
 
 class HcCudaPackTest(unittest.TestCase):
@@ -125,10 +109,10 @@ class HcCudaPackTest(unittest.TestCase):
             )
             test_hc_cuda.check_down_epilogue_abi(manifest)
             self.assertIn("ptxas", manifest)
-            self.assertEqual(len(manifest["ptxas"]), 18)
+            self.assertEqual(len(manifest["ptxas"]), 17)
             cubin_bytes = (out_dir / hc_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 18)
+            self.assertEqual(len(manifest["kernels"]), 17)
 
             by_name = {k["name"]: k for k in manifest["kernels"]}
             self.assertEqual(
@@ -148,7 +132,6 @@ class HcCudaPackTest(unittest.TestCase):
                     "hc_down_w8a16_repacked_fused_m64_cuda",
                     "hc_up_gated_mix_w8a16_repacked_m64_cuda",
                     "hc_gated_mix_chunks_cuda",
-                    "hc_up_gated_mix_bf16_large_m_cuda",
                     "hc_down_w8a16_repacked_n24_sk5_cuda",
                     "hc_combine_norm_160_cuda",
                     "hc_down_epilogue_cuda",
@@ -346,17 +329,6 @@ class HcCudaPackTest(unittest.TestCase):
                     2,
                     "(M, 5, 1)",
                 ),
-                "hc_up_gated_mix_bf16_large_m_cuda": (
-                    [
-                        ("lowrank", "*bf16"),
-                        ("w_up", "*bf16"),
-                        ("normed", "*bf16"),
-                        ("out", "*bf16"),
-                        ("m", "i32"),
-                    ],
-                    4,
-                    "(cdiv(M, 32), 40, 1)",
-                ),
                 "hc_down_w8a16_repacked_n24_sk5_cuda": (
                     [
                         ("x", "*bf16"),
@@ -438,7 +410,7 @@ class HcCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 18 kernels", proc.stdout)
+            self.assertIn("wrote 17 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -450,7 +422,7 @@ class HcCudaPackTest(unittest.TestCase):
 
     def test_ptxas_parser_and_spill_verification(self):
         stats = hc_cuda.parse_ptxas_v(SAMPLE_PTXAS_CLEAN)
-        self.assertEqual(len(stats), 18)
+        self.assertEqual(len(stats), 17)
         # Default require_all_kernels=True verifies all 14 kernels are present.
         hc_cuda.verify_ptxas_stats(stats)
         self.assertEqual(stats["hc_gated_mix_chunks_cuda"]["smem_bytes"], 0)
@@ -549,7 +521,7 @@ class HcCudaPackTest(unittest.TestCase):
             self.assertEqual(
                 payload["v7_gated_mix_parity_m_values"], [0, 1, 5, 16, 64, 65, 257, 1024, 3072]
             )
-            self.assertEqual(len(payload["kernels"]), 18)
+            self.assertEqual(len(payload["kernels"]), 17)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
             proc_bench = subprocess.run(
@@ -695,26 +667,7 @@ class HcCudaPackTest(unittest.TestCase):
         )
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
-        class FakeLib:
-            def cuModuleLoadData(self, _mod_ptr, _buf):
-                return 0
-
-            def cuModuleGetFunction(self, _fn_ptr, _mod, _sym):
-                return 0
-
-        with tempfile.TemporaryDirectory() as tmp:
-            pack_dir = Path(tmp)
-            cubin_bytes = b"FAKE_SM80_CUBIN_HC_CUDA"
-            (pack_dir / hc_cuda.CUBIN_NAME).write_bytes(cubin_bytes)
-            digest = hashlib.sha256(cubin_bytes).hexdigest()
-            manifest = hc_cuda.manifest_for_digest(digest)
-            manifest["kernels"][2]["sha256"] = "0" * 64
-            (pack_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-
-            driver = test_hc_cuda.Driver.__new__(test_hc_cuda.Driver)
-            driver.lib = FakeLib()
-            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
-                driver.load_pack(pack_dir)
+        assert_rejects_tampered_entry(self, hc_cuda, 2)
 
 
 if __name__ == "__main__":

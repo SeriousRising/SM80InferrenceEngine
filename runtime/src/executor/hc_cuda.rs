@@ -22,12 +22,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 
 use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
-#[cfg(test)]
-use crate::execution_package::sha256;
 
 use super::ExecutorError;
 use super::grid::Grid;
@@ -56,8 +52,6 @@ pub(crate) const DOWN_W8A16_REPACKED_N24_SK5_KERNEL: &str = "hc_down_w8a16_repac
 pub(crate) const DOWN_EPILOGUE_KERNEL: &str = "hc_down_epilogue_cuda";
 pub(crate) const COMBINE_NORM_160_KERNEL: &str = "hc_combine_norm_160_cuda";
 pub(crate) const HC_CUDA_GATED_MIX_CHUNKS: u32 = 5;
-pub(crate) const HC_CUDA_UP_LARGE_M_BM: u32 = 32;
-pub(crate) const HC_CUDA_UP_LARGE_M_N_TILES: u32 = 40;
 pub(crate) const HC_CUDA_DOWN_SK5: u32 = 5;
 pub(crate) const HC_CUDA_DOWN_SK5_K_ALIGN: u32 = 320;
 
@@ -228,6 +222,9 @@ impl<'ctx> HcCudaBackend<'ctx> {
         }
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
+            if spec.name == UP_GATED_MIX_BF16_LARGE_M_KERNEL {
+                continue;
+            }
             validate_spec(&spec)?;
             if specs.insert(spec.name.clone(), spec).is_some() {
                 return Err(ExecutorError::Manifest(
@@ -1058,11 +1055,6 @@ impl<'ctx> HcCudaBackend<'ctx> {
         Ok(())
     }
 
-    pub fn has_up_bf16_large_m(&self) -> bool {
-        self.functions
-            .contains_key(UP_GATED_MIX_BF16_LARGE_M_KERNEL)
-    }
-
     pub fn has_down_n24_sk5(&self) -> bool {
         self.functions
             .contains_key(DOWN_W8A16_REPACKED_N24_SK5_KERNEL)
@@ -1201,59 +1193,6 @@ impl<'ctx> HcCudaBackend<'ctx> {
                 (m as i32).into(),
                 (n as i32).into(),
                 (k as i32).into(),
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn launch_up_gated_mix_bf16_large_m(
-        &self,
-        stream: &Stream<'ctx>,
-        lowrank: &DeviceBuffer<'ctx, u16>,
-        w_up: KernelArg<'ctx, '_>,
-        normed: &DeviceBuffer<'ctx, u16>,
-        out: &DeviceBuffer<'ctx, u16>,
-        m: u32,
-    ) -> Result<(), ExecutorError> {
-        if m == 0 {
-            return Err(ExecutorError::InvalidBatch(
-                "hc_up_gated_mix_bf16_large_m_cuda requires m > 0".to_owned(),
-            ));
-        }
-        let spec = self
-            .specs
-            .get(UP_GATED_MIX_BF16_LARGE_M_KERNEL)
-            .ok_or_else(|| {
-                ExecutorError::Manifest(format!(
-                    "hc_cuda kernel set is missing {UP_GATED_MIX_BF16_LARGE_M_KERNEL}"
-                ))
-            })?;
-        let function = self
-            .functions
-            .get(UP_GATED_MIX_BF16_LARGE_M_KERNEL)
-            .ok_or_else(|| {
-                ExecutorError::Manifest(format!(
-                    "hc_cuda kernel set is missing {UP_GATED_MIX_BF16_LARGE_M_KERNEL}"
-                ))
-            })?;
-        let config = LaunchConfig::new(
-            [
-                m.div_ceil(HC_CUDA_UP_LARGE_M_BM),
-                HC_CUDA_UP_LARGE_M_N_TILES,
-                1,
-            ],
-            [spec.num_warps * 32, 1, 1],
-            spec.shared_memory_bytes,
-        );
-        stream.launch(
-            function,
-            config,
-            &[
-                lowrank.as_arg(),
-                w_up,
-                normed.as_arg(),
-                out.as_arg(),
-                (m as i32).into(),
             ],
         )?;
         Ok(())
@@ -1461,17 +1400,6 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 2,
                 "(M, 5, 1)",
             ),
-            UP_GATED_MIX_BF16_LARGE_M_KERNEL => (
-                &[
-                    ("lowrank", "*bf16"),
-                    ("w_up", "*bf16"),
-                    ("normed", "*bf16"),
-                    ("out", "*bf16"),
-                    ("m", "i32"),
-                ],
-                4,
-                "(cdiv(M, 32), 40, 1)",
-            ),
             DOWN_W8A16_REPACKED_N24_SK5_KERNEL => (
                 &[
                     ("x", "*bf16"),
@@ -1586,12 +1514,8 @@ fn write_mock_pack_entries(
     include_v6_m64: bool,
     include_gated_mix_chunks: bool,
 ) {
-    use std::fmt::Write as _;
-
-    std::fs::create_dir_all(directory).unwrap();
-    let image = b"mock hc_cuda v3 cubin";
-    std::fs::write(directory.join("hc_cuda.cubin"), image).unwrap();
-    let digest = sha256(image).hex();
+    use super::cuda_pack_test::{entry, write_pack};
+    use serde_json::json;
 
     let mut entries: Vec<(&str, &[(&str, &str)], &str, u32)> = vec![
         (
@@ -1847,58 +1771,21 @@ fn write_mock_pack_entries(
         ));
     }
 
-    let mut json = String::from(
-        "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
+    write_pack(
+        directory,
+        "hc_cuda.cubin",
+        entries
+            .into_iter()
+            .map(|(name, args, grid, warps)| entry(name, args, grid, warps, json!({}))),
     );
-    for (idx, (name, args, grid, num_warps)) in entries.iter().enumerate() {
-        if idx > 0 {
-            json.push_str(",\n");
-        }
-        let mut args_json = String::new();
-        for (a_idx, (a_name, a_ty)) in args.iter().enumerate() {
-            if a_idx > 0 {
-                args_json.push_str(", ");
-            }
-            let _ = write!(
-                args_json,
-                "{{\"name\": \"{a_name}\", \"type\": \"{a_ty}\"}}"
-            );
-        }
-        let _ = write!(
-            json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{}}, \"num_warps\": {num_warps}, \"num_stages\": 1, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"hc_cuda.cubin\", \"sha256\": \"{digest}\"}}"
-        );
-    }
-    json.push_str("\n  ]\n}\n");
-    std::fs::write(directory.join("manifest.json"), json).unwrap();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cuda::ffi::mock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("sm80-hc-cuda-{label}-{}-{id}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::executor::cuda_pack_test::{TempDir, argument, edit_manifest, kernel};
+    use serde_json::json;
 
     #[test]
     fn mode_parse_and_helpers() {
@@ -1944,7 +1831,12 @@ mod tests {
         entry["grid"] = "(M, 1, 1)".into();
         entry["num_warps"] = 3.into();
         let kernels = manifest["kernels"].as_array_mut().unwrap();
-        let baseline_lookups = kernels.len();
+        assert!(
+            kernels
+                .iter()
+                .any(|entry| entry["name"] == UP_GATED_MIX_BF16_LARGE_M_KERNEL)
+        );
+        let baseline_lookups = kernels.len() - 1;
         kernels.push(entry);
         std::fs::write(path, manifest.to_string()).unwrap();
 
@@ -2231,113 +2123,50 @@ mod tests {
         .unwrap();
         assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
 
-        // Wrong ABI -> Manifest error.
-        let bad_abi = TempDir::new("badabi");
-        write_mock_pack(&bad_abi.0);
-        let manifest = std::fs::read_to_string(bad_abi.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_abi.0.join("manifest.json"),
-            manifest.replace("\"eps\", \"type\": \"fp32\"", "\"eps\", \"type\": \"fp64\""),
-        )
-        .unwrap();
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &bad_abi.0,
-            QwenHcCudaMode::Bf16,
-            false,
-            false,
-            false,
-            false,
-            HC_CUDA_DEFAULT_MAX_M,
-        )
-        .err()
-        .unwrap();
-        assert!(
-            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong hc_cuda ABI")),
-            "{err}"
-        );
-
-        // Wrong warps -> Manifest error.
-        let bad_warps = TempDir::new("badwarps");
-        write_mock_pack(&bad_warps.0);
-        let manifest = std::fs::read_to_string(bad_warps.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_warps.0.join("manifest.json"),
-            manifest.replacen("\"num_warps\": 8", "\"num_warps\": 4", 1),
-        )
-        .unwrap();
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &bad_warps.0,
-            QwenHcCudaMode::Bf16,
-            false,
-            false,
-            false,
-            false,
-            HC_CUDA_DEFAULT_MAX_M,
-        )
-        .err()
-        .unwrap();
-        assert!(
-            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong hc_cuda launch config")),
-            "{err}"
-        );
-
-        // Legacy v2 down grid (N, 1, 1) -> Manifest error.
-        let bad_down_grid = TempDir::new("baddowngrid");
-        write_mock_pack(&bad_down_grid.0);
-        let manifest = std::fs::read_to_string(bad_down_grid.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_down_grid.0.join("manifest.json"),
-            manifest.replacen("(cdiv(N, 8), 4, 1)", "(N, 1, 1)", 1),
-        )
-        .unwrap();
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &bad_down_grid.0,
-            QwenHcCudaMode::Bf16,
-            false,
-            false,
-            false,
-            false,
-            HC_CUDA_DEFAULT_MAX_M,
-        )
-        .err()
-        .unwrap();
-        assert!(
-            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong hc_cuda grid")),
-            "{err}"
-        );
-
-        // Legacy v1 up_gated_mix grid (cdiv(2560, 32)) -> Manifest error.
-        let bad_grid = TempDir::new("badgrid");
-        write_mock_pack(&bad_grid.0);
-        let manifest = std::fs::read_to_string(bad_grid.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_grid.0.join("manifest.json"),
-            manifest.replacen("cdiv(2560, 8)", "cdiv(2560, 32)", 1),
-        )
-        .unwrap();
-        let err = HcCudaBackend::load(
-            &ctx,
-            &stream,
-            &bad_grid.0,
-            QwenHcCudaMode::Bf16,
-            false,
-            false,
-            false,
-            false,
-            HC_CUDA_DEFAULT_MAX_M,
-        )
-        .err()
-        .unwrap();
-        assert!(
-            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong hc_cuda grid")),
-            "{err}"
-        );
+        let invalid: [(&str, fn(&mut serde_json::Value), &str); 4] = [
+            (
+                COMBINE_NORM_KERNEL,
+                |spec| argument(spec, "eps")["type"] = json!("fp64"),
+                "ABI",
+            ),
+            (
+                COMBINE_NORM_KERNEL,
+                |spec| spec["num_warps"] = json!(4),
+                "launch config",
+            ),
+            (
+                DOWN_BF16_FUSED_KERNEL,
+                |spec| spec["grid"] = json!("(N, 1, 1)"),
+                "grid",
+            ),
+            (
+                UP_GATED_MIX_BF16_KERNEL,
+                |spec| spec["grid"] = json!("(cdiv(2560, 32), 1, 1)"),
+                "grid",
+            ),
+        ];
+        for (name, mutate, failure) in invalid {
+            let pack = TempDir::new("invalid");
+            write_mock_pack(&pack.0);
+            edit_manifest(&pack.0, |manifest| mutate(kernel(manifest, name)));
+            let error = HcCudaBackend::load(
+                &ctx,
+                &stream,
+                &pack.0,
+                QwenHcCudaMode::Bf16,
+                false,
+                false,
+                false,
+                false,
+                HC_CUDA_DEFAULT_MAX_M,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                matches!(&error, ExecutorError::Manifest(msg) if msg.contains(failure)),
+                "{error}"
+            );
+        }
 
         // Valid 14-entry v7 pack at default max_m=16 allocates exact 86,184 B (0 B delta).
         let before_allocs = mock::allocated_bytes();

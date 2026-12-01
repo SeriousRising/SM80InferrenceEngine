@@ -4,12 +4,13 @@ import json
 import math
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, router_cuda, test_router_cuda
 
@@ -832,17 +833,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_nvcc = tmp_path / "fake_nvcc.sh"
-            fake_nvcc.write_text(
-                "#!/bin/sh\n"
-                "out=''\n"
-                "while [ $# -gt 0 ]; do\n"
-                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
-                "  shift\n"
-                "done\n"
-                "printf 'FAKE_SM80_CUBIN_ROUTER_CUDA' > \"$out\"\n",
-                encoding="utf-8",
-            )
-            fake_nvcc.chmod(fake_nvcc.stat().st_mode | stat.S_IEXEC)
+            write_fake_nvcc(fake_nvcc, 'FAKE_SM80_CUBIN_ROUTER_CUDA')
 
             out_dir = tmp_path / "router_cuda"
             manifest = router_cuda.build_router_cuda(out_dir, nvcc=str(fake_nvcc))
@@ -854,7 +845,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / router_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 24)
+            self.assertEqual(len(manifest["kernels"]), 23)
             names = [k["name"] for k in manifest["kernels"]]
             self.assertEqual(
                 names,
@@ -872,7 +863,6 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "router_top10_align8_fused_e512_k10",
                     "router_top10_align8_m8_v2_e512_k10",
                     "moe_reduce_shared_gate_strided_bf16_v2",
-                    "moe_reduce_shared_gate_strided_bf16_v3",
                     "embed_broadcast_ple_fp8_lut_cuda",
                     "marlin_moe_align32_fast3072_e512_k10",
                     "ple_short_conv_prefill_cuda",
@@ -936,21 +926,13 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                         {"H": 2560, "TOPK": 10, "BLOCK_H": 256, "VEC_WIDTH": 8},
                     )
                 elif index == 13:
-                    expected_warps = 4
-                    self.assertEqual(kernel["arguments"], manifest["kernels"][2]["arguments"])
-                    self.assertEqual(kernel["grid"], "(cdiv(M, 2), 5, 1)")
-                    self.assertEqual(
-                        kernel["constexprs"],
-                        {"H": 2560, "TOPK": 10, "VEC_WIDTH": 8},
-                    )
-                elif index == 14:
                     expected_warps = 2
                     self.assertEqual(kernel["grid"], "(M, 5, 1)")
                     self.assertEqual(
                         kernel["constexprs"],
                         {"H": 2560, "HC_STREAMS": 4, "PLE_EMBED": 2560},
                     )
-                elif index == 15:
+                elif index == 14:
                     expected_warps = 32
                     self.assertEqual(kernel["arguments"], legacy_align["arguments"])
                     self.assertEqual(kernel["grid"], "(1, 1, 1)")
@@ -958,18 +940,18 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                         kernel["constexprs"],
                         {"EXPERTS": 512, "MAX_TOKENS": 3072, "MOE_BLOCK_SIZE": 32},
                     )
-                elif index == 16:
+                elif index == 15:
                     expected_warps = 4
                     self.assertEqual(kernel["grid"], "(cdiv(M, 8), 20, 1)")
                     self.assertEqual(
                         kernel["constexprs"],
                         {"C": 10240, "DILATION": 3, "KERNEL_SIZE": 4, "STATE_LEN": 9, "TILE_T": 8},
                     )
-                elif index in (17, 18):
+                elif index in (16, 17):
                     expected_warps = 4
                     self.assertEqual(kernel["grid"], "(cdiv(M, 4), 1, 1)")
                     self.assertEqual(kernel["constexprs"], {"BLOCK_ELEMS": 128})
-                elif index == 19:
+                elif index == 18:
                     expected_warps = 32
                     self.assertEqual(
                         kernel["arguments"],
@@ -980,7 +962,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                         kernel["constexprs"],
                         {"EXPERTS": 512, "MAX_TOKENS": 64, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
                     )
-                elif index in (20, 21):
+                elif index in (19, 20):
                     expected_warps = 5
                 self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
@@ -1006,7 +988,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 24 kernels", proc.stdout)
+            self.assertIn("wrote 23 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -1033,7 +1015,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             self.assertEqual(payload["router_align_m64_v2_m_values"], [0, 1, 5, 8, 9, 16, 32, 40, 64])
             self.assertEqual(payload["moe_reduce_v2_m_values"], [1, 2, 5, 7, 8, 20, 40, 80])
             self.assertTrue(payload["ptxas_spill_check"])
-            self.assertEqual(len(payload["kernels"]), 24)
+            self.assertEqual(len(payload["kernels"]), 23)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_reference_marlin_align8_python_handles_up_to_256_tokens(self):
@@ -1131,29 +1113,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             self.assertTrue(all(math.isnan(w) for w in weights), msg=label)
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
-        class FakeLib:
-            def cuModuleLoadData(self, _mod_ptr, _buf):
-                return 0
-
-            def cuModuleGetFunction(self, _fn_ptr, _mod, _sym):
-                return 0
-
-        with tempfile.TemporaryDirectory() as tmp:
-            pack_dir = Path(tmp)
-            cubin_bytes = b"FAKE_SM80_CUBIN_ROUTER_CUDA"
-            (pack_dir / router_cuda.CUBIN_NAME).write_bytes(cubin_bytes)
-            digest = hashlib.sha256(cubin_bytes).hexdigest()
-            manifest = router_cuda.manifest_for_digest(digest)
-            # Corrupt only the second kernel entry's sha256 while sharing the same cubin.
-            manifest["kernels"][1]["sha256"] = "0" * 64
-            (pack_dir / "manifest.json").write_text(
-                json.dumps(manifest), encoding="utf-8"
-            )
-
-            driver = test_router_cuda.Driver.__new__(test_router_cuda.Driver)
-            driver.lib = FakeLib()
-            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
-                driver.load_pack(pack_dir)
+        assert_rejects_tampered_entry(self, router_cuda, 1)
 
     @unittest.skipUnless(shutil.which("g++"), "g++ is needed for the CPU CUDA-body check")
     def test_fast_align_4096_and_fused_router_align8_cpu_parity(self):

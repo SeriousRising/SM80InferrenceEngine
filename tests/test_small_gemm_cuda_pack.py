@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import stat
 import subprocess
 import sys
 import tempfile
@@ -9,6 +8,8 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+
+from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, small_gemm_cuda, test_small_gemm_cuda
 
@@ -109,20 +110,7 @@ class SmallGemmCudaPackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_nvcc = tmp_path / "fake_nvcc.sh"
-            fake_nvcc.write_text(
-                "#!/bin/sh\n"
-                "out=''\n"
-                "while [ $# -gt 0 ]; do\n"
-                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
-                "  shift\n"
-                "done\n"
-                "printf 'FAKE_SM80_CUBIN_SMALL_GEMM_CUDA' > \"$out\"\n"
-                "cat >&2 <<'EOF'\n"
-                + SAMPLE_PTXAS_CLEAN
-                + "EOF\n",
-                encoding="utf-8",
-            )
-            fake_nvcc.chmod(fake_nvcc.stat().st_mode | stat.S_IEXEC)
+            write_fake_nvcc(fake_nvcc, 'FAKE_SM80_CUBIN_SMALL_GEMM_CUDA', SAMPLE_PTXAS_CLEAN)
 
             out_dir = tmp_path / "small_gemm_cuda"
             manifest = small_gemm_cuda.build_small_gemm_cuda(out_dir, nvcc=str(fake_nvcc))
@@ -223,26 +211,7 @@ class SmallGemmCudaPackTest(unittest.TestCase):
             small_gemm_cuda.verify_ptxas_stats({}, require_all_kernels=True)
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
-        class FakeLib:
-            def cuModuleLoadData(self, _mod_ptr, _buf):
-                return 0
-
-            def cuModuleGetFunction(self, _fn_ptr, _mod, _sym):
-                return 0
-
-        with tempfile.TemporaryDirectory() as tmp:
-            pack_dir = Path(tmp)
-            cubin_bytes = b"FAKE_SM80_CUBIN_SMALL_GEMM_CUDA"
-            (pack_dir / small_gemm_cuda.CUBIN_NAME).write_bytes(cubin_bytes)
-            digest = hashlib.sha256(cubin_bytes).hexdigest()
-            manifest = small_gemm_cuda.manifest_for_digest(digest)
-            manifest["kernels"][1]["sha256"] = "0" * 64
-            (pack_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-
-            driver = test_small_gemm_cuda.Driver.__new__(test_small_gemm_cuda.Driver)
-            driver.lib = FakeLib()
-            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
-                driver.load_pack(pack_dir)
+        assert_rejects_tampered_entry(self, small_gemm_cuda, 1)
 
     def test_default_dry_run_writes_no_files_and_covers_matrix(self):
         with tempfile.TemporaryDirectory() as tmp:

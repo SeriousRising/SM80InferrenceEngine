@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools._cuda_test_common import Driver, time_batched_ms
+
 from tools.gdn_chunk_cuda import (
     CONV_PREPARE_BA_PREFILL_KERNEL,
     CONV_PREPARE_BA_PREFILL_V5_KERNEL,
@@ -42,7 +44,6 @@ from tools.gdn_chunk_cuda import (
     GDN_V,
     GDN_V_TILES,
     GDN_VALUE_DIM,
-    GdnChunkCudaDriver,
     KERNEL_CONFIGS,
     SOURCE_FILE,
     STATE_SCAN_KERNEL,
@@ -418,7 +419,7 @@ def _cosine_similarity(a, b) -> float:
 
 
 def run_warp_ref(
-    driver: GdnChunkCudaDriver,
+    driver: Driver,
     gdn_cuda_fns: dict[str, Any],
     data: dict[str, Any],
     *,
@@ -430,7 +431,7 @@ def run_warp_ref(
     h_in = data["h0"].clone()
     h_out = h_in if alias_h else data["h0"].clone()
     o = data["o_init"].clone()
-    driver.launch(
+    driver.launch_manifest(
         entry,
         (v_tiles, data["N"] * GDN_HV, 1),
         [
@@ -454,7 +455,7 @@ def run_warp_ref(
 
 
 def run_chunk64(
-    driver: GdnChunkCudaDriver,
+    driver: Driver,
     chunk_fns: dict[str, Any],
     data: dict[str, Any],
     *,
@@ -465,7 +466,7 @@ def run_chunk64(
     h_out = h_in if alias_h else data["h0"].clone()
     o = data["o_init"].clone()
     chunks = max_chunks_for(data["seq_lens"])
-    driver.launch(
+    driver.launch_manifest(
         chunk_fns[WY_PREP_KERNEL],
         (chunks, data["N"] * GDN_HV, 1),
         [
@@ -484,7 +485,7 @@ def run_chunk64(
         ],
         stream_ptr,
     )
-    driver.launch(
+    driver.launch_manifest(
         chunk_fns[STATE_SCAN_KERNEL],
         (GDN_V_TILES, data["N"] * GDN_HV, 1),
         [
@@ -508,7 +509,7 @@ def run_chunk64(
 
 
 def run_chunk64_v5(
-    driver: GdnChunkCudaDriver,
+    driver: Driver,
     chunk_fns: dict[str, Any],
     data: dict[str, Any],
     *,
@@ -519,7 +520,7 @@ def run_chunk64_v5(
     h_out = h_in if alias_h else data["h0"].clone()
     o = data["o_init"].clone()
     chunks = max_chunks_for(data["seq_lens"])
-    driver.launch(
+    driver.launch_manifest(
         chunk_fns[WY_PREP_V5_KERNEL],
         (chunks, data["N"] * GDN_HV, 1),
         [
@@ -540,7 +541,7 @@ def run_chunk64_v5(
         ],
         stream_ptr,
     )
-    driver.launch(
+    driver.launch_manifest(
         chunk_fns[STATE_SCAN_V5_KERNEL],
         (GDN_V_TILES, data["N"] * GDN_HV, 1),
         [
@@ -565,7 +566,7 @@ def run_chunk64_v5(
 
 
 def check_parity(
-    driver: GdnChunkCudaDriver,
+    driver: Driver,
     chunk_fns: dict[str, Any],
     gdn_cuda_fns: dict[str, Any],
     device: str,
@@ -654,24 +655,8 @@ def check_parity(
     return results
 
 
-def _time_batched_ms(fn, *, warmup: int, iters: int) -> float:
-    import torch
-
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(iters):
-        fn()
-    end.record()
-    torch.cuda.synchronize()
-    return float(start.elapsed_time(end)) / iters
-
-
 def run_benchmark(
-    driver: GdnChunkCudaDriver,
+    driver: Driver,
     chunk_fns: dict[str, Any],
     gdn_cuda_fns: dict[str, Any],
     device: str,
@@ -728,25 +713,25 @@ def run_benchmark(
             data["N"], data["T"],
         ]
 
-        warp_ms = _time_batched_ms(
-            lambda: driver.launch(warp_entry, (warp_v_tiles, GDN_HV, 1), warp_args, stream_ptr),
+        warp_ms = time_batched_ms(
+            lambda: driver.launch_manifest(warp_entry, (warp_v_tiles, GDN_HV, 1), warp_args, stream_ptr),
             warmup=warmup,
             iters=iters,
         )
-        wy_ms = _time_batched_ms(
-            lambda: driver.launch(wy_entry, (chunks, GDN_HV, 1), wy_args, stream_ptr),
+        wy_ms = time_batched_ms(
+            lambda: driver.launch_manifest(wy_entry, (chunks, GDN_HV, 1), wy_args, stream_ptr),
             warmup=warmup,
             iters=iters,
         )
-        scan_ms = _time_batched_ms(
-            lambda: driver.launch(scan_entry, (GDN_V_TILES, GDN_HV, 1), scan_args, stream_ptr),
+        scan_ms = time_batched_ms(
+            lambda: driver.launch_manifest(scan_entry, (GDN_V_TILES, GDN_HV, 1), scan_args, stream_ptr),
             warmup=warmup,
             iters=iters,
         )
-        total_chunk_ms = _time_batched_ms(
+        total_chunk_ms = time_batched_ms(
             lambda: (
-                driver.launch(wy_entry, (chunks, GDN_HV, 1), wy_args, stream_ptr),
-                driver.launch(scan_entry, (GDN_V_TILES, GDN_HV, 1), scan_args, stream_ptr),
+                driver.launch_manifest(wy_entry, (chunks, GDN_HV, 1), wy_args, stream_ptr),
+                driver.launch_manifest(scan_entry, (GDN_V_TILES, GDN_HV, 1), scan_args, stream_ptr),
             ),
             warmup=warmup,
             iters=iters,
@@ -778,20 +763,20 @@ def run_benchmark(
                 data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
                 data["N"], data["T"],
             ]
-            wy_v5_ms = _time_batched_ms(
-                lambda: driver.launch(wy_v5_entry, (chunks, GDN_HV, 1), wy_v5_args, stream_ptr),
+            wy_v5_ms = time_batched_ms(
+                lambda: driver.launch_manifest(wy_v5_entry, (chunks, GDN_HV, 1), wy_v5_args, stream_ptr),
                 warmup=warmup,
                 iters=iters,
             )
-            scan_v5_ms = _time_batched_ms(
-                lambda: driver.launch(scan_v5_entry, (GDN_V_TILES, GDN_HV, 1), scan_v5_args, stream_ptr),
+            scan_v5_ms = time_batched_ms(
+                lambda: driver.launch_manifest(scan_v5_entry, (GDN_V_TILES, GDN_HV, 1), scan_v5_args, stream_ptr),
                 warmup=warmup,
                 iters=iters,
             )
-            total_v5_ms = _time_batched_ms(
+            total_v5_ms = time_batched_ms(
                 lambda: (
-                    driver.launch(wy_v5_entry, (chunks, GDN_HV, 1), wy_v5_args, stream_ptr),
-                    driver.launch(scan_v5_entry, (GDN_V_TILES, GDN_HV, 1), scan_v5_args, stream_ptr),
+                    driver.launch_manifest(wy_v5_entry, (chunks, GDN_HV, 1), wy_v5_args, stream_ptr),
+                    driver.launch_manifest(scan_v5_entry, (GDN_V_TILES, GDN_HV, 1), scan_v5_args, stream_ptr),
                 ),
                 warmup=warmup,
                 iters=iters,
@@ -1005,7 +990,7 @@ def _make_conv_prepare_inputs(
 
 
 def check_conv_prepare_parity(
-    driver: GdnChunkCudaDriver,
+    driver: Driver,
     chunk_fns: dict[str, Any],
     device: str,
 ) -> list[dict[str, Any]]:
@@ -1042,7 +1027,7 @@ def check_conv_prepare_parity(
         got_beta = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
 
         max_tiles = max(1, (data["total"] + GDN_CHUNK - 1) // GDN_CHUNK)
-        driver.launch(
+        driver.launch_manifest(
             entry,
             (max_tiles, data["batch"] * GDN_CONV_CHUNKS, 1),
             [
@@ -1162,7 +1147,7 @@ def check_conv_prepare_parity(
             got_g = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
             got_beta = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
             max_tiles = max(1, (data["total"] + GDN_CHUNK - 1) // GDN_CHUNK)
-            driver.launch(
+            driver.launch_manifest(
                 v5_entry,
                 (max_tiles, data["batch"] * GDN_CONV_CHUNKS, 1),
                 [
@@ -1228,7 +1213,7 @@ def check_conv_prepare_parity(
         ov_v = torch.empty((64, GDN_HV, GDN_V), dtype=torch.bfloat16, device=device)
         ov_g = torch.empty((64, GDN_HV), dtype=torch.float32, device=device)
         ov_beta = torch.empty((64, GDN_HV), dtype=torch.float32, device=device)
-        driver.launch(
+        driver.launch_manifest(
             v5_entry,
             (1, ov["batch"] * GDN_CONV_CHUNKS, 1),
             [
@@ -1252,7 +1237,7 @@ def check_conv_prepare_parity(
 
 
 def run_conv_prepare_benchmark(
-    driver: GdnChunkCudaDriver,
+    driver: Driver,
     chunk_fns: dict[str, Any],
     device: str,
     *,
@@ -1304,8 +1289,8 @@ def run_conv_prepare_benchmark(
             GDN_QKVZ_WIDTH,
             GDN_CONV_DIM,
         ]
-        ms = _time_batched_ms(
-            lambda: driver.launch(entry, (max_tiles, GDN_CONV_CHUNKS, 1), args, stream_ptr),
+        ms = time_batched_ms(
+            lambda: driver.launch_manifest(entry, (max_tiles, GDN_CONV_CHUNKS, 1), args, stream_ptr),
             warmup=warmup,
             iters=iters,
         )
@@ -1358,12 +1343,12 @@ def main(argv: list[str] | None = None) -> int:
 
     torch.cuda.set_device(args.device)
     device = f"cuda:{args.device}"
-    driver = GdnChunkCudaDriver()
-    chunk_mods, chunk_fns = driver.load_pack(args.kernels)
-    gdn_mods, gdn_fns = driver.load_pack(args.gdn_cuda_kernels)
+    driver = Driver()
+    chunk_mods, chunk_fns = driver.load_modules(args.kernels)
+    gdn_mods, gdn_fns = driver.load_modules(args.gdn_cuda_kernels)
     try:
         for name, entry in chunk_fns.items():
-            local_bytes = driver.local_size_bytes(entry)
+            local_bytes = driver.local_size_bytes(entry[1])
             if local_bytes != 0:
                 raise AssertionError(
                     f"{name}: non-zero CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES={local_bytes}"
