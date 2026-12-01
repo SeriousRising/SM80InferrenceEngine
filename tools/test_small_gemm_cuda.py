@@ -39,6 +39,7 @@ from tools.small_gemm_cuda import (
     CUBIN_NAME,
     KERNEL_CONFIGS,
     SOURCE_FILE,
+    SMALL_N_KERNEL,
     TC_M8_K_ALIGN,
     TC_M8_MAX_M,
     TC_M8_N16_TILE,
@@ -92,6 +93,7 @@ BENCH_SMALL_N_SK_SHAPES_NKSK = (
     (256, 2560, 4),
     (512, 2560, 2),
 )
+MAIN_BA_MS = (1, 8, 15, 16, 17, 32, 40, 63, 64)
 BENCH_MS = (1, 5, 7, 8)
 BENCH_WARMUP = 20
 BENCH_ITERS = 200
@@ -188,6 +190,7 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
             "null_ptrs",
         ],
         "bench": bench,
+        "main_ba_m_values": list(MAIN_BA_MS),
         "small_n_sk_shapes_nksk": [[n, k, sk] for n, k, sk in SMALL_N_SK_SHAPES_NKSK],
         "bench_shapes_nk": [[n, k] for n, k in BENCH_SHAPES_NK] if bench else [],
         "bench_silu_mul_shapes_nklda": (
@@ -731,12 +734,39 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 f"{name} clobbered padding columns beyond N={n} (ldc={ldc})"
             )
 
+    main_ba_cases = []
+    if SMALL_N_KERNEL in functions:
+        n, k, ldc = 96, 2560, 104
+        # Small binary fractions make every FP32 partial exactly representable.
+        weights = torch.randint(-15, 16, (n, k), device=device, generator=gen).to(torch.bfloat16) / 16
+        for m in MAIN_BA_MS:
+            a = torch.randint(-15, 16, (m, k), device=device, generator=gen).to(torch.bfloat16) / 16
+            out = torch.full((m, ldc), -7.5, dtype=torch.bfloat16, device=device)
+            repeat = torch.empty_like(out)
+            entry = functions[SMALL_N_KERNEL]
+            grid = (_cdiv(n, 8), _cdiv(m, 16), 1)
+            def launch_main_ba():
+                driver.launch(entry, grid, (256, 1, 1), 0, [a, weights, out, m, n, k, ldc], stream)
+
+            launch_main_ba()
+            driver.launch(entry, grid, (256, 1, 1), 0, [a, weights, repeat, m, n, k, ldc], stream)
+            ref = (a.float() @ weights.float().T).to(torch.bfloat16)
+            ulp = _bf16_ulp_diff_torch(out[:, :n].contiguous(), ref)
+            assert ulp <= 1, f"in_proj_ba M={m}: {ulp} BF16 ULP"
+            assert torch.equal(out[:, :n], repeat[:, :n]), f"in_proj_ba M={m} was nondeterministic"
+            assert torch.all(out[:, n:] == -7.5), f"in_proj_ba M={m} overwrote padding"
+            result_ba = {"m": m, "max_bf16_ulp": ulp}
+            if bench:
+                result_ba["kernel_us"] = round(_bench_cuda_fn(launch_main_ba), 3)
+            main_ba_cases.append(result_ba)
+
     result: dict[str, Any] = {
         "mode": "execute",
         "status": "PASS",
         "checked_cases": checked_cases,
         "silu_mul_checked_cases": silu_checked,
         "small_n_sk_checked_cases": small_n_sk_checked,
+        "main_ba_cases": main_ba_cases,
         "strided_ldc_cases": len(STRIDED_LDC_CASES),
         "local_size_bytes": local_sizes,
         "max_abs_n8": max_abs_n8,

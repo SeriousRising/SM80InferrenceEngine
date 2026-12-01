@@ -513,8 +513,11 @@ pub const ENGINE_USAGE: &str = "\
  --gdn-prefill-norm-cuda      Wave P5c opt-in SM80 CUDA gdn_gated_rms_norm_cuda during prefill (requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=40 in deep score buckets (requires --qsa-cuda-select; ~1.80 MiB scratch when on, 0 B when off)\n\
+ --qwen-in-proj-ba-main-tc  Opt in to main-stream BF16 Tensor Core GDN in_proj_ba for M up to 64 (default off)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
+ --qsa-prefill-attn-tc-v2  Opt in to four-query SM80 CUDA prefill attention (default off)\n\
  --qsa-prefill-attn-tc        Wave V5A opt-in 100% lossless multi-query SM80 Tensor-Core QSA prefill attention (QM=4, 6 warps, adaptive 4-way union KV sharing; 0 B extra VRAM; default off)\n\
+ --qsa-decode-cuda-all-pos  Opt in to SM80 CUDA decode attention at every position (default off)\n\
  --qsa-decode-cuda            Unit P19 opt-in raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing qsa_prefill_cuda with static graph-safe split-K (--qsa-decode-cuda-splits auto|1|2|4|8|16|32; --qsa-prefill-cuda-kernels DIR)\n\
  --qsa-stable-splits          keep QSA decode attention split counts fixed for each batch token count below position 4096 (default off)\n\
  --qsa-decode-splits-v2       Wave D3 opt-in balanced deep-context QSA decode split-K (M=1 -> 32, 2<=M<=8 -> 16; requires --qsa-decode-cuda; 0 B extra VRAM; default off)\n\
@@ -657,7 +660,9 @@ impl EngineConfig {
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-cuda-select-split" => self.options.qsa_cuda_select_split = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
+            "--qsa-prefill-attn-tc-v2" => self.options.qsa_prefill_attn_tc_v2 = true,
             "--qsa-prefill-attn-tc" => self.options.qsa_prefill_attn_tc = true,
+            "--qsa-decode-cuda-all-pos" => self.options.qsa_decode_cuda_all_pos = true,
             "--qsa-decode-cuda" => self.options.qsa_decode_cuda = true,
             "--qsa-stable-splits" => self.options.qsa_stable_splits = true,
             "--qsa-decode-splits-v2" => self.options.qsa_decode_splits_v2 = true,
@@ -707,6 +712,7 @@ impl EngineConfig {
             "--qwen-fused-mlp-tc" => self.options.qwen_fused_mlp_tc = true,
             "--qwen-fused-shared-down" => self.options.qwen_fused_shared_down = true,
             "--qwen-fused-shared-down-n16" => self.options.qwen_fused_shared_down_n16 = true,
+            "--qwen-in-proj-ba-main-tc" => self.options.qwen_in_proj_ba_main_tc = true,
             "--qwen-small-bf16-tc" => self.options.qwen_small_bf16_tc = true,
             "--small-gemm-prepack-b" => self.options.small_gemm_prepack_b = true,
             "--qwen-router-align-v2" => self.options.qwen_router_align_v2 = true,
@@ -1894,10 +1900,12 @@ impl EngineConfig {
             );
         }
         if self.options.qsa_merge_one_head_cta
-            && !(self.options.qsa_decode_cuda || self.options.qsa_prefill_fast)
+            && !(self.options.qsa_decode_cuda
+                || self.options.qsa_decode_cuda_all_pos
+                || self.options.qsa_prefill_fast)
         {
             return Err(
-                "--qsa-merge-one-head-cta requires --qsa-decode-cuda or --qsa-prefill-fast"
+                "--qsa-merge-one-head-cta requires --qsa-decode-cuda, --qsa-decode-cuda-all-pos, or --qsa-prefill-fast"
                     .to_owned(),
             );
         }
@@ -2012,10 +2020,11 @@ impl EngineConfig {
         if !self.options.qwen_fused_mlp_tc
             && !self.options.qwen_fused_shared_down
             && !self.options.qwen_small_bf16_tc
+            && !self.options.qwen_in_proj_ba_main_tc
             && self.options.small_gemm_cuda_kernels.is_some()
         {
             return Err(
-                "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc, --qwen-fused-shared-down, or --qwen-small-bf16-tc"
+                "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc, --qwen-fused-shared-down, --qwen-small-bf16-tc, or --qwen-in-proj-ba-main-tc"
                     .to_owned(),
             );
         }
@@ -2081,6 +2090,9 @@ impl EngineConfig {
             return Err(
                 "--qwen-fused-shared-down-n16 requires --qwen-fused-shared-down".to_owned(),
             );
+        }
+        if self.options.qwen_in_proj_ba_main_tc && inkling2 {
+            return Err("--qwen-in-proj-ba-main-tc is for Qwen packages".to_owned());
         }
         if self.options.qwen_small_bf16_tc {
             if inkling2 {
@@ -2199,16 +2211,23 @@ impl EngineConfig {
         }
         if !(self.options.qsa_prefill_fast
             || self.options.qsa_decode_cuda
-            || self.options.qsa_prefill_attn_tc)
+            || self.options.qsa_decode_cuda_all_pos
+            || self.options.qsa_prefill_attn_tc
+            || self.options.qsa_prefill_attn_tc_v2)
             && self.options.qsa_prefill_cuda_kernels.is_some()
         {
             return Err(
-                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast, --qsa-prefill-attn-tc or --qsa-decode-cuda"
+                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast, --qsa-prefill-attn-tc, --qsa-prefill-attn-tc-v2, --qsa-decode-cuda or --qsa-decode-cuda-all-pos"
                     .to_owned(),
             );
         }
-        if !self.options.qsa_decode_cuda && self.options.qsa_decode_cuda_splits.is_some() {
-            return Err("--qsa-decode-cuda-splits requires --qsa-decode-cuda".to_owned());
+        if !(self.options.qsa_decode_cuda || self.options.qsa_decode_cuda_all_pos)
+            && self.options.qsa_decode_cuda_splits.is_some()
+        {
+            return Err(
+                "--qsa-decode-cuda-splits requires --qsa-decode-cuda or --qsa-decode-cuda-all-pos"
+                    .to_owned(),
+            );
         }
         if self.options.qsa_decode_splits_v2 && !self.options.qsa_decode_cuda {
             return Err("--qsa-decode-splits-v2 requires --qsa-decode-cuda".to_owned());
@@ -3208,6 +3227,7 @@ fn mtp_drafter_options(
         qwen_fused_shared_down: config.options.qwen_fused_shared_down,
         qwen_fused_shared_down_n16: config.options.qwen_fused_shared_down_n16,
         qwen_small_bf16_tc: config.options.qwen_small_bf16_tc,
+        qwen_in_proj_ba_main_tc: config.options.qwen_in_proj_ba_main_tc,
         small_gemm_prepack_b: config.options.small_gemm_prepack_b,
         small_gemm_cuda_kernels: config.options.small_gemm_cuda_kernels.clone(),
         mtp_fc_w8a16: config.options.mtp_fc_w8a16,

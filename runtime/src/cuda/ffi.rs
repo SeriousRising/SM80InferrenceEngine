@@ -2301,6 +2301,7 @@ pub(crate) mod mock {
                     | "bf16_silu_mul_gemm_tc_m8_n16_cuda"
                     | "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda"
                     | "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda" => (8, &[3, 4, 5, 6, 7]),
+                    "bf16_gemm_tc_small_n_sk_cuda" => (7, &[3, 4, 5, 6]),
                     "bf16_gemm_tc_m8_small_n_sk_cuda" => (10, &[5, 6, 7, 8, 9]),
                     "bf16_repack_b_tc_m8_cuda" => (4, &[2, 3]),
                     // Triton expert projections, for the hybrid backend's
@@ -2387,6 +2388,7 @@ pub(crate) mod mock {
                     "qsa_prefill_attn_direct_cuda" | "qsa_prefill_attn_split_cuda" => {
                         (14, &[6, 11, 12, 13])
                     }
+                    "qsa_prefill_attn_tc_v2_cuda" => (17, &[6, 11, 12, 13, 14, 16]),
                     "qsa_prefill_attn_tc_cuda" => (15, &[6, 11, 12, 13, 14]),
                     "qsa_prefill_attn_merge_cuda" => (5, &[4]),
                     "_tile_topk" => (5, &[1, 4]),

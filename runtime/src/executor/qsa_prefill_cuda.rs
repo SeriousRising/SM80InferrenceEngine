@@ -30,6 +30,10 @@ pub(crate) const MERGE_KERNEL: &str = "qsa_prefill_attn_merge_cuda";
 pub(crate) const MERGE_ONE_HEAD_KERNEL: &str = "qsa_prefill_attn_merge_one_head_cuda";
 pub(crate) const PREFILL_ATTN_TC_KERNEL: &str = "qsa_prefill_attn_tc_cuda";
 
+pub(crate) const PREFILL_ATTN_TC_V2_KERNEL: &str = "qsa_prefill_attn_tc_v2_cuda";
+const TC_V2_NUM_WARPS: u32 = 12;
+const TC_V2_SHARED_BYTES: u32 = 61_184;
+
 pub(crate) const KERNEL_NAMES: [&str; 3] = [DIRECT_KERNEL, SPLIT_KERNEL, MERGE_KERNEL];
 
 pub(crate) const BN: u32 = 32;
@@ -82,6 +86,26 @@ const TC_ATTN_ARGS: &[(&str, &str)] = &[
     ("scale", "fp32"),
     ("direct_pages", "i32"),
     ("num_tokens", "i32"),
+];
+
+const TC_V2_ATTN_ARGS: &[(&str, &str)] = &[
+    ("q_ptr", "*bf16"),
+    ("qkv_ptr", "*bf16"),
+    ("k_cache_ptr", "*bf16"),
+    ("v_cache_ptr", "*bf16"),
+    ("selection_ptr", "*i32"),
+    ("page_table_ptr", "*i32"),
+    ("page_table_stride", "i32"),
+    ("token_request_ptr", "*i32"),
+    ("out_ptr", "*bf16"),
+    ("partial_out_ptr", "*fp32"),
+    ("partial_lse_ptr", "*fp32"),
+    ("num_splits", "i32"),
+    ("scale", "fp32"),
+    ("direct_pages", "i32"),
+    ("num_tokens", "i32"),
+    ("positions_ptr", "*i32"),
+    ("selections_sorted", "i32"),
 ];
 
 const MERGE_ARGS: &[(&str, &str)] = &[
@@ -156,6 +180,17 @@ pub(crate) fn capped_decode_cuda_splits(
     let max_s = max_splits.clamp(1, CUDA_MAX_SPLITS);
     let cap = (partial_slots / (tokens.max(1) as usize)).clamp(1, max_s as usize) as u32;
     raw_splits.clamp(1, max_s).min(cap)
+}
+
+/// The all-position policy changes graph shapes only at the two position thresholds.
+pub(crate) const fn decode_splits_all_pos(tokens: u32, max_position: u32) -> u32 {
+    if tokens >= 40 || max_position < 256 {
+        1
+    } else if max_position < 1024 {
+        4
+    } else {
+        8
+    }
 }
 
 /// Wave D3 (`--qsa-decode-splits-v2`): balanced split-K heuristic for deep-context
@@ -289,7 +324,8 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
         }
         let expected_len = KERNEL_NAMES.len()
             + usize::from(specs.contains_key(MERGE_ONE_HEAD_KERNEL))
-            + usize::from(specs.contains_key(PREFILL_ATTN_TC_KERNEL));
+            + usize::from(specs.contains_key(PREFILL_ATTN_TC_KERNEL))
+            + usize::from(specs.contains_key(PREFILL_ATTN_TC_V2_KERNEL));
         if specs.len() != expected_len {
             return Err(ExecutorError::Manifest(
                 "qsa_prefill_cuda kernel set has unexpected entries".to_owned(),
@@ -378,6 +414,25 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
             )));
         }
         self.launch(stream, PREFILL_ATTN_TC_KERNEL, tokens, 1, arguments)
+    }
+
+    pub fn enable_prefill_attn_tc_v2(&self) -> Result<(), ExecutorError> {
+        let function = self.functions.get(PREFILL_ATTN_TC_V2_KERNEL).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "--qsa-prefill-attn-tc-v2 requires {PREFILL_ATTN_TC_V2_KERNEL} in qsa_prefill_cuda (rebuild qsa_prefill_cuda)"
+            ))
+        })?;
+        function.set_max_dynamic_shared_memory(TC_V2_SHARED_BYTES)?;
+        Ok(())
+    }
+
+    pub fn launch_prefill_attn_tc_v2(
+        &self,
+        stream: &Stream<'ctx>,
+        tokens: u32,
+        arguments: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        self.launch(stream, PREFILL_ATTN_TC_V2_KERNEL, tokens, 1, arguments)
     }
 
     pub fn launch_merge(
@@ -513,8 +568,12 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("MAX_SPLITS", CUDA_MAX_SPLITS),
             ],
         ),
-        PREFILL_ATTN_TC_KERNEL => (
-            TC_ATTN_ARGS,
+        PREFILL_ATTN_TC_KERNEL | PREFILL_ATTN_TC_V2_KERNEL => (
+            if spec.name == PREFILL_ATTN_TC_V2_KERNEL {
+                TC_V2_ATTN_ARGS
+            } else {
+                TC_ATTN_ARGS
+            },
             "(cdiv(M, 4), 2, 1)",
             &[
                 ("HEADS", qsa::NUM_HEADS as u32),
@@ -548,12 +607,13 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
     if actual != expected_args {
         return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
     }
-    let expected_warps = match spec.name.as_str() {
-        MERGE_ONE_HEAD_KERNEL => 1,
-        PREFILL_ATTN_TC_KERNEL => TC_NUM_WARPS,
-        _ => 4,
+    let (expected_warps, expected_shared) = match spec.name.as_str() {
+        MERGE_ONE_HEAD_KERNEL => (1, 0),
+        PREFILL_ATTN_TC_KERNEL => (TC_NUM_WARPS, 0),
+        PREFILL_ATTN_TC_V2_KERNEL => (TC_V2_NUM_WARPS, TC_V2_SHARED_BYTES),
+        _ => (4, 0),
     };
-    if spec.num_warps != expected_warps || spec.shared_memory_bytes != 0 {
+    if spec.num_warps != expected_warps || spec.shared_memory_bytes != expected_shared {
         return Err(ExecutorError::Manifest(format!(
             "invalid qsa_prefill_cuda launch config for {} (warps={}, shared={})",
             spec.name, spec.num_warps, spec.shared_memory_bytes
@@ -659,6 +719,13 @@ fn write_mock_pack_inner(directory: &Path, max_splits: u32, include_tc: bool) {
             tc_attn_consts,
             TC_NUM_WARPS,
         ));
+        entries.push((
+            PREFILL_ATTN_TC_V2_KERNEL,
+            TC_V2_ATTN_ARGS,
+            "(cdiv(M, 4), 2, 1)",
+            tc_attn_consts,
+            TC_V2_NUM_WARPS,
+        ));
     }
 
     let mut json = String::from(
@@ -685,9 +752,14 @@ fn write_mock_pack_inner(directory: &Path, max_splits: u32, include_tc: bool) {
             }
             let _ = write!(consts_json, "\"{c_name}\": {c_val}");
         }
+        let shared = if *name == PREFILL_ATTN_TC_V2_KERNEL {
+            TC_V2_SHARED_BYTES
+        } else {
+            0
+        };
         let _ = write!(
             json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": {num_warps}, \"num_stages\": 1, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"qsa_prefill_attn.cubin\", \"sha256\": \"{digest}\"}}"
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": {num_warps}, \"num_stages\": 1, \"shared_memory_bytes\": {shared}, \"grid\": \"{grid}\", \"cubin\": \"qsa_prefill_attn.cubin\", \"sha256\": \"{digest}\"}}"
         );
     }
     json.push_str("\n  ]\n}\n");
@@ -721,6 +793,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn all_position_decode_splits_are_stable_and_capped() {
+        for (positions, expected) in [(0..256, 1), (256..1024, 4), (1024..262_144, 8)] {
+            assert!(
+                positions
+                    .into_iter()
+                    .all(|pos| decode_splits_all_pos(39, pos) == expected)
+            );
+        }
+        assert_eq!(decode_splits_all_pos(40, 262_143), 1);
+        assert_eq!(
+            capped_decode_cuda_splits(decode_splits_all_pos(8, 1024), 8, 24, 32),
+            3
+        );
     }
 
     #[test]
