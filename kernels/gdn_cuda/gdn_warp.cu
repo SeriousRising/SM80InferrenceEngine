@@ -26,7 +26,6 @@
 // Zero shared memory and zero __syncthreads(): dot products reduce strictly in
 // registers via log2(LANES_PER_ROW) interleaved __shfl_xor_sync butterfly steps.
 
-#include <type_traits>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -1932,8 +1931,7 @@ __device__ __forceinline__ void gdn_delta_replay_phase_a(
     }
 }
 
-template <int L, int R_V, int WARPS_PER_BLOCK, bool STREAMING, bool FUSED_NORM,
-          bool BATCH_FUSED_NORM = false>
+template <int L, int R_V, int WARPS_PER_BLOCK, bool STREAMING, bool FUSED_NORM>
 __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
     const float* __restrict__ decay,
     const float* __restrict__ beta,
@@ -1984,10 +1982,9 @@ __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
         return;
     }
 
-    using TokenIndex = std::conditional_t<BATCH_FUSED_NORM, int32_t, int64_t>;
-    const TokenIndex bos = cu_seqlens[i_n];
-    const TokenIndex eos = cu_seqlens[i_n + 1];
-    const TokenIndex seq_len = eos - bos;
+    const int64_t bos = static_cast<int64_t>(cu_seqlens[i_n]);
+    const int64_t eos = static_cast<int64_t>(cu_seqlens[i_n + 1]);
+    const int64_t seq_len = eos - bos;
     if (seq_len <= 0 || seq_len > GDN_DELTA_MAX_STEPS) {
         return;
     }
@@ -2018,18 +2015,16 @@ __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
 
     __shared__ float s_part_sq[SUBWARPS_PER_BLOCK];
     __shared__ int s_is_last;
-    __shared__ float s_head_sq[2][32];
 
     const int64_t wb_base = (slot_id * 2 + static_cast<int64_t>(write_bank)) * GDN_DELTA_MAX_STEPS;
     const float* p_q = q + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
     const float* p_k = k + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
     const __nv_bfloat16* p_v = v + (bos * GDN_HV + i_hv) * GDN_V + v_base;
-    __nv_bfloat16* p_o = nullptr;
-    if constexpr (!BATCH_FUSED_NORM) p_o = o + (bos * GDN_HV + i_hv) * GDN_V + v_base;
+    __nv_bfloat16* p_o = o + (bos * GDN_HV + i_hv) * GDN_V + v_base;
     const float* p_decay = decay + bos * GDN_HV + i_hv;
     const float* p_beta = beta + bos * GDN_HV + i_hv;
 
-    for (TokenIndex i_t = 0; i_t < seq_len; ++i_t) {
+    for (int64_t i_t = 0; i_t < seq_len; ++i_t) {
         const float decay_val = *p_decay;
         const float beta_val = *p_beta;
         float v_vals[R_V];
@@ -2116,46 +2111,7 @@ __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
         }
         subwarp_reduce_sum_rows<L, R_V>(o_acc);
 
-        if constexpr (BATCH_FUSED_NORM) {
-            static_assert(L == 16 && R_V == 4 && ROWS_PER_BLOCK == GDN_V);
-            const int bank = i_t & 1;
-            if (lane_in_row == 0) {
-                float core[4];
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    core[r] = __bfloat162float(__float2bfloat16_rn(o_acc[r]));
-                }
-                s_head_sq[bank][v_base / 4] = fmaf(core[0], core[0],
-                    fmaf(core[1], core[1], fmaf(core[2], core[2], core[3] * core[3])));
-            }
-            // Alternating banks keep the previous sum readable while other warps advance.
-            __syncthreads();
-            float sq = s_head_sq[bank][lane];
-            #pragma unroll
-            for (int offset = 16; offset >= 1; offset >>= 1) {
-                sq += __shfl_xor_sync(0xffffffffu, sq, offset);
-            }
-            if (lane_in_row == 0) {
-                float core[4];
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    core[r] = __bfloat162float(__float2bfloat16_rn(o_acc[r]));
-                }
-                const TokenIndex tok = bos + i_t;
-                const float inv_rms = rsqrtf(sq * (1.0f / GDN_V) + eps);
-                const float4 z = load_bf16x4_as_f32(
-                    z_ptr + tok * qkvz_stride + i_hv * GDN_V + v_base);
-                const float4 w = load_bf16x4_as_f32(weight_ptr + v_base);
-                float out_vals[] = {
-                    (core[0] * inv_rms * w.x) * (1.0f / (1.0f + expf(-z.x))),
-                    (core[1] * inv_rms * w.y) * (1.0f / (1.0f + expf(-z.y))),
-                    (core[2] * inv_rms * w.z) * (1.0f / (1.0f + expf(-z.z))),
-                    (core[3] * inv_rms * w.w) * (1.0f / (1.0f + expf(-z.w))),
-                };
-                store_o_rows<4>(
-                    gated_out_ptr + tok * GDN_VALUE_DIM + i_hv * GDN_V + v_base, out_vals);
-            }
-        } else if constexpr (FUSED_NORM) {
+        if constexpr (FUSED_NORM) {
             if (lane_in_row == 0) {
                 store_o_rows<R_V>(p_o, o_acc);
                 float local_sq = 0.0f;
@@ -2169,7 +2125,7 @@ __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
             }
             __syncthreads();
 
-            const TokenIndex tok = bos + i_t;
+            const int64_t tok = bos + i_t;
             const int64_t slot_head = tok * GDN_HV + i_hv;
             if (threadIdx.x == 0) {
                 float tile_sq = 0.0f;
@@ -2238,7 +2194,7 @@ __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
         p_q += GDN_H * GDN_K;
         p_k += GDN_H * GDN_K;
         p_v += GDN_HV * GDN_V;
-        if constexpr (!BATCH_FUSED_NORM) p_o += GDN_HV * GDN_V;
+        p_o += GDN_HV * GDN_V;
         p_decay += GDN_HV;
         p_beta += GDN_HV;
     }
@@ -2317,38 +2273,6 @@ void gdn_recurrent_delta_replay_k8_fused_norm(
         decay, beta, q, k, v, o, h0, ht, cu_seqlens, N, T,
         delta_decay, delta_k, delta_dv, delta_slot_ids, delta_base_rows, delta_dst_rows,
         delta_meta_packed, z_ptr, weight_ptr, gated_out_ptr, cta_sq_ptr, cta_done_ptr,
-        eps, qkvz_stride);
-}
-
-// One CTA per request/head. Keep the legacy two-subwarp dot order for bit parity.
-extern "C" __global__ __launch_bounds__(512, 2)
-void gdn_recurrent_delta_replay_k8_batch_fused_norm(
-    const float* __restrict__ decay,
-    const float* __restrict__ beta,
-    const float* __restrict__ q,
-    const float* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    const float* h0,
-    float* ht,
-    const int32_t* __restrict__ cu_seqlens,
-    int64_t N,
-    int64_t T,
-    float* __restrict__ delta_decay,
-    float* __restrict__ delta_k,
-    float* __restrict__ delta_dv,
-    const int32_t* __restrict__ delta_slot_ids,
-    const int32_t* __restrict__ delta_base_rows,
-    const int32_t* __restrict__ delta_dst_rows,
-    const uint64_t* __restrict__ delta_meta_packed,
-    const __nv_bfloat16* __restrict__ z_ptr,
-    const __nv_bfloat16* __restrict__ weight_ptr,
-    __nv_bfloat16* __restrict__ gated_out_ptr,
-    float eps,
-    int32_t qkvz_stride) {
-    gdn_recurrent_delta_replay_linear_impl<16, 4, 16, true, false, true>(
-        decay, beta, q, k, v, nullptr, h0, ht, cu_seqlens, N, T,
-        delta_decay, delta_k, delta_dv, delta_slot_ids, delta_base_rows, delta_dst_rows,
-        delta_meta_packed, z_ptr, weight_ptr, gated_out_ptr, nullptr, nullptr,
         eps, qkvz_stride);
 }
 

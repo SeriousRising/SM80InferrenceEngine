@@ -31,7 +31,7 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             fake_nvcc.chmod(fake_nvcc.stat().st_mode | stat.S_IEXEC)
 
             out_dir = tmp_path / "qsa_prefill_cuda"
-            manifest = qsa_prefill_cuda.build_qsa_prefill_cuda(out_dir, nvcc=str(fake_nvcc), fast_exp2=False)
+            manifest = qsa_prefill_cuda.build_qsa_prefill_cuda(out_dir, nvcc=str(fake_nvcc))
 
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
             self.assertEqual(
@@ -40,7 +40,7 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / qsa_prefill_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 6)
+            self.assertEqual(len(manifest["kernels"]), 5)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
@@ -49,7 +49,6 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
                     "qsa_prefill_attn_merge_cuda",
                     "qsa_prefill_attn_merge_one_head_cuda",
                     "qsa_prefill_attn_tc_cuda",
-                    "qsa_prefill_attn_tc_v2_cuda",
                 ],
             )
             for kernel in manifest["kernels"]:
@@ -59,16 +58,11 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
                     expected_warps = 1
                 elif kernel["name"] == "qsa_prefill_attn_tc_cuda":
                     expected_warps = 6
-                elif kernel["name"] == qsa_prefill_cuda.TC_V2_KERNEL:
-                    expected_warps = 12
                 else:
                     expected_warps = 4
                 self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["num_stages"], 1)
-                self.assertEqual(
-                    kernel["shared_memory_bytes"],
-                    61184 if kernel["name"] == qsa_prefill_cuda.TC_V2_KERNEL else 0,
-                )
+                self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["cubin"], qsa_prefill_cuda.CUBIN_NAME)
                 self.assertEqual(kernel["sha256"], expected_sha)
             tc_spec = manifest["kernels"][4]
@@ -76,16 +70,30 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             self.assertEqual(tc_spec["constexprs"]["QM"], 4)
             self.assertEqual(tc_spec["arguments"][-1], {"name": "num_tokens", "type": "i32"})
 
-            v2_spec = manifest["kernels"][5]
-            self.assertEqual(v2_spec["grid"], "(cdiv(M, 4), 2, 1)")
-            self.assertEqual(v2_spec["arguments"][-2:], [
-                {"name": "positions_ptr", "type": "*i32"},
-                {"name": "selections_sorted", "type": "i32"},
-            ])
-
+            # Verify tools/build_kernels.py --set qsa_prefill_cuda dispatches properly.
             self.assertIn("qsa_prefill_cuda", build_kernels.KERNEL_SETS)
+            out_dir2 = tmp_path / "via_build_kernels"
+            env = {**os.environ, "NVCC": str(fake_nvcc)}
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools" / "build_kernels.py"),
+                    "--set",
+                    "qsa_prefill_cuda",
+                    "--out",
+                    str(out_dir2),
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("wrote 5 kernels", proc.stdout)
+            saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved, manifest)
 
-    def test_fast_exp2_build_is_default_and_checks_spills(self):
+    def test_fast_exp2_build_is_isolated_and_checks_spills(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             nvcc = root / "nvcc"
@@ -109,15 +117,13 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             packs = root / "build/kernels"
             stock = json.loads((packs / "qsa_prefill_cuda/manifest.json").read_text())
             fast = json.loads((packs / "qsa_prefill_cuda_fast_exp2/manifest.json").read_text())
-            self.assertIs(stock["qsa_prefill_fast_exp2"], True)
+            self.assertNotIn("qsa_prefill_fast_exp2", stock)
             self.assertIs(fast["qsa_prefill_fast_exp2"], True)
             self.assertEqual(set(fast["ptxas"]), set(names))
-            self.assertEqual(fast["kernels"], stock["kernels"])
-            slow = qsa_prefill_cuda.build_qsa_prefill_cuda(
-                root / "slow-control", nvcc=str(nvcc), fast_exp2=False
-            )
-            self.assertNotIn("qsa_prefill_fast_exp2", slow)
-            self.assertNotEqual(fast["kernels"][0]["sha256"], slow["kernels"][0]["sha256"])
+            self.assertNotEqual(fast["kernels"][0]["sha256"], stock["kernels"][0]["sha256"])
+            for legacy, native in zip(stock["kernels"], fast["kernels"], strict=True):
+                self.assertEqual({k: v for k, v in legacy.items() if k != "sha256"},
+                                 {k: v for k, v in native.items() if k != "sha256"})
             failed = subprocess.run([*build, "--qsa-prefill-fast-exp2"], cwd=root,
                                     env={**env, "TEST_SPILL": "8"}, capture_output=True, text=True)
             self.assertNotEqual(failed.returncode, 0)
@@ -144,7 +150,7 @@ class QsaPrefillCudaPackTest(unittest.TestCase):
             self.assertEqual(payload["decode_sweep_ms"], [1, 5, 7, 20, 40])
             self.assertEqual(payload["decode_sweep_splits"], [1, 2, 4, 8, 16, 32])
             self.assertEqual(len(payload["decode_sweep"]), 5)
-            self.assertEqual(len(payload["kernels"]), 6)
+            self.assertEqual(len(payload["kernels"]), 5)
             self.assertIn("qsa_prefill_attn_tc_cuda", payload["kernels"])
             self.assertEqual(len(payload["matrix"]), 16)
             self.assertEqual(list(Path(tmp).iterdir()), [])

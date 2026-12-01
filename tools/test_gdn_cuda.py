@@ -465,7 +465,7 @@ def time_fn(fn, warmup: int, reps: int) -> float:
 
 
 def check_manifest_abi(manifest: dict[str, Any]) -> None:
-    """Validate the GDN manifest and optional batch-fused kernel without CUDA."""
+    """CPU-side manifest/ABI validation for all 9 gdn_cuda kernels (legacy + k8 + batch commit + D10c fused norm)."""
     from tools.gdn_cuda import (
         BATCH_COMMIT_RESTORE_ARGUMENTS,
         CONV_PREPARE_BA_ARGUMENTS,
@@ -473,8 +473,6 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
         GATED_RMS_NORM_ARGUMENTS,
         PLE_SHORT_CONV_TREE_ARGUMENTS,
         DELTA_REPLAY_COMMON_ARGUMENTS,
-        DELTA_REPLAY_BATCH_FUSED_NORM_ARGUMENTS,
-        DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL,
         DELTA_REPLAY_FUSED_NORM_ARGUMENTS,
         DELTA_REPLAY_TREE_ARGUMENTS,
         FLUSH_DELTA_REPLAY_ARGUMENTS,
@@ -510,11 +508,6 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
         "gdn_flush_delta_replay_cuda": arguments(FLUSH_DELTA_REPLAY_ARGUMENTS),
     }
     by_name = {spec["name"]: spec for spec in manifest.get("kernels", [])}
-    if DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL in by_name:
-        expected_args[DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL] = arguments(DELTA_REPLAY_BATCH_FUSED_NORM_ARGUMENTS)
-        spec = by_name[DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL]
-        if (spec["grid"], spec["num_warps"]) != ("(1, B * 48, 1)", 16):
-            raise AssertionError("batch fused norm: invalid launch geometry")
     if set(by_name) != set(expected_args):
         raise AssertionError(
             f"manifest kernels {sorted(by_name)} != expected {sorted(expected_args)}"
@@ -1781,69 +1774,6 @@ def run_delta_replay_v2_benchmark(
         )
 
 
-BATCH_FUSED_NORM_CASES = (
-    ("r4_mixed", [0, 1, 5, 8], 0),
-    ("r4_t1", [1] * 4, 1),
-    ("r8_t5", [5] * 8, 3),
-    ("r16_t4", [4] * 16, 4),
-    ("r4_t8", [8] * 4, 8),
-)
-
-
-def check_batch_fused_norm(driver, functions, device, warmup: int, reps: int, bench: bool):
-    import torch
-    from tools.gdn_cuda import DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL
-
-    fused = functions[DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL]
-    replay = functions["gdn_recurrent_delta_replay_k8"]
-    assert driver.local_size_bytes(fused[1]) == 0
-    stream = torch.cuda.current_stream(device).cuda_stream
-    tiles = replay[0]["constexprs"]["V_TILES"]
-
-    for idx, (label, lengths, accepted) in enumerate(BATCH_FUSED_NORM_CASES):
-        data = _make_delta_replay_inputs(lengths, accepted, device, seed=18300 + idx)
-        m, b = data["T"], data["N"]
-        gen = torch.Generator(device=device).manual_seed(19000 + idx)
-        z = torch.randn((m, QKVZ_STRIDE), dtype=torch.bfloat16, device=device, generator=gen)
-        weight = torch.randn((V,), dtype=torch.bfloat16, device=device, generator=gen)
-        core = torch.empty((m, HV, V), dtype=torch.bfloat16, device=device)
-        want, got = torch.empty_like(core), torch.empty_like(core)
-        keys = ("h0", "delta_decay", "delta_k", "delta_dv")
-        reference = tuple(data[key] for key in keys)
-        candidate = tuple(x.clone() for x in reference)
-        inputs = [data[key] for key in ("decay", "beta", "q", "k", "v")]
-        tail = [data[key] for key in ("slot_ids", "base_rows", "dst_rows", "delta_meta")]
-
-        def replay_state(buffers):
-            h, decay, k, dv = buffers
-            return [h, h, data["cu_seqlens"], b, m, decay, k, dv, *tail]
-
-        norm = functions["gdn_gated_rms_norm_v2_cuda" if m >= 32 else "gdn_gated_rms_norm_cuda"]
-        norm_heads = 12 if m >= 32 else HV
-
-        def run_reference():
-            driver.launch(replay, (tiles, b * HV, 1),
-                          [*inputs, core, *replay_state(reference)], stream)
-            driver.launch(norm, (m, norm_heads, 1),
-                          [core, z, weight, want, RMS_EPS, m, QKVZ_STRIDE], stream)
-
-        def run_candidate():
-            driver.launch(fused, (1, b * HV, 1),
-                          [*inputs, *replay_state(candidate), z, weight, got, RMS_EPS, QKVZ_STRIDE],
-                          stream)
-
-        run_reference()
-        run_candidate()
-        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), f"{label}: gated output"
-        for key, a, b_buf in zip(keys, reference, candidate, strict=True):
-            assert torch.equal(a.view(torch.int32), b_buf.view(torch.int32)), f"{label}: {key}"
-        if bench:
-            old_ms = time_fn(run_reference, warmup, reps)
-            new_ms = time_fn(run_candidate, warmup, reps)
-            print(f"  batch fused norm {label}: separate={old_ms * 1000:.2f} us fused={new_ms * 1000:.2f} us")
-    print(f"PASS batch delta replay + gated norm ({len(BATCH_FUSED_NORM_CASES)} cases, bit-exact)")
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernels", type=Path, default=ROOT / "build/kernels/gdn_cuda")
@@ -1869,7 +1799,6 @@ def main() -> None:
         print(f"  fused_norm k8 cases:  {[label for label, _ in DECODE_K8_CASES]}")
         print(f"  delta_replay v2 cases:{[label for label, _, _ in DELTA_REPLAY_V2_CASES]}")
         print(f"  benchmark shapes:     {[label for _, label, _ in BENCH_SHAPES]}")
-        print(f"  batch fused norm cases: {[label for label, _, _ in BATCH_FUSED_NORM_CASES]}")
         if args.sweep:
             print(f"  sweep geometries:     {SWEEP_GEOMETRIES}")
         return
@@ -1898,9 +1827,6 @@ def main() -> None:
             check_fused_norm_parity(driver, functions, device)
         if "gdn_recurrent_delta_replay_k8" in functions and "gdn_recurrent_delta_replay_k8_v2" in functions:
             check_delta_replay_v2_parity(driver, functions, device)
-        from tools.gdn_cuda import DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL
-        if DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL in functions:
-            check_batch_fused_norm(driver, functions, device, args.warmup, args.reps, args.bench)
         if args.bench or True:
             print("=== Isolated kernel timings (median of reps) ===")
             base = run_benchmark(driver, functions, device, args.warmup, args.reps)

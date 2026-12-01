@@ -98,7 +98,6 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --fast-startup-parallel      Wave V5C opt-in multi-threaded single-pass startup: overlaps parallel PLE shard hashing with concurrent Rank 0 & Rank 1 single-pass upload+SHA-256 (default off; 100% verified)\n\
                      --fast-startup-single-pass   Wave V5C opt-in single-pass hash-during-upload for inline .qep tensors and 8-wide AVX2 batched 256 MiB ping-pong device upload (default off; 100% verified)\n\
                      --fast-tokenizer-ipc         enable tokenizer prefix+exact cache, pipelined prompt encoder queue, fast stream/non-stream detok, and TCP_NODELAY (default off; byte-identical)\n\
-                     --fast-startup-ordered-io    load verified checkpoint ranges in file order (default off; 0 B extra VRAM)\n\
                      --fast-host-stage            reuse decode host staging and pack GDN metadata (default off; 0 B extra VRAM)\n\
                      --fast-packed-lookahead      gather prefill lookahead into reusable packed pinned buffers (default off)\n\
                      --prefix-cache-fine-cut      retain and learn prefix cuts on a 64-token grid (default off; 0 B extra VRAM)\n\
@@ -125,7 +124,6 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--prefix-cache-fine-cut" => engine.prefix_cache_fine_cut = true,
             "--fast-packed-lookahead" => engine.options.fast_packed_lookahead = true,
             "--fast-host-stage" => engine.options.fast_host_stage = true,
-            "--fast-startup-ordered-io" => engine.options.fast_startup_ordered_io = true,
             "--fast-native-detokenizer" => engine.fast_native_detokenizer = true,
             "--model-card-sampling" => serve.model_card_sampling = true,
             "--check-topk" => engine.check_topk = true,
@@ -1023,7 +1021,6 @@ mod tests {
             "--prefix-cache-fine-cut",
             "--fast-packed-lookahead",
             "--fast-host-stage",
-            "--fast-startup-ordered-io",
         ];
         for selected in 0..=flags.len() {
             let mut args = vec!["--mock-engine"];
@@ -1034,7 +1031,6 @@ mod tests {
                     config.prefix_cache_fine_cut,
                     config.options.fast_packed_lookahead,
                     config.options.fast_host_stage,
-                    config.options.fast_startup_ordered_io
                 ],
                 std::array::from_fn(|i| i == selected),
             );
@@ -2785,27 +2781,6 @@ mod tests {
             Some(PathBuf::from("qsa_prefill_cuda"))
         );
 
-        assert!(!default.engine.options.qsa_decode_cuda_all_pos);
-        assert!(!default.engine.options.qsa_prefill_attn_tc_v2);
-        assert!(!default.engine.options.qwen_in_proj_ba_main_tc);
-        let w4a = parse(&[
-            "--mock-engine",
-            "--gemm",
-            "cublas",
-            "--qwen-in-proj-ba-main-tc",
-            "--small-gemm-cuda-kernels",
-            "small_gemm_cuda",
-            "--qsa-prefill-attn-tc-v2",
-            "--qsa-decode-cuda-all-pos",
-            "--qsa-prefill-cuda-kernels",
-            "qsa_prefill_cuda",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(w4a.engine.options.qsa_decode_cuda_all_pos);
-        assert!(w4a.engine.options.qsa_prefill_attn_tc_v2);
-        assert!(w4a.engine.options.qwen_in_proj_ba_main_tc);
-
         // Wave D3 flags default off, validate requirements, and parse cleanly.
         assert!(!default.engine.options.qsa_decode_splits_v2);
         assert!(!default.engine.options.qsa_coarse_graph_buckets);
@@ -3582,13 +3557,11 @@ mod tests {
         assert!(!options.qwen_hc_down_epilogue_cuda);
         assert!(!options.qwen_moe_silu_reduce_v2);
         assert!(!options.ple_decode_cuda);
-        assert!(!options.gdn_batch_fused_norm);
 
         for flag in [
             "--qwen-hc-down-epilogue-cuda",
             "--qwen-moe-silu-reduce-v2",
             "--ple-decode-cuda",
-            "--gdn-batch-fused-norm",
         ] {
             let err = parse(&[flag]).err().expect("missing flag dependency");
             assert!(err.contains(flag), "{err}");
@@ -3604,10 +3577,6 @@ mod tests {
             "--moe-zero-copy-overlap",
             "--qwen-moe-silu-reduce-v2",
             "--ple-decode-cuda",
-            "--gdn-kernels",
-            "cuda-warp",
-            "--gdn-delta-replay",
-            "--gdn-batch-fused-norm",
         ])
         .unwrap()
         .unwrap()
@@ -3616,51 +3585,6 @@ mod tests {
         assert!(options.qwen_hc_down_epilogue_cuda);
         assert!(options.qwen_moe_silu_reduce_v2);
         assert!(options.ple_decode_cuda);
-        assert!(options.gdn_batch_fused_norm);
-    }
-
-    #[test]
-    fn wave_w4b_gdn_chunk_v6_cli_is_opt_in_and_requires_fused_chunk_prefill() {
-        let parse = |extra: &[&str]| {
-            arguments_from(
-                [
-                    "--rank0-package",
-                    "r0.qep",
-                    "--rank1-package",
-                    "r1.qep",
-                    "--kernels",
-                    "kernels_root",
-                ]
-                .into_iter()
-                .chain(extra.iter().copied())
-                .map(str::to_owned),
-            )
-        };
-        assert!(
-            !parse(&[])
-                .unwrap()
-                .unwrap()
-                .engine
-                .options
-                .gdn_prefill_chunk_v6
-        );
-        for incomplete in [
-            vec!["--gdn-prefill-chunk-v6"],
-            vec!["--gdn-prefill-chunk-v6", "--gdn-kernels", "cuda-chunk"],
-        ] {
-            let error = parse(&incomplete).err().unwrap().to_string();
-            assert!(error.contains("--gdn-prefill-chunk-v6 requires"), "{error}");
-        }
-        let enabled = parse(&[
-            "--gdn-prefill-chunk-v6",
-            "--gdn-kernels",
-            "cuda-chunk",
-            "--gdn-prefill-conv-fused",
-        ])
-        .unwrap()
-        .unwrap();
-        assert!(enabled.engine.options.gdn_prefill_chunk_v6);
-        assert!(!enabled.engine.options.gdn_prefill_chunk_v5);
     }
 
     #[test]

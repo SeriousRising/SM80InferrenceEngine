@@ -48,18 +48,6 @@ ptxas info    : Compiling entry function 'gdn_conv_prepare_ba_prefill_v5_cuda' f
 ptxas info    : Function properties for gdn_conv_prepare_ba_prefill_v5_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 44 registers, 0 bytes smem, 512 bytes cmem[0]
-ptxas info    : Compiling entry function 'gdn_chunk64_wy_prep_v6_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_chunk64_wy_prep_v6_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 80 registers, 0 bytes smem, 464 bytes cmem[0]
-ptxas info    : Compiling entry function 'gdn_chunk64_state_scan_v6_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_chunk64_state_scan_v6_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 78 registers, 0 bytes smem, 464 bytes cmem[0]
-ptxas info    : Compiling entry function 'gdn_conv_prepare_ba_prefill_v6_cuda' for 'sm_80'
-ptxas info    : Function properties for gdn_conv_prepare_ba_prefill_v6_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 58 registers, 0 bytes smem, 464 bytes cmem[0]
 """
 
 
@@ -253,7 +241,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / gdn_chunk_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 11)
+            self.assertEqual(len(manifest["kernels"]), 8)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
@@ -265,9 +253,6 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                     gdn_chunk_cuda.WY_PREP_V5_KERNEL,
                     gdn_chunk_cuda.STATE_SCAN_V5_KERNEL,
                     gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-                    gdn_chunk_cuda.WY_PREP_V6_KERNEL,
-                    gdn_chunk_cuda.STATE_SCAN_V6_KERNEL,
-                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V6_KERNEL,
                 ],
             )
             self.assertEqual(
@@ -279,9 +264,6 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                     "(4, B * 48, 1)",
                     "(cdiv(M, 64), B * 80, 1)",
                     "(cdiv(M, 64), B * 48, 1)",
-                    "(4, B * 48, 1)",
-                    "(cdiv(M, 64), B * 80, 1)",
-                    "(cdiv(M, 64), B * 16, 1)",
                     "(4, B * 48, 1)",
                     "(cdiv(M, 64), B * 80, 1)",
                 ],
@@ -313,24 +295,12 @@ class GdnChunkCudaPackTest(unittest.TestCase):
             self.assertEqual(conv_args["decay_ptr"], "*fp32")
             self.assertEqual(conv_args["beta_ptr"], "*fp32")
 
-            for index, ref, key, shared in (
-                (8, wy_v5_args, "k", 58_384),
-                (9, scan_v5_args, "k", 57_872),
-                (10, conv_v5_args, "k_ptr", 0),
-            ):
-                kernel = manifest["kernels"][index]
-                self.assertEqual(
-                    {arg["name"]: arg["type"] for arg in kernel["arguments"]},
-                    {**ref, key: "*bf16"},
-                )
-                self.assertEqual(kernel["shared_memory_bytes"], shared)
             for kernel in manifest["kernels"]:
                 self.assertEqual(kernel["entry_symbol"], kernel["name"])
                 self.assertEqual(kernel["hidden_arguments"], [])
                 self.assertEqual(kernel["num_warps"], 4)
                 self.assertEqual(kernel["num_stages"], 1)
-                if "_v6_" not in kernel["name"]:
-                    self.assertEqual(kernel["shared_memory_bytes"], 0)
+                self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["cubin"], gdn_chunk_cuda.CUBIN_NAME)
                 self.assertEqual(kernel["sha256"], expected_sha)
                 self.assertEqual(kernel["ptxas"]["stack_frame_bytes"], 0)
@@ -356,7 +326,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 11 kernels", proc.stdout)
+            self.assertIn("wrote 8 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -420,9 +390,6 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                     gdn_chunk_cuda.WY_PREP_V5_KERNEL,
                     gdn_chunk_cuda.STATE_SCAN_V5_KERNEL,
                     gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-                    gdn_chunk_cuda.WY_PREP_V6_KERNEL,
-                    gdn_chunk_cuda.STATE_SCAN_V6_KERNEL,
-                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V6_KERNEL,
                 ],
             )
             self.assertEqual(
@@ -434,9 +401,6 @@ class GdnChunkCudaPackTest(unittest.TestCase):
             self.assertIn("conv_single_t2_chunk1_short", payload["conv_prepare_parity_cases"])
             self.assertIn("conv_single_t3072_chunk1", payload["conv_prepare_parity_cases"])
             self.assertEqual(payload["bench_lengths"], [1024, 2048, 3072])
-            self.assertEqual(payload["v6_bench_lengths"], [64, 128, 300, 1024, 3072])
-            self.assertEqual(len(payload["v6_pipeline_cases"]), 11)
-            self.assertIn("t3072_steep", payload["v6_pipeline_cases"])
             self.assertEqual(payload["conv_prepare_bench_lengths"], [1024, 2048, 3072])
             self.assertEqual(payload["tolerances"]["max_abs_o"], 1.5e-2)
             self.assertEqual(payload["tolerances"]["max_abs_ht"], 1.5e-2)

@@ -8,9 +8,8 @@ Pass `--execute --kernels <gdn_chunk_cuda_dir> --gdn-cuda-kernels <gdn_cuda_dir>
 on an SM80 GPU host to compare `gdn_chunk64_wy_prep_cuda + gdn_chunk64_state_scan_cuda`
 against `gdn_prefill_warp` on identical prepared inputs across sequence lengths,
 multi-sequence uneven `cu_seqlens`, `h0 == ht` aliasing, non-zero `h0`, and
-extreme decay/beta regimes. Recent packs also compare the complete v6 pipeline
-with v5 and a PyTorch FP32 token recurrence. Pass `--bench` with `--execute`
-to time v5/v6 WY+scan and end-to-end prefill at T=64, 128, 300, 1024, and 3072.
+extreme decay/beta regimes. Pass `--bench` with `--execute` for batched CUDA-event
+timing at `T=1024` and `T=2048` (per-layer ms and 20-layer projected ms).
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from statistics import median
 from pathlib import Path
 import sys
 from typing import Any
@@ -30,7 +28,6 @@ if str(ROOT) not in sys.path:
 from tools.gdn_chunk_cuda import (
     CONV_PREPARE_BA_PREFILL_KERNEL,
     CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-    CONV_PREPARE_BA_PREFILL_V6_KERNEL,
     CUBIN_NAME,
     GDN_BA_STRIDE,
     GDN_CHUNK,
@@ -50,14 +47,11 @@ from tools.gdn_chunk_cuda import (
     SOURCE_FILE,
     STATE_SCAN_KERNEL,
     STATE_SCAN_V5_KERNEL,
-    STATE_SCAN_V6_KERNEL,
     WY_PREP_KERNEL,
     WY_PREP_V5_KERNEL,
-    WY_PREP_V6_KERNEL,
 )
 
 Q_SCALE = 1.0 / math.sqrt(GDN_K)
-RUNTIME_Q_SCALE = 0.08838835  # Existing Rust v5 launch value, rounded to FP32 by ctypes.
 GDN_QKVZ_WIDTH = GDN_CONV_DIM + GDN_VALUE_DIM
 CONV_PREPARE_MAX_ABS_TOL = 1e-3
 MAX_ABS_O_TOL = 1.5e-2
@@ -68,20 +62,6 @@ MIN_COS_SIM = MIN_COS_SIM_HT
 V5_VS_V1_MAX_ABS_O_TOL = 2.5e-4
 V5_VS_V1_MIN_COS_SIM_HT = 0.999999
 NUM_GDN_LAYERS_RANK0 = 20
-V6_LENGTHS = (64, 128, 300, 1024, 3072)
-V6_CASES = (
-    *((f"t{length}_{decay}", [length], decay) for length in V6_LENGTHS
-      for decay in ("slow", "steep")),
-    ("uneven", [65, 235], "slow"),
-)
-V6_KERNELS = (
-    (CONV_PREPARE_BA_PREFILL_V5_KERNEL, WY_PREP_V5_KERNEL, STATE_SCAN_V5_KERNEL),
-    (CONV_PREPARE_BA_PREFILL_V6_KERNEL, WY_PREP_V6_KERNEL, STATE_SCAN_V6_KERNEL),
-)
-# Relative L2 and peak error relative to the reference peak. The BF16
-# pipeline has a wider envelope against the independent FP32 recurrence.
-V6_VS_V5_LIMITS = (0.0075, 0.015)
-V6_VS_FP32_LIMITS = (0.02, 0.03)
 
 SINGLE_SEQ_LENGTHS = (1, 17, 63, 64, 65, 128, 257, 1024, 2048)
 
@@ -321,8 +301,6 @@ def dry_run_plan(
         "bench_enabled": bench,
         "bench_lengths": list(BENCH_LENGTHS),
         "conv_prepare_bench_lengths": list(CONV_PREPARE_BENCH_LENGTHS),
-        "v6_pipeline_cases": [name for name, _, _ in V6_CASES],
-        "v6_bench_lengths": list(V6_LENGTHS),
         "tolerances": {
             "max_abs_o": MAX_ABS_O_TOL,
             "max_abs_ht": MAX_ABS_HT_TOL,
@@ -332,8 +310,6 @@ def dry_run_plan(
             "conv_prepare_max_abs": CONV_PREPARE_MAX_ABS_TOL,
             "v5_vs_v1_max_abs_o": V5_VS_V1_MAX_ABS_O_TOL,
             "v5_vs_v1_min_cos_sim_ht": V5_VS_V1_MIN_COS_SIM_HT,
-            "v6_vs_v5_relative_l2_and_peak": V6_VS_V5_LIMITS,
-            "v6_vs_fp32_relative_l2_and_peak": V6_VS_FP32_LIMITS,
         },
         "projected_layers": NUM_GDN_LAYERS_RANK0,
     }
@@ -1344,231 +1320,6 @@ def run_conv_prepare_benchmark(
     return rows
 
 
-def make_v6_pipeline(
-    driver: GdnChunkCudaDriver,
-    chunk_fns: dict[str, Any],
-    data: dict[str, Any],
-    initial_h,
-    *,
-    v6: bool,
-    alias_h: bool,
-    diagnostics: bool,
-):
-    import torch
-
-    t, batch = data["total"], data["batch"]
-    device = initial_h.device
-    bf16, fp32 = torch.bfloat16, torch.float32
-
-    def buf(*shape, dtype=bf16):
-        # A skipped row or head must fail the finite-output checks.
-        return torch.full((t, *shape), float("nan"), dtype=dtype, device=device)
-
-    conv = buf(GDN_CONV_DIM) if diagnostics else None
-    q = buf(GDN_H, GDN_K)
-    k = buf(GDN_H, GDN_K, dtype=bf16 if v6 else fp32)
-    v = buf(GDN_HV, GDN_V)
-    g = buf(GDN_HV, dtype=fp32)
-    beta = buf(GDN_HV, dtype=fp32)
-    w = buf(GDN_HV, GDN_K)
-    u = buf(GDN_HV, GDN_V)
-    g_cum = buf(GDN_HV, dtype=fp32)
-    attn = buf(GDN_HV, GDN_CHUNK)
-    o = buf(GDN_HV, GDN_V)
-    conv_state = data["conv_state"].clone()
-    h_in = initial_h.clone()
-    h_out = h_in if alias_h else initial_h.clone()
-
-    starts = data["query_starts"]
-    accepted = data["num_accepted"]
-    conv_indices = data["conv_state_indices"]
-    # Conv indices use column 0. Recurrence reads the accepted column and
-    # stores final state at column 0.
-    indices = conv_indices.clone()
-    indices.scatter_(1, accepted.long().unsqueeze(1) - 1, conv_indices[:, :1])
-    recurrence = [starts, indices, accepted, batch, t]
-    chunks = max_chunks_for(data["seq_lens"])
-    conv_name, wy_name, scan_name = V6_KERNELS[int(v6)]
-    grids = [(chunks, batch * GDN_CONV_CHUNKS, 1),
-             (chunks, batch * (GDN_H if v6 else GDN_HV), 1),
-             (GDN_V_TILES, batch * GDN_HV, 1)]
-    args = [
-        [
-            data["x_qkvz"], data["conv_w"], conv_state, conv_indices, accepted, starts,
-            conv if diagnostics else 0, q, k, v, data["A_log"], data["ba"], data["dt_bias"],
-            g, beta, RUNTIME_Q_SCALE, 1.0, 20.0, batch, data["num_cache_lines"],
-            GDN_QKVZ_WIDTH, GDN_CONV_DIM,
-        ],
-        [g, beta, q, k, v, w, u, g_cum, attn, *recurrence],
-        [q, k, w, u, g_cum, attn, o, h_in, h_out, *recurrence],
-    ]
-    stream = torch.cuda.current_stream().cuda_stream
-
-    def launch(stage: int, stream_ptr: int = stream):
-        name = (conv_name, wy_name, scan_name)[stage]
-        driver.launch(chunk_fns[name], grids[stage], args[stage], stream_ptr)
-
-    results = {
-        "conv": conv, "conv_state": conv_state, "q": q, "k": k, "v": v,
-        "g": g, "beta": beta, "g_cum": g_cum, "attn": attn, "O": o, "H_out": h_out,
-    }
-    return launch, results
-
-
-def reference_v6_recurrence(data: dict[str, Any], initial_h):
-    """Independent FP32 token recurrence, including conv/prepare reference."""
-    import torch
-
-    prepared = reference_conv_prepare_ba_prefill_torch(
-        *(data[name] for name in (
-            "x_qkvz", "conv_w", "conv_state", "conv_state_indices", "num_accepted",
-            "query_starts", "A_log", "ba", "dt_bias",
-        ))
-    )
-    q = prepared["q"].repeat_interleave(GDN_HV // GDN_H, dim=1)
-    k = prepared["k"].repeat_interleave(GDN_HV // GDN_H, dim=1)
-    v = prepared["v"].float()
-    output = torch.empty_like(v)
-    final = initial_h.clone()
-    bos = 0
-    tf32 = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
-        for seq, length in enumerate(data["seq_lens"]):
-            state = initial_h[seq + 1].clone()
-            for row in range(bos, bos + length):
-                state.mul_(prepared["decay"][row, :, None, None])
-                key = k[row, :, :, None]
-                prediction = torch.bmm(state, key).squeeze(-1)
-                delta = prepared["beta"][row, :, None] * (v[row] - prediction)
-                state.addcmul_(delta.unsqueeze(-1), key.transpose(1, 2))
-                output[row] = torch.bmm(state, q[row, :, :, None]).squeeze(-1)
-            final[seq + 1] = state
-            bos += length
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = tf32
-    return {"O": output, "H_out": final}
-
-
-def check_v6_pipeline(driver: GdnChunkCudaDriver, chunk_fns: dict[str, Any], device: str) -> None:
-    import torch
-
-    print("=== v6 end-to-end parity against v5 and FP32 ===")
-    for i, (name, lengths, decay) in enumerate(V6_CASES):
-        data = _make_conv_prepare_inputs(
-            lengths, has_initial_state=True, include_null=False, seed=16_000 + i, device=device
-        )
-        data["A_log"].fill_(-5.0)
-        if decay == "steep":
-            # Within each Q/K group, include near-zero, moderately steep, and
-            # clamped underflow gates. Include decays across a chunk boundary.
-            data["A_log"][1::3] = 2.0
-            data["A_log"][2::3] = 6.0
-            data["ba"][2::8, GDN_HV + 2 : GDN_BA_STRIDE : 3] = 24.0
-        gen = torch.Generator(device=device).manual_seed(17_000 + i)
-        h0 = 0.1 * torch.randn(
-            (data["num_cache_lines"], GDN_HV, GDN_V, GDN_K),
-            generator=gen, device=device,
-        )
-        h0[0].zero_()
-        results = []
-        for v6 in (False, True):
-            launch, result = make_v6_pipeline(
-                driver, chunk_fns, data, h0, v6=v6, alias_h=i % 2 == 0, diagnostics=True
-            )
-            for stage in range(3):
-                launch(stage)
-            torch.cuda.synchronize()
-            results.append(result)
-        v5, v6 = results
-        for key in ("conv", "conv_state", "q", "v", "g", "beta", "g_cum", "attn"):
-            if not torch.equal(v6[key], v5[key]):
-                raise AssertionError(f"{name}: v6 {key} differs from v5")
-        if not torch.equal(v6["k"], v5["k"].to(torch.bfloat16)):
-            raise AssertionError(f"{name}: v6 K differs from BF16-rounded v5 K")
-        fp32 = reference_v6_recurrence(data, h0)
-        for ref_name, ref, limits in (
-            ("v5", v5, V6_VS_V5_LIMITS),
-            ("fp32", fp32, V6_VS_FP32_LIMITS),
-        ):
-            for key in ("O", "H_out"):
-                got = v6[key].float()
-                want = ref[key].float()
-                if key == "H_out":
-                    populated = slice(1, data["batch"] + 1)
-                    if not torch.equal(got[0], h0[0]) or not torch.equal(
-                        got[data["batch"] + 1 :], h0[data["batch"] + 1 :]
-                    ):
-                        raise AssertionError(f"{name}: v6 wrote to an unrelated state slot")
-                    got, want = got[populated], want[populated]
-                if not torch.isfinite(got).all() or not torch.isfinite(want).all():
-                    raise AssertionError(f"{name}: nonfinite {key} in v6 or {ref_name}")
-                delta = got - want
-                max_abs = float(delta.abs().max().item())
-                rel_l2 = float((delta.norm() / want.norm().clamp_min(1e-20)).item())
-                rel_peak = max_abs / max(float(want.abs().max().item()), 1e-20)
-                print(
-                    f"  {name:12s} {key:5s} vs {ref_name:4s} "
-                    f"max_abs={max_abs:.5g} rel_l2={rel_l2:.5g} rel_peak={rel_peak:.5g}"
-                )
-                if rel_l2 > limits[0] or rel_peak > limits[1]:
-                    raise AssertionError(f"{name}: {key} exceeds the {ref_name} error envelope")
-
-
-def benchmark_v6_pipeline(
-    driver: GdnChunkCudaDriver, chunk_fns: dict[str, Any], device: str, *, warmup: int, iters: int
-) -> None:
-    import torch
-
-    print("=== v5/v6 CUDA graph timings, ms per layer (median and range, 5 paired runs) ===")
-    for t in V6_LENGTHS:
-        data = _make_conv_prepare_inputs(
-            [t], has_initial_state=True, include_null=False, seed=18_000 + t, device=device
-        )
-        h0 = torch.zeros((data["num_cache_lines"], GDN_HV, GDN_V, GDN_K), device=device)
-        pipelines = [
-            make_v6_pipeline(driver, chunk_fns, data, h0, v6=v6, alias_h=False, diagnostics=False)
-            for v6 in (False, True)
-        ]
-        # Warm both versions before timing WY and scan together and the full
-        # pipeline. Conv rolling history converges to the same taps in both.
-        for launch, _ in pipelines:
-            for stage in range(3):
-                launch(stage)
-            launch(0)
-        for label, stages in (("wy+scan", (1, 2)), ("end-to-end", (0, 1, 2))):
-            graphs = []
-            for launch, _ in pipelines:
-                for _ in range(warmup):
-                    for stage in stages:
-                        launch(stage)
-                # A single replay keeps Python launcher gaps out of short timings.
-                graph = torch.cuda.CUDAGraph()
-                capture = torch.cuda.Stream()
-                capture.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.graph(graph, stream=capture):
-                    for _ in range(iters):
-                        for stage in stages:
-                            launch(stage, capture.cuda_stream)
-                graph.replay()
-                graphs.append(graph)
-            samples = [[], []]
-            for i in range(5):
-                for j in (i % 2, 1 - i % 2):
-                    begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                    begin.record()
-                    graphs[j].replay()
-                    end.record()
-                    end.synchronize()
-                    samples[j].append(begin.elapsed_time(end) / iters)
-            v5, v6 = [median(side) for side in samples]
-            print(
-                f"  T={t:4d} {label:10s} v5={v5:.4f} [{min(samples[0]):.4f}, {max(samples[0]):.4f}] "
-                f"v6={v6:.4f} [{min(samples[1]):.4f}, {max(samples[1]):.4f}] "
-                f"reduction={1 - v6 / v5:.2%}"
-            )
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1590,7 +1341,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--bench",
         action="store_true",
-        help="with --execute, also time prefill, including v5/v6 at T=64, 128, 300, 1024, and 3072",
+        help="with --execute, also run batched CUDA-event benchmarks at T=1024, 2048, and 3072",
     )
     args = parser.parse_args(argv)
 
@@ -1619,13 +1370,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
         check_parity(driver, chunk_fns, gdn_fns, device)
         check_conv_prepare_parity(driver, chunk_fns, device)
-        v6_entries = set(V6_KERNELS[1]) & chunk_fns.keys()
-        if v6_entries and v6_entries != set(V6_KERNELS[1]):
-            raise AssertionError("partial v6 pipeline in gdn_chunk_cuda manifest")
-        if v6_entries:
-            check_v6_pipeline(driver, chunk_fns, device)
-        else:
-            print("v6 pipeline unavailable in this legacy pack")
         if args.bench:
             run_benchmark(
                 driver,
@@ -1635,10 +1379,6 @@ def main(argv: list[str] | None = None) -> int:
                 warmup=args.warmup,
                 iters=args.iters,
             )
-            if v6_entries:
-                benchmark_v6_pipeline(
-                    driver, chunk_fns, device, warmup=args.warmup, iters=args.iters
-                )
             run_conv_prepare_benchmark(
                 driver,
                 chunk_fns,

@@ -211,7 +211,6 @@ impl MappedFile {
 }
 
 pub struct DeviceRangeSource<'a> {
-    pub shard_file_index: usize,
     pub file: &'a File,
     pub path: &'a Path,
     pub offset: u64,
@@ -805,8 +804,8 @@ struct DeferredHostItem {
     cache_key: Option<CacheKey>,
 }
 
-/// Pending SHA-256 verification for host-only PLE shard tables and, under
-/// `--fast-startup-ordered-io`, the rank-0 token embedding table.
+/// Pending SHA-256 verification for host-only PLE shard tables that are not
+/// uploaded to GPU or read during executor construction (`--fast-startup-parallel`).
 ///
 /// Callers MUST invoke [`Self::verify`] and check its `Result` before returning
 /// an executor built against the associated [`HostTensors`], so every byte of
@@ -1117,7 +1116,6 @@ impl HostTensors {
             Some(cache),
             None,
             false,
-            false,
             max_workers,
         )?;
         debug_assert!(deferred.is_none());
@@ -1136,24 +1134,6 @@ impl HostTensors {
         cache: Option<Arc<Mutex<VerifiedHostCache>>>,
         eager_max_workers: Option<usize>,
     ) -> Result<(Arc<Self>, Option<DeferredHostHash>), HostTensorError> {
-        Self::open_with_device_deferred_host_tables(
-            descriptors,
-            device_descriptors,
-            directory,
-            cache,
-            eager_max_workers,
-            false,
-        )
-    }
-
-    pub(crate) fn open_with_device_deferred_host_tables(
-        descriptors: &[HostTensorDescriptor],
-        device_descriptors: &[DeviceTensorDescriptor],
-        directory: &Path,
-        cache: Option<Arc<Mutex<VerifiedHostCache>>>,
-        eager_max_workers: Option<usize>,
-        defer_embedding: bool,
-    ) -> Result<(Arc<Self>, Option<DeferredHostHash>), HostTensorError> {
         Self::open_with_device_split_shared_cache(
             descriptors,
             device_descriptors,
@@ -1161,7 +1141,6 @@ impl HostTensors {
             None,
             cache,
             true,
-            defer_embedding,
             eager_max_workers,
         )
     }
@@ -1173,7 +1152,6 @@ impl HostTensors {
         borrowed_cache: Option<&Mutex<VerifiedHostCache>>,
         owned_cache: Option<Arc<Mutex<VerifiedHostCache>>>,
         defer_ple_shards: bool,
-        defer_embedding: bool,
         max_workers: Option<usize>,
     ) -> Result<(Arc<Self>, Option<DeferredHostHash>), HostTensorError> {
         let mut files: Vec<String> = Vec::new();
@@ -1301,9 +1279,7 @@ impl HostTensors {
                 }
                 let start = descriptor.offset as usize;
                 let end = start + descriptor.byte_length as usize;
-                if (defer_ple_shards && is_deferred_ple_shard_name(&descriptor.name))
-                    || (defer_embedding && descriptor.name == crate::executor::EMBEDDING)
-                {
+                if defer_ple_shards && is_deferred_ple_shard_name(&descriptor.name) {
                     deferred_file_set.insert(*index);
                     deferred_items.push(DeferredHostItem {
                         name: descriptor.name.clone(),
@@ -1437,7 +1413,6 @@ impl HostTensors {
                 .iter()
                 .zip(indices)
                 .map(|(range, &index)| DeviceRangeSource {
-                    shard_file_index: index,
                     file: &self.files[index],
                     path: &self.paths[index],
                     offset: range.offset,
@@ -2276,7 +2251,6 @@ mod tests {
         drop_device_range_page_cache(&device_only_ranges[0]);
         drop_device_range_page_cache(&device_only_ranges[1]);
         let zero_range = DeviceRangeSource {
-            shard_file_index: 0,
             file: device_only_ranges[0].file,
             path: device_only_ranges[0].path,
             offset: 0,
@@ -2616,62 +2590,6 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn w2_deferred_embedding_rejects_the_same_corruption_at_join() {
-        let directory = std::env::temp_dir().join(format!("sm80-w2-embed-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("embed.bin");
-        let good = [9, 7, 5, 3];
-        let descriptor = HostTensorDescriptor {
-            name: crate::executor::EMBEDDING.to_owned(),
-            dtype: DType::Bf16,
-            shape: vec![NonZeroU64::new(2).unwrap(), NonZeroU64::new(1).unwrap()],
-            layout: Layout::RowMajor,
-            file: "embed.bin".to_owned(),
-            offset: 0,
-            byte_length: good.len() as u64,
-            sha256: sha256(&good),
-        };
-        let descriptors = std::slice::from_ref(&descriptor);
-        std::fs::write(&path, good).unwrap();
-        let (_, deferred) = HostTensors::open_with_device_deferred_host_tables(
-            descriptors,
-            &[],
-            &directory,
-            None,
-            Some(1),
-            true,
-        )
-        .unwrap();
-        deferred.unwrap().verify(1).unwrap();
-
-        std::fs::write(&path, [9, 7, 5, 4]).unwrap();
-        let eager_error = HostTensors::open_with_device_deferred_ple_shared_cache(
-            descriptors,
-            &[],
-            &directory,
-            None,
-            Some(1),
-        )
-        .err()
-        .unwrap();
-        let (_, deferred) = HostTensors::open_with_device_deferred_host_tables(
-            descriptors,
-            &[],
-            &directory,
-            None,
-            Some(1),
-            true,
-        )
-        .unwrap();
-        let deferred_error = deferred.unwrap().verify(1).unwrap_err();
-        assert!(
-            matches!(&eager_error, HostTensorError::Package(PackageError::HashMismatch(name)) if name == &descriptor.name)
-        );
-        assert_eq!(eager_error.to_string(), deferred_error.to_string());
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

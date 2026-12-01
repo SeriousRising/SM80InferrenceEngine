@@ -509,18 +509,13 @@ pub const ENGINE_USAGE: &str = "\
  --fast-commit                Wave D4 opt-in single-launch batched multi-layer commit restore, zero-copy c1_shared_recurrent, async rank-0 commit overlap behind GPU-1 draft, and qsa_extended_ring prep overlap (default off)\n\
  --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --gdn-fused-norm             Wave D10c (Q50) opt-in fused GDN decode gated RMSNorm epilogue in gdn_recurrent_warp_k8_fused_norm (requires --gdn-decode-fast; default off)\n\
- --gdn-batch-fused-norm      fuse GDN delta replay and gated RMSNorm at batch >= 4 (requires --gdn-delta-replay, default off)\n\
  --gdn-prefill-conv-fused     Wave P5a opt-in fused SM80 CUDA prefill conv1d+SiLU+final_state+q/k/v+ba (gdn_conv_prepare_ba_prefill_cuda; requires --gdn-kernels cuda-chunk; 0 B extra VRAM; default off)\n\
  --gdn-prefill-chunk-v5       Wave V3 opt-in direct-g + hoisted-P + 100%-warp-inv + coalesced w_out/u_out GDN chunk prefill v5 (requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused; flat*6144 B when on, 0 B when off; default off)\n\
- --gdn-prefill-chunk-v6       Wave W4b opt-in grouped WY and pipelined GDN state scan with BF16 K (requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused; takes priority over v4/v5; shared flat*6144 B P scratch when on; default off)\n\
  --gdn-prefill-norm-cuda      Wave P5c opt-in SM80 CUDA gdn_gated_rms_norm_cuda during prefill (requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=40 in deep score buckets (requires --qsa-cuda-select; ~1.80 MiB scratch when on, 0 B when off)\n\
- --qwen-in-proj-ba-main-tc  Opt in to main-stream BF16 Tensor Core GDN in_proj_ba for M up to 64 (default off)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
- --qsa-prefill-attn-tc-v2  Opt in to four-query SM80 CUDA prefill attention (default off)\n\
  --qsa-prefill-attn-tc        Wave V5A opt-in 100% lossless multi-query SM80 Tensor-Core QSA prefill attention (QM=4, 6 warps, adaptive 4-way union KV sharing; 0 B extra VRAM; default off)\n\
- --qsa-decode-cuda-all-pos  Opt in to SM80 CUDA decode attention at every position (default off)\n\
  --qsa-decode-cuda            Unit P19 opt-in raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing qsa_prefill_cuda with static graph-safe split-K (--qsa-decode-cuda-splits auto|1|2|4|8|16|32; --qsa-prefill-cuda-kernels DIR)\n\
  --qsa-stable-splits          keep QSA decode attention split counts fixed for each batch token count below position 4096 (default off)\n\
  --qsa-decode-splits-v2       Wave D3 opt-in balanced deep-context QSA decode split-K (M=1 -> 32, 2<=M<=8 -> 16; requires --qsa-decode-cuda; 0 B extra VRAM; default off)\n\
@@ -648,7 +643,6 @@ impl EngineConfig {
             "--prefix-cache-fine-cut" => self.prefix_cache_fine_cut = true,
             "--fast-packed-lookahead" => self.options.fast_packed_lookahead = true,
             "--fast-host-stage" => self.options.fast_host_stage = true,
-            "--fast-startup-ordered-io" => self.options.fast_startup_ordered_io = true,
             "--fast-native-detokenizer" => self.fast_native_detokenizer = true,
             "--fast-startup-parallel" => {
                 self.fast_startup_parallel = true;
@@ -660,16 +654,13 @@ impl EngineConfig {
             "--gdn-fused-norm" => self.options.gdn_fused_norm = true,
             "--gdn-delta-replay" => self.options.gdn_delta_replay = true,
             "--gdn-delta-replay-v2" => self.options.gdn_delta_replay_v2 = true,
-            "--gdn-batch-fused-norm" => self.options.gdn_batch_fused_norm = true,
             "--gdn-linear-conv-window-commit" => self.options.gdn_linear_conv_window_commit = true,
             "--gdn-prefill-conv-fused" => self.options.gdn_prefill_conv_fused = true,
             "--gdn-prefill-norm-cuda" => self.options.gdn_prefill_norm_cuda = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-cuda-select-split" => self.options.qsa_cuda_select_split = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
-            "--qsa-prefill-attn-tc-v2" => self.options.qsa_prefill_attn_tc_v2 = true,
             "--qsa-prefill-attn-tc" => self.options.qsa_prefill_attn_tc = true,
-            "--qsa-decode-cuda-all-pos" => self.options.qsa_decode_cuda_all_pos = true,
             "--qsa-decode-cuda" => self.options.qsa_decode_cuda = true,
             "--qsa-stable-splits" => self.options.qsa_stable_splits = true,
             "--qsa-decode-splits-v2" => self.options.qsa_decode_splits_v2 = true,
@@ -719,7 +710,6 @@ impl EngineConfig {
             "--qwen-fused-mlp-tc" => self.options.qwen_fused_mlp_tc = true,
             "--qwen-fused-shared-down" => self.options.qwen_fused_shared_down = true,
             "--qwen-fused-shared-down-n16" => self.options.qwen_fused_shared_down_n16 = true,
-            "--qwen-in-proj-ba-main-tc" => self.options.qwen_in_proj_ba_main_tc = true,
             "--qwen-small-bf16-tc" => self.options.qwen_small_bf16_tc = true,
             "--small-gemm-prepack-b" => self.options.small_gemm_prepack_b = true,
             "--qwen-router-align-v2" => self.options.qwen_router_align_v2 = true,
@@ -736,7 +726,6 @@ impl EngineConfig {
             "--qsa-merge-one-head-cta" => self.options.qsa_merge_one_head_cta = true,
             "--gdn-prefill-chunk-v4" => self.options.gdn_prefill_chunk_v4 = true,
             "--gdn-prefill-chunk-v5" => self.options.gdn_prefill_chunk_v5 = true,
-            "--gdn-prefill-chunk-v6" => self.options.gdn_prefill_chunk_v6 = true,
             "--qwen-hc-up-bf16-fused-large-m" => self.options.qwen_hc_up_bf16_fused_large_m = true,
             "--qwen-moe-dp-v2" => self.options.qwen_moe_dp_v2 = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
@@ -1908,12 +1897,10 @@ impl EngineConfig {
             );
         }
         if self.options.qsa_merge_one_head_cta
-            && !(self.options.qsa_decode_cuda
-                || self.options.qsa_decode_cuda_all_pos
-                || self.options.qsa_prefill_fast)
+            && !(self.options.qsa_decode_cuda || self.options.qsa_prefill_fast)
         {
             return Err(
-                "--qsa-merge-one-head-cta requires --qsa-decode-cuda, --qsa-decode-cuda-all-pos, or --qsa-prefill-fast"
+                "--qsa-merge-one-head-cta requires --qsa-decode-cuda or --qsa-prefill-fast"
                     .to_owned(),
             );
         }
@@ -1932,15 +1919,6 @@ impl EngineConfig {
         {
             return Err(
                 "--gdn-prefill-chunk-v5 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
-                    .to_owned(),
-            );
-        }
-        if self.options.gdn_prefill_chunk_v6
-            && (self.options.gdn_kernels != GdnKernels::CudaChunk
-                || !self.options.gdn_prefill_conv_fused)
-        {
-            return Err(
-                "--gdn-prefill-chunk-v6 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
                     .to_owned(),
             );
         }
@@ -2037,11 +2015,10 @@ impl EngineConfig {
         if !self.options.qwen_fused_mlp_tc
             && !self.options.qwen_fused_shared_down
             && !self.options.qwen_small_bf16_tc
-            && !self.options.qwen_in_proj_ba_main_tc
             && self.options.small_gemm_cuda_kernels.is_some()
         {
             return Err(
-                "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc, --qwen-fused-shared-down, --qwen-small-bf16-tc, or --qwen-in-proj-ba-main-tc"
+                "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc, --qwen-fused-shared-down, or --qwen-small-bf16-tc"
                     .to_owned(),
             );
         }
@@ -2107,9 +2084,6 @@ impl EngineConfig {
             return Err(
                 "--qwen-fused-shared-down-n16 requires --qwen-fused-shared-down".to_owned(),
             );
-        }
-        if self.options.qwen_in_proj_ba_main_tc && inkling2 {
-            return Err("--qwen-in-proj-ba-main-tc is for Qwen packages".to_owned());
         }
         if self.options.qwen_small_bf16_tc {
             if inkling2 {
@@ -2231,23 +2205,16 @@ impl EngineConfig {
         }
         if !(self.options.qsa_prefill_fast
             || self.options.qsa_decode_cuda
-            || self.options.qsa_decode_cuda_all_pos
-            || self.options.qsa_prefill_attn_tc
-            || self.options.qsa_prefill_attn_tc_v2)
+            || self.options.qsa_prefill_attn_tc)
             && self.options.qsa_prefill_cuda_kernels.is_some()
         {
             return Err(
-                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast, --qsa-prefill-attn-tc, --qsa-prefill-attn-tc-v2, --qsa-decode-cuda or --qsa-decode-cuda-all-pos"
+                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast, --qsa-prefill-attn-tc or --qsa-decode-cuda"
                     .to_owned(),
             );
         }
-        if !(self.options.qsa_decode_cuda || self.options.qsa_decode_cuda_all_pos)
-            && self.options.qsa_decode_cuda_splits.is_some()
-        {
-            return Err(
-                "--qsa-decode-cuda-splits requires --qsa-decode-cuda or --qsa-decode-cuda-all-pos"
-                    .to_owned(),
-            );
+        if !self.options.qsa_decode_cuda && self.options.qsa_decode_cuda_splits.is_some() {
+            return Err("--qsa-decode-cuda-splits requires --qsa-decode-cuda".to_owned());
         }
         if self.options.qsa_decode_splits_v2 && !self.options.qsa_decode_cuda {
             return Err("--qsa-decode-splits-v2 requires --qsa-decode-cuda".to_owned());
@@ -2282,9 +2249,6 @@ impl EngineConfig {
         }
         if self.options.gdn_linear_conv_window_commit && !self.options.gdn_decode_fast {
             return Err("--gdn-linear-conv-window-commit requires --gdn-decode-fast".to_owned());
-        }
-        if self.options.gdn_batch_fused_norm && !self.options.gdn_delta_replay {
-            return Err("--gdn-batch-fused-norm requires --gdn-delta-replay".to_owned());
         }
         if self.options.gdn_delta_replay_v2 && !self.options.gdn_delta_replay {
             return Err("--gdn-delta-replay-v2 requires --gdn-delta-replay".to_owned());
@@ -3223,7 +3187,6 @@ fn mtp_drafter_options(
         fast_gpu_embed_ple_upload: false,
         gdn_delta_replay: false,
         gdn_delta_replay_v2: false,
-        gdn_batch_fused_norm: false,
         gdn_linear_conv_window_commit: false,
         fast_presence_topk20: false,
         fast_batch_topk: false,
@@ -3247,7 +3210,6 @@ fn mtp_drafter_options(
         qwen_fused_shared_down: config.options.qwen_fused_shared_down,
         qwen_fused_shared_down_n16: config.options.qwen_fused_shared_down_n16,
         qwen_small_bf16_tc: config.options.qwen_small_bf16_tc,
-        qwen_in_proj_ba_main_tc: config.options.qwen_in_proj_ba_main_tc,
         small_gemm_prepack_b: config.options.small_gemm_prepack_b,
         small_gemm_cuda_kernels: config.options.small_gemm_cuda_kernels.clone(),
         mtp_fc_w8a16: config.options.mtp_fc_w8a16,
@@ -3435,31 +3397,20 @@ fn load_engine_with<'ctx>(
     let draft_head_additional_device_bytes =
         draft_head_additional_device_bytes(config, draft_vocab.as_deref());
 
-    let ordered_io = config.options.fast_startup_ordered_io;
-    let overlapped_startup = config.fast_startup_parallel || ordered_io;
-    let parallel_ranks = config.parallel_rank_load
+    let fast_startup_parallel = config.fast_startup_parallel;
+    let rank_hash_workers = if fast_startup_parallel
+        && config.parallel_rank_load
         && config.device0 != config.device1
-        && !config.options.cublaslt_autotune_startup;
-    let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-    let rank_hash_workers = (overlapped_startup && parallel_ranks)
-        .then_some(cpus.div_euclid(2).max(if ordered_io { 1 } else { 2 }));
-    let rank_budget = rank_hash_workers.unwrap_or(cpus);
-    let deferred_workers = if ordered_io {
-        (rank_budget / 4).clamp(1, 4)
-    } else {
-        4
-    };
-    let rank0_workers = if ordered_io {
-        let available = rank_budget.saturating_sub(deferred_workers).max(1);
+        && !config.options.cublaslt_autotune_startup
+    {
         Some(
-            config
-                .options
-                .startup_hash_workers
-                .unwrap_or(available)
-                .min(available),
+            std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .div_euclid(2)
+                .max(2),
         )
     } else {
-        rank_hash_workers.or(config.options.startup_hash_workers)
+        None
     };
     let host_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
     let (rank0_layers, rank1_layers) = pp_layer_ranges(config.pp_split)?;
@@ -3486,17 +3437,17 @@ fn load_engine_with<'ctx>(
         },
         mtp_tree_implicit_short_selection: batched_drafter
             && config.options.mtp_tree_implicit_short_selection,
-        fast_startup_single_pass: overlapped_startup || config.options.fast_startup_single_pass,
-        startup_hash_workers: rank0_workers,
+        fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
+        startup_hash_workers: rank_hash_workers.or(config.options.startup_hash_workers),
         ..config.options.clone()
     };
-    let prevalidate_rank1 = (!overlapped_startup).then_some(rank1_package);
+    let prevalidate_rank1 = (!fast_startup_parallel).then_some(rank1_package);
     let (rank0, (rank1, drafter, shared_cublaslt_tuning)) = run_with_prevalidated_packages_opt(
         prevalidate_rank1,
-        config.mtp_package.as_deref().filter(|_| !ordered_io),
+        config.mtp_package.as_deref(),
         PREVALIDATE_MAX_WORKERS,
         |prevalidator| {
-            let (eager_mapped0, eager_options0) = if overlapped_startup {
+            let (eager_mapped0, eager_options0) = if fast_startup_parallel {
                 (None, None)
             } else {
                 let mapped0 = MappedFile::open(rank0_package)?;
@@ -3519,7 +3470,7 @@ fn load_engine_with<'ctx>(
                 config,
                 Context::new,
                 move |context0| {
-                    let rank0 = if overlapped_startup {
+                    let rank0 = if fast_startup_parallel {
                         let mapped0 = MappedFile::open(rank0_package)?;
                         let pkg0 = ExecutionPackage::parse(mapped0.bytes())?;
                         let (options0, deferred_ple, _) =
@@ -3530,8 +3481,7 @@ fn load_engine_with<'ctx>(
                             )?;
                         if let Some(deferred) = deferred_ple {
                             let (load_res, ple_res) = std::thread::scope(|scope| {
-                                let ple_handle =
-                                    scope.spawn(move || deferred.verify(deferred_workers));
+                                let ple_handle = scope.spawn(move || deferred.verify(4));
                                 let load_res = Layer0Executor::load_with_options(
                                     context0, pkg0, kernels, &options0,
                                 );
@@ -3613,13 +3563,13 @@ fn load_engine_with<'ctx>(
                             MtpTreeConfig::default()
                         },
                         defer_replaced_lm_head_drop: defer_lm_head_drop,
-                        fast_startup_single_pass: overlapped_startup
+                        fast_startup_single_pass: fast_startup_parallel
                             || config.options.fast_startup_single_pass,
                         startup_hash_workers: rank_hash_workers
                             .or(config.options.startup_hash_workers),
                         ..config.options.clone()
                     };
-                    let mut rank1 = if overlapped_startup {
+                    let mut rank1 = if fast_startup_parallel {
                         let mapped1 = MappedFile::open(rank1_package)?;
                         let pkg1 = ExecutionPackage::parse(mapped1.bytes())?;
                         let (options1, _) = open_host_tensors_from_manifest_shared_cache(
@@ -3693,36 +3643,17 @@ fn load_engine_with<'ctx>(
                     if defer_lm_head_drop && config.options.draft_head != DraftHead::W4a16 {
                         rank1.drop_replaced_bf16_lm_head();
                     }
-                    let validated_mtp = prevalidator.take_mtp()?;
-                    let mapped_mtp = config
-                        .mtp_package
-                        .as_deref()
-                        .filter(|_| ordered_io)
-                        .map(MappedFile::open)
-                        .transpose()?;
-                    let raw_mtp = mapped_mtp
-                        .as_ref()
-                        .map(|mapped| ExecutionPackage::parse(mapped.bytes()))
-                        .transpose()?;
-                    let mtp_manifest = raw_mtp
-                        .as_ref()
-                        .map(ExecutionPackage::manifest)
-                        .or_else(|| validated_mtp.as_ref().map(|package| package.manifest()));
-                    let drafter = match mtp_manifest {
-                        Some(manifest) => {
-                            let mut options = mtp_drafter_options(
+                    let drafter = match prevalidator.take_mtp()? {
+                        Some(validated_mtp) => {
+                            let options = mtp_drafter_options(
                                 config,
                                 draft_vocab.clone(),
                                 shared_cublaslt_tuning.clone(),
                                 batched_drafter,
                             );
-                            if ordered_io {
-                                options.startup_hash_workers =
-                                    rank_hash_workers.or(options.startup_hash_workers);
-                            }
-                            let (options, _) = if overlapped_startup {
+                            let (options, _) = if fast_startup_parallel {
                                 open_host_tensors_from_manifest_shared_cache(
-                                    manifest,
+                                    validated_mtp.manifest(),
                                     &options,
                                     &host_cache,
                                 )?
@@ -3731,7 +3662,9 @@ fn load_engine_with<'ctx>(
                                     .lock()
                                     .expect("verified host cache mutex poisoned");
                                 open_host_tensors_from_manifest_cached(
-                                    manifest, &options, &mut guard,
+                                    validated_mtp.manifest(),
+                                    &options,
+                                    &mut guard,
                                 )?
                             };
                             let host = options.host_tensors.clone().ok_or(
@@ -3756,28 +3689,16 @@ fn load_engine_with<'ctx>(
                             } else {
                                 None
                             };
-                            let already_cached = cache_used + rank1.prefill_dequant_cache_bytes();
-                            let (mut executor, _) = if let Some(package) = raw_mtp {
-                                Layer0Executor::load_with_shared_scratch(
-                                    context1,
-                                    package,
-                                    kernels,
-                                    &options,
-                                    shared_qsa_step,
-                                    shared_marlin_dequant,
-                                    already_cached,
-                                )?
-                            } else {
+                            let (mut executor, _) =
                                 Layer0Executor::load_validated_with_shared_scratch(
                                     context1,
-                                    validated_mtp.expect("validated MTP package"),
+                                    validated_mtp,
                                     kernels,
                                     &options,
                                     shared_qsa_step,
                                     shared_marlin_dequant,
-                                    already_cached,
-                                )?
-                            };
+                                    cache_used + rank1.prefill_dequant_cache_bytes(),
+                                )?;
                             if let Some(table) = executor.export_cublaslt_tuning()
                                 && !table.entries.is_empty()
                             {

@@ -52,10 +52,6 @@ ptxas info    : Compiling entry function 'bf16_gemm_tc_m8_small_n_sk_cuda' for '
 ptxas info    : Function properties for bf16_gemm_tc_m8_small_n_sk_cuda
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 54 registers, 1156 bytes smem, 412 bytes cmem[0]
-ptxas info    : Compiling entry function 'bf16_gemm_tc_small_n_sk_cuda' for 'sm_80'
-ptxas info    : Function properties for bf16_gemm_tc_small_n_sk_cuda
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 36 registers, 4096 bytes smem, 392 bytes cmem[0]
 """
 
 
@@ -138,7 +134,7 @@ class SmallGemmCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / small_gemm_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 10)
+            self.assertEqual(len(manifest["kernels"]), 9)
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
@@ -151,7 +147,6 @@ class SmallGemmCudaPackTest(unittest.TestCase):
                     "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
                     "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda",
                     "bf16_gemm_tc_m8_small_n_sk_cuda",
-                    small_gemm_cuda.SMALL_N_KERNEL,
                 ],
             )
             for kernel, (_name, expected_ntile, expected_grid, expected_stages, expected_args) in zip(
@@ -165,20 +160,18 @@ class SmallGemmCudaPackTest(unittest.TestCase):
                     kernel["arguments"],
                     [{"name": n, "type": t} for n, t in expected_args],
                 )
-                is_main_tc = _name == small_gemm_cuda.SMALL_N_KERNEL
-                warps = 8 if is_main_tc else 4
-                self.assertEqual(kernel["num_warps"], warps)
+                self.assertEqual(kernel["num_warps"], 4)
                 self.assertEqual(kernel["num_stages"], expected_stages)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
                 self.assertEqual(kernel["grid"], expected_grid)
                 self.assertEqual(kernel["cubin"], small_gemm_cuda.CUBIN_NAME)
                 self.assertEqual(kernel["sha256"], expected_sha)
-                self.assertEqual(kernel["constexprs"]["MAX_M"], 64 if is_main_tc else 8)
+                self.assertEqual(kernel["constexprs"]["MAX_M"], 8)
                 self.assertEqual(kernel["constexprs"]["N_TILE"], expected_ntile)
-                self.assertEqual(kernel["constexprs"]["K_WARPS"], warps)
+                self.assertEqual(kernel["constexprs"]["K_WARPS"], 4)
                 self.assertEqual(kernel["constexprs"]["K_ALIGN"], 64)
                 self.assertEqual(kernel["constexprs"]["N_ALIGN"], 8)
-                self.assertEqual(kernel["constexprs"]["THREADS"], warps * 32)
+                self.assertEqual(kernel["constexprs"]["THREADS"], 128)
                 self.assertEqual(kernel["ptxas"]["stack_frame_bytes"], 0)
                 self.assertEqual(kernel["ptxas"]["spill_stores_bytes"], 0)
                 self.assertEqual(kernel["ptxas"]["spill_loads_bytes"], 0)
@@ -202,7 +195,7 @@ class SmallGemmCudaPackTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertIn("wrote 10 kernels", proc.stdout)
+            self.assertIn("wrote 9 kernels", proc.stdout)
             saved = json.loads((out_dir2 / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved, manifest)
 
@@ -275,7 +268,6 @@ class SmallGemmCudaPackTest(unittest.TestCase):
                     "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
                     "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda",
                     "bf16_gemm_tc_m8_small_n_sk_cuda",
-                    small_gemm_cuda.SMALL_N_KERNEL,
                 ],
             )
             self.assertEqual(plan["m_values"], [1, 2, 3, 4, 5, 6, 7, 8])

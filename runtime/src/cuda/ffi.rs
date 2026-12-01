@@ -2301,7 +2301,6 @@ pub(crate) mod mock {
                     | "bf16_silu_mul_gemm_tc_m8_n16_cuda"
                     | "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda"
                     | "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda" => (8, &[3, 4, 5, 6, 7]),
-                    "bf16_gemm_tc_small_n_sk_cuda" => (7, &[3, 4, 5, 6]),
                     "bf16_gemm_tc_m8_small_n_sk_cuda" => (10, &[5, 6, 7, 8, 9]),
                     "bf16_repack_b_tc_m8_cuda" => (4, &[2, 3]),
                     // Triton expert projections, for the hybrid backend's
@@ -2333,15 +2332,12 @@ pub(crate) mod mock {
                     "gdn_gated_rms_norm_cuda" => (7, &[4, 5, 6]),
                     "gdn_batch_commit_restore_cuda" => (15, &[10, 11, 12, 13, 14]),
                     "gdn_chunk64_wy_prep_cuda" => (12, &[]),
-                    "gdn_chunk64_wy_prep_v5_cuda" | "gdn_chunk64_wy_prep_v6_cuda" => (14, &[]),
+                    "gdn_chunk64_wy_prep_v5_cuda" => (14, &[]),
                     "gdn_chunk64_state_scan_cuda" | "gdn_chunk64_state_scan_v4_cuda" => (13, &[]),
-                    "gdn_chunk64_state_scan_v5_cuda" | "gdn_chunk64_state_scan_v6_cuda" => {
-                        (14, &[])
-                    }
+                    "gdn_chunk64_state_scan_v5_cuda" => (14, &[]),
                     "gdn_conv_prepare_ba_prefill_cuda"
                     | "gdn_conv_prepare_ba_prefill_v4_cuda"
-                    | "gdn_conv_prepare_ba_prefill_v5_cuda"
-                    | "gdn_conv_prepare_ba_prefill_v6_cuda" => (22, &[15, 16, 17, 18, 19]),
+                    | "gdn_conv_prepare_ba_prefill_v5_cuda" => (22, &[15, 16, 17, 18, 19]),
                     "gdn_restore_conv_kernel" => (4, &[]),
                     "qsa_ring_snapshot_kernel" => (5, &[]),
                     "mtp_hidden_norm_kernel" => (8, &[7]),
@@ -2391,7 +2387,6 @@ pub(crate) mod mock {
                     "qsa_prefill_attn_direct_cuda" | "qsa_prefill_attn_split_cuda" => {
                         (14, &[6, 11, 12, 13])
                     }
-                    "qsa_prefill_attn_tc_v2_cuda" => (17, &[6, 11, 12, 13, 14, 16]),
                     "qsa_prefill_attn_tc_cuda" => (15, &[6, 11, 12, 13, 14]),
                     "qsa_prefill_attn_merge_cuda" => (5, &[4]),
                     "_tile_topk" => (5, &[1, 4]),

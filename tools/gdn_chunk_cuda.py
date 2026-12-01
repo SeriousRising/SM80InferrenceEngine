@@ -36,20 +36,15 @@ GDN_CONV_STATE_STRIDE = 7
 GDN_CONV_STATE_SEQ_STRIDE = GDN_CONV_DIM * GDN_CONV_STATE_STRIDE
 GDN_BA_STRIDE = 2 * GDN_HV
 MAX_STATIC_SMEM_BYTES = 32 * 1024
-WY_PREP_V6_SHARED_BYTES = 58_384
-STATE_SCAN_V6_SHARED_BYTES = 57_872
 
 WY_PREP_KERNEL = "gdn_chunk64_wy_prep_cuda"
 WY_PREP_V5_KERNEL = "gdn_chunk64_wy_prep_v5_cuda"
-WY_PREP_V6_KERNEL = "gdn_chunk64_wy_prep_v6_cuda"
 STATE_SCAN_KERNEL = "gdn_chunk64_state_scan_cuda"
 STATE_SCAN_V4_KERNEL = "gdn_chunk64_state_scan_v4_cuda"
 STATE_SCAN_V5_KERNEL = "gdn_chunk64_state_scan_v5_cuda"
-STATE_SCAN_V6_KERNEL = "gdn_chunk64_state_scan_v6_cuda"
 CONV_PREPARE_BA_PREFILL_KERNEL = "gdn_conv_prepare_ba_prefill_cuda"
 CONV_PREPARE_BA_PREFILL_V4_KERNEL = "gdn_conv_prepare_ba_prefill_v4_cuda"
 CONV_PREPARE_BA_PREFILL_V5_KERNEL = "gdn_conv_prepare_ba_prefill_v5_cuda"
-CONV_PREPARE_BA_PREFILL_V6_KERNEL = "gdn_conv_prepare_ba_prefill_v6_cuda"
 
 WY_PREP_ARGUMENTS: list[tuple[str, str]] = [
     ("decay", "*fp32"),
@@ -254,33 +249,6 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         f"(cdiv(M, 64), B * {GDN_CONV_CHUNKS}, 1)",
         CONV_PREPARE_BA_PREFILL_CONSTEXPRS,
     ),
-    (
-        WY_PREP_V6_KERNEL,
-        [(name, "*bf16" if name == "k" else kind) for name, kind in WY_PREP_V5_ARGUMENTS],
-        GDN_NUM_WARPS,
-        WY_PREP_V6_SHARED_BYTES,
-        f"(cdiv(M, 64), B * {GDN_H}, 1)",
-        WY_PREP_CONSTEXPRS,
-    ),
-    (
-        STATE_SCAN_V6_KERNEL,
-        [(name, "*bf16" if name == "k" else kind) for name, kind in STATE_SCAN_V5_ARGUMENTS],
-        GDN_NUM_WARPS,
-        STATE_SCAN_V6_SHARED_BYTES,
-        f"({GDN_V_TILES}, B * 48, 1)",
-        STATE_SCAN_CONSTEXPRS,
-    ),
-    (
-        CONV_PREPARE_BA_PREFILL_V6_KERNEL,
-        [
-            (name, "*bf16" if name == "k_ptr" else kind)
-            for name, kind in CONV_PREPARE_BA_PREFILL_V5_ARGUMENTS
-        ],
-        GDN_NUM_WARPS,
-        0,
-        f"(cdiv(M, 64), B * {GDN_CONV_CHUNKS}, 1)",
-        CONV_PREPARE_BA_PREFILL_CONSTEXPRS,
-    ),
 ]
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
@@ -367,7 +335,6 @@ def verify_ptxas_stats(
         missing = [name for name in expected_names if name not in ptxas_stats]
         if missing:
             raise RuntimeError(f"missing ptxas -v stats for kernels: {missing}")
-    dynamic_shared = {name: shared for name, _, _, shared, _, _ in KERNEL_CONFIGS}
     for name, info in ptxas_stats.items():
         stack = info.get("stack_frame_bytes", 0)
         stores = info.get("spill_stores_bytes", 0)
@@ -382,12 +349,9 @@ def verify_ptxas_stats(
             raise RuntimeError(
                 f"{name}: static shared memory {smem} B exceeds {max_smem_bytes} B limit"
             )
-        if smem + dynamic_shared.get(name, 0) > 64 * 1024:
-            raise RuntimeError(f"{name}: static + dynamic shared memory exceeds 64 KiB")
-        max_registers = 80 if name in (WY_PREP_V6_KERNEL, STATE_SCAN_V6_KERNEL) else 168
-        if not 0 < info.get("registers", 0) <= max_registers:
+        if not 0 < info.get("registers", 0) <= 168:
             raise RuntimeError(
-                f"{name}: expected register count in 1..{max_registers}, got {info.get('registers', 0)}"
+                f"{name}: expected register count in 1..168, got {info.get('registers', 0)}"
             )
 
 
@@ -490,11 +454,6 @@ class GdnChunkCudaDriver:
             ctypes.c_int,
             ctypes.c_void_p,
         ]
-        self.lib.cuFuncSetAttribute.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-        ]
         self.lib.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
             *([ctypes.c_uint] * 7),
@@ -538,10 +497,6 @@ class GdnChunkCudaDriver:
                         ctypes.byref(fn), modules[cubin_name], spec["entry_symbol"].encode()
                     )
                 )
-                shared = spec["shared_memory_bytes"]
-                if shared > 48 * 1024:
-                    # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
-                    self.check(self.lib.cuFuncSetAttribute(fn, 8, shared))
                 functions[spec["name"]] = (spec, fn)
         except Exception:
             for module in modules.values():

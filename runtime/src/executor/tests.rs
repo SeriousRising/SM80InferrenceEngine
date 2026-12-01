@@ -11,7 +11,7 @@ const REAL_MANIFEST: &str = include_str!("../../../docs/kernels-layer0.manifest.
 pub(super) struct Directory(pub(super) PathBuf);
 
 impl Directory {
-    pub(super) fn new() -> Self {
+    fn new() -> Self {
         let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "sm80-layer0-executor-{}-{sequence}",
@@ -1636,63 +1636,6 @@ fn gdn_decode_fast_manifest_compat_dispatch_graphs_and_zero_vram_delta() {
     assert_eq!(prefill_norm.arguments[6], QKVZ_WIDTH as u64);
     executor.commit(prefill_req, prefill_tokens - 1).unwrap();
     executor.release(prefill_req).unwrap();
-}
-
-#[test]
-fn small_gemm_cuda_main_stream_ba_avoids_the_gdn_fork() {
-    let ctx = context();
-    let package = package_with_gemm_weights();
-    let directory = kernels();
-    let dense = marlin_dense_kernels();
-    let gdn = gdn_cuda_kernels_v2(true, true);
-    let router = Directory::new();
-    super::router_cuda::write_mock_pack(&router.0);
-    let small = Directory::new();
-    small_gemm_cuda::write_mock_pack(&small.0);
-    let executor = load_with(
-        &ctx,
-        &package,
-        &directory,
-        &ExecutorOptions {
-            gemm: GemmBackend::MockCublas,
-            small_gemm: SmallGemm::Cublas,
-            w8a16_backend: W8a16Backend::Marlin,
-            marlin_dense_kernels: Some(dense.0.clone()),
-            gdn_kernels: GdnKernels::CudaWarp,
-            gdn_decode_fast: true,
-            gdn_cuda_kernels: Some(gdn.0.clone()),
-            moe_zero_copy_overlap: true,
-            router_cuda_kernels: Some(router.0.clone()),
-            qwen_in_proj_ba_main_tc: true,
-            small_gemm_cuda_kernels: Some(small.0.clone()),
-            max_step_tokens: Some(80),
-            ..ExecutorOptions::default()
-        },
-    )
-    .unwrap();
-    let aux = executor.moe_aux.as_ref().unwrap();
-
-    mock::clear_launches();
-    mock::clear_stream_log();
-    executor
-        .launch_gdn(0, 0, 64, 1, &executor.scratch.normed, false)
-        .unwrap();
-    let launches = mock::launches();
-    let ba = launches
-        .iter()
-        .find(|l| l.name == small_gemm_cuda::SMALL_N_KERNEL)
-        .unwrap();
-    assert_eq!(ba.grid, [12, 4, 1]);
-    assert_eq!(ba.block, [256, 1, 1]);
-    assert!(mock::launch_streams().contains(&(
-        small_gemm_cuda::SMALL_N_KERNEL.to_owned(),
-        executor.stream.raw_handle(),
-    )));
-    assert_eq!(ba.arguments[2], executor.scratch.ba.address());
-    assert!(!mock::stream_log().contains(&mock::StreamOp::Record {
-        stream: executor.stream.raw_handle(),
-        event: aux.fork_event.raw_handle(),
-    }));
 }
 
 #[test]
@@ -18862,7 +18805,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
-        gdn_chunk_hoisted_p: false,
+        gdn_chunk_v5: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: 256,
@@ -18884,7 +18827,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
-        gdn_chunk_hoisted_p: false,
+        gdn_chunk_v5: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: 80,
@@ -19875,7 +19818,6 @@ fn upload_device_group_parallel_multi_range_and_zero_tail() {
             sha256: sha256(slice),
         });
         sources.push(DeviceRangeSource {
-            shard_file_index: 0,
             file: if use_b { &handle_b } else { &handle_a },
             path: if use_b { &file_b } else { &file_a },
             offset: offset as u64,
@@ -19956,7 +19898,6 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
                 sha256: hash,
             });
             sources.push(DeviceRangeSource {
-                shard_file_index: 0,
                 file: &handle,
                 path: &file_path,
                 offset: offset as u64,
@@ -20050,7 +19991,6 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
             }],
         };
         let first_sources = vec![DeviceRangeSource {
-            shard_file_index: 0,
             file: &race_handle,
             path: &race_path,
             offset: 0,
@@ -20072,7 +20012,6 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
             }],
         };
         let second_sources = vec![DeviceRangeSource {
-            shard_file_index: 0,
             file: &race_handle,
             path: &race_path,
             offset: 0,
@@ -20140,7 +20079,6 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         }],
     };
     let range_only_src = vec![DeviceRangeSource {
-        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 0,
@@ -20212,7 +20150,6 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         }],
     };
     let eof_src = vec![DeviceRangeSource {
-        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 128,
@@ -20234,7 +20171,6 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         }],
     };
     let bad_hash_src = vec![DeviceRangeSource {
-        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 0,
@@ -20272,7 +20208,6 @@ fn upload_device_group_propagates_io_error_and_handles_edge_cases() {
         }],
     };
     let oversized_src = vec![DeviceRangeSource {
-        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 0,
@@ -20346,7 +20281,6 @@ fn device_group_uploader_ping_pong_overlaps_h2d_and_uploads_bit_exact() {
             }],
         };
         let src = vec![DeviceRangeSource {
-            shard_file_index: 0,
             file: &handle,
             path: &file_path,
             offset: offset as u64,
@@ -20554,7 +20488,6 @@ fn device_group_uploader_error_in_group2_drains_inflight_group1_cleanly() {
         }],
     };
     let group0_src = vec![DeviceRangeSource {
-        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 0,
@@ -20587,7 +20520,6 @@ fn device_group_uploader_error_in_group2_drains_inflight_group1_cleanly() {
         }],
     };
     let group1_src = vec![DeviceRangeSource {
-        shard_file_index: 0,
         file: &handle,
         path: &file_path,
         offset: 4096,
@@ -20651,7 +20583,6 @@ fn upload_device_group_equal_length_batches_and_error_precedence() {
                 sha256: sha256(slice),
             });
             sources.push(DeviceRangeSource {
-                shard_file_index: 0,
                 file: &handle,
                 path: &file_path,
                 offset: offset as u64,
@@ -22637,7 +22568,7 @@ fn qwen_wave_q15_chunk4096_vram_compat_and_mock_prefill() {
                 diagnostics: false,
                 fused_gdn: true,
                 gdn_chunk_cuda: true,
-                gdn_chunk_hoisted_p: false,
+                gdn_chunk_v5: false,
                 gdn_fused_norm: false,
                 small_gemm_fused: false,
                 flat: rows,
@@ -24957,7 +24888,7 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         diagnostics: false,
         fused_gdn: true,
         gdn_chunk_cuda: false,
-        gdn_chunk_hoisted_p: false,
+        gdn_chunk_v5: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: MAX_LARGE_STEP_TOKENS,
@@ -24980,7 +24911,7 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
-        gdn_chunk_hoisted_p: false,
+        gdn_chunk_v5: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: MAX_LARGE_STEP_TOKENS,
@@ -35106,7 +35037,7 @@ fn wave_v2a_gdn_linear_conv_window_commit_lifecycle() {
 }
 
 #[test]
-fn gdn_chunk_v5_v6_and_ple_prefill_cuda_vram_and_dispatch() {
+fn wave_v3_gdn_chunk_v5_and_ple_prefill_cuda_vram_and_dispatch() {
     mock::reset();
     let package = range_package(2, true);
     let directory = kernels();
@@ -35121,10 +35052,10 @@ fn gdn_chunk_v5_v6_and_ple_prefill_cuda_vram_and_dispatch() {
         let path = gdn_chunk_v4_dir.0.join("manifest.json");
         let mut manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        manifest["kernels"].as_array_mut().unwrap().retain(|k| {
-            let name = k["name"].as_str().unwrap_or("");
-            !name.contains("_v5_") && !name.contains("_v6_")
-        });
+        manifest["kernels"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|k| !k["name"].as_str().unwrap_or("").contains("_v5_"));
         std::fs::write(&path, manifest.to_string()).unwrap();
     }
     let router_v17_dir = Directory::new();
@@ -35219,61 +35150,6 @@ fn gdn_chunk_v5_v6_and_ple_prefill_cuda_vram_and_dispatch() {
         "--ple-prefill-cuda must have 0 B VRAM delta"
     );
 
-    let ctx_v6 = Context::with_driver(mock::driver(), 0).unwrap();
-    let mut v6_exec = load_range(
-        &ctx_v6,
-        &package,
-        &directory,
-        &ExecutorOptions {
-            gdn_prefill_chunk_v5: true,
-            gdn_prefill_chunk_v6: true,
-            ..base_opts.clone()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        v6_exec.footprint.allocated() - base_total,
-        gdn_chunk_cuda::GdnChunkCudaBackend::p_workspace_bytes(flat)
-    );
-    let request = v6_exec.acquire().unwrap();
-    v6_exec.initialize_fresh(request).unwrap();
-    mock::clear_launches();
-    v6_exec
-        .step_generation_prefill_timed(&[decode(request, 65)])
-        .unwrap();
-    let launches = mock::launches();
-    let [conv, wy, scan] = gdn_chunk_cuda::HoistedChunk::V6
-        .kernels()
-        .map(|name| launches.iter().find(|launch| launch.name == name).unwrap());
-    assert_eq!(wy.grid, [2, 16, 1]);
-    assert_eq!(conv.arguments[8], wy.arguments[3]);
-    assert_eq!(conv.arguments[8], scan.arguments[1]);
-    assert!(
-        gdn_chunk_cuda::HoistedChunk::V5
-            .kernels()
-            .iter()
-            .all(|name| launches.iter().all(|launch| launch.name != *name))
-    );
-    v6_exec.commit(request, 64).unwrap();
-
-    mock::clear_launches();
-    v6_exec
-        .step_generation_prefill_timed(&[decode(request, 32)])
-        .unwrap();
-    let launches = mock::launches();
-    assert!(
-        launches
-            .iter()
-            .any(|launch| launch.name == gdn_cuda::PREFILL_KERNEL)
-    );
-    assert!(
-        gdn_chunk_cuda::HoistedChunk::V6
-            .kernels()
-            .iter()
-            .all(|name| launches.iter().all(|launch| launch.name != *name))
-    );
-    v6_exec.commit(request, 31).unwrap();
-
     let ctx_v5 = Context::with_driver(mock::driver(), 0).unwrap();
     let mut v5_exec = load_range(
         &ctx_v5,
@@ -35288,7 +35164,7 @@ fn gdn_chunk_v5_v6_and_ple_prefill_cuda_vram_and_dispatch() {
     .unwrap();
     assert_eq!(
         v5_exec.footprint.allocated() - base_total,
-        gdn_chunk_cuda::GdnChunkCudaBackend::p_workspace_bytes(flat),
+        gdn_chunk_cuda::GdnChunkCudaBackend::v5_p_workspace_bytes(flat),
         "--gdn-prefill-chunk-v5 VRAM delta must equal exact flat * 6,144 B"
     );
 
@@ -35384,12 +35260,6 @@ fn gdn_chunk_v5_v6_and_ple_prefill_cuda_vram_and_dispatch() {
         v5_decode_names, base_decode_names,
         "Wave V3 prefill flags must cause zero changes on decode"
     );
-    mock::clear_launches();
-    v6_exec
-        .bench_step_generation(&[decode(request, 5)])
-        .unwrap();
-    let v6_decode_names: Vec<String> = mock::launches().into_iter().map(|l| l.name).collect();
-    assert_eq!(v6_decode_names, base_decode_names);
 }
 
 #[test]

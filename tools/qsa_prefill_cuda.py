@@ -22,9 +22,6 @@ HEAD_DIM = 256
 BN = 32
 TC_QM = 4
 TC_NUM_WARPS = 6
-TC_V2_KERNEL = "qsa_prefill_attn_tc_v2_cuda"
-TC_V2_NUM_WARPS = 12
-TC_V2_SHARED_BYTES = 61184
 PAGE = 64
 SEL_STRIDE = 2052
 QKV_STRIDE = 13952
@@ -50,12 +47,6 @@ ATTN_ARGUMENTS: list[tuple[str, str]] = [
 TC_ATTN_ARGUMENTS: list[tuple[str, str]] = [
     *ATTN_ARGUMENTS,
     ("num_tokens", "i32"),
-]
-
-TC_V2_ATTN_ARGUMENTS: list[tuple[str, str]] = [
-    *TC_ATTN_ARGUMENTS,
-    ("positions_ptr", "*i32"),
-    ("selections_sorted", "i32"),
 ]
 
 MERGE_ARGUMENTS: list[tuple[str, str]] = [
@@ -130,14 +121,6 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         f"(cdiv(M, {TC_QM}), 2, 1)",
         TC_ATTN_CONSTEXPRS,
     ),
-    (
-        TC_V2_KERNEL,
-        TC_V2_ATTN_ARGUMENTS,
-        TC_V2_NUM_WARPS,
-        TC_V2_SHARED_BYTES,
-        f"(cdiv(M, {TC_QM}), 2, 1)",
-        TC_ATTN_CONSTEXPRS,
-    ),
 ]
 
 
@@ -145,7 +128,7 @@ def _arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path, *, fast_exp2: bool = True) -> dict:
+def compile_cubin(nvcc: str, source: Path, output: Path, *, fast_exp2: bool = False) -> dict:
     flags = ["-DQSA_PREFILL_FAST_EXP2"] if fast_exp2 else []
     _, stats = compile_sm80_cubin(nvcc, source, output.resolve(), *flags)
     if fast_exp2:
@@ -180,7 +163,7 @@ def manifest_for_digest(sha256_hex: str) -> dict[str, Any]:
     }
 
 
-def build_qsa_prefill_cuda(out: Path, nvcc: str | None = None, *, fast_exp2: bool = True) -> dict[str, Any]:
+def build_qsa_prefill_cuda(out: Path, nvcc: str | None = None, *, fast_exp2: bool = False) -> dict[str, Any]:
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(

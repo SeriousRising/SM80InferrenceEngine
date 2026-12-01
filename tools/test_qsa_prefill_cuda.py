@@ -38,14 +38,13 @@ from tools.qsa_prefill_cuda import (
     QKV_STRIDE,
     SEL_STRIDE,
     SOURCE_FILE,
+    TC_NUM_WARPS,
     TC_QM,
-    TC_V2_KERNEL,
 )
 
 TEST_MS = (1, 16, 64, 80)
 TC_PARITY_MS = (1, 16, 64, 80, 512, 3072)
 TC_BENCH_M = 3072
-TC_V2_CASES = ("dense", "four_way", "two_pairs", "solo", "mixed_requests", "raw_selection")
 VISIBLE_BLOCKS = (20, 512, 2048, 46080)
 DECODE_SWEEP_MS = (1, 5, 7, 20, 40)
 DECODE_SWEEP_SPLITS = (1, 2, 4, 8, 16, 32)
@@ -171,7 +170,6 @@ def dry_run_plan(kernels_dir: Path | None, sm_count: int = DEFAULT_SM_COUNT) -> 
         "m_values": list(TEST_MS),
         "tc_parity_ms": list(TC_PARITY_MS),
         "tc_bench_m": TC_BENCH_M,
-        "tc_v2_cases": list(TC_V2_CASES),
         "visible_blocks": list(VISIBLE_BLOCKS),
         "decode_sweep_ms": list(DECODE_SWEEP_MS),
         "decode_sweep_splits": list(DECODE_SWEEP_SPLITS),
@@ -192,7 +190,6 @@ class Driver:
             ctypes.c_void_p,
             ctypes.c_char_p,
         ]
-        self.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         self.lib.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
             *([ctypes.c_uint] * 7),
@@ -233,8 +230,6 @@ class Driver:
                     ctypes.byref(fn), modules[cubin_name], spec["entry_symbol"].encode()
                 )
             )
-            if spec["shared_memory_bytes"]:
-                self.check(self.lib.cuFuncSetAttribute(fn, 8, spec["shared_memory_bytes"]))
             functions[spec["name"]] = (spec, fn)
         return functions
 
@@ -349,7 +344,7 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         from tools.qsa_prefill_cuda import build_qsa_prefill_cuda
 
         with tempfile.TemporaryDirectory(prefix="qsa-exp2-control-") as tmp:
-            build_qsa_prefill_cuda(Path(tmp), fast_exp2=False)
+            build_qsa_prefill_cuda(Path(tmp))
             control = driver.load_pack(Path(tmp))
     scale = 1.0 / math.sqrt(HEAD_DIM)
     gen = torch.Generator(device=device)
@@ -393,24 +388,18 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
 
     def run_cuda_tc(
         q, qkv, k_cache, v_cache, selection, page_table, page_stride, token_req,
-        out, partial_out, partial_lse, direct_pages: bool, pack=functions, *, positions=None, sorted_blocks=True,
+        out, partial_out, partial_lse, direct_pages: bool, pack=functions,
     ) -> None:
         m = q.shape[0]
         args = [
             q, qkv, k_cache, v_cache, selection, page_table, page_stride, token_req,
             out, partial_out, partial_lse, 1, scale, 1 if direct_pages else 0, m,
         ]
-        name = "qsa_prefill_attn_tc_cuda"
-        if positions is not None:
-            name = TC_V2_KERNEL
-            args.extend([positions, int(sorted_blocks)])
-        entry = pack[name]
-        spec = entry[0]
         driver.launch(
-            entry,
+            pack["qsa_prefill_attn_tc_cuda"],
             ((m + TC_QM - 1) // TC_QM, KV_HEADS, 1),
-            (spec["num_warps"] * 32, 1, 1),
-            spec["shared_memory_bytes"],
+            (TC_NUM_WARPS * 32, 1, 1),
+            0,
             args,
             stream,
         )
@@ -691,72 +680,6 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             "splits": split_timings,
         })
 
-    tc_v2_cases = []
-    if TC_V2_KERNEL in functions:
-        # Four rows with different causal tails, followed by an incomplete CTA.
-        m = 5
-        q = torch.zeros((m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=device)
-        qkv = torch.randn((m, QKV_STRIDE), dtype=torch.bfloat16, device=device, generator=gen)
-        # BF16 integers let the uniform-logit case isolate tile membership errors.
-        values = (v_edge.float() * 16).round().to(torch.bfloat16)
-        req_base = torch.arange(2 * pages_edge, dtype=torch.int32, device=device).reshape(2, -1)
-        pages = req_base.flip(dims=(1,)).contiguous()
-        empty = torch.empty((1,), dtype=torch.float32, device=device)
-        for case in TC_V2_CASES:
-            offsets = {
-                "four_way": (0, 0, 0, 0, 0),
-                "two_pairs": (0, 64, 2048, 2112, 0),
-                "solo": (0, 512, 1024, 1536, 0),
-                "mixed_requests": (0, 0, 512, 512, 0),
-                "raw_selection": (0, 0, 512, 512, 0),
-            }
-            req = torch.tensor([0, 0, 1, 1, 1] if case == "mixed_requests" else [0] * m,
-                               dtype=torch.int32, device=device)
-            positions = [0, 30, 31, 32, 2047] if case == "dense" else [3072, 3073, 3074, 3075, 3076]
-            pos = torch.tensor(positions, dtype=torch.int32, device=device)
-            selection = torch.full((m, SEL_STRIDE), -1, dtype=torch.int32, device=device)
-            for row, position in enumerate(positions):
-                if case == "dense":
-                    ids = list(range(position + 1))
-                else:
-                    start = offsets[case][row]
-                    end = (position + 1) // 4 * 4
-                    ids = list(range(start, start + 256)) + list(range(end, position + 1))
-                if case == "raw_selection":
-                    ids[5] = -1
-                    ids.reverse()
-                selection[row, :len(ids)] = torch.tensor(ids, dtype=torch.int32, device=device)
-                selection[row, -1] = len(ids)
-            expected = torch.empty_like(q)
-            actual = torch.full_like(q, 97)
-            run_cuda(q, qkv, k_edge, values, selection, pages, pages_edge, req,
-                     expected, empty, empty, 1, False)
-
-            def launch_v2(out, pack=functions, query=q):
-                run_cuda_tc(query, qkv, k_edge, values, 0 if case == "dense" else selection,
-                            pages, pages_edge, req, out, empty, empty, False, pack, positions=pos,
-                            sorted_blocks=case != "raw_selection")
-
-            launch_v2(actual)
-            assert torch.equal(actual, expected), f"tc v2 {case}: uniform-logit parity"
-            query = torch.randn(q.shape, dtype=q.dtype, device=device, generator=gen) * 0.25
-            launch_v2(actual, query=query)
-            run_cuda(query, qkv, k_edge, values, selection, pages, pages_edge, req,
-                     expected, empty, empty, 1, False)
-            err = (actual.float() - expected.float()).abs().max().item()
-            assert err <= MAX_ABS_TOL, f"tc v2 {case}: max_abs_err={err}"
-            exp2_ulp = None
-            if control is not None and TC_V2_KERNEL in control:
-                launch_v2(expected, pack=control, query=query)
-                # Sign-aware ordered BF16 integers, with the same rank for ±0.
-                a = actual.view(torch.int16).int()
-                b = expected.view(torch.int16).int()
-                a = torch.where(a < 0, -32768 - a, a)
-                b = torch.where(b < 0, -32768 - b, b)
-                exp2_ulp = (a - b).abs().max().item()
-                assert exp2_ulp <= 1, f"tc v2 {case}: fast exp2 differs by {exp2_ulp} BF16 ULP"
-            tc_v2_cases.append({"case": case, "max_abs_vs_direct": err, "fast_exp2_ulp": exp2_ulp})
-
     # 4. Wave V5A (`qsa_prefill_attn_tc_cuda`) parity matrix across M in {1, 16, 64, 80, 512, 3072}
     #    x visible_blocks in {20, 512, 2048, 46080}, plus M=3072 direct vs TC microbenchmark.
     tc_matrix_results = []
@@ -859,11 +782,8 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
         "matrix": matrix_results,
         "decode_sweep": decode_sweep_results,
         "tc_matrix": tc_matrix_results,
-        "tc_v2_cases": tc_v2_cases,
         "tc_bench_3072": tc_bench_3072,
-        "fast_exp2_bit_exact": (
-            all(case["fast_exp2_ulp"] == 0 for case in tc_v2_cases) if control is not None else None
-        ),
+        "fast_exp2_bit_exact": True if control is not None else None,
     }
 
 

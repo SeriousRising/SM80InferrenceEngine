@@ -186,6 +186,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         require_up_repacked: bool,
         require_v5: bool,
         require_gated_mix_chunks: bool,
+        down_epilogue_enabled: bool,
         max_m: usize,
     ) -> Result<Self, ExecutorError> {
         if !mode.is_enabled() {
@@ -311,6 +312,9 @@ impl<'ctx> HcCudaBackend<'ctx> {
         let images = super::manifest::verify_cubins(directory, specs.values())?;
         let mut modules = HashMap::new();
         for spec in specs.values() {
+            if spec.name == DOWN_EPILOGUE_KERNEL && !down_epilogue_enabled {
+                continue;
+            }
             if !modules.contains_key(&spec.cubin) {
                 modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
             }
@@ -1919,6 +1923,57 @@ mod tests {
     }
 
     #[test]
+    fn down_epilogue_resolution_is_opt_in() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let pack = TempDir::new("down-epilogue");
+        write_mock_pack(&pack.0);
+        let path = pack.0.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut entry = manifest["kernels"][0].clone();
+        entry["name"] = DOWN_EPILOGUE_KERNEL.into();
+        entry["entry_symbol"] = DOWN_EPILOGUE_KERNEL.into();
+        entry["arguments"] = serde_json::json!([
+            {"name": "x_ptr", "type": "*bf16"},
+            {"name": "lowrank_out_ptr", "type": "*bf16"},
+            {"name": "injection_out_ptr", "type": "*bf16"},
+            {"name": "down_n", "type": "i32"},
+        ]);
+        entry["grid"] = "(M, 1, 1)".into();
+        entry["num_warps"] = 3.into();
+        let kernels = manifest["kernels"].as_array_mut().unwrap();
+        let baseline_lookups = kernels.len();
+        kernels.push(entry);
+        std::fs::write(path, manifest.to_string()).unwrap();
+
+        for enabled in [false, true] {
+            mock::clear_calls();
+            let backend = HcCudaBackend::load(
+                &ctx,
+                &stream,
+                &pack.0,
+                QwenHcCudaMode::Bf16,
+                false,
+                false,
+                false,
+                enabled,
+                HC_CUDA_DEFAULT_MAX_M,
+            )
+            .unwrap();
+            assert_eq!(backend.has_down_epilogue(), enabled);
+            assert_eq!(
+                mock::calls()
+                    .into_iter()
+                    .filter(|op| *op == mock::Operation::ModuleGetFunction)
+                    .count(),
+                baseline_lookups + usize::from(enabled),
+            );
+        }
+    }
+
+    #[test]
     fn load_validates_manifest_sha_abi_grid_and_launches_all_five_kernels() {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
@@ -1932,6 +1987,7 @@ mod tests {
             &stream,
             &valid.0,
             QwenHcCudaMode::Off,
+            false,
             false,
             false,
             false,
@@ -1950,6 +2006,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -1966,6 +2023,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -1979,6 +2037,7 @@ mod tests {
             &stream,
             &valid.0,
             QwenHcCudaMode::Bf16,
+            false,
             false,
             false,
             false,
@@ -1996,6 +2055,7 @@ mod tests {
             &valid.0,
             QwenHcCudaMode::W8a16,
             true,
+            false,
             false,
             false,
             64,
@@ -2018,6 +2078,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
@@ -2031,6 +2092,7 @@ mod tests {
             &legacy5.0,
             QwenHcCudaMode::W8a16,
             true,
+            false,
             false,
             false,
             HC_CUDA_DEFAULT_MAX_M,
@@ -2053,6 +2115,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
@@ -2067,6 +2130,7 @@ mod tests {
             QwenHcCudaMode::W8a16,
             true,
             true,
+            false,
             false,
             HC_CUDA_DEFAULT_MAX_M,
         )
@@ -2088,6 +2152,7 @@ mod tests {
             true,
             true,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
@@ -2101,6 +2166,7 @@ mod tests {
             QwenHcCudaMode::W8a16,
             true,
             true,
+            false,
             false,
             64,
         )
@@ -2122,6 +2188,7 @@ mod tests {
             true,
             true,
             false,
+            false,
             64,
         )
         .unwrap();
@@ -2135,6 +2202,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             64,
         )
         .err()
@@ -2153,6 +2221,7 @@ mod tests {
             &stream,
             &corrupt.0,
             QwenHcCudaMode::Bf16,
+            false,
             false,
             false,
             false,
@@ -2176,6 +2245,7 @@ mod tests {
             &stream,
             &bad_abi.0,
             QwenHcCudaMode::Bf16,
+            false,
             false,
             false,
             false,
@@ -2205,6 +2275,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -2228,6 +2299,7 @@ mod tests {
             &stream,
             &bad_down_grid.0,
             QwenHcCudaMode::Bf16,
+            false,
             false,
             false,
             false,
@@ -2257,6 +2329,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .err()
@@ -2277,6 +2350,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             HC_CUDA_DEFAULT_MAX_M,
         )
         .unwrap();
@@ -2304,6 +2378,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             64,
         )
         .unwrap();

@@ -44,14 +44,12 @@ pub(crate) const TC_M8_SILU_MUL_N8_PREPACKED_KERNEL: &str =
     "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda";
 pub(crate) const TC_M8_SILU_MUL_N16_PREPACKED_KERNEL: &str =
     "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda";
-pub(crate) const SMALL_N_KERNEL: &str = "bf16_gemm_tc_small_n_sk_cuda";
-pub(crate) const SMALL_N_MAX_M: u32 = 64;
-const SMALL_N_WARPS: u32 = 8;
 pub(crate) const TC_M8_SMALL_N_SK_KERNEL: &str = "bf16_gemm_tc_m8_small_n_sk_cuda";
 const CUBIN_NAME: &str = "small_gemm_cuda.cubin";
 
 pub(crate) const TC_M8_MAX_M: u32 = 8;
 pub(crate) const TC_M8_K_WARPS: u32 = 4;
+pub(crate) const TC_M8_THREADS: u32 = TC_M8_K_WARPS * 32;
 pub(crate) const TC_M8_K_ALIGN: u32 = 64;
 pub(crate) const TC_M8_N_ALIGN: u32 = 8;
 pub(crate) const TC_M8_N8_TILE: u32 = 8;
@@ -188,10 +186,6 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
                 .contains_key(TC_M8_SILU_MUL_N16_PREPACKED_KERNEL)
     }
 
-    pub fn has_main_stream_small_n(&self) -> bool {
-        self.functions.contains_key(SMALL_N_KERNEL)
-    }
-
     pub fn has_small_n_sk(&self) -> bool {
         self.functions.contains_key(TC_M8_SMALL_N_SK_KERNEL)
     }
@@ -301,7 +295,7 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_gemm_named(
+    fn launch_gemm_named(
         &self,
         stream: &Stream<'ctx>,
         name: &str,
@@ -313,13 +307,7 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
         k: u32,
         ldc: u32,
     ) -> Result<(), ExecutorError> {
-        let max_m = if name == SMALL_N_KERNEL {
-            SMALL_N_MAX_M
-        } else {
-            TC_M8_MAX_M
-        };
-        if !(1..=max_m).contains(&m)
-            || [n, k, ldc].into_iter().any(|dim| dim > i32::MAX as u32)
+        if !(1..=TC_M8_MAX_M).contains(&m)
             || n < TC_M8_N_ALIGN
             || !n.is_multiple_of(TC_M8_N_ALIGN)
             || k < TC_M8_K_ALIGN
@@ -327,7 +315,7 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
             || ldc < n
         {
             return Err(CudaError::InvalidLaunch(
-                "small_gemm_cuda requires supported M, N%8==0, K%64==0, ldc>=N and i32 dimensions",
+                "small_gemm_cuda requires 1<=M<=8, N%8==0, K%64==0, ldc>=N",
             )
             .into());
         }
@@ -660,19 +648,14 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
     }
 }
 
-fn expected_constexprs(n_tile: u32, main_stream_small_n: bool) -> BTreeMap<String, u32> {
-    let (max_m, warps) = if main_stream_small_n {
-        (SMALL_N_MAX_M, SMALL_N_WARPS)
-    } else {
-        (TC_M8_MAX_M, TC_M8_K_WARPS)
-    };
+fn expected_constexprs(n_tile: u32) -> BTreeMap<String, u32> {
     [
-        ("MAX_M", max_m),
+        ("MAX_M", TC_M8_MAX_M),
         ("N_TILE", n_tile),
-        ("K_WARPS", warps),
+        ("K_WARPS", TC_M8_K_WARPS),
         ("K_ALIGN", TC_M8_K_ALIGN),
         ("N_ALIGN", TC_M8_N_ALIGN),
-        ("THREADS", warps * 32),
+        ("THREADS", TC_M8_THREADS),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value))
@@ -691,7 +674,6 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         TC_M8_SILU_MUL_N16_KERNEL | TC_M8_SILU_MUL_N16_PREPACKED_KERNEL => {
             (TC_M8_N16_TILE, "(cdiv(N, 16), 1, 1)", SILU_MUL_GEMM_ARGS)
         }
-        SMALL_N_KERNEL => (TC_M8_N8_TILE, "(cdiv(N, 8), cdiv(M, 16), 1)", GEMM_ARGS),
         TC_M8_SMALL_N_SK_KERNEL => (TC_M8_N8_TILE, "(cdiv(N, 8), B, 1)", SMALL_N_SK_GEMM_ARGS),
         TC_M8_REPACK_B_KERNEL => (TC_M8_N8_TILE, "(cdiv(N, 8), 1, 1)", REPACK_B_ARGS),
         _ => {
@@ -727,12 +709,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
     if actual != expected_args {
         return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
     }
-    let warps = if spec.name == SMALL_N_KERNEL {
-        SMALL_N_WARPS
-    } else {
-        TC_M8_K_WARPS
-    };
-    if spec.num_warps != warps || spec.shared_memory_bytes != 0 {
+    if spec.num_warps != TC_M8_K_WARPS || spec.shared_memory_bytes != 0 {
         return Err(ExecutorError::Manifest(format!(
             "invalid small_gemm_cuda launch config for {} (warps={}, shared={})",
             spec.name, spec.num_warps, spec.shared_memory_bytes
@@ -745,7 +722,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             spec.name
         )));
     }
-    let expected_consts = expected_constexprs(n_tile, spec.name == SMALL_N_KERNEL);
+    let expected_consts = expected_constexprs(n_tile);
     if spec.constexprs != expected_consts {
         return Err(ExecutorError::Manifest(format!(
             "invalid small_gemm_cuda constexprs for {}: expected {expected_consts:?}, got {:?}",
@@ -850,14 +827,6 @@ fn write_mock_pack_entries(directory: &Path, include_v2a: bool) {
                 SMALL_N_SK_GEMM_ARGS,
                 1156,
             ),
-            (
-                SMALL_N_KERNEL,
-                TC_M8_N8_TILE,
-                "(cdiv(N, 8), cdiv(M, 16), 1)",
-                1,
-                GEMM_ARGS,
-                4096,
-            ),
         ]);
     }
     let mut json = String::from(
@@ -877,13 +846,7 @@ fn write_mock_pack_entries(directory: &Path, include_v2a: bool) {
                 "{{\"name\": \"{a_name}\", \"type\": \"{a_ty}\"}}"
             );
         }
-        let main_stream_small_n = *name == SMALL_N_KERNEL;
-        let warps = if main_stream_small_n {
-            SMALL_N_WARPS
-        } else {
-            TC_M8_K_WARPS
-        };
-        let consts = expected_constexprs(*n_tile, main_stream_small_n);
+        let consts = expected_constexprs(*n_tile);
         let mut consts_json = String::new();
         for (c_idx, (c_name, c_val)) in consts.iter().enumerate() {
             if c_idx > 0 {
@@ -893,7 +856,7 @@ fn write_mock_pack_entries(directory: &Path, include_v2a: bool) {
         }
         let _ = write!(
             json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": {warps}, \"num_stages\": {stages}, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"{CUBIN_NAME}\", \"sha256\": \"{digest}\", \"ptxas\": {{\"registers\": 48, \"smem_bytes\": {smem}, \"stack_frame_bytes\": 0, \"spill_stores_bytes\": 0, \"spill_loads_bytes\": 0}}}}"
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": {TC_M8_K_WARPS}, \"num_stages\": {stages}, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"{CUBIN_NAME}\", \"sha256\": \"{digest}\", \"ptxas\": {{\"registers\": 48, \"smem_bytes\": {smem}, \"stack_frame_bytes\": 0, \"spill_stores_bytes\": 0, \"spill_loads_bytes\": 0}}}}"
         );
     }
     json.push_str("\n  ]\n}\n");

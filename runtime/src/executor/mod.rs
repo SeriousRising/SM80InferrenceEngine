@@ -22,7 +22,6 @@ pub use marlin_dense::{
 };
 pub mod mtp;
 pub mod npz;
-mod ordered_io;
 pub mod perf;
 pub mod qsa;
 mod qsa_cuda;
@@ -1323,8 +1322,6 @@ pub struct ExecutorOptions {
     /// (`gdn_recurrent_delta_replay_k8_v2`, 4 CTAs/head x 8 warps/CTA, streaming `__ldcs`/`__stcs`
     /// state bursts, `0 B` VRAM delta when OFF and ON; requires `--gdn-delta-replay`; default off).
     pub gdn_delta_replay_v2: bool,
-    /// Fuse delta replay and gated RMSNorm on linear decode batches with at least four requests.
-    pub gdn_batch_fused_norm: bool,
     /// Wave V2A (`--gdn-linear-conv-window-commit`): opt-in O(1) sliding-window commit for linear
     /// GDN decode (`token_count <= 5`, non-tree, non-diagnostics). Passes `snapshot_ptr = nullptr`
     /// to `gdn_conv_prepare_ba*` (saving `60 KiB/layer * 36 layers` of snapshot writes) and tracks
@@ -1565,8 +1562,6 @@ pub struct ExecutorOptions {
     /// extending the `qsa_prefill_cuda` SM80 FlashAttention-2 cubin to decode
     /// steps (`!step.prefill`) with static CUDA-graph-safe split-K.
     pub qsa_decode_cuda: bool,
-    /// Use CUDA QSA decode at every position with a position-bucketed automatic split count.
-    pub qsa_decode_cuda_all_pos: bool,
     /// Optional split-K override for `--qsa-decode-cuda`
     /// (`--qsa-decode-cuda-splits auto|1|2|4|8|16|32`). `None` uses `Auto`.
     pub qsa_decode_cuda_splits: Option<QsaDecodeCudaSplits>,
@@ -1679,7 +1674,6 @@ pub struct ExecutorOptions {
     pub fast_gpu_embed_ple_upload: bool,
     pub fast_packed_lookahead: bool,
     pub fast_host_stage: bool,
-    pub fast_startup_ordered_io: bool,
     /// Wave V3 (`--ple-prefill-cuda`): replace Triton `ple_short_conv_prefill` with raw SM80 CUDA
     /// `ple_short_conv_prefill_cuda` (`router_cuda`, 0 B smem, 0 B spills, 0 B extra VRAM; also
     /// auto-enabled when `--fast-gpu-embed-ple-upload` is on and the kernel is present; requires
@@ -1701,8 +1695,6 @@ pub struct ExecutorOptions {
     /// `0 B` extra VRAM when OFF and ON; requires `qsa_prefill_attn_tc_cuda` in `qsa_prefill_cuda`;
     /// default off.
     pub qsa_prefill_attn_tc: bool,
-    /// Share prefill K/V across up to four query tokens with a 12-warp CTA.
-    pub qsa_prefill_attn_tc_v2: bool,
     /// Wave v16 (Neon A7 / Astra A5): emit BF16 `q` directly in fused GDN prefill conv+prepare
     /// (`gdn_conv_prepare_ba_prefill_v4_cuda`) and read BF16 `q` + emit coalesced `uint4` `o`
     /// stores in `gdn_chunk64_state_scan_v4_cuda` (`0 ULP` bit-exact; requires
@@ -1714,8 +1706,6 @@ pub struct ExecutorOptions {
     /// Requires `--gdn-kernels cuda-chunk` + `--gdn-prefill-conv-fused`; allocates `flat * 6,144 B`
     /// BF16 `P` scratch ONLY when on (`0 B` when off); default off.
     pub gdn_prefill_chunk_v5: bool,
-    /// Wave W4b grouped WY prefill with BF16 K and pipelined state scan. Default off.
-    pub gdn_prefill_chunk_v6: bool,
     /// Wave v16 (Neon A4 / Astra A14): fuse BF16 `hc_up` GEMM + `hc_gated_mix_chunks` into
     /// `hc_up_gated_mix_bf16_large_m_cuda` for `M > qwen_hc_cuda_max_m`, eliminating
     /// `scratch.gates` HBM traffic (`-12.08 GB/chunk` at `M=3072`). Requires `--qwen-hc-cuda`;
@@ -1800,8 +1790,6 @@ pub struct ExecutorOptions {
     /// `[256, 2560]`/`[512, 2560]`). Requires `--gemm cublas`; `0 B` VRAM delta when OFF;
     /// default off.
     pub qwen_small_bf16_tc: bool,
-    /// Run the GDN beta/alpha projection on the main stream for up to 64 rows.
-    pub qwen_in_proj_ba_main_tc: bool,
     /// Wave V2A (`--small-gemm-prepack-b`): opt-in load-time tile-major MMA prepack of
     /// `small_gemm_cuda` BF16 weights (`fused_mlp` and/or `shared_down`) into dedicated
     /// pre-accounted VRAM buffers, leaving row-major BF16 weights untouched for `M > 8`
@@ -1917,7 +1905,6 @@ impl Default for ExecutorOptions {
             gdn_fused_norm: false,
             gdn_delta_replay: false,
             gdn_delta_replay_v2: false,
-            gdn_batch_fused_norm: false,
             gdn_linear_conv_window_commit: false,
             gdn_prefill_conv_fused: false,
             gdn_prefill_norm_cuda: false,
@@ -1985,7 +1972,6 @@ impl Default for ExecutorOptions {
             qsa_cuda_kernels: None,
             qsa_prefill_fast: false,
             qsa_decode_cuda: false,
-            qsa_decode_cuda_all_pos: false,
             qsa_decode_cuda_splits: None,
             qsa_stable_splits: false,
             qsa_decode_splits_v2: false,
@@ -2017,16 +2003,13 @@ impl Default for ExecutorOptions {
             fast_gpu_embed_ple_upload: false,
             fast_packed_lookahead: false,
             fast_host_stage: false,
-            fast_startup_ordered_io: false,
             ple_prefill_cuda: false,
             ple_decode_cuda: false,
             mtp_tree_implicit_short_selection: false,
             qsa_merge_one_head_cta: false,
             qsa_prefill_attn_tc: false,
-            qsa_prefill_attn_tc_v2: false,
             gdn_prefill_chunk_v4: false,
             gdn_prefill_chunk_v5: false,
-            gdn_prefill_chunk_v6: false,
             qwen_hc_up_bf16_fused_large_m: false,
             qwen_moe_dp_v2: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
@@ -2047,7 +2030,6 @@ impl Default for ExecutorOptions {
             qwen_fused_shared_down: false,
             qwen_fused_shared_down_n16: false,
             qwen_small_bf16_tc: false,
-            qwen_in_proj_ba_main_tc: false,
             small_gemm_prepack_b: false,
             small_gemm_cuda_kernels: None,
             int8_projections: Vec::new(),
@@ -2589,13 +2571,12 @@ pub fn open_host_tensors_deferred_ple_shared_cache(
         ExecutorError::Ple("the package has checkpoint references; pass their directory".to_owned())
     })?;
     let started = Instant::now();
-    let (host, deferred) = HostTensors::open_with_device_deferred_host_tables(
+    let (host, deferred) = HostTensors::open_with_device_deferred_ple_shared_cache(
         descriptors,
         device_descriptors,
         &directory,
         cache,
         options.startup_hash_workers,
-        options.fast_startup_ordered_io,
     )
     .map_err(|error| ExecutorError::Ple(error.to_string()))?;
     options.host_tensors = Some(host);
@@ -4634,7 +4615,6 @@ pub struct Layer0Executor<'ctx> {
     gdn_fused_norm_scratch: Option<GdnFusedNormScratch<'ctx>>,
     gdn_delta_replay: bool,
     gdn_delta_replay_v2: bool,
-    gdn_batch_fused_norm: bool,
     gdn_delta_replay_scratch: Option<GdnDeltaReplayScratch<'ctx>>,
     gdn_linear_conv_window_commit: bool,
     fast_pipeline_stage: bool,
@@ -4657,7 +4637,6 @@ pub struct Layer0Executor<'ctx> {
     qsa_scores_fused_hist: bool,
     qsa_prefill_fast: bool,
     qsa_decode_cuda: bool,
-    qsa_decode_cuda_all_pos: bool,
     qsa_decode_cuda_splits: QsaDecodeCudaSplits,
     qsa_stable_splits: bool,
     qsa_decode_splits_v2: bool,
@@ -4688,7 +4667,6 @@ pub struct Layer0Executor<'ctx> {
     qwen_fused_shared_down: bool,
     qwen_fused_shared_down_n16: bool,
     qwen_small_bf16_tc: bool,
-    qwen_in_proj_ba_main_tc: bool,
     small_gemm_prepack_b: bool,
     hc_cuda: Option<hc_cuda::HcCudaBackend<'ctx>>,
     qwen_hc_cuda_max_m: usize,
@@ -4720,10 +4698,8 @@ pub struct Layer0Executor<'ctx> {
     mtp_tree_implicit_short_selection: bool,
     qsa_merge_one_head_cta: bool,
     qsa_prefill_attn_tc: bool,
-    qsa_prefill_attn_tc_v2: bool,
     gdn_prefill_chunk_v4: bool,
     gdn_prefill_chunk_v5: bool,
-    gdn_prefill_chunk_v6: bool,
     qwen_hc_up_bf16_fused_large_m: bool,
     qwen_prefill_last_logits: bool,
     qwen_skip_prefill_final_hc: bool,
@@ -4957,7 +4933,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         already_cached_bytes: usize,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
-        if options.fast_startup_single_pass || options.fast_startup_ordered_io {
+        if options.fast_startup_single_pass {
             let started = Instant::now();
             let structural = package.validate_structure_only()?;
             let package_validation_seconds = started.elapsed().as_secs_f64();
@@ -5015,7 +4991,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         options: &ExecutorOptions,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
-        if options.fast_startup_single_pass || options.fast_startup_ordered_io {
+        if options.fast_startup_single_pass {
             let started = Instant::now();
             let structural = package.validate_structure_only()?;
             let package_validation_seconds = started.elapsed().as_secs_f64();
@@ -5280,11 +5256,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         let decode_slot_stride = options.decode_slot_stride()?;
         let extended_decode = max_decode_tokens > MAX_TOKENS;
         let has_gdn_layers = layers.iter().any(|&layer| !is_qsa(layer));
-        if options.gdn_batch_fused_norm && !options.gdn_delta_replay {
-            return Err(ExecutorError::Manifest(
-                "--gdn-batch-fused-norm requires --gdn-delta-replay".to_owned(),
-            ));
-        }
         if options.gdn_delta_replay_v2 && !options.gdn_delta_replay {
             return Err(ExecutorError::Manifest(
                 "--gdn-delta-replay-v2 requires --gdn-delta-replay".to_owned(),
@@ -5593,13 +5564,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .to_owned(),
             ));
         }
-        if options.qsa_merge_one_head_cta
-            && !(options.qsa_decode_cuda
-                || options.qsa_decode_cuda_all_pos
-                || options.qsa_prefill_fast)
+        if options.qsa_merge_one_head_cta && !(options.qsa_decode_cuda || options.qsa_prefill_fast)
         {
             return Err(ExecutorError::Manifest(
-                "--qsa-merge-one-head-cta requires --qsa-decode-cuda, --qsa-decode-cuda-all-pos, or --qsa-prefill-fast"
+                "--qsa-merge-one-head-cta requires --qsa-decode-cuda or --qsa-prefill-fast"
                     .to_owned(),
             ));
         }
@@ -5616,14 +5584,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return Err(ExecutorError::Manifest(
                 "--gdn-prefill-chunk-v5 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
-                    .to_owned(),
-            ));
-        }
-        if options.gdn_prefill_chunk_v6
-            && (options.gdn_kernels != GdnKernels::CudaChunk || !options.gdn_prefill_conv_fused)
-        {
-            return Err(ExecutorError::Manifest(
-                "--gdn-prefill-chunk-v6 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
                     .to_owned(),
             ));
         }
@@ -5732,7 +5692,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !options.qwen_fused_mlp_tc
             && !options.qwen_fused_shared_down
             && !options.qwen_small_bf16_tc
-            && !options.qwen_in_proj_ba_main_tc
             && options.small_gemm_cuda_kernels.is_some()
         {
             return Err(ExecutorError::Manifest(
@@ -6323,9 +6282,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                         | GdnKernels::CudaChunk
                 ),
             gdn_chunk_cuda: has_gdn && options.gdn_kernels == GdnKernels::CudaChunk,
-            gdn_chunk_hoisted_p: has_gdn
+            gdn_chunk_v5: has_gdn
                 && options.gdn_kernels == GdnKernels::CudaChunk
-                && (options.gdn_prefill_chunk_v5 || options.gdn_prefill_chunk_v6),
+                && options.gdn_prefill_chunk_v5,
             gdn_fused_norm: has_gdn && options.gdn_fused_norm,
             small_gemm_fused,
             flat,
@@ -6744,18 +6703,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .iter()
                         .map(|range| range.byte_length)
                         .sum::<u64>();
-                let largest_piece = if options.fast_startup_ordered_io {
-                    descriptor
-                        .ranges
-                        .iter()
-                        .map(|range| range.byte_length)
-                        .fold(descriptor.zero_tail_bytes, u64::max)
-                } else {
-                    bytes
-                };
-                (total + bytes, largest.max(largest_piece))
+                (total + bytes, largest.max(bytes))
             });
-        let staging_cap = if options.fast_startup_single_pass || options.fast_startup_ordered_io {
+        let staging_cap = if options.fast_startup_single_pass {
             FAST_STARTUP_STAGED_BYTES
         } else {
             MAX_STAGED_BYTES
@@ -6765,7 +6715,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             device_total.saturating_add(inline_total),
             device_largest.max(inline_largest),
             staging_cap,
-            options.fast_startup_single_pass || options.fast_startup_ordered_io,
+            options.fast_startup_single_pass,
             options.startup_hash_workers,
         )?;
         let mut tensors = HashMap::new();
@@ -6895,8 +6845,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .as_deref()
                     .and_then(|host| host.device(&name))
                 {
-                    if !options.fast_startup_ordered_io
-                        && !pending.is_empty()
+                    if !pending.is_empty()
                         && pending_bytes + byte_length as usize > device_uploader.staging_capacity()
                     {
                         let (staged, hashed, uploaded) = device_uploader.enqueue_group(
@@ -6930,11 +6879,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
             if !pending.is_empty() {
-                let (staged, hashed, uploaded) = if options.fast_startup_ordered_io {
-                    device_uploader.enqueue_ordered_ranges(ctx, &stream, pending, &mut tensors)?
-                } else {
-                    device_uploader.enqueue_group(ctx, &stream, pending, &mut tensors)?
-                };
+                let (staged, hashed, uploaded) =
+                    device_uploader.enqueue_group(ctx, &stream, pending, &mut tensors)?;
                 timing.pinned_staging_seconds += staged.as_secs_f64();
                 timing.device_range_hash_seconds += hashed.as_secs_f64();
                 timing.h2d_upload_seconds += uploaded.as_secs_f64();
@@ -7225,11 +7171,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
-        if !(options.qsa_prefill_fast
-            || options.qsa_decode_cuda
-            || options.qsa_decode_cuda_all_pos
-            || options.qsa_prefill_attn_tc
-            || options.qsa_prefill_attn_tc_v2)
+        if !(options.qsa_prefill_fast || options.qsa_decode_cuda || options.qsa_prefill_attn_tc)
             && options.qsa_prefill_cuda_kernels.is_some()
         {
             return Err(ExecutorError::Manifest(
@@ -7237,12 +7179,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .to_owned(),
             ));
         }
-        if !(options.qsa_decode_cuda || options.qsa_decode_cuda_all_pos)
-            && options.qsa_decode_cuda_splits.is_some()
-        {
+        if !options.qsa_decode_cuda && options.qsa_decode_cuda_splits.is_some() {
             return Err(ExecutorError::Manifest(
-                "--qsa-decode-cuda-splits requires --qsa-decode-cuda or --qsa-decode-cuda-all-pos"
-                    .to_owned(),
+                "--qsa-decode-cuda-splits requires --qsa-decode-cuda".to_owned(),
             ));
         }
         if let Some(mode) = options.qsa_decode_cuda_splits {
@@ -7250,9 +7189,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let qsa_prefill_cuda = if (options.qsa_prefill_fast
             || options.qsa_decode_cuda
-            || options.qsa_decode_cuda_all_pos
-            || options.qsa_prefill_attn_tc
-            || options.qsa_prefill_attn_tc_v2)
+            || options.qsa_prefill_attn_tc)
             && qsa.is_some()
         {
             let directory = options.qsa_prefill_cuda_kernels.clone().unwrap_or_else(|| {
@@ -7273,9 +7210,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "--qsa-prefill-attn-tc requires `{}` in qsa_prefill_cuda (rebuild qsa_prefill_cuda)",
                     qsa_prefill_cuda::PREFILL_ATTN_TC_KERNEL
                 )));
-            }
-            if options.qsa_prefill_attn_tc_v2 {
-                loaded.enable_prefill_attn_tc_v2()?;
             }
             Some(loaded)
         } else {
@@ -7428,7 +7362,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ctx,
                 &directory,
                 options.gdn_prefill_conv_fused,
-                options.gdn_prefill_chunk_v6,
             )?;
             if options.gdn_prefill_chunk_v4 && !loaded.has_v4() {
                 return Err(ExecutorError::Manifest(format!(
@@ -7437,20 +7370,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     gdn_chunk_cuda::STATE_SCAN_V4_KERNEL
                 )));
             }
-            if options.gdn_prefill_chunk_v5 && !loaded.has_hoisted(gdn_chunk_cuda::HoistedChunk::V5)
-            {
+            if options.gdn_prefill_chunk_v5 && !loaded.has_v5() {
                 return Err(ExecutorError::Manifest(format!(
                     "--gdn-prefill-chunk-v5 requires `{}`, `{}`, and `{}` in gdn_chunk_cuda (rebuild gdn_chunk_cuda)",
                     gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL,
                     gdn_chunk_cuda::WY_PREP_V5_KERNEL,
                     gdn_chunk_cuda::STATE_SCAN_V5_KERNEL
-                )));
-            }
-            if options.gdn_prefill_chunk_v6 && !loaded.has_hoisted(gdn_chunk_cuda::HoistedChunk::V6)
-            {
-                return Err(ExecutorError::Manifest(format!(
-                    "--gdn-prefill-chunk-v6 requires {} in gdn_chunk_cuda (rebuild gdn_chunk_cuda)",
-                    gdn_chunk_cuda::HoistedChunk::V6.kernels().join(", ")
                 )));
             }
             Some(loaded)
@@ -7860,7 +7785,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         let small_gemm_cuda = if options.qwen_fused_mlp_tc
             || options.qwen_fused_shared_down
             || options.qwen_small_bf16_tc
-            || options.qwen_in_proj_ba_main_tc
         {
             let directory = options.small_gemm_cuda_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
@@ -7888,12 +7812,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 return Err(ExecutorError::Manifest(format!(
                     "--qwen-fused-shared-down-n16 with --small-gemm-prepack-b requires `{}` in small_gemm_cuda (rebuild small_gemm_cuda)",
                     small_gemm_cuda::TC_M8_SILU_MUL_N16_PREPACKED_KERNEL
-                )));
-            }
-            if options.qwen_in_proj_ba_main_tc && !loaded.has_main_stream_small_n() {
-                return Err(ExecutorError::Manifest(format!(
-                    "--qwen-in-proj-ba-main-tc requires `{}` in small_gemm_cuda (rebuild small_gemm_cuda)",
-                    small_gemm_cuda::SMALL_N_KERNEL
                 )));
             }
             if options.qwen_small_bf16_tc && !loaded.has_small_n_sk() {
@@ -7929,6 +7847,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 repack_hc_up,
                 options.qwen_hc_cuda_v5,
                 options.qwen_hc_gated_mix_cuda,
+                options.qwen_hc_down_epilogue_cuda,
                 options.qwen_hc_cuda_max_m,
             )?;
             if options.qwen_hc_down_epilogue_cuda && !loaded.has_down_epilogue() {
@@ -8146,19 +8065,23 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .as_ref()
                     .is_some_and(|backend| !backend.has_align_chunk256()));
         let router_cuda = if options.moe_zero_copy_overlap || need_router_cuda_for_align {
-            if let Some(directory) = &options.router_cuda_kernels {
-                Some(router_cuda::RouterCudaBackend::load(ctx, directory)?)
-            } else {
-                let sibling = kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("router_cuda");
-                if sibling.exists() {
-                    Some(router_cuda::RouterCudaBackend::load(ctx, &sibling)?)
-                } else {
-                    None
-                }
-            }
+            let sibling = kernels_dir
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("router_cuda");
+            options
+                .router_cuda_kernels
+                .as_deref()
+                .or_else(|| sibling.exists().then_some(sibling.as_path()))
+                .map(|directory| {
+                    router_cuda::RouterCudaBackend::load(
+                        ctx,
+                        directory,
+                        options.qwen_moe_silu_reduce_v2,
+                        options.ple_decode_cuda,
+                    )
+                })
+                .transpose()?
         } else {
             None
         };
@@ -8305,7 +8228,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .unwrap_or_else(|| Path::new("."))
                 .join("router_cuda");
             let directory = options.router_cuda_kernels.as_deref().unwrap_or(&sibling);
-            let router = router_cuda::RouterCudaBackend::load(ctx, directory)?;
+            let router = router_cuda::RouterCudaBackend::load(ctx, directory, false, false)?;
             if !router.has_embed_broadcast_ple_fp8_lut() {
                 return Err(ExecutorError::Manifest(format!(
                     "--fast-packed-lookahead requires `{}` in router_cuda (rebuild router_cuda)",
@@ -8741,16 +8664,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .to_owned(),
                 ));
             }
-            if options.gdn_batch_fused_norm
-                && !gdn_cuda
-                    .as_ref()
-                    .is_some_and(gdn_cuda::GdnCudaBackend::has_delta_replay_batch_fused_norm)
-            {
-                return Err(ExecutorError::Manifest(format!(
-                    "--gdn-batch-fused-norm requires `{}` and 16-lane delta replay in gdn_cuda (rebuild gdn_cuda)",
-                    gdn_cuda::DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL,
-                )));
-            }
             if gdn_delta_replay_v2
                 && !gdn_cuda
                     .as_ref()
@@ -8867,7 +8780,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 gdn_fused_norm_scratch,
                 gdn_delta_replay,
                 gdn_delta_replay_v2,
-                gdn_batch_fused_norm: options.gdn_batch_fused_norm && gdn_delta_replay,
                 gdn_delta_replay_scratch,
                 gdn_linear_conv_window_commit: options.gdn_linear_conv_window_commit,
                 fast_pipeline_stage: options.fast_pipeline_stage,
@@ -8897,7 +8809,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa_scores_fused_hist: options.qsa_scores_fused_hist,
                 qsa_prefill_fast: options.qsa_prefill_fast,
                 qsa_decode_cuda: options.qsa_decode_cuda,
-                qsa_decode_cuda_all_pos: options.qsa_decode_cuda_all_pos,
                 qsa_decode_cuda_splits: options.qsa_decode_cuda_splits.unwrap_or_default(),
                 qsa_stable_splits: options.qsa_stable_splits,
                 qsa_decode_splits_v2: options.qsa_decode_splits_v2,
@@ -8929,7 +8840,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_fused_shared_down: options.qwen_fused_shared_down,
                 qwen_fused_shared_down_n16: options.qwen_fused_shared_down_n16,
                 qwen_small_bf16_tc: options.qwen_small_bf16_tc,
-                qwen_in_proj_ba_main_tc: options.qwen_in_proj_ba_main_tc,
                 small_gemm_prepack_b: options.small_gemm_prepack_b,
                 hc_cuda,
                 qwen_hc_cuda_max_m: options.qwen_hc_cuda_max_m,
@@ -8960,10 +8870,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 mtp_tree_implicit_short_selection: options.mtp_tree_implicit_short_selection,
                 qsa_merge_one_head_cta: options.qsa_merge_one_head_cta,
                 qsa_prefill_attn_tc: options.qsa_prefill_attn_tc,
-                qsa_prefill_attn_tc_v2: options.qsa_prefill_attn_tc_v2,
                 gdn_prefill_chunk_v4: options.gdn_prefill_chunk_v4,
                 gdn_prefill_chunk_v5: options.gdn_prefill_chunk_v5,
-                gdn_prefill_chunk_v6: options.gdn_prefill_chunk_v6,
                 qwen_hc_up_bf16_fused_large_m: options.qwen_hc_up_bf16_fused_large_m,
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
                 qwen_skip_prefill_final_hc: options.qwen_skip_prefill_final_hc,
@@ -13290,8 +13198,7 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     fn use_qsa_decode_cuda(&self, max_position: u32) -> bool {
         self.qsa_prefill_cuda.is_some()
-            && (self.qsa_decode_cuda_all_pos
-                || qsa_prefill_cuda::decode_cuda_active(self.qsa_decode_cuda, max_position))
+            && qsa_prefill_cuda::decode_cuda_active(self.qsa_decode_cuda, max_position)
     }
 
     fn qsa_triton_decode_splits(
@@ -13313,22 +13220,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         &self,
         prefill_cuda: &qsa_prefill_cuda::QsaPrefillCudaBackend<'ctx>,
         tokens: u32,
-        max_position: u32,
         partial_slots: usize,
     ) -> u32 {
-        let splits = if self.qsa_decode_cuda_all_pos
-            && self.qsa_decode_cuda_splits == QsaDecodeCudaSplits::Auto
-        {
-            qsa_prefill_cuda::decode_splits_all_pos(tokens, max_position)
-        } else {
+        qsa_prefill_cuda::capped_decode_cuda_splits(
             prefill_cuda.decode_splits_with_v2(
                 tokens,
                 self.qsa_decode_cuda_splits,
                 self.qsa_decode_splits_v2,
-            )
-        };
-        qsa_prefill_cuda::capped_decode_cuda_splits(
-            splits,
+            ),
             tokens,
             partial_slots,
             prefill_cuda.max_splits(),
@@ -13377,12 +13276,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let max_visible = qsa::visible_blocks(qsa.max_position);
                 let use_decode_cuda = self.use_qsa_decode_cuda(qsa.max_position);
                 let splits = if use_decode_cuda && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
-                    self.decode_cuda_splits(
-                        prefill_cuda,
-                        tokens,
-                        qsa.max_position,
-                        qsa.partial_slots,
-                    )
+                    self.decode_cuda_splits(prefill_cuda, tokens, qsa.partial_slots)
                 } else {
                     self.qsa_triton_decode_splits(tokens, qsa.max_position, qsa.partial_slots)
                 };
@@ -13651,7 +13545,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let max_visible = qsa::visible_blocks(max_position);
                 let use_decode_cuda = self.use_qsa_decode_cuda(max_position);
                 let splits = if use_decode_cuda && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
-                    self.decode_cuda_splits(prefill_cuda, tokens, max_position, qsa.partial_slots)
+                    self.decode_cuda_splits(prefill_cuda, tokens, qsa.partial_slots)
                 } else {
                     self.qsa_triton_decode_splits(tokens, max_position, qsa.partial_slots)
                 };
@@ -18104,10 +17998,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // same `input` and write disjoint buffers (`scratch.ba` + `moe_aux_blas_workspace`
         // vs `scratch.qkvz` + `marlin_dense.{locks,c_tmp}`), hiding ~6.7 us/layer (-0.24 ms
         // across 36 GDN layers) with 0 B extra VRAM and bit-exact outputs.
-        let main_ba_tc =
-            self.qwen_in_proj_ba_main_tc && (1..=small_gemm_cuda::SMALL_N_MAX_M).contains(&tokens);
-        let overlap_ba_aux = if !main_ba_tc
-            && self.gdn_decode_fast
+        let overlap_ba_aux = if self.gdn_decode_fast
             && !self.qkvz_bf16
             && self.w8a16_backend.use_marlin_for(tokens)
             && self.small_gemm != SmallGemm::Triton
@@ -18223,36 +18114,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ],
                 )?;
             }
-            let ba_name = name("in_proj_ba.weight");
-            if main_ba_tc {
-                let backend = self
-                    .small_gemm_cuda
-                    .as_ref()
-                    .expect("small GEMM CUDA backend");
-                let TensorBuffer::Bf16(weight) = self.tensor(&ba_name)? else {
-                    return Err(ExecutorError::InvalidPackage(format!(
-                        "{ba_name} is not a BF16 tensor"
-                    )));
-                };
-                self.timed(
-                    || small_gemm_cuda::SMALL_N_KERNEL.to_owned(),
-                    || {
-                        backend.launch_gemm_named(
-                            &self.stream,
-                            small_gemm_cuda::SMALL_N_KERNEL,
-                            input,
-                            weight,
-                            &self.scratch.ba,
-                            tokens,
-                            96,
-                            2560,
-                            96,
-                        )
-                    },
-                )?;
-            } else {
-                self.gemm(input, &ba_name, &self.scratch.ba, tokens, 96, 2560)?;
-            }
+            self.gemm(
+                input,
+                &name("in_proj_ba.weight"),
+                &self.scratch.ba,
+                tokens,
+                96,
+                2560,
+            )?;
         }
         let is_prefill = self.step_kind.get().is_prefill();
         let use_gdn_decode_fast = self.gdn_decode_fast && self.gdn_cuda.is_some();
@@ -18539,47 +18408,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         && let Some(dr_pool) = &states.delta_replay
                         && let Some(dr_scratch) = &self.gdn_delta_replay_scratch
                     {
-                        if self.gdn_batch_fused_norm
-                            && self.step_kind.get() == StepKind::GenerationDecode
-                            && batch >= 4
-                        {
-                            let [slot_ids, base_rows, dst_rows, metadata] = dr_scratch.args()?;
-                            let batch_fused_args = [
-                                self.scratch.decay.as_arg(),
-                                self.scratch.beta.as_arg(),
-                                self.scratch.prepared_q.as_arg(),
-                                self.scratch.prepared_k.as_arg(),
-                                self.scratch.v.as_arg(),
-                                states.recurrent.as_arg(),
-                                states.recurrent.as_arg(),
-                                self.scratch.query_starts.as_arg(),
-                                (batch as i64).into(),
-                                (tokens as i64).into(),
-                                dr_pool.delta_decay.as_arg(),
-                                dr_pool.delta_k.as_arg(),
-                                dr_pool.delta_dv.as_arg(),
-                                slot_ids,
-                                base_rows,
-                                dst_rows,
-                                metadata,
-                                self.scratch.qkvz.as_arg_at(CONV_DIM)?,
-                                self.tensor(&name("norm.weight"))?.as_arg(),
-                                self.scratch.gated.as_arg(),
-                                RMS_EPS.into(),
-                                (QKVZ_WIDTH as i32).into(),
-                            ];
-                            self.timed(
-                                || gdn_cuda::DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL.to_owned(),
-                                || {
-                                    gdn_cuda.launch_delta_replay_batch_fused_norm(
-                                        &self.stream,
-                                        batch,
-                                        &batch_fused_args,
-                                    )
-                                },
-                            )?;
-                            fused_norm_ran = true;
-                        } else if self.gdn_fused_norm
+                        if self.gdn_fused_norm
                             && let Some(fn_scratch) = &self.gdn_fused_norm_scratch
                             && (tokens as usize) <= fn_scratch.max_tokens
                         {
@@ -18780,28 +18609,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.gdn_kernels,
                     GdnKernels::CudaWarp | GdnKernels::CudaChunk
                 );
-            use gdn_chunk_cuda::HoistedChunk;
-            let hoisted_chunk = if use_gdn_prefill_conv_fused
+            let use_gdn_chunk_v5 = use_gdn_prefill_conv_fused
+                && self.gdn_prefill_chunk_v5
                 && self.gdn_kernels == GdnKernels::CudaChunk
                 && tokens >= gdn_chunk_cuda::GDN_CHUNK_SIZE
-            {
-                if self.gdn_prefill_chunk_v6 {
-                    Some(HoistedChunk::V6)
-                } else {
-                    self.gdn_prefill_chunk_v5.then_some(HoistedChunk::V5)
-                }
-            } else {
-                None
-            };
-            // The unpacked BF16 K buffer is available during fused conv/prepare.
-            let chunk_k = || {
-                if hoisted_chunk == Some(HoistedChunk::V6) {
-                    self.scratch.k.as_arg()
-                } else {
-                    self.scratch.prepared_k.as_arg()
-                }
-            };
-            let use_gdn_chunk_v4 = hoisted_chunk.is_none()
+                && self
+                    .gdn_chunk_cuda
+                    .as_ref()
+                    .is_some_and(gdn_chunk_cuda::GdnChunkCudaBackend::has_v5);
+            let use_gdn_chunk_v4 = !use_gdn_chunk_v5
                 && use_gdn_prefill_conv_fused
                 && self.gdn_prefill_chunk_v4
                 && self.gdn_kernels == GdnKernels::CudaChunk
@@ -18829,7 +18645,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.query_starts.as_arg(),
                     conv_out_arg,
                     self.scratch.prepared_q.as_arg(),
-                    chunk_k(),
+                    self.scratch.prepared_k.as_arg(),
                     self.scratch.v.as_arg(),
                     self.tensor(&name("A_log"))?.as_arg(),
                     self.scratch.ba.as_arg(),
@@ -18844,12 +18660,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (QKVZ_WIDTH as i64).into(),
                     (CONV_DIM as i64).into(),
                 ];
-                if let Some(chunk) = hoisted_chunk {
+                if use_gdn_chunk_v5 {
                     self.timed(
-                        || chunk.kernels()[0].to_owned(),
+                        || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL.to_owned(),
                         || {
-                            chunk_cuda.launch_conv_prepare_hoisted(
-                                chunk,
+                            chunk_cuda.launch_conv_prepare_ba_prefill_v5(
                                 &self.stream,
                                 batch,
                                 tokens,
@@ -18981,22 +18796,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .gdn_chunk_g_cum
                         .as_ref()
                         .expect("gdn_chunk_g_cum allocated");
-                    if let Some(chunk) = hoisted_chunk {
+                    if use_gdn_chunk_v5 {
                         let p_buf = self
                             .scratch
                             .gdn_chunk_p
                             .as_ref()
                             .expect("gdn_chunk_p allocated");
                         self.timed(
-                            || chunk.kernels()[1].to_owned(),
+                            || gdn_chunk_cuda::WY_PREP_V5_KERNEL.to_owned(),
                             || {
-                                chunk_cuda.launch_wy_prep_hoisted(
-                                    chunk,
+                                chunk_cuda.launch_wy_prep_v5(
                                     &self.stream,
                                     self.scratch.decay.as_arg(),
                                     self.scratch.beta.as_arg(),
                                     self.scratch.prepared_q.as_arg(),
-                                    chunk_k(),
+                                    self.scratch.prepared_k.as_arg(),
                                     self.scratch.v.as_arg(),
                                     w_buf.as_arg(),
                                     u_buf.as_arg(),
@@ -19011,13 +18825,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                             },
                         )?;
                         self.timed(
-                            || chunk.kernels()[2].to_owned(),
+                            || gdn_chunk_cuda::STATE_SCAN_V5_KERNEL.to_owned(),
                             || {
-                                chunk_cuda.launch_state_scan_hoisted(
-                                    chunk,
+                                chunk_cuda.launch_state_scan_v5(
                                     &self.stream,
                                     self.scratch.prepared_q.as_arg(),
-                                    chunk_k(),
+                                    self.scratch.prepared_k.as_arg(),
                                     w_buf.as_arg(),
                                     u_buf.as_arg(),
                                     g_cum_buf.as_arg(),
@@ -19705,27 +19518,18 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             let use_decode_cuda = !step.prefill && self.use_qsa_decode_cuda(step.max_position);
             let use_cuda_attn = (step.prefill
-                && (self.qsa_prefill_fast
-                    || self.qsa_prefill_attn_tc
-                    || self.qsa_prefill_attn_tc_v2))
+                && (self.qsa_prefill_fast || self.qsa_prefill_attn_tc))
                 || use_decode_cuda;
             if use_cuda_attn && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
                 if matches!(kernel, "qsa_attention" | "qsa_attention_split") {
                     let caches = self.states[position].qsa().expect("a QSA layer");
-                    let splits = if step.prefill && self.qsa_prefill_attn_tc_v2 {
-                        1
-                    } else if step.prefill {
+                    let splits = if step.prefill {
                         let cap = (scratch.partial_slots / (m.max(1) as usize))
                             .clamp(1, qsa::MAX_SPLITS as usize)
                             as u32;
                         prefill_cuda.prefill_splits(m, step.max_position).min(cap)
                     } else {
-                        self.decode_cuda_splits(
-                            prefill_cuda,
-                            m,
-                            step.max_position,
-                            scratch.partial_slots,
-                        )
+                        self.decode_cuda_splits(prefill_cuda, m, scratch.partial_slots)
                     };
                     let page_stride = (scratch.max_context / PAGE) as i32;
                     let scale = (qsa::HEAD_DIM as f32).sqrt().recip();
@@ -19746,49 +19550,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         scale.into(),
                         direct_pages.into(),
                     ];
-                    if step.prefill && self.qsa_prefill_attn_tc_v2 {
-                        let [
-                            q,
-                            qkv,
-                            k,
-                            v,
-                            sel,
-                            pages,
-                            stride,
-                            requests,
-                            out,
-                            partial,
-                            lse,
-                            splits,
-                            scale,
-                            direct,
-                        ] = cuda_args;
-                        let tc_args = [
-                            q,
-                            qkv,
-                            k,
-                            v,
-                            sel,
-                            pages,
-                            stride,
-                            requests,
-                            out,
-                            partial,
-                            lse,
-                            splits,
-                            scale,
-                            direct,
-                            (m as i32).into(),
-                            scratch.positions.as_arg(),
-                            // Native histogram, Triton single, and Triton parallel selectors
-                            // all emit ascending four-token blocks during prefill.
-                            1_i32.into(),
-                        ];
-                        self.timed(
-                            || qsa_prefill_cuda::PREFILL_ATTN_TC_V2_KERNEL.to_owned(),
-                            || prefill_cuda.launch_prefill_attn_tc_v2(&self.stream, m, &tc_args),
-                        )?;
-                    } else if splits == 1 {
+                    if splits == 1 {
                         if step.prefill && self.qsa_prefill_attn_tc {
                             let tc_args = [
                                 scratch.query.as_arg(),
@@ -25424,7 +25186,7 @@ struct ScratchConfig {
     diagnostics: bool,
     fused_gdn: bool,
     gdn_chunk_cuda: bool,
-    gdn_chunk_hoisted_p: bool,
+    gdn_chunk_v5: bool,
     gdn_fused_norm: bool,
     small_gemm_fused: bool,
     flat: usize,
@@ -25543,10 +25305,7 @@ impl<'ctx> Scratch<'ctx> {
             4
         };
         let gdn_chunk_bytes = if cfg.gdn_chunk_cuda {
-            gdn_chunk_cuda::GdnChunkCudaBackend::workspace_bytes_with_p(
-                flat,
-                cfg.gdn_chunk_hoisted_p,
-            )
+            gdn_chunk_cuda::GdnChunkCudaBackend::workspace_bytes_with_v5(flat, cfg.gdn_chunk_v5)
         } else {
             0
         };
@@ -25643,7 +25402,7 @@ impl<'ctx> Scratch<'ctx> {
                 .then(|| ctx.allocate(flat * 48))
                 .transpose()?,
             gdn_chunk_p: cfg
-                .gdn_chunk_hoisted_p
+                .gdn_chunk_v5
                 .then(|| ctx.allocate(flat * 48 * 64))
                 .transpose()?,
             core: ctx.allocate(flat * 6144)?,

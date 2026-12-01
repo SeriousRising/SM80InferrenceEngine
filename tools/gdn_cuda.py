@@ -191,12 +191,6 @@ DELTA_REPLAY_FUSED_NORM_ARGUMENTS = DELTA_REPLAY_COMMON_ARGUMENTS + [
     ("qkvz_stride", "i32"),
 ]
 
-DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL = "gdn_recurrent_delta_replay_k8_batch_fused_norm"
-DELTA_REPLAY_BATCH_FUSED_NORM_ARGUMENTS = [
-    arg for arg in DELTA_REPLAY_FUSED_NORM_ARGUMENTS
-    if arg[0] not in {"o", "cta_sq_ptr", "cta_done_ptr"}
-]
-
 DELTA_REPLAY_TREE_ARGUMENTS = DELTA_REPLAY_COMMON_ARGUMENTS + [
     ("tree_parent", "*i32"),
 ]
@@ -764,27 +758,6 @@ def build_gdn_cuda(
             "sha256": digest,
         },
     ]
-
-    # The fused kernel preserves the 16-lane reference reduction tree.
-    if decode_lanes == GDN_DECODE_LANES_PER_ROW:
-        kernels.append({
-            "name": DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL,
-            "entry_symbol": DELTA_REPLAY_BATCH_FUSED_NORM_KERNEL,
-            "arguments": arguments(DELTA_REPLAY_BATCH_FUSED_NORM_ARGUMENTS),
-            "hidden_arguments": [],
-            "constexprs": {
-                "H": 16, "HV": 48, "K": 128, "V": GDN_V,
-                "VALUE_DIM": GDN_VALUE_DIM, "LANES_PER_ROW": 16, "R_V": 4,
-                "WARPS_PER_BLOCK": 16, "V_TILES": 1, "STREAMING_STORE": 1,
-                "MAX_STEPS": GDN_SEQLEN_K8,
-            },
-            "num_warps": 16,
-            "num_stages": 1,
-            "shared_memory_bytes": 0,
-            "grid": "(1, B * 48, 1)",
-            "cubin": "gdn_warp.cubin",
-            "sha256": digest,
-        })
 
     manifest = {
         "format": "sm80-cuda-kernels/v1",
