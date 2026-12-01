@@ -645,6 +645,7 @@ fn run_job(
     // their terminal events, so they free nothing here.
     while notices.try_recv().is_ok() {}
     if cancel.load(Ordering::Relaxed) {
+        drop(_inflight);
         let _ = send(Event::Aborted);
         return false;
     }
@@ -654,6 +655,7 @@ fn run_job(
     }) {
         Ok(fitted) => fitted,
         Err(error) => {
+            drop(_inflight);
             let _ = send(Event::Failed(error));
             return false;
         }
@@ -861,6 +863,17 @@ struct DetokState {
 }
 
 impl DetokState {
+    /// Releases the in-flight admission lease before delivering a terminal
+    /// event so a client that immediately sends a follow-up request after
+    /// receiving the completed response cannot race a 429 against our drop.
+    fn finish_with(self, event: Event) {
+        let Self {
+            events, _inflight, ..
+        } = self;
+        drop(_inflight);
+        let _ = events.send(event);
+    }
+
     fn append_tokens(&mut self, tokens: &[i32]) -> usize {
         let from = self.ids.len();
         self.ids.extend_from_slice(tokens);
@@ -1190,11 +1203,13 @@ fn run_detok_loop(
                     let state = states.remove(&id).expect("active decode slot");
                     if let Err(error) = delivered {
                         state.log("detokenize_failed");
-                        let _ = state
-                            .events
-                            .send(Event::Failed(tokenizer_api_error("detokenization", error)));
+                        state.finish_with(Event::Failed(tokenizer_api_error(
+                            "detokenization",
+                            error,
+                        )));
                     } else {
                         state.log("aborted");
+                        drop(state);
                     }
                     let _ = notices.send(DetokNotice { id });
                 }
@@ -1224,7 +1239,7 @@ fn run_detok_loop(
                                 state.count_buffered_reasoning_tokens(tokenizer, qwen_close)
                             {
                                 state.log("detokenize_failed");
-                                let _ = state.events.send(Event::Failed(tokenizer_api_error(
+                                state.finish_with(Event::Failed(tokenizer_api_error(
                                     "detokenization",
                                     error,
                                 )));
@@ -1238,6 +1253,8 @@ fn run_detok_loop(
                             }
                         }
                         let completion_tokens = state.completion_tokens;
+                        let prompt_tokens = state.prompt_tokens;
+                        let cached_tokens = state.cached_tokens;
                         let (text, reasoning, reasoning_tokens, tool_calls) =
                             match state.reply.take() {
                                 Some(reply) => (
@@ -1252,7 +1269,7 @@ fn run_detok_loop(
                                 ),
                                 None => (unmark(text), None, None, Vec::new()),
                             };
-                        let _ = state.events.send(Event::Finished {
+                        state.finish_with(Event::Finished {
                             finish_reason: if !tool_calls.is_empty() {
                                 "tool_calls"
                             } else if stop {
@@ -1260,9 +1277,9 @@ fn run_detok_loop(
                             } else {
                                 "length"
                             },
-                            prompt_tokens: state.prompt_tokens,
+                            prompt_tokens,
                             completion_tokens,
-                            cached_tokens: state.cached_tokens,
+                            cached_tokens,
                             reasoning_tokens,
                             text,
                             reasoning,
@@ -1271,22 +1288,23 @@ fn run_detok_loop(
                     }
                     Err(error) => {
                         state.log("detokenize_failed");
-                        let _ = state
-                            .events
-                            .send(Event::Failed(tokenizer_api_error("detokenization", error)));
+                        state.finish_with(Event::Failed(tokenizer_api_error(
+                            "detokenization",
+                            error,
+                        )));
                     }
                 }
             }
             DetokMsg::Abort { id } => {
                 if let Some(state) = states.remove(&id) {
                     state.log("aborted");
-                    let _ = state.events.send(Event::Aborted);
+                    state.finish_with(Event::Aborted);
                 }
             }
             DetokMsg::Fail { id, error } => {
                 if let Some(state) = states.remove(&id) {
                     state.log("group_failed");
-                    let _ = state.events.send(Event::Failed(error));
+                    state.finish_with(Event::Failed(error));
                 }
             }
             DetokMsg::FailAll { ids, error } => {
@@ -1294,7 +1312,7 @@ fn run_detok_loop(
                 for id in ids {
                     if let Some(state) = states.remove(&id) {
                         state.log("engine_failed");
-                        let _ = state.events.send(Event::Failed(error.clone()));
+                        state.finish_with(Event::Failed(error.clone()));
                     }
                 }
             }
@@ -1372,6 +1390,7 @@ fn admit_job(
     } = job;
     let send = |event: Event| events.send(event).is_ok();
     if cancel.load(Ordering::Relaxed) {
+        drop(_inflight);
         let _ = send(Event::Aborted);
         return AdmitOutcome::Rejected;
     }
@@ -1417,10 +1436,12 @@ fn admit_job(
             AdmitOutcome::Active(Box::new(ActiveJob { id, cancel }))
         }
         Err(error) if error.status == 400 => {
+            drop(_inflight);
             let _ = send(Event::Failed(error));
             AdmitOutcome::Rejected
         }
         Err(error) => {
+            drop(_inflight);
             let _ = send(Event::Failed(error.clone()));
             AdmitOutcome::Fatal(error)
         }
@@ -1732,8 +1753,14 @@ fn finish_encoding(
     };
     let ids = ids.map_err(|error| tokenizer_api_error("tokenization", error));
     if let Queued::Tokenize(_) = &queue[position] {
-        let entry = queue.remove(position).expect("position just found");
-        let _ = entry.jobs()[0].job.events.send(match ids {
+        let Queued::Tokenize(waiting) = queue.remove(position).expect("position just found") else {
+            unreachable!()
+        };
+        let Job {
+            events, _inflight, ..
+        } = waiting.job;
+        drop(_inflight);
+        let _ = events.send(match ids {
             Ok(ids) => Event::Tokenized(ids),
             Err(error) => Event::Failed(error),
         });
