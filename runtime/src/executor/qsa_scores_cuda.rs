@@ -26,12 +26,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 
 use crate::cuda::{Context, Function, KernelArg, LaunchConfig, Stream};
-#[cfg(test)]
-use crate::execution_package::sha256;
 
 use super::ExecutorError;
 use super::grid::{Grid, GridVariables};
@@ -406,12 +402,8 @@ fn write_mock_pack_entries(
     include_m8: bool,
     include_m32: bool,
 ) {
-    use std::fmt::Write as _;
-
-    std::fs::create_dir_all(directory).unwrap();
-    let image = b"mock qsa_index_scores_cuda cubin";
-    std::fs::write(directory.join("qsa_index_scores_cuda.cubin"), image).unwrap();
-    let digest = sha256(image).hex();
+    use super::cuda_pack_test::{entry, write_pack};
+    use serde_json::json;
 
     let mut entries = Vec::new();
     if include_m1 {
@@ -442,76 +434,31 @@ fn write_mock_pack_entries(
         ));
     }
 
-    let mut json = String::from(
-        "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
+    write_pack(
+        directory,
+        "qsa_index_scores_cuda.cubin",
+        entries.into_iter().map(|(name, block_m, grid)| {
+            let mut args = SCORES_ARGS.to_vec();
+            if name.ends_with("_hist_cuda") {
+                args.push(("global_hist_ptr", "*u32"));
+            }
+            let mut spec = entry(name, &args, grid, 4, json!(expected_constexprs(block_m)));
+            spec["num_stages"] = json!(2);
+            spec["ptxas"] = json!({
+                "registers": 125, "smem_bytes": 17044, "stack_frame_bytes": 0,
+                "spill_stores_bytes": 0, "spill_loads_bytes": 0,
+            });
+            spec
+        }),
     );
-    for (idx, (name, block_m, grid)) in entries.iter().enumerate() {
-        if idx > 0 {
-            json.push_str(",\n");
-        }
-        let mut args_json = String::new();
-        for (a_idx, (a_name, a_ty)) in SCORES_ARGS
-            .iter()
-            .copied()
-            .chain(
-                name.ends_with("_hist_cuda")
-                    .then_some(("global_hist_ptr", "*u32")),
-            )
-            .enumerate()
-        {
-            if a_idx > 0 {
-                args_json.push_str(", ");
-            }
-            let _ = write!(
-                args_json,
-                "{{\"name\": \"{a_name}\", \"type\": \"{a_ty}\"}}"
-            );
-        }
-        let consts = expected_constexprs(*block_m);
-        let mut consts_json = String::new();
-        for (c_idx, (c_name, c_val)) in consts.iter().enumerate() {
-            if c_idx > 0 {
-                consts_json.push_str(", ");
-            }
-            let _ = write!(consts_json, "\"{c_name}\": {c_val}");
-        }
-        let _ = write!(
-            json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": 4, \"num_stages\": 2, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"qsa_index_scores_cuda.cubin\", \"sha256\": \"{digest}\", \"ptxas\": {{\"registers\": 125, \"smem_bytes\": 17044, \"stack_frame_bytes\": 0, \"spill_stores_bytes\": 0, \"spill_loads_bytes\": 0}}}}"
-        );
-    }
-    json.push_str("\n  ]\n}\n");
-    std::fs::write(directory.join("manifest.json"), json).unwrap();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cuda::ffi::mock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "sm80-qsa-scores-cuda-{label}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::executor::cuda_pack_test::{TempDir, argument, edit_manifest, kernel};
+    use serde_json::json;
 
     #[test]
     fn load_validates_manifest_sha256_abi_grid_and_dispatches() {
@@ -684,70 +631,48 @@ mod tests {
         let err = QsaScoresCudaBackend::load(&ctx, &no_cubin.0).err().unwrap();
         assert!(matches!(err, ExecutorError::Io { .. }), "{err}");
 
-        // Wrong manifest format fails with Manifest error.
-        let bad_fmt = TempDir::new("badfmt");
-        write_mock_pack(&bad_fmt.0);
-        let manifest = std::fs::read_to_string(bad_fmt.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_fmt.0.join("manifest.json"),
-            manifest.replace("sm80-cuda-kernels/v1", "sm80-triton-kernels/v1"),
-        )
-        .unwrap();
-        let err = QsaScoresCudaBackend::load(&ctx, &bad_fmt.0).err().unwrap();
-        assert!(matches!(err, ExecutorError::Manifest(_)), "{err}");
-
-        // Wrong ABI argument type fails with KernelArgumentMismatch.
-        let bad_abi = TempDir::new("badabi");
-        write_mock_pack(&bad_abi.0);
-        let manifest = std::fs::read_to_string(bad_abi.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_abi.0.join("manifest.json"),
-            manifest.replace(
-                "\"direct_pages\", \"type\": \"i32\"",
-                "\"direct_pages\", \"type\": \"i64\"",
+        let invalid: [(fn(&mut serde_json::Value), &str); 4] = [
+            (
+                |manifest| manifest["format"] = json!("sm80-triton-kernels/v1"),
+                "",
             ),
-        )
-        .unwrap();
-        let err = QsaScoresCudaBackend::load(&ctx, &bad_abi.0).err().unwrap();
-        assert!(
-            matches!(err, ExecutorError::KernelArgumentMismatch(_)),
-            "{err}"
-        );
-
-        // Wrong grid fails with Manifest error.
-        let bad_grid = TempDir::new("badgrid");
-        write_mock_pack(&bad_grid.0);
-        let manifest = std::fs::read_to_string(bad_grid.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_grid.0.join("manifest.json"),
-            manifest.replace(
-                "\"grid\": \"(cdiv(M, 16), cdiv(N, 64), 1)\"",
-                "\"grid\": \"(cdiv(M, 32), cdiv(N, 64), 1)\"",
+            (
+                |manifest| {
+                    argument(kernel(manifest, SCORES_M16_KERNEL), "direct_pages")["type"] =
+                        json!("i64")
+                },
+                "ABI",
             ),
-        )
-        .unwrap();
-        let err = QsaScoresCudaBackend::load(&ctx, &bad_grid.0).err().unwrap();
-        assert!(
-            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains(SCORES_M16_KERNEL) && msg.contains("grid")),
-            "{err}"
-        );
-
-        // Wrong constexprs fails with Manifest error.
-        let bad_const = TempDir::new("badconst");
-        write_mock_pack(&bad_const.0);
-        let manifest = std::fs::read_to_string(bad_const.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_const.0.join("manifest.json"),
-            manifest.replace("\"BLOCK_N\": 64", "\"BLOCK_N\": 128"),
-        )
-        .unwrap();
-        let err = QsaScoresCudaBackend::load(&ctx, &bad_const.0)
-            .err()
-            .unwrap();
-        assert!(
-            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("constexprs")),
-            "{err}"
-        );
+            (
+                |manifest| {
+                    kernel(manifest, SCORES_M16_KERNEL)["grid"] =
+                        json!("(cdiv(M, 32), cdiv(N, 64), 1)")
+                },
+                "grid",
+            ),
+            (
+                |manifest| {
+                    kernel(manifest, SCORES_M16_KERNEL)["constexprs"]["BLOCK_N"] = json!(128)
+                },
+                "constexprs",
+            ),
+        ];
+        for (mutate, failure) in invalid {
+            let pack = TempDir::new("invalid");
+            write_mock_pack(&pack.0);
+            edit_manifest(&pack.0, mutate);
+            let error = QsaScoresCudaBackend::load(&ctx, &pack.0).err().unwrap();
+            match failure {
+                "ABI" => assert!(
+                    matches!(&error, ExecutorError::KernelArgumentMismatch(_)),
+                    "{error}"
+                ),
+                _ => assert!(
+                    matches!(&error, ExecutorError::Manifest(msg) if msg.contains(failure)),
+                    "{error}"
+                ),
+            }
+        }
     }
 
     #[test]

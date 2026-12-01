@@ -3,12 +3,13 @@ import json
 import os
 import random
 import re
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from _cuda_pack_fixtures import assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, qsa_scores_cuda, test_qsa_scores_cuda
 
@@ -183,20 +184,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_nvcc = tmp_path / "fake_nvcc.sh"
-            fake_nvcc.write_text(
-                "#!/bin/sh\n"
-                "out=''\n"
-                "while [ $# -gt 0 ]; do\n"
-                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
-                "  shift\n"
-                "done\n"
-                "printf 'FAKE_SM80_CUBIN_QSA_SCORES_CUDA' > \"$out\"\n"
-                "cat >&2 <<'EOF'\n"
-                + SAMPLE_PTXAS_CLEAN
-                + "EOF\n",
-                encoding="utf-8",
-            )
-            fake_nvcc.chmod(fake_nvcc.stat().st_mode | stat.S_IEXEC)
+            write_fake_nvcc(fake_nvcc, 'FAKE_SM80_CUBIN_QSA_SCORES_CUDA', SAMPLE_PTXAS_CLEAN)
 
             out_dir = tmp_path / "qsa_scores_cuda"
             manifest = qsa_scores_cuda.build_qsa_scores_cuda(out_dir, nvcc=str(fake_nvcc))
@@ -295,27 +283,7 @@ class QsaScoresCudaPackTest(unittest.TestCase):
             qsa_scores_cuda.verify_ptxas_stats({}, require_all_kernels=True)
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
-        class FakeLib:
-            def cuModuleLoadData(self, _mod_ptr, _buf):
-                return 0
-
-            def cuModuleGetFunction(self, _fn_ptr, _mod, _sym):
-                return 0
-
-        with tempfile.TemporaryDirectory() as tmp:
-            pack_dir = Path(tmp)
-            cubin_bytes = b"FAKE_SM80_CUBIN_QSA_SCORES_CUDA"
-            (pack_dir / qsa_scores_cuda.CUBIN_NAME).write_bytes(cubin_bytes)
-            digest = hashlib.sha256(cubin_bytes).hexdigest()
-            manifest = qsa_scores_cuda.manifest_for_digest(digest)
-            # Tamper only the second entry sharing the same cubin.
-            manifest["kernels"][1]["sha256"] = "0" * 64
-            (pack_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-
-            driver = test_qsa_scores_cuda.Driver.__new__(test_qsa_scores_cuda.Driver)
-            driver.lib = FakeLib()
-            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
-                driver.load_pack(pack_dir)
+        assert_rejects_tampered_entry(self, qsa_scores_cuda, 1)
 
     def test_default_dry_run_writes_no_files_and_covers_matrix(self):
         with tempfile.TemporaryDirectory() as tmp:

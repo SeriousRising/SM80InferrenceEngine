@@ -11,10 +11,8 @@ from tools.marlin_dense import (
     GEMM_CONFIGS,
     N32_DECODE_GEMM_CONFIGS,
     PREPROCESS_CONFIGS,
-    RESCALE_S32_TO_BF16,
     SK4_DECODE_GEMM_CONFIGS,
     U4_GEMM_CONFIGS,
-    UNPACK_S8,
     kernel_cache_size,
 )
 from tools.test_marlin_dense import check_quantize_manifest, reference_u4
@@ -28,11 +26,9 @@ class MarlinDenseManifestTests(unittest.TestCase):
         self.assertEqual(len(N32_DECODE_GEMM_CONFIGS), 3)
         self.assertEqual(len(SK4_DECODE_GEMM_CONFIGS), 1)
         self.assertEqual(len(BATCH_DECODE_GEMM_CONFIGS), 8)
-        self.assertEqual(len(PREPROCESS_CONFIGS), 12)
+        self.assertEqual(len(PREPROCESS_CONFIGS), 10)
         preprocess_names = [cfg[0] for cfg in PREPROCESS_CONFIGS]
         self.assertIn(DEQUANT_BF16, preprocess_names)
-        self.assertIn(UNPACK_S8, preprocess_names)
-        self.assertIn(RESCALE_S32_TO_BF16, preprocess_names)
 
     def test_n32_shared_memory_fits_without_optin(self):
         for name, thread_k, thread_n, threads, m8, m_blocks, stages in N32_DECODE_GEMM_CONFIGS:

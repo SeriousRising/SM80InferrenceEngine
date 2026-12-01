@@ -23,12 +23,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 
 use crate::cuda::{Context, CudaError, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
-#[cfg(test)]
-use crate::execution_package::sha256;
 
 use super::ExecutorError;
 use super::grid::{Grid, GridVariables};
@@ -744,12 +740,8 @@ pub(crate) fn write_legacy_mock_pack(directory: &Path) {
 
 #[cfg(test)]
 fn write_mock_pack_entries(directory: &Path, include_v2a: bool) {
-    use std::fmt::Write as _;
-
-    std::fs::create_dir_all(directory).unwrap();
-    let image = b"mock small_gemm_cuda cubin";
-    std::fs::write(directory.join(CUBIN_NAME), image).unwrap();
-    let digest = sha256(image).hex();
+    use super::cuda_pack_test::{entry, write_pack};
+    use serde_json::json;
 
     let mut entries: Vec<(&str, u32, &str, u32, &[(&str, &str)], u32)> = vec![
         (
@@ -829,68 +821,34 @@ fn write_mock_pack_entries(directory: &Path, include_v2a: bool) {
             ),
         ]);
     }
-    let mut json = String::from(
-        "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
+    write_pack(
+        directory,
+        CUBIN_NAME,
+        entries
+            .into_iter()
+            .map(|(name, n_tile, grid, stages, args, smem)| {
+                let mut spec = entry(
+                    name,
+                    args,
+                    grid,
+                    TC_M8_K_WARPS,
+                    json!(expected_constexprs(n_tile)),
+                );
+                spec["num_stages"] = json!(stages);
+                spec["ptxas"] = json!({
+                    "registers": 48, "smem_bytes": smem, "stack_frame_bytes": 0,
+                    "spill_stores_bytes": 0, "spill_loads_bytes": 0,
+                });
+                spec
+            }),
     );
-    for (idx, (name, n_tile, grid, stages, arg_list, smem)) in entries.iter().enumerate() {
-        if idx > 0 {
-            json.push_str(",\n");
-        }
-        let mut args_json = String::new();
-        for (a_idx, (a_name, a_ty)) in arg_list.iter().enumerate() {
-            if a_idx > 0 {
-                args_json.push_str(", ");
-            }
-            let _ = write!(
-                args_json,
-                "{{\"name\": \"{a_name}\", \"type\": \"{a_ty}\"}}"
-            );
-        }
-        let consts = expected_constexprs(*n_tile);
-        let mut consts_json = String::new();
-        for (c_idx, (c_name, c_val)) in consts.iter().enumerate() {
-            if c_idx > 0 {
-                consts_json.push_str(", ");
-            }
-            let _ = write!(consts_json, "\"{c_name}\": {c_val}");
-        }
-        let _ = write!(
-            json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {{{consts_json}}}, \"num_warps\": {TC_M8_K_WARPS}, \"num_stages\": {stages}, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"{CUBIN_NAME}\", \"sha256\": \"{digest}\", \"ptxas\": {{\"registers\": 48, \"smem_bytes\": {smem}, \"stack_frame_bytes\": 0, \"spill_stores_bytes\": 0, \"spill_loads_bytes\": 0}}}}"
-        );
-    }
-    json.push_str("\n  ]\n}\n");
-    std::fs::write(directory.join("manifest.json"), json).unwrap();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cuda::ffi::mock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "sm80-small-gemm-cuda-{label}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::executor::cuda_pack_test::TempDir;
 
     #[test]
     fn load_validates_manifest_sha256_abi_and_dispatches_n8_and_n16() {

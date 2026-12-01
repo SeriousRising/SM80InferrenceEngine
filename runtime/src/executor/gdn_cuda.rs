@@ -19,8 +19,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 
 use crate::cuda::{Context, Function, KernelArg, LaunchConfig, Stream};
 #[cfg(test)]
@@ -60,9 +58,8 @@ const TREE_KERNEL_NAMES: [&str; 3] = [
     CONV_PREPARE_BA_TREE_K8_KERNEL,
     PLE_SHORT_CONV_TREE_K8_KERNEL,
 ];
-const DELTA_REPLAY_KERNEL_NAMES: [&str; 4] = [
+const DELTA_REPLAY_KERNEL_NAMES: [&str; 3] = [
     DELTA_REPLAY_K8_KERNEL,
-    DELTA_REPLAY_K8_FUSED_NORM_KERNEL,
     DELTA_REPLAY_TREE_K8_KERNEL,
     FLUSH_DELTA_REPLAY_KERNEL,
 ];
@@ -137,6 +134,7 @@ const BATCH_COMMIT_RESTORE_ARGS: &[(&str, &str)] = &[
     ("snapshot_tokens", "i32"),
 ];
 
+#[cfg(test)]
 const RECURRENT_FUSED_NORM_ARGS: &[(&str, &str)] = &[
     ("decay", "*fp32"),
     ("beta", "*fp32"),
@@ -241,6 +239,7 @@ const DELTA_REPLAY_ARGS: &[(&str, &str)] = &[
     ("delta_meta_packed", "*u64"),
 ];
 
+#[cfg(test)]
 const DELTA_REPLAY_FUSED_NORM_ARGS: &[(&str, &str)] = &[
     ("decay", "*fp32"),
     ("beta", "*fp32"),
@@ -330,6 +329,14 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         }
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
+            if matches!(
+                spec.name.as_str(),
+                RECURRENT_K8_FUSED_NORM_KERNEL
+                    | DELTA_REPLAY_K8_FUSED_NORM_KERNEL
+                    | DELTA_REPLAY_K8_V2_KERNEL
+            ) {
+                continue;
+            }
             validate_spec(&spec)?;
             if specs.insert(spec.name.clone(), spec).is_some() {
                 return Err(ExecutorError::Manifest(
@@ -568,32 +575,6 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         Ok(stream.launch(function, config, args)?)
     }
 
-    pub fn has_recurrent_k8_fused_norm(&self) -> bool {
-        self.functions.contains_key(RECURRENT_K8_FUSED_NORM_KERNEL)
-    }
-
-    pub fn recurrent_k8_fused_norm_v_tiles(&self) -> Option<usize> {
-        self.specs
-            .get(RECURRENT_K8_FUSED_NORM_KERNEL)
-            .map(|spec| spec.constexprs["V_TILES"] as usize)
-    }
-
-    pub fn recurrent_k8_fused_norm_config(&self, batch: u32) -> LaunchConfig {
-        recurrent_config(&self.specs[RECURRENT_K8_FUSED_NORM_KERNEL], batch)
-    }
-
-    pub fn launch_recurrent_k8_fused_norm(
-        &self,
-        stream: &Stream<'ctx>,
-        batch: u32,
-        args: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        debug_assert_eq!(args.len(), RECURRENT_FUSED_NORM_ARGS.len());
-        let function = &self.functions[RECURRENT_K8_FUSED_NORM_KERNEL];
-        let config = self.recurrent_k8_fused_norm_config(batch);
-        Ok(stream.launch(function, config, args)?)
-    }
-
     pub fn has_batch_commit_restore(&self) -> bool {
         self.functions.contains_key(BATCH_COMMIT_RESTORE_KERNEL)
     }
@@ -691,10 +672,6 @@ impl<'ctx> GdnCudaBackend<'ctx> {
             .all(|name| self.functions.contains_key(*name))
     }
 
-    pub fn has_delta_replay_v2(&self) -> bool {
-        self.functions.contains_key(DELTA_REPLAY_K8_V2_KERNEL)
-    }
-
     pub fn launch_delta_replay_k8(
         &self,
         stream: &Stream<'ctx>,
@@ -704,30 +681,6 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         debug_assert_eq!(args.len(), DELTA_REPLAY_ARGS.len());
         let function = &self.functions[DELTA_REPLAY_K8_KERNEL];
         let config = recurrent_config(&self.specs[DELTA_REPLAY_K8_KERNEL], batch);
-        Ok(stream.launch(function, config, args)?)
-    }
-
-    pub fn launch_delta_replay_k8_v2(
-        &self,
-        stream: &Stream<'ctx>,
-        batch: u32,
-        args: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        debug_assert_eq!(args.len(), DELTA_REPLAY_ARGS.len());
-        let function = &self.functions[DELTA_REPLAY_K8_V2_KERNEL];
-        let config = recurrent_config(&self.specs[DELTA_REPLAY_K8_V2_KERNEL], batch);
-        Ok(stream.launch(function, config, args)?)
-    }
-
-    pub fn launch_delta_replay_k8_fused_norm(
-        &self,
-        stream: &Stream<'ctx>,
-        batch: u32,
-        args: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        debug_assert_eq!(args.len(), DELTA_REPLAY_FUSED_NORM_ARGS.len());
-        let function = &self.functions[DELTA_REPLAY_K8_FUSED_NORM_KERNEL];
-        let config = recurrent_config(&self.specs[DELTA_REPLAY_K8_FUSED_NORM_KERNEL], batch);
         Ok(stream.launch(function, config, args)?)
     }
 
@@ -771,7 +724,6 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         PREFILL_KERNEL | RECURRENT_KERNEL | RECURRENT_K8_KERNEL => {
             abi::expected_arguments("gdn_recurrent_prepared").expect("gdn_recurrent_prepared ABI")
         }
-        RECURRENT_K8_FUSED_NORM_KERNEL => RECURRENT_FUSED_NORM_ARGS,
         CONV_PREPARE_BA_KERNEL
         | CONV_PREPARE_BA_K8_KERNEL
         | CONV_PREPARE_BA_WINDOW_KERNEL
@@ -781,8 +733,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         RECURRENT_TREE_K8_KERNEL => RECURRENT_TREE_ARGS,
         CONV_PREPARE_BA_TREE_K8_KERNEL => CONV_PREPARE_BA_TREE_ARGS,
         PLE_SHORT_CONV_TREE_K8_KERNEL => PLE_SHORT_CONV_TREE_ARGS,
-        DELTA_REPLAY_K8_KERNEL | DELTA_REPLAY_K8_V2_KERNEL => DELTA_REPLAY_ARGS,
-        DELTA_REPLAY_K8_FUSED_NORM_KERNEL => DELTA_REPLAY_FUSED_NORM_ARGS,
+        DELTA_REPLAY_K8_KERNEL => DELTA_REPLAY_ARGS,
         DELTA_REPLAY_TREE_K8_KERNEL => DELTA_REPLAY_TREE_ARGS,
         FLUSH_DELTA_REPLAY_KERNEL => FLUSH_DELTA_REPLAY_ARGS,
         other => {
@@ -979,23 +930,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     }
     if matches!(
         spec.name.as_str(),
-        RECURRENT_K8_FUSED_NORM_KERNEL | DELTA_REPLAY_K8_FUSED_NORM_KERNEL
-    ) {
-        let value_dim = get("VALUE_DIM")?;
-        if value_dim != 6144 {
-            return Err(ExecutorError::Manifest(format!(
-                "{}: expected VALUE_DIM=6144, found {value_dim}",
-                spec.name
-            )));
-        }
-    }
-    if matches!(
-        spec.name.as_str(),
-        DELTA_REPLAY_K8_KERNEL
-            | DELTA_REPLAY_K8_V2_KERNEL
-            | DELTA_REPLAY_K8_FUSED_NORM_KERNEL
-            | DELTA_REPLAY_TREE_K8_KERNEL
-            | FLUSH_DELTA_REPLAY_KERNEL
+        DELTA_REPLAY_K8_KERNEL | DELTA_REPLAY_TREE_K8_KERNEL | FLUSH_DELTA_REPLAY_KERNEL
     ) {
         let max_steps = get("MAX_STEPS")?;
         if max_steps != 8 {
@@ -1415,65 +1350,26 @@ fn write_mock_pack_entries(
 mod tests {
     use super::*;
     use crate::cuda::ffi::mock;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("sm80-gdn-cuda-test-{}-{id}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::executor::cuda_pack_test::TempDir;
 
     #[test]
-    fn wave_d10c_loads_fused_norm_entry_keeps_v8_compat_and_validates_abi() {
+    fn ignores_retired_entries_and_loads_gated_rms_norm() {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
-
-        let v9 = TempDir::new();
-        write_mock_pack_with_fused_norm(&v9.0, true);
-        let backend = GdnCudaBackend::load(&ctx, &v9.0, true, true, true).unwrap();
-        assert!(backend.has_recurrent_k8_fused_norm());
-        assert!(backend.has_gated_rms_norm());
-        assert_eq!(backend.recurrent_k8_fused_norm_v_tiles(), Some(16));
-        let cfg = backend.recurrent_k8_fused_norm_config(1);
-        assert_eq!(cfg.grid, [16, 48, 1]);
-        assert_eq!(cfg.block, [64, 1, 1]);
-        assert_eq!(cfg.shared_memory_bytes, 0);
-        let prefill_norm_cfg = backend.gated_rms_norm_config(3072);
-        assert_eq!(prefill_norm_cfg.grid, [3072, 48, 1]);
-        assert_eq!(prefill_norm_cfg.block, [32, 1, 1]);
-        assert_eq!(prefill_norm_cfg.shared_memory_bytes, 0);
-
-        // Legacy 8-entry pack without fused_norm remains 100% compatible.
-        let v8 = TempDir::new();
-        write_mock_pack_with_fused_norm(&v8.0, false);
-        let legacy = GdnCudaBackend::load(&ctx, &v8.0, true, false, true).unwrap();
-        assert!(!legacy.has_recurrent_k8_fused_norm());
-        assert_eq!(legacy.recurrent_k8_fused_norm_v_tiles(), None);
-
-        // Bad argument name on fused_norm is rejected cleanly.
-        let bad = TempDir::new();
-        write_mock_pack_with_fused_norm(&bad.0, true);
-        let path = bad.0.join("manifest.json");
-        let text = std::fs::read_to_string(&path)
-            .unwrap()
-            .replace("cta_done_ptr", "wrong_done_ptr");
-        std::fs::write(&path, text).unwrap();
-        assert!(matches!(
-            GdnCudaBackend::load(&ctx, &bad.0, true, false, true),
-            Err(ExecutorError::Manifest(msg)) if msg.contains(RECURRENT_K8_FUSED_NORM_KERNEL)
-        ));
+        let pack = TempDir::new("gdn-cuda");
+        write_mock_pack_with_delta_replay(&pack.0);
+        let backend = GdnCudaBackend::load(&ctx, &pack.0, true, true, true).unwrap();
+        for name in [
+            RECURRENT_K8_FUSED_NORM_KERNEL,
+            DELTA_REPLAY_K8_FUSED_NORM_KERNEL,
+            DELTA_REPLAY_K8_V2_KERNEL,
+        ] {
+            assert!(!backend.functions.contains_key(name));
+        }
+        let config = backend.gated_rms_norm_config(3072);
+        assert_eq!(config.grid, [3072, 48, 1]);
+        assert_eq!(config.block, [32, 1, 1]);
+        assert_eq!(config.shared_memory_bytes, 0);
     }
 
     #[test]
@@ -1481,13 +1377,13 @@ mod tests {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
-        let tree_dir = TempDir::new();
+        let tree_dir = TempDir::new("gdn-cuda");
         write_mock_pack_with_tree(&tree_dir.0);
         let backend = GdnCudaBackend::load(&ctx, &tree_dir.0, true, false, true).unwrap();
         assert!(backend.has_tree());
         assert_eq!(backend.recurrent_tree_k8_config(1).grid, [16, 48, 1]);
 
-        let legacy_dir = TempDir::new();
+        let legacy_dir = TempDir::new("gdn-cuda");
         write_mock_pack_with_fused_norm(&legacy_dir.0, true);
         let legacy = GdnCudaBackend::load(&ctx, &legacy_dir.0, true, false, true).unwrap();
         assert!(!legacy.has_tree());
@@ -1500,11 +1396,10 @@ mod tests {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
-        let dir = TempDir::new();
+        let dir = TempDir::new("gdn-cuda");
         write_mock_pack_with_delta_replay(&dir.0);
         let backend = GdnCudaBackend::load(&ctx, &dir.0, true, true, true).unwrap();
         assert!(backend.has_delta_replay());
-        assert!(backend.has_delta_replay_v2());
         assert!(backend.has_gated_rms_norm_v2());
         let norm_v2 = backend.gated_rms_norm_v2_config(3072);
         assert_eq!(norm_v2.grid, [3072, 12, 1]);

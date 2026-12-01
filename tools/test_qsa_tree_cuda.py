@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -31,6 +30,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from tools._cuda_test_common import Driver as CudaDriver, bf16_max_ulp
 
 TREE_TOPOLOGIES = {
     "deep-asym": [-1, 0, 1, 2, 3, 4, 0, 6],
@@ -53,7 +54,6 @@ TREE_CASES = [
     {"pack": "topk_cuda", "kernel": "lm_topk20_penalized_tree_split_cuda", "topologies": list(TREE_TOPOLOGIES)},
 ]
 
-CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3
 RMS_EPS = 1e-6
 
 
@@ -111,140 +111,8 @@ def tree_presence_anc_masks(parents: list[int]) -> list[int]:
     return masks
 
 
-class CudaDriver:
-    def __init__(self) -> None:
-        self.lib = ctypes.CDLL("libcuda.so.1")
-        self.check(self.lib.cuInit(0))
-        self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        self.lib.cuModuleUnload.argtypes = [ctypes.c_void_p]
-        self.lib.cuModuleGetFunction.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-        ]
-        self.lib.cuFuncGetAttribute.argtypes = [
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        self.lib.cuLaunchKernel.argtypes = [
-            ctypes.c_void_p,
-            *([ctypes.c_uint] * 7),
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-
-    @staticmethod
-    def check(result: int) -> None:
-        if result:
-            raise RuntimeError(f"CUDA driver error {result}")
-
-    def load_pack(
-        self, directory: Path
-    ) -> tuple[list[ctypes.c_void_p], dict[str, tuple[dict[str, Any], ctypes.c_void_p]]]:
-        modules: dict[str, ctypes.c_void_p] = {}
-        digests: dict[str, str] = {}
-        functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-        for spec in manifest["kernels"]:
-            cubin_name = spec["cubin"]
-            if cubin_name not in modules:
-                image = (directory / cubin_name).read_bytes()
-                digests[cubin_name] = hashlib.sha256(image).hexdigest()
-                module = ctypes.c_void_p()
-                self.check(self.lib.cuModuleLoadData(ctypes.byref(module), image))
-                modules[cubin_name] = module
-            if digests[cubin_name] != spec["sha256"]:
-                raise RuntimeError(f"hash mismatch for {spec['name']} in {directory}")
-            fn = ctypes.c_void_p()
-            self.check(
-                self.lib.cuModuleGetFunction(
-                    ctypes.byref(fn),
-                    modules[cubin_name],
-                    spec["entry_symbol"].encode(),
-                )
-            )
-            functions[spec["name"]] = (spec, fn)
-        return list(modules.values()), functions
-
-    def unload(self, modules: list[ctypes.c_void_p]) -> None:
-        for mod in modules:
-            self.check(self.lib.cuModuleUnload(mod))
-
-    def local_size_bytes(self, fn: ctypes.c_void_p) -> int:
-        val = ctypes.c_int(-1)
-        self.check(
-            self.lib.cuFuncGetAttribute(ctypes.byref(val), CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn)
-        )
-        return int(val.value)
-
-    def launch(
-        self,
-        entry: tuple[dict[str, Any], ctypes.c_void_p],
-        grid: tuple[int, int, int],
-        arguments: list[Any],
-        stream_ptr: int,
-    ) -> None:
-        import torch
-
-        spec, fn = entry
-        if len(arguments) != len(spec["arguments"]):
-            raise AssertionError(
-                f"{spec['name']}: expected {len(spec['arguments'])} args, got {len(arguments)}"
-            )
-        values = []
-        for value, arg_spec in zip(arguments, spec["arguments"], strict=True):
-            kind = arg_spec["type"]
-            if kind.startswith("*"):
-                ptr = value.data_ptr() if isinstance(value, torch.Tensor) else int(value)
-                values.append(ctypes.c_uint64(ptr))
-            elif kind == "fp32":
-                values.append(ctypes.c_float(float(value)))
-            elif kind == "fp64":
-                values.append(ctypes.c_double(float(value)))
-            elif kind == "i64":
-                values.append(ctypes.c_int64(int(value)))
-            elif kind == "u64":
-                values.append(ctypes.c_uint64(int(value)))
-            elif kind == "i32":
-                values.append(ctypes.c_int32(int(value)))
-            else:
-                raise ValueError(f"unsupported arg type {kind}")
-        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
-        block_x = int(spec["num_warps"]) * 32
-        shared = int(spec["shared_memory_bytes"])
-        self.check(
-            self.lib.cuLaunchKernel(
-                fn,
-                grid[0],
-                grid[1],
-                grid[2],
-                block_x,
-                1,
-                1,
-                shared,
-                ctypes.c_void_p(stream_ptr),
-                pointers,
-                None,
-            )
-        )
-
-
 def _bf16_max_ulp_diff(got, ref) -> int:
-    """Exact BF16 ULP distance (treating -0.0 and +0.0 as equal, 0 ULP)."""
-    import torch
-
-    if torch.isnan(got).any() or torch.isnan(ref).any():
-        raise AssertionError("NaN detected in BF16 parity comparison")
-
-    def to_ordered(t):
-        bits = t.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
-        bits = torch.where(bits == 0x8000, torch.zeros_like(bits), bits)
-        neg = (bits & 0x8000) != 0
-        return torch.where(neg, 0x8000 - (bits & 0x7FFF), 0x8000 + bits)
-
-    return int((to_ordered(got) - to_ordered(ref)).abs().max().item())
+    return bf16_max_ulp(got, ref, reject_nan=True)
 
 
 def _norm_rope_bf16_128_ref(x, weight, cos_sin, pos: int, eps: float = RMS_EPS):
@@ -317,7 +185,7 @@ def verify_gdn_tree_kernels(
         beta_tree = torch.zeros((M, HV), dtype=torch.float32, device=device)
         anc_t = torch.tensor(tree_conv_ancestors(parents), dtype=torch.int32, device=device)
 
-        drv.launch(
+        drv.launch_manifest(
             conv_tree_fn,
             (1, 80, 1),
             [
@@ -349,7 +217,7 @@ def verify_gdn_tree_kernels(
             dec_b = torch.zeros((L, HV), dtype=torch.float32, device=device)
             bet_b = torch.zeros((L, HV), dtype=torch.float32, device=device)
 
-            drv.launch(
+            drv.launch_manifest(
                 conv_lin_fn,
                 (1, 80, 1),
                 [
@@ -419,7 +287,7 @@ def verify_gdn_tree_kernels(
             ssm_idx = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.int32, device=device)
             num_acc = torch.tensor([init_accepted], dtype=torch.int32, device=device)
             parents_t = torch.tensor(parents, dtype=torch.int32, device=device)
-            drv.launch(
+            drv.launch_manifest(
                 rec_tree_fn,
                 (v_tiles, HV, 1),
                 [decay, beta, q, k, v, o_tree, h_tree, h_tree, cu, ssm_idx, num_acc, 1, M, parents_t],
@@ -435,7 +303,7 @@ def verify_gdn_tree_kernels(
                 o_lin = torch.zeros((L, HV, V), dtype=torch.bfloat16, device=device)
                 cu_b = torch.tensor([0, L], dtype=torch.int32, device=device)
                 ssm_b = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.int32, device=device)
-                drv.launch(
+                drv.launch_manifest(
                     rec_lin_fn,
                     (v_tiles, HV, 1),
                     [
@@ -512,7 +380,7 @@ def verify_gdn_tree_kernels(
             outer = outer_init.clone()
             out = outer if in_place else torch.empty_like(outer_init)
             hist = torch.zeros((1, 8, PLE_CHANNELS, PLE_STATE_LEN), dtype=torch.bfloat16, device=device)
-            drv.launch(
+            drv.launch_manifest(
                 ple_fn,
                 (M, 80, 1),
                 [x, state, w, res, outer, out, hist, state_idx, tok_req, q_start, ple_anc_t, M],
@@ -575,7 +443,7 @@ def verify_qsa_tree_kernels(
         k_cache = torch.zeros((page_stride * PAGE, KV_HEADS, D), dtype=torch.bfloat16, device=device)
         v_cache = torch.zeros((page_stride * PAGE, KV_HEADS, D), dtype=torch.bfloat16, device=device)
 
-        drv.launch(
+        drv.launch_manifest(
             qk_fn,
             (M, 28, 1),
             [
@@ -653,7 +521,7 @@ def verify_qsa_tree_kernels(
             tree_comp = torch.zeros((1, 8, INDEX_DIM), dtype=torch.bfloat16, device=device)
             index_q = torch.zeros((M, INDEX_HEADS, INDEX_DIM), dtype=torch.bfloat16, device=device)
 
-            drv.launch(
+            drv.launch_manifest(
                 prep_fn,
                 (M, 5, 1),
                 [
@@ -716,7 +584,7 @@ def verify_qsa_tree_kernels(
             closed_blocks[0][1] = sentinel_blk
             cn_t = torch.tensor(closed_nodes, dtype=torch.int32, device=device)
             cb_t = torch.tensor(closed_blocks, dtype=torch.int32, device=device)
-            drv.launch(
+            drv.launch_manifest(
                 score_fn,
                 (M, 2, 1),
                 [index_q, tree_comp, tok_req, req_slot, cn_t, cb_t, scores, scores_stride, 8],
@@ -768,7 +636,7 @@ def verify_qsa_tree_kernels(
             ref_sel[t, : len(ref_entries)] = torch.tensor(ref_entries, dtype=torch.int32, device=device)
             ref_sel[t, SEL_STRIDE - 1] = len(ref_entries)
         base_t = torch.tensor([base_len], dtype=torch.int32, device=device)
-        drv.launch(remap_fn, (M, 1, 1), [sel, path_slots, base_t], stream_ptr)
+        drv.launch_manifest(remap_fn, (M, 1, 1), [sel, path_slots, base_t], stream_ptr)
         torch.cuda.synchronize()
         if not torch.equal(sel, ref_sel):
             raise AssertionError(f"qsa_tree_remap_selection_cuda mismatch on {topo_name}")
@@ -827,7 +695,7 @@ def verify_qsa_tree_kernels(
                 for k_i, node in enumerate(path):
                     path_packed |= (node & 0xF) << (4 * k_i)
                 grid_y = num_layers + (1 if compact_streams else 0)
-                drv.launch(
+                drv.launch_manifest(
                     commit_fn,
                     (1, grid_y, 1),
                     [
@@ -937,13 +805,13 @@ def verify_topk_tree_kernel(
             out_argmax = torch.empty((M,), dtype=torch.int32, device=device)
             dummy_map = torch.zeros((1,), dtype=torch.int32, device=device)
 
-            drv.launch(
+            drv.launch_manifest(
                 split_fn,
                 (SPLITS, M, 1),
                 [logits, part_keys, part_nan, mask_dev, step_tok_dev, pen_dev, 1, V, anc_dev],
                 stream_ptr,
             )
-            drv.launch(
+            drv.launch_manifest(
                 merge_fn,
                 (M, 1, 1),
                 [part_keys, part_nan, out_logits, out_ids, out_argmax, dummy_map, SPLITS, V, 0],
@@ -1027,9 +895,9 @@ def execute_parity(
         if topk_pack is None:
             build_topk_cuda(topk_dir)
 
-        gdn_mods, gdn_fns = drv.load_pack(gdn_dir)
-        qsa_mods, qsa_fns = drv.load_pack(qsa_dir)
-        topk_mods, topk_fns = drv.load_pack(topk_dir)
+        gdn_mods, gdn_fns = drv.load_modules(gdn_dir, expected_format=None)
+        qsa_mods, qsa_fns = drv.load_modules(qsa_dir, expected_format=None)
+        topk_mods, topk_fns = drv.load_modules(topk_dir, expected_format=None)
         try:
             # Verify 0 B local memory on ALL 9 tree kernels.
             local_mem: dict[str, int] = {}

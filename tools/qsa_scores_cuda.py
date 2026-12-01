@@ -5,11 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from ._cuda_test_common import parse_ptxas_v, verify_ptxas
+else:
+    from _cuda_test_common import parse_ptxas_v, verify_ptxas
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "qsa_scores_cuda"
@@ -56,76 +60,9 @@ VARIANT_CONFIGS = [
     for suffix in ("hist", "persist", "persist_hist")
 ]
 
-_RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
-_RE_PROPS = re.compile(r"Function properties for ([^\s:]+)")
-_RE_SPILLS = re.compile(
-    r"(\d+)\s+bytes\s+stack\s+frame,\s*(\d+)\s+bytes\s+spill\s+stores,\s*(\d+)\s+bytes\s+spill\s+loads"
-)
-_RE_REGS = re.compile(r"Used\s+(\d+)\s+registers")
-_RE_SMEM = re.compile(r"(\d+)\s+bytes\s+smem")
-_RE_CMEM = re.compile(r"(\d+)\s+bytes\s+cmem\[(\d+)\]")
-
 
 def _arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
-
-
-def parse_ptxas_v(output: str) -> dict[str, dict[str, int]]:
-    """Parse `nvcc -Xptxas=-v` output into per-entry resource stats."""
-    stats: dict[str, dict[str, int]] = {}
-    current: str | None = None
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        m_entry = _RE_ENTRY.search(line)
-        if m_entry:
-            current = m_entry.group(1)
-            stats.setdefault(
-                current,
-                {
-                    "registers": 0,
-                    "smem_bytes": 0,
-                    "cmem_bytes": 0,
-                    "stack_frame_bytes": 0,
-                    "spill_stores_bytes": 0,
-                    "spill_loads_bytes": 0,
-                },
-            )
-            continue
-        m_props = _RE_PROPS.search(line)
-        if m_props:
-            current = m_props.group(1)
-            stats.setdefault(
-                current,
-                {
-                    "registers": 0,
-                    "smem_bytes": 0,
-                    "cmem_bytes": 0,
-                    "stack_frame_bytes": 0,
-                    "spill_stores_bytes": 0,
-                    "spill_loads_bytes": 0,
-                },
-            )
-            continue
-        if current is None:
-            continue
-        m_spills = _RE_SPILLS.search(line)
-        if m_spills:
-            stats[current]["stack_frame_bytes"] = int(m_spills.group(1))
-            stats[current]["spill_stores_bytes"] = int(m_spills.group(2))
-            stats[current]["spill_loads_bytes"] = int(m_spills.group(3))
-            continue
-        m_regs = _RE_REGS.search(line)
-        if m_regs:
-            stats[current]["registers"] = int(m_regs.group(1))
-            m_smem = _RE_SMEM.search(line)
-            if m_smem:
-                stats[current]["smem_bytes"] = int(m_smem.group(1))
-            cmem_total = sum(int(m.group(1)) for m in _RE_CMEM.finditer(line))
-            if cmem_total:
-                stats[current]["cmem_bytes"] = cmem_total
-    return stats
 
 
 def verify_ptxas_stats(
@@ -134,26 +71,8 @@ def verify_ptxas_stats(
     max_smem_bytes: int = MAX_STATIC_SMEM_BYTES,
     require_all_kernels: bool = False,
 ) -> None:
-    """Assert 0 stack frame / 0 register spills and bounded static smem."""
-    expected_names = [name for name, _, _ in KERNEL_CONFIGS + VARIANT_CONFIGS]
-    if require_all_kernels:
-        missing = [name for name in expected_names if name not in ptxas_stats]
-        if missing:
-            raise RuntimeError(f"missing ptxas -v stats for kernels: {missing}")
-    for name, info in ptxas_stats.items():
-        stack = info.get("stack_frame_bytes", 0)
-        stores = info.get("spill_stores_bytes", 0)
-        loads = info.get("spill_loads_bytes", 0)
-        smem = info.get("smem_bytes", 0)
-        if stack != 0 or stores != 0 or loads != 0:
-            raise RuntimeError(
-                f"{name}: non-zero register spills detected "
-                f"(stack={stack} B, spill_stores={stores} B, spill_loads={loads} B)"
-            )
-        if smem > max_smem_bytes:
-            raise RuntimeError(
-                f"{name}: static shared memory {smem} B exceeds {max_smem_bytes} B limit"
-            )
+    expected = [entry[0] for entry in KERNEL_CONFIGS + VARIANT_CONFIGS] if require_all_kernels else ()
+    verify_ptxas(ptxas_stats, expected_names=expected, max_smem_bytes=max_smem_bytes)
 
 
 def compile_cubin(nvcc: str, source: Path, output: Path, *flags: str) -> tuple[str, dict[str, dict[str, int]]]:

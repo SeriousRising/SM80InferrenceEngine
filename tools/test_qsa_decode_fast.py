@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools._cuda_test_common import time_batched_us
+
 SCORE_CASES = (
     {"name": "c1_8k", "batch": 1, "tokens_per_req": 5, "max_context": 262144, "positions": (8192,)},
     {"name": "c1_96k", "batch": 1, "tokens_per_req": 5, "max_context": 262144, "positions": (98304,)},
@@ -40,19 +42,7 @@ ATTN_CASES = (
 
 
 def _time_us(fn, warmup: int = 10, iters: int = 40) -> float:
-    import torch
-
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(iters):
-        fn()
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) * 1000.0 / iters
+    return time_batched_us(fn, warmup, iters)
 
 
 def run_gpu(device: int) -> dict:

@@ -23,7 +23,6 @@ FUSED_ROUTER_ALIGN8_KERNEL = "router_top10_align8_fused_e512_k10"
 FUSED_ROUTER_ALIGN8_M8_V2_KERNEL = "router_top10_align8_m8_v2_e512_k10"
 FUSED_ROUTER_ALIGN8_M64_V2_KERNEL = "router_top10_align8_m64_v2_e512_k10"
 MOE_REDUCE_SHARED_GATE_V2_KERNEL = "moe_reduce_shared_gate_strided_bf16_v2"
-MOE_REDUCE_SHARED_GATE_V3_KERNEL = "moe_reduce_shared_gate_strided_bf16_v3"
 EMBED_BROADCAST_PLE_FP8_LUT_KERNEL = "embed_broadcast_ple_fp8_lut_cuda"
 PLE_SHORT_CONV_PREFILL_KERNEL = "ple_short_conv_prefill_cuda"
 BF16_PP_PACK_KERNEL = "bf16_pp_pack_cuda"
@@ -177,21 +176,6 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         0,
         "(M, 10, 1)",
         {"H": 2560, "TOPK": 10, "BLOCK_H": 256, "VEC_WIDTH": 8},
-    ),
-    (
-        MOE_REDUCE_SHARED_GATE_V3_KERNEL,
-        [
-            ("partial", "*bf16"),
-            ("shared", "*bf16"),
-            ("shared_gate", "*bf16"),
-            ("out", "*bf16"),
-            ("shared_gate_stride", "i32"),
-            ("tokens", "i32"),
-        ],
-        4,
-        0,
-        "(cdiv(M, 2), 5, 1)",
-        {"H": 2560, "TOPK": 10, "VEC_WIDTH": 8},
     ),
     (
         EMBED_BROADCAST_PLE_FP8_LUT_KERNEL,

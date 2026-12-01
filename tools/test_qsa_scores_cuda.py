@@ -22,11 +22,8 @@ Pass --run on an SM80 GPU host to:
 from __future__ import annotations
 
 import argparse
-import ctypes
-import hashlib
 import json
 import math
-import statistics
 import struct
 import sys
 import tempfile
@@ -36,6 +33,8 @@ from typing import Any, Callable, Sequence
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from tools._cuda_test_common import Driver, time_median_ms
 
 from tools.qsa_scores_cuda import (
     BLOCK_N,
@@ -302,129 +301,8 @@ def dry_run_plan(
     }
 
 
-class Driver:
-    """Minimal ctypes CUDA Driver API wrapper verifying SHA-256 on every kernel entry."""
-
-    def __init__(self) -> None:
-        self.lib = ctypes.CDLL("libcuda.so.1")
-        self.check(self.lib.cuInit(0))
-        self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        self.lib.cuModuleGetFunction.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-        ]
-        self.lib.cuLaunchKernel.argtypes = [
-            ctypes.c_void_p,
-            *([ctypes.c_uint] * 7),
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-
-    @staticmethod
-    def check(result: int) -> None:
-        if result:
-            raise RuntimeError(f"CUDA driver error {result}")
-
-    def load_pack(
-        self,
-        directory: Path,
-        *,
-        expected_format: str = "sm80-cuda-kernels/v1",
-    ) -> dict[str, tuple[dict[str, Any], ctypes.c_void_p]]:
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("format") != expected_format:
-            raise RuntimeError(
-                f"unexpected manifest format: {manifest.get('format')} (expected {expected_format})"
-            )
-        digests: dict[str, str] = {}
-        modules: dict[str, ctypes.c_void_p] = {}
-        functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
-        for spec in manifest["kernels"]:
-            cubin_name = spec["cubin"]
-            if cubin_name not in modules:
-                image = (directory / cubin_name).read_bytes()
-                actual = hashlib.sha256(image).hexdigest()
-                digests[cubin_name] = actual
-                if actual != spec["sha256"]:
-                    raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
-                module = ctypes.c_void_p()
-                buf = ctypes.create_string_buffer(image)
-                self.check(self.lib.cuModuleLoadData(ctypes.byref(module), buf))
-                modules[cubin_name] = module
-            elif digests[cubin_name] != spec["sha256"]:
-                raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
-            fn = ctypes.c_void_p()
-            self.check(
-                self.lib.cuModuleGetFunction(
-                    ctypes.byref(fn), modules[cubin_name], spec["entry_symbol"].encode()
-                )
-            )
-            functions[spec["name"]] = (spec, fn)
-        return functions
-
-    def launch(
-        self,
-        entry: tuple[dict[str, Any], ctypes.c_void_p],
-        grid: tuple[int, int, int],
-        block: tuple[int, int, int],
-        shared: int,
-        arguments: list[Any],
-        stream: int,
-        hidden_ptrs: Sequence[int] | None = None,
-    ) -> None:
-        import torch
-
-        spec, fn = entry
-        declared = spec["arguments"]
-        if len(arguments) != len(declared):
-            raise RuntimeError(
-                f"{spec['name']}: expected {len(declared)} args, got {len(arguments)}"
-            )
-        values: list[Any] = []
-        for value, arg in zip(arguments, declared, strict=True):
-            kind = arg["type"]
-            if kind.startswith("*"):
-                ptr = value.data_ptr() if isinstance(value, torch.Tensor) else int(value)
-                values.append(ctypes.c_uint64(ptr))
-            elif kind == "i32":
-                values.append(ctypes.c_int32(int(value)))
-            elif kind == "i64":
-                values.append(ctypes.c_int64(int(value)))
-            elif kind == "fp32":
-                values.append(ctypes.c_float(float(value)))
-            else:
-                raise RuntimeError(f"unsupported arg type {kind}")
-        hidden = spec.get("hidden_arguments", [])
-        if hidden:
-            ptrs = list(hidden_ptrs) if hidden_ptrs is not None else [0] * len(hidden)
-            if len(ptrs) != len(hidden):
-                raise RuntimeError(
-                    f"{spec['name']}: expected {len(hidden)} hidden args, got {len(ptrs)}"
-                )
-            for ptr in ptrs:
-                values.append(ctypes.c_uint64(int(ptr)))
-        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
-        self.check(self.lib.cuLaunchKernel(fn, *grid, *block, shared, stream, pointers, None))
-
-
 def _median_us(fn: Callable[[], None], warmup: int = 10, iters: int = 35) -> float:
-    import torch
-
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
-    samples_us: list[float] = []
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    for _ in range(iters):
-        start.record()
-        fn()
-        end.record()
-        torch.cuda.synchronize()
-        samples_us.append(start.elapsed_time(end) * 1000.0)
-    return float(statistics.median(samples_us))
+    return 1000.0 * time_median_ms(fn, warmup, iters)
 
 
 def _torch_reference_scores(
@@ -485,7 +363,6 @@ def _torch_reference_scores(
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
     return out
-
 
 
 V2B_ROWS = (1, 5, 8, 40, 3072)

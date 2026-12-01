@@ -133,8 +133,6 @@ REPACK_U4 = "marlin_dense_repack_u4"
 DEQUANT_U4 = "marlin_dense_dequant_u4_g128_bf16_cuda"
 QUANTIZE_BF16_ROWS = "marlin_dense_quantize_bf16_rows"
 DEQUANT_BF16 = "marlin_dense_dequant_bf16_cuda"
-UNPACK_S8 = "marlin_dense_unpack_s8_cuda"
-RESCALE_S32_TO_BF16 = "marlin_dense_rescale_s32_to_bf16_cuda"
 PREPROCESS_CONFIGS = [
     (
         "marlin_dense_pack_u8",
@@ -186,23 +184,6 @@ PREPROCESS_CONFIGS = [
         [("b_q_weight", "*u8"), ("scales", "*bf16"), ("output", "*bf16"),
          ("size_n", "i32"), ("size_k", "i32"), ("size_n_padded", "i32")],
         4,
-        0,
-        "(1, 1, 1)",
-    ),
-    (
-        UNPACK_S8,
-        [("b_q_weight", "*u8"), ("scales", "*bf16"), ("output_q", "*i8"),
-         ("output_scales", "*fp32"), ("size_n", "i32"), ("size_k", "i32"),
-         ("size_n_padded", "i32")],
-        4,
-        0,
-        "(1, 1, 1)",
-    ),
-    (
-        RESCALE_S32_TO_BF16,
-        [("acc", "*i32"), ("sx", "*fp32"), ("sw", "*fp32"), ("output", "*bf16"),
-         ("size_m", "i32"), ("size_n", "i32")],
-        8,
         0,
         "(1, 1, 1)",
     ),

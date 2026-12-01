@@ -2,13 +2,14 @@ import hashlib
 import json
 import os
 import random
-import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from _cuda_pack_fixtures import write_fake_nvcc
 
 from tools import build_kernels, qsa_cuda
 
@@ -353,20 +354,7 @@ class QsaCudaPackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_nvcc = tmp_path / "fake_nvcc.sh"
-            fake_nvcc.write_text(
-                "#!/bin/sh\n"
-                "out=''\n"
-                "while [ $# -gt 0 ]; do\n"
-                "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
-                "  shift\n"
-                "done\n"
-                "printf 'FAKE_SM80_CUBIN_QSA_CUDA' > \"$out\"\n"
-                "cat >&2 <<'EOF'\n"
-                + SAMPLE_PTXAS_CLEAN
-                + "EOF\n",
-                encoding="utf-8",
-            )
-            fake_nvcc.chmod(fake_nvcc.stat().st_mode | stat.S_IEXEC)
+            write_fake_nvcc(fake_nvcc, 'FAKE_SM80_CUBIN_QSA_CUDA', SAMPLE_PTXAS_CLEAN)
 
             out_dir = tmp_path / "qsa_cuda"
             manifest = qsa_cuda.build_qsa_cuda(out_dir, nvcc=str(fake_nvcc))

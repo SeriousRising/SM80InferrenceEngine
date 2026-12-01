@@ -13,8 +13,6 @@ router_top10_align8_fused_e512_k10 verification across M = 0..16.
 from __future__ import annotations
 
 import argparse
-import ctypes
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -25,6 +23,10 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from tools._cuda_test_common import (
+    Driver, bf16_max_ulp, parse_ptxas_v, time_batched_us, verify_ptxas,
+)
 
 from tools.router_cuda import (
     ALIGN_FAST3072_32_KERNEL,
@@ -186,7 +188,6 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
 def check_ptxas_zero_spills(nvcc: str | None = None) -> dict[str, dict[str, int]]:
     """Compile router_top10.cu with ptxas -v and assert 0 B stack/spills for v2 kernels."""
     import os
-    import re
     import shutil
     import subprocess
     import tempfile
@@ -214,30 +215,7 @@ def check_ptxas_zero_spills(nvcc: str | None = None) -> dict[str, dict[str, int]
             text=True,
             check=True,
         )
-    log = proc.stderr + "\n" + proc.stdout
-    stats: dict[str, dict[str, int]] = {}
-    current_fn: str | None = None
-    fn_re = re.compile(r"Compiling entry function '([^']+)'")
-    stack_re = re.compile(
-        r"(\d+)\s+bytes stack frame,\s+(\d+)\s+bytes spill stores,\s+(\d+)\s+bytes spill loads"
-    )
-    reg_re = re.compile(r"Used\s+(\d+)\s+registers")
-    for line in log.splitlines():
-        m_fn = fn_re.search(line)
-        if m_fn:
-            current_fn = m_fn.group(1)
-            stats[current_fn] = {"stack_bytes": 0, "spill_stores": 0, "spill_loads": 0, "registers": 0}
-            continue
-        if current_fn is None:
-            continue
-        m_stack = stack_re.search(line)
-        if m_stack:
-            stats[current_fn]["stack_bytes"] = int(m_stack.group(1))
-            stats[current_fn]["spill_stores"] = int(m_stack.group(2))
-            stats[current_fn]["spill_loads"] = int(m_stack.group(3))
-        m_reg = reg_re.search(line)
-        if m_reg:
-            stats[current_fn]["registers"] = int(m_reg.group(1))
+    stats = parse_ptxas_v(proc.stderr + "\n" + proc.stdout)
     targets = (
         FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
         FUSED_ROUTER_ALIGN8_M64_V2_KERNEL,
@@ -251,98 +229,22 @@ def check_ptxas_zero_spills(nvcc: str | None = None) -> dict[str, dict[str, int]
         "ple_gate_cuda",
         "ple_short_conv_decode_k8_cuda",
     )
-    for target in targets:
-        assert target in stats, f"ptxas -v output missing {target}"
-        info = stats[target]
-        assert info["stack_bytes"] == 0 and info["spill_stores"] == 0 and info["spill_loads"] == 0, (
-            f"{target} has non-zero stack/spills: {info}"
-        )
+    selected = {name: stats[name] for name in targets if name in stats}
+    verify_ptxas(selected, expected_names=targets)
+    for target, info in selected.items():
         if target in (ALIGN_FAST3072_32_KERNEL, FUSED_ROUTER_ALIGN8_M64_V2_KERNEL):
             assert 0 < info["registers"] <= 64, (
                 f"{target} must use <= 64 registers at 1024 threads, got {info['registers']}"
             )
-    return {k: stats[k] for k in targets if k in stats}
-
-
-class Driver:
-    def __init__(self) -> None:
-        self.lib = ctypes.CDLL("libcuda.so.1")
-        self.check(self.lib.cuInit(0))
-        self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        self.lib.cuModuleGetFunction.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-        ]
-        self.lib.cuLaunchKernel.argtypes = [
-            ctypes.c_void_p,
-            *([ctypes.c_uint] * 7),
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-
-    @staticmethod
-    def check(result: int) -> None:
-        if result:
-            raise RuntimeError(f"CUDA driver error {result}")
-
-    def load_pack(self, directory: Path) -> dict[str, tuple[dict[str, Any], ctypes.c_void_p]]:
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("format") != "sm80-cuda-kernels/v1":
-            raise RuntimeError(f"unexpected manifest format: {manifest.get('format')}")
-        digests: dict[str, str] = {}
-        modules: dict[str, ctypes.c_void_p] = {}
-        functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
-        for spec in manifest["kernels"]:
-            cubin_name = spec["cubin"]
-            if cubin_name not in modules:
-                image = (directory / cubin_name).read_bytes()
-                actual = hashlib.sha256(image).hexdigest()
-                digests[cubin_name] = actual
-                if actual != spec["sha256"]:
-                    raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
-                module = ctypes.c_void_p()
-                buf = ctypes.create_string_buffer(image)
-                self.check(self.lib.cuModuleLoadData(ctypes.byref(module), buf))
-                modules[cubin_name] = module
-            elif digests[cubin_name] != spec["sha256"]:
-                raise RuntimeError(f"SHA-256 mismatch for {spec['name']} ({cubin_name})")
-            fn = ctypes.c_void_p()
-            self.check(
-                self.lib.cuModuleGetFunction(
-                    ctypes.byref(fn), modules[cubin_name], spec["entry_symbol"].encode()
-                )
-            )
-            functions[spec["name"]] = (spec, fn)
-        return functions
-
-    def launch(
-        self,
-        entry: tuple[dict[str, Any], ctypes.c_void_p],
-        grid: tuple[int, int, int],
-        block: tuple[int, int, int],
-        shared: int,
-        arguments: list[Any],
-        stream: int,
-    ) -> None:
-        import torch
-
-        spec, fn = entry
-        assert len(arguments) == len(spec["arguments"])
-        values = []
-        for value, arg in zip(arguments, spec["arguments"], strict=True):
-            if arg["type"].startswith("*"):
-                ptr = value.data_ptr() if isinstance(value, torch.Tensor) else int(value)
-                values.append(ctypes.c_uint64(ptr))
-            elif arg["type"] == "i32":
-                values.append(ctypes.c_int32(int(value)))
-            elif arg["type"] == "fp32":
-                values.append(ctypes.c_float(float(value)))
-            else:
-                raise RuntimeError(f"unsupported arg type {arg['type']}")
-        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
-        self.check(self.lib.cuLaunchKernel(fn, *grid, *block, shared, stream, pointers, None))
+    return {
+        name: {
+            "stack_bytes": info["stack_frame_bytes"],
+            "spill_stores": info["spill_stores_bytes"],
+            "spill_loads": info["spill_loads_bytes"],
+            "registers": info["registers"],
+        }
+        for name, info in selected.items()
+    }
 
 
 W3B_MOE_ROWS = (1, 5, 40, 64, 3072, 4096)
@@ -373,7 +275,6 @@ def check_w3b_manifest_abi(manifest: dict[str, Any]) -> None:
 def check_w3b_kernels(driver, functions, stream, gen, bench: bool) -> dict[str, Any]:
     import torch
     from kernels.layer0.ple import ple_gate_kernel, ple_short_conv_kernel
-    from tools.test_hc_cuda import _bench_cuda_fn
 
     device = gen.device
     timings = {}
@@ -388,18 +289,14 @@ def check_w3b_kernels(driver, functions, stream, gen, bench: bool) -> dict[str, 
 
     def compare(label, got, want, candidate, reference, max_ulp=0):
         if max_ulp:
-            def ordered_bf16(tensor):
-                bits = tensor.view(torch.int16).int()
-                return torch.where(bits < 0, -32768 - bits, bits)
-
-            ulp = (ordered_bf16(got) - ordered_bf16(want)).abs().max().item()
+            ulp = bf16_max_ulp(got, want)
             assert ulp <= max_ulp, (label, ulp)
         else:
             assert torch.equal(got.view(torch.int16), want.view(torch.int16)), label
         if bench:
             timings[label] = {
-                "baseline_us": _bench_cuda_fn(reference),
-                "candidate_us": _bench_cuda_fn(candidate),
+                "baseline_us": time_batched_us(reference, warmup=20, iters=200),
+                "candidate_us": time_batched_us(candidate, warmup=20, iters=200),
             }
 
     for m in W3B_MOE_ROWS:

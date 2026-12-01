@@ -6,8 +6,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 
 use crate::cuda::{Context, DeviceBuffer, Function, LaunchConfig};
 #[cfg(test)]
@@ -1118,32 +1116,14 @@ fn write_mock_pack_entries(
 mod tests {
     use super::*;
     use crate::cuda::ffi::mock;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("sm80-topk-cuda-test-{}-{id}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::executor::cuda_pack_test::TempDir;
 
     #[test]
     fn loads_v4_and_legacy_v3_packs_and_rejects_bad_v2_abi() {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
-        let v4 = TempDir::new();
+        let v4 = TempDir::new("topk-cuda");
         write_mock_pack(&v4.0);
         let backend_v4 = TopkCudaBackend::load(&ctx, &v4.0).unwrap();
         assert!(backend_v4.has_chain_link());
@@ -1154,7 +1134,7 @@ mod tests {
         assert_eq!(cfg.block, [128, 1, 1]);
         assert_eq!(cfg.shared_memory_bytes, 0);
 
-        let v3 = TempDir::new();
+        let v3 = TempDir::new("topk-cuda");
         write_mock_pack_v3(&v3.0);
         let backend_v3 = TopkCudaBackend::load(&ctx, &v3.0).unwrap();
         assert!(backend_v3.has_chain_link());
@@ -1163,7 +1143,7 @@ mod tests {
         assert!(backend_v3.chain_link_v2_config().is_none());
 
         // Corrupt v2 argument list in manifest -> rejected cleanly.
-        let bad = TempDir::new();
+        let bad = TempDir::new("topk-cuda");
         write_mock_pack(&bad.0);
         let manifest_path = bad.0.join("manifest.json");
         let text = std::fs::read_to_string(&manifest_path)
@@ -1181,7 +1161,7 @@ mod tests {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
-        let v5 = TempDir::new();
+        let v5 = TempDir::new("topk-cuda");
         write_mock_pack_v5(&v5.0);
         let backend_v5 = TopkCudaBackend::load(&ctx, &v5.0).unwrap();
         assert!(backend_v5.has_topk20());
@@ -1199,7 +1179,7 @@ mod tests {
         assert_eq!(backend_v5.merge20_config(2).unwrap().grid, [2, 1, 1]);
 
         // Legacy v4 pack stays 100% compatible and falls back to v2 + top-64.
-        let v4 = TempDir::new();
+        let v4 = TempDir::new("topk-cuda");
         write_mock_pack(&v4.0);
         let backend_v4 = TopkCudaBackend::load(&ctx, &v4.0).unwrap();
         assert!(!backend_v4.has_topk20());
@@ -1211,7 +1191,7 @@ mod tests {
         );
 
         // Incomplete topk20 pair (split20 without merge20) must be rejected.
-        let half = TempDir::new();
+        let half = TempDir::new("topk-cuda");
         write_mock_pack_v5(&half.0);
         let manifest_path = half.0.join("manifest.json");
         let mut parsed: serde_json::Value =
@@ -1227,7 +1207,7 @@ mod tests {
         ));
 
         // Bad TOPK constexpr on lm_topk20_split_cuda must be rejected.
-        let bad_k = TempDir::new();
+        let bad_k = TempDir::new("topk-cuda");
         write_mock_pack_v5(&bad_k.0);
         let bad_k_path = bad_k.0.join("manifest.json");
         let mut parsed: serde_json::Value =
@@ -1244,7 +1224,7 @@ mod tests {
         ));
 
         // Corrupt v3 argument list -> rejected cleanly.
-        let bad_v3 = TempDir::new();
+        let bad_v3 = TempDir::new("topk-cuda");
         write_mock_pack_v5(&bad_v3.0);
         let bad_v3_path = bad_v3.0.join("manifest.json");
         let mut parsed: serde_json::Value =
@@ -1266,7 +1246,7 @@ mod tests {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
-        let v6 = TempDir::new();
+        let v6 = TempDir::new("topk-cuda");
         write_mock_pack_v6(&v6.0);
         let backend_v6 = TopkCudaBackend::load(&ctx, &v6.0).unwrap();
         assert!(backend_v6.has_argmax());
@@ -1282,14 +1262,14 @@ mod tests {
         assert_eq!(v4_cfg.shared_memory_bytes, 0);
 
         // Legacy v5 pack stays 100% compatible with has_argmax() == false and has_chain_link_v4() == false.
-        let v5 = TempDir::new();
+        let v5 = TempDir::new("topk-cuda");
         write_mock_pack_v5(&v5.0);
         let backend_v5 = TopkCudaBackend::load(&ctx, &v5.0).unwrap();
         assert!(!backend_v5.has_argmax());
         assert!(!backend_v5.has_chain_link_v4());
 
         // Incomplete argmax pair (split without merge) must be rejected.
-        let half = TempDir::new();
+        let half = TempDir::new("topk-cuda");
         write_mock_pack_v6(&half.0);
         let half_path = half.0.join("manifest.json");
         let mut parsed: serde_json::Value =
@@ -1305,7 +1285,7 @@ mod tests {
         ));
 
         // Corrupt v4 argument list -> rejected cleanly.
-        let bad_v4 = TempDir::new();
+        let bad_v4 = TempDir::new("topk-cuda");
         write_mock_pack_v6(&bad_v4.0);
         let bad_v4_path = bad_v4.0.join("manifest.json");
         let mut parsed: serde_json::Value =
@@ -1323,7 +1303,7 @@ mod tests {
 
         // Consistency invariant: a v4-only manifest (no v2/v3) has has_chain_link_v4() == true,
         // has_device_indirected_chain_link() == false, and best_device_indirected_chain_link() == None.
-        let v4_only = TempDir::new();
+        let v4_only = TempDir::new("topk-cuda");
         write_mock_pack_v6(&v4_only.0);
         let v4_only_path = v4_only.0.join("manifest.json");
         let mut parsed: serde_json::Value =
@@ -1353,7 +1333,7 @@ mod tests {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
-        let v7 = TempDir::new();
+        let v7 = TempDir::new("topk-cuda");
         write_mock_pack_v7(&v7.0);
         let backend_v7 = TopkCudaBackend::load(&ctx, &v7.0).unwrap();
         assert!(backend_v7.has_penalized_topk20());
@@ -1370,7 +1350,7 @@ mod tests {
         assert_eq!(merge_cfg.shared_memory_bytes, 0);
 
         // Legacy v6 pack stays 100% compatible with has_penalized_topk20() == false.
-        let v6 = TempDir::new();
+        let v6 = TempDir::new("topk-cuda");
         write_mock_pack_v6(&v6.0);
         let backend_v6 = TopkCudaBackend::load(&ctx, &v6.0).unwrap();
         assert!(!backend_v6.has_penalized_topk20());
@@ -1378,7 +1358,7 @@ mod tests {
         assert!(backend_v6.merge20_penalized_function().is_none());
 
         // Incomplete penalized topk20 pair (split without merge) must be rejected.
-        let half = TempDir::new();
+        let half = TempDir::new("topk-cuda");
         write_mock_pack_v7(&half.0);
         let half_path = half.0.join("manifest.json");
         let mut parsed: serde_json::Value =
@@ -1394,7 +1374,7 @@ mod tests {
         ));
 
         // Corrupt penalized split argument list -> rejected cleanly.
-        let bad_args = TempDir::new();
+        let bad_args = TempDir::new("topk-cuda");
         write_mock_pack_v7(&bad_args.0);
         let bad_args_path = bad_args.0.join("manifest.json");
         let mut parsed: serde_json::Value =
@@ -1411,7 +1391,7 @@ mod tests {
         ));
 
         // Bad TOPK constexpr on penalized split -> rejected cleanly.
-        let bad_k = TempDir::new();
+        let bad_k = TempDir::new("topk-cuda");
         write_mock_pack_v7(&bad_k.0);
         let bad_k_path = bad_k.0.join("manifest.json");
         let mut parsed: serde_json::Value =
@@ -1433,14 +1413,14 @@ mod tests {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
-        let tree_dir = TempDir::new();
+        let tree_dir = TempDir::new("topk-cuda");
         write_mock_pack_with_tree(&tree_dir.0);
         let backend = TopkCudaBackend::load(&ctx, &tree_dir.0).unwrap();
         assert!(backend.has_penalized_topk20());
         assert!(backend.has_penalized_tree_topk20());
         assert!(backend.has_penalized_batch_topk20());
 
-        let v7_dir = TempDir::new();
+        let v7_dir = TempDir::new("topk-cuda");
         write_mock_pack_v7(&v7_dir.0);
         let legacy = TopkCudaBackend::load(&ctx, &v7_dir.0).unwrap();
         assert!(legacy.has_penalized_topk20());
@@ -1452,7 +1432,7 @@ mod tests {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
-        let v8 = TempDir::new();
+        let v8 = TempDir::new("topk-cuda");
         write_mock_pack_v8(&v8.0);
         let backend_v8 = TopkCudaBackend::load(&ctx, &v8.0).unwrap();
         assert!(backend_v8.has_gather_last_rows());
@@ -1492,7 +1472,7 @@ mod tests {
         );
 
         // Legacy v7 pack stays 100% compatible with v8 capabilities false.
-        let v7 = TempDir::new();
+        let v7 = TempDir::new("topk-cuda");
         write_mock_pack_v7(&v7.0);
         let backend_v7 = TopkCudaBackend::load(&ctx, &v7.0).unwrap();
         assert!(!backend_v7.has_gather_last_rows());
@@ -1529,7 +1509,7 @@ mod tests {
         );
 
         // Batch penalized split without merge must be rejected.
-        let incomplete = TempDir::new();
+        let incomplete = TempDir::new("topk-cuda");
         write_mock_pack_v8(&incomplete.0);
         let inc_path = incomplete.0.join("manifest.json");
         let mut parsed: serde_json::Value =
@@ -1544,7 +1524,7 @@ mod tests {
         ));
 
         // Corrupt chain_link_batch argument list -> rejected cleanly.
-        let bad_cb = TempDir::new();
+        let bad_cb = TempDir::new("topk-cuda");
         write_mock_pack_v8(&bad_cb.0);
         let bad_cb_path = bad_cb.0.join("manifest.json");
         let mut parsed: serde_json::Value =

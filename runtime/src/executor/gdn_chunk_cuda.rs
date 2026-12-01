@@ -15,12 +15,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 
 use crate::cuda::{Context, Function, KernelArg, LaunchConfig, Stream};
-#[cfg(test)]
-use crate::execution_package::sha256;
 
 use super::ExecutorError;
 use super::grid::Grid;
@@ -790,120 +786,83 @@ pub(crate) fn write_mock_pack_v2(directory: &Path) {
 
 #[cfg(test)]
 fn write_mock_pack_entries(directory: &Path, include_conv_prepare_prefill: bool) {
-    use std::fmt::Write as _;
+    use super::cuda_pack_test::{entry, write_pack};
+    use serde_json::json;
 
-    std::fs::create_dir_all(directory).unwrap();
-    let image = b"mock gdn_chunk_prefill cubin";
-    std::fs::write(directory.join("gdn_chunk_prefill.cubin"), image).unwrap();
-    let digest = sha256(image).hex();
-
-    let mut entries: Vec<(&str, &[(&str, &str)], &str, &str)> = vec![
+    let wy = json!({"H": 16, "HV": 48, "K": 128, "V": 128, "CHUNK": 64, "INDICES_SEQ_STRIDE": 5});
+    let mut scan = wy.clone();
+    scan["BV"] = json!(32);
+    scan["V_TILES"] = json!(4);
+    let conv = json!({
+        "H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240,
+        "STATE_LEN": 7, "STRIDE_CONV_STATE_SEQ": 71680, "STRIDE_STATE_INDICES": 5,
+        "BA_STRIDE": 96, "TILE_T": 64,
+    });
+    let mut entries = vec![
         (
             WY_PREP_KERNEL,
             WY_PREP_ARGS,
             "(cdiv(M, 64), B * 48, 1)",
-            "{\"H\": 16, \"HV\": 48, \"K\": 128, \"V\": 128, \"CHUNK\": 64, \"INDICES_SEQ_STRIDE\": 5}",
+            &wy,
         ),
-        (
-            STATE_SCAN_KERNEL,
-            STATE_SCAN_ARGS,
-            "(4, B * 48, 1)",
-            "{\"H\": 16, \"HV\": 48, \"K\": 128, \"V\": 128, \"CHUNK\": 64, \"BV\": 32, \"V_TILES\": 4, \"INDICES_SEQ_STRIDE\": 5}",
-        ),
+        (STATE_SCAN_KERNEL, STATE_SCAN_ARGS, "(4, B * 48, 1)", &scan),
     ];
     if include_conv_prepare_prefill {
-        entries.push((
-            CONV_PREPARE_BA_PREFILL_KERNEL,
-            CONV_PREPARE_BA_PREFILL_ARGS,
-            "(cdiv(M, 64), B * 80, 1)",
-            "{\"H\": 16, \"HV\": 48, \"K\": 128, \"V\": 128, \"CONV_DIM\": 10240, \"STATE_LEN\": 7, \"STRIDE_CONV_STATE_SEQ\": 71680, \"STRIDE_STATE_INDICES\": 5, \"BA_STRIDE\": 96, \"TILE_T\": 64}",
-        ));
-        entries.push((
-            STATE_SCAN_V4_KERNEL,
-            STATE_SCAN_V4_ARGS,
-            "(4, B * 48, 1)",
-            "{\"H\": 16, \"HV\": 48, \"K\": 128, \"V\": 128, \"CHUNK\": 64, \"BV\": 32, \"V_TILES\": 4, \"INDICES_SEQ_STRIDE\": 5}",
-        ));
-        entries.push((
-            CONV_PREPARE_BA_PREFILL_V4_KERNEL,
-            CONV_PREPARE_BA_PREFILL_V4_ARGS,
-            "(cdiv(M, 64), B * 80, 1)",
-            "{\"H\": 16, \"HV\": 48, \"K\": 128, \"V\": 128, \"CONV_DIM\": 10240, \"STATE_LEN\": 7, \"STRIDE_CONV_STATE_SEQ\": 71680, \"STRIDE_STATE_INDICES\": 5, \"BA_STRIDE\": 96, \"TILE_T\": 64}",
-        ));
-        entries.push((
-            WY_PREP_V5_KERNEL,
-            WY_PREP_V5_ARGS,
-            "(cdiv(M, 64), B * 48, 1)",
-            "{\"H\": 16, \"HV\": 48, \"K\": 128, \"V\": 128, \"CHUNK\": 64, \"INDICES_SEQ_STRIDE\": 5}",
-        ));
-        entries.push((
-            STATE_SCAN_V5_KERNEL,
-            STATE_SCAN_V5_ARGS,
-            "(4, B * 48, 1)",
-            "{\"H\": 16, \"HV\": 48, \"K\": 128, \"V\": 128, \"CHUNK\": 64, \"BV\": 32, \"V_TILES\": 4, \"INDICES_SEQ_STRIDE\": 5}",
-        ));
-        entries.push((
-            CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-            CONV_PREPARE_BA_PREFILL_V4_ARGS,
-            "(cdiv(M, 64), B * 80, 1)",
-            "{\"H\": 16, \"HV\": 48, \"K\": 128, \"V\": 128, \"CONV_DIM\": 10240, \"STATE_LEN\": 7, \"STRIDE_CONV_STATE_SEQ\": 71680, \"STRIDE_STATE_INDICES\": 5, \"BA_STRIDE\": 96, \"TILE_T\": 64}",
-        ));
+        let conv_grid = "(cdiv(M, 64), B * 80, 1)";
+        entries.extend([
+            (
+                CONV_PREPARE_BA_PREFILL_KERNEL,
+                CONV_PREPARE_BA_PREFILL_ARGS,
+                conv_grid,
+                &conv,
+            ),
+            (
+                STATE_SCAN_V4_KERNEL,
+                STATE_SCAN_V4_ARGS,
+                "(4, B * 48, 1)",
+                &scan,
+            ),
+            (
+                CONV_PREPARE_BA_PREFILL_V4_KERNEL,
+                CONV_PREPARE_BA_PREFILL_V4_ARGS,
+                conv_grid,
+                &conv,
+            ),
+            (
+                WY_PREP_V5_KERNEL,
+                WY_PREP_V5_ARGS,
+                "(cdiv(M, 64), B * 48, 1)",
+                &wy,
+            ),
+            (
+                STATE_SCAN_V5_KERNEL,
+                STATE_SCAN_V5_ARGS,
+                "(4, B * 48, 1)",
+                &scan,
+            ),
+            (
+                CONV_PREPARE_BA_PREFILL_V5_KERNEL,
+                CONV_PREPARE_BA_PREFILL_V4_ARGS,
+                conv_grid,
+                &conv,
+            ),
+        ]);
     }
 
-    let mut json = String::from(
-        "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
+    write_pack(
+        directory,
+        "gdn_chunk_prefill.cubin",
+        entries.into_iter().map(|(name, args, grid, constants)| {
+            entry(name, args, grid, GDN_NUM_WARPS, constants.clone())
+        }),
     );
-    for (idx, (name, args, grid, constexprs)) in entries.iter().enumerate() {
-        if idx > 0 {
-            json.push_str(",\n");
-        }
-        let mut args_json = String::new();
-        for (a_idx, (a_name, a_ty)) in args.iter().enumerate() {
-            if a_idx > 0 {
-                args_json.push_str(", ");
-            }
-            let _ = write!(
-                args_json,
-                "{{\"name\": \"{a_name}\", \"type\": \"{a_ty}\"}}"
-            );
-        }
-        let _ = write!(
-            json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {constexprs}, \"num_warps\": {GDN_NUM_WARPS}, \"num_stages\": 1, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"gdn_chunk_prefill.cubin\", \"sha256\": \"{digest}\"}}"
-        );
-    }
-    json.push_str("\n  ]\n}\n");
-    std::fs::write(directory.join("manifest.json"), json).unwrap();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cuda::ffi::mock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "sm80-gdn-chunk-cuda-{label}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::executor::cuda_pack_test::{TempDir, argument, edit_manifest, kernel};
 
     #[test]
     fn load_validates_manifest_sha_abi_grid_and_launches_both_kernels() {
@@ -922,76 +881,41 @@ mod tests {
             .unwrap();
         assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
 
-        // Wrong ABI -> Manifest error.
-        let bad_abi = TempDir::new("badabi");
-        write_mock_pack(&bad_abi.0);
-        let manifest = std::fs::read_to_string(bad_abi.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_abi.0.join("manifest.json"),
-            manifest.replace("\"N\", \"type\": \"i64\"", "\"N\", \"type\": \"i32\""),
-        )
-        .unwrap();
-        let err = GdnChunkCudaBackend::load(&ctx, &bad_abi.0, false)
-            .err()
-            .unwrap();
-        assert!(
-            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong gdn_chunk_cuda ABI")),
-            "{err}"
-        );
-
-        // Wrong warps -> Manifest error.
-        let bad_warps = TempDir::new("badwarps");
-        write_mock_pack(&bad_warps.0);
-        let manifest = std::fs::read_to_string(bad_warps.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_warps.0.join("manifest.json"),
-            manifest.replacen("\"num_warps\": 4", "\"num_warps\": 8", 1),
-        )
-        .unwrap();
-        let err = GdnChunkCudaBackend::load(&ctx, &bad_warps.0, false)
-            .err()
-            .unwrap();
-        assert!(
-            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong gdn_chunk_cuda launch config")),
-            "{err}"
-        );
-
-        // Wrong grid -> Manifest error.
-        let bad_grid = TempDir::new("badgrid");
-        write_mock_pack(&bad_grid.0);
-        let manifest = std::fs::read_to_string(bad_grid.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad_grid.0.join("manifest.json"),
-            manifest.replace("(4, B * 48, 1)", "(8, B * 48, 1)"),
-        )
-        .unwrap();
-        let err = GdnChunkCudaBackend::load(&ctx, &bad_grid.0, false)
-            .err()
-            .unwrap();
-        assert!(
-            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong gdn_chunk_cuda grid")),
-            "{err}"
-        );
-
-        // Legacy v1 FP32 w_out/u_out ABI -> Manifest error.
-        let legacy_fp32 = TempDir::new("legacyfp32");
-        write_mock_pack(&legacy_fp32.0);
-        let manifest = std::fs::read_to_string(legacy_fp32.0.join("manifest.json")).unwrap();
-        std::fs::write(
-            legacy_fp32.0.join("manifest.json"),
-            manifest.replace(
-                "\"w_out\", \"type\": \"*bf16\"",
-                "\"w_out\", \"type\": \"*fp32\"",
+        let mutations: [(fn(&mut serde_json::Value), &str); 4] = [
+            (
+                |spec| argument(spec, "N")["type"] = serde_json::json!("i32"),
+                "ABI",
             ),
-        )
-        .unwrap();
-        let err = GdnChunkCudaBackend::load(&ctx, &legacy_fp32.0, false)
-            .err()
-            .unwrap();
-        assert!(
-            matches!(err, ExecutorError::Manifest(ref msg) if msg.contains("wrong gdn_chunk_cuda ABI")),
-            "{err}"
-        );
+            (
+                |spec| spec["num_warps"] = serde_json::json!(8),
+                "launch config",
+            ),
+            (
+                |spec| spec["grid"] = serde_json::json!("(8, B * 48, 1)"),
+                "grid",
+            ),
+            (
+                |spec| argument(spec, "w_out")["type"] = serde_json::json!("*fp32"),
+                "ABI",
+            ),
+        ];
+        for ((mutate, failure), name) in mutations.into_iter().zip([
+            WY_PREP_KERNEL,
+            WY_PREP_KERNEL,
+            STATE_SCAN_KERNEL,
+            WY_PREP_KERNEL,
+        ]) {
+            let pack = TempDir::new("invalid");
+            write_mock_pack(&pack.0);
+            edit_manifest(&pack.0, |manifest| mutate(kernel(manifest, name)));
+            let error = GdnChunkCudaBackend::load(&ctx, &pack.0, false)
+                .err()
+                .unwrap();
+            assert!(
+                matches!(&error, ExecutorError::Manifest(msg) if msg.contains(failure)),
+                "{error}"
+            );
+        }
 
         assert_eq!(
             GdnChunkCudaBackend::workspace_bytes(2048),

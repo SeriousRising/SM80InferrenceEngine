@@ -72,17 +72,6 @@ RECURRENT_ARGUMENTS = [
     ("T", "i64"),
 ]
 
-RECURRENT_FUSED_NORM_ARGUMENTS = RECURRENT_ARGUMENTS + [
-    ("z_ptr", "*bf16"),
-    ("weight_ptr", "*bf16"),
-    ("gated_out_ptr", "*bf16"),
-    ("cta_sq_ptr", "*fp32"),
-    ("cta_done_ptr", "*u32"),
-    ("eps", "fp32"),
-    ("qkvz_stride", "i32"),
-    ("indices_seq_stride", "i32"),
-]
-
 CONV_PREPARE_BA_ARGUMENTS = [
     ("x_ptr", "*bf16"),
     ("w_ptr", "*bf16"),
@@ -179,16 +168,6 @@ DELTA_REPLAY_COMMON_ARGUMENTS = [
     ("delta_base_rows", "*i32"),
     ("delta_dst_rows", "*i32"),
     ("delta_meta_packed", "*u64"),
-]
-
-DELTA_REPLAY_FUSED_NORM_ARGUMENTS = DELTA_REPLAY_COMMON_ARGUMENTS + [
-    ("z_ptr", "*bf16"),
-    ("weight_ptr", "*bf16"),
-    ("gated_out_ptr", "*bf16"),
-    ("cta_sq_ptr", "*fp32"),
-    ("cta_done_ptr", "*u32"),
-    ("eps", "fp32"),
-    ("qkvz_stride", "i32"),
 ]
 
 DELTA_REPLAY_TREE_ARGUMENTS = DELTA_REPLAY_COMMON_ARGUMENTS + [
@@ -529,30 +508,6 @@ def build_gdn_cuda(
             "sha256": digest,
         },
         {
-            "name": "gdn_recurrent_warp_k8_fused_norm",
-            "entry_symbol": "gdn_recurrent_warp_k8_fused_norm",
-            "arguments": arguments(RECURRENT_FUSED_NORM_ARGUMENTS),
-            "hidden_arguments": [],
-            "constexprs": {
-                "H": 16,
-                "HV": 48,
-                "K": 128,
-                "V": GDN_V,
-                "VALUE_DIM": GDN_VALUE_DIM,
-                "LANES_PER_ROW": decode_lanes,
-                "R_V": decode_r_v,
-                "WARPS_PER_BLOCK": decode_warps,
-                "V_TILES": decode_v_tiles,
-                "STREAMING_STORE": streaming_store,
-            },
-            "num_warps": decode_warps,
-            "num_stages": 1,
-            "shared_memory_bytes": 0,
-            "grid": f"({decode_v_tiles}, B * 48, 1)",
-            "cubin": "gdn_warp.cubin",
-            "sha256": digest,
-        },
-        {
             "name": "gdn_recurrent_warp_tree_k8",
             "entry_symbol": "gdn_recurrent_warp_tree_k8",
             "arguments": arguments(RECURRENT_TREE_ARGUMENTS),
@@ -663,31 +618,6 @@ def build_gdn_cuda(
             "sha256": digest,
         },
         {
-            "name": "gdn_recurrent_delta_replay_k8_fused_norm",
-            "entry_symbol": "gdn_recurrent_delta_replay_k8_fused_norm",
-            "arguments": arguments(DELTA_REPLAY_FUSED_NORM_ARGUMENTS),
-            "hidden_arguments": [],
-            "constexprs": {
-                "H": 16,
-                "HV": 48,
-                "K": 128,
-                "V": GDN_V,
-                "VALUE_DIM": GDN_VALUE_DIM,
-                "LANES_PER_ROW": decode_lanes,
-                "R_V": decode_r_v,
-                "WARPS_PER_BLOCK": decode_warps,
-                "V_TILES": decode_v_tiles,
-                "STREAMING_STORE": streaming_store,
-                "MAX_STEPS": GDN_SEQLEN_K8,
-            },
-            "num_warps": decode_warps,
-            "num_stages": 1,
-            "shared_memory_bytes": 0,
-            "grid": f"({decode_v_tiles}, B * 48, 1)",
-            "cubin": "gdn_warp.cubin",
-            "sha256": digest,
-        },
-        {
             "name": "gdn_recurrent_delta_replay_tree_k8",
             "entry_symbol": "gdn_recurrent_delta_replay_tree_k8",
             "arguments": arguments(DELTA_REPLAY_TREE_ARGUMENTS),
@@ -730,30 +660,6 @@ def build_gdn_cuda(
             "num_stages": 1,
             "shared_memory_bytes": 0,
             "grid": f"({decode_v_tiles}, B * 48, 1)",
-            "cubin": "gdn_warp.cubin",
-            "sha256": digest,
-        },
-        {
-            "name": "gdn_recurrent_delta_replay_k8_v2",
-            "entry_symbol": "gdn_recurrent_delta_replay_k8_v2",
-            "arguments": arguments(DELTA_REPLAY_COMMON_ARGUMENTS),
-            "hidden_arguments": [],
-            "constexprs": {
-                "H": 16,
-                "HV": 48,
-                "K": 128,
-                "V": GDN_V,
-                "LANES_PER_ROW": 32,
-                "R_V": 4,
-                "WARPS_PER_BLOCK": 8,
-                "V_TILES": 4,
-                "STREAMING_STORE": 1,
-                "MAX_STEPS": GDN_SEQLEN_K8,
-            },
-            "num_warps": 8,
-            "num_stages": 1,
-            "shared_memory_bytes": 0,
-            "grid": "(4, B * 48, 1)",
             "cubin": "gdn_warp.cubin",
             "sha256": digest,
         },

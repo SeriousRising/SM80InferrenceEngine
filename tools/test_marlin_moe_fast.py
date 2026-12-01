@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import hashlib
 import json
 from pathlib import Path
 import random
@@ -31,6 +30,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from tools._cuda_test_common import Driver
 
 from tools.marlin_moe_fast import (
     CUBIN_NAME,
@@ -209,111 +210,6 @@ def dry_run_plan(kernels_dir: Path | None, stock_dir: Path | None) -> dict[str, 
         "grid_mults": [1, 2, 3, 4],
         "edge_cases": EDGE_CASES,
     }
-
-
-class Driver:
-    def __init__(self) -> None:
-        self.lib = ctypes.CDLL("libcuda.so.1")
-        self.check(self.lib.cuInit(0))
-        self.lib.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        self.lib.cuModuleGetFunction.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-        ]
-        self.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint]
-        self.lib.cuFuncGetAttribute.argtypes = [
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        self.lib.cuDeviceGetAttribute.argtypes = [
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.c_int,
-            ctypes.c_int,
-        ]
-        self.lib.cuLaunchKernel.argtypes = [
-            ctypes.c_void_p,
-            *([ctypes.c_uint] * 7),
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-
-    @staticmethod
-    def check(result: int) -> None:
-        if result:
-            raise RuntimeError(f"CUDA driver error {result}")
-
-    def load_pack(self, directory: Path) -> dict[str, tuple[dict[str, Any], ctypes.c_void_p]]:
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("format") != "sm80-cuda-kernels/v1":
-            raise RuntimeError(f"{directory}: unexpected manifest format {manifest.get('format')!r}")
-        images: dict[str, bytes] = {}
-        digests: dict[str, str] = {}
-        modules: dict[str, ctypes.c_void_p] = {}
-        functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]] = {}
-        for spec in manifest["kernels"]:
-            cubin_name = spec["cubin"]
-            if cubin_name not in images:
-                data = (directory / cubin_name).read_bytes()
-                images[cubin_name] = data
-                digests[cubin_name] = hashlib.sha256(data).hexdigest()
-            if digests[cubin_name] != spec["sha256"]:
-                raise RuntimeError(f"{directory}: SHA-256 mismatch for {spec['name']} ({cubin_name})")
-            if cubin_name not in modules:
-                module = ctypes.c_void_p()
-                self.check(self.lib.cuModuleLoadData(ctypes.byref(module), images[cubin_name]))
-                modules[cubin_name] = module
-            fn = ctypes.c_void_p()
-            self.check(
-                self.lib.cuModuleGetFunction(
-                    ctypes.byref(fn),
-                    modules[cubin_name],
-                    spec["entry_symbol"].encode("utf-8"),
-                )
-            )
-            functions[spec["name"]] = (spec, fn)
-        return functions
-
-    def device_attribute(self, device: int, attribute: int) -> int:
-        value = ctypes.c_int()
-        self.check(self.lib.cuDeviceGetAttribute(ctypes.byref(value), attribute, device))
-        return value.value
-
-    def num_registers(self, function: ctypes.c_void_p) -> int:
-        value = ctypes.c_int()
-        self.check(self.lib.cuFuncGetAttribute(ctypes.byref(value), 4, function))
-        return value.value
-
-    def set_max_dynamic_shared(self, function: ctypes.c_void_p, max_shared: int) -> None:
-        self.check(self.lib.cuFuncSetAttribute(function, 8, max_shared))
-
-    def launch(
-        self,
-        entry: tuple[dict[str, Any], ctypes.c_void_p],
-        grid: tuple[int, int, int],
-        block: tuple[int, int, int],
-        shared: int,
-        arguments: list[Any],
-        stream: ctypes.c_void_p,
-    ) -> None:
-        spec, function = entry
-        if len(arguments) != len(spec["arguments"]):
-            raise RuntimeError(
-                f"{spec['name']}: expected {len(spec['arguments'])} args, got {len(arguments)}"
-            )
-        values = []
-        for value, argument in zip(arguments, spec["arguments"], strict=True):
-            if argument["type"].startswith("*"):
-                pointer = value.data_ptr() if hasattr(value, "data_ptr") else int(value)
-                values.append(ctypes.c_uint64(pointer))
-            elif argument["type"] == "i32":
-                values.append(ctypes.c_int32(int(value)))
-            else:
-                raise RuntimeError(f"unsupported arg type {argument['type']}")
-        pointers = (ctypes.c_void_p * len(values))(*[ctypes.addressof(v) for v in values])
-        self.check(self.lib.cuLaunchKernel(function, *grid, *block, shared, stream, pointers, None))
 
 
 def execute_suite(
