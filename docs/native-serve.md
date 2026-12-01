@@ -952,7 +952,7 @@ unchanged, and no field is added.
 
 ## GPU acceptance run (VM131, approved window)
 
-Nothing below has been executed. Ports: native `18431`, frontend
+Nothing below has been executed. Note: the standalone `sm80-frontend` and `sm80-generate` binaries were archived in commit `660fd5d7`; current production serving builds `cargo build --release --bin sm80-serve` directly (the archived multi-binary acceptance procedure below is preserved for historical reference). Ports: native `18431`, frontend
 `18430` (the frontend's established bench port). Sync first
 (`bash tools/sync_vm131.sh` from the desktop), then on VM131 from
 `~/SM80InferrenceEngine`, with Maya paused per `docs/execution.md`:
@@ -961,7 +961,7 @@ Nothing below has been executed. Ports: native `18431`, frontend
 cd ~/SM80InferrenceEngine/runtime
 export CARGO_HOME=$PWD/../.local/cargo RUSTUP_HOME=$PWD/../.local/rustup
 export PATH=$CARGO_HOME/bin:$PATH
-cargo build --release --bin sm80-serve --bin sm80-frontend --bin sm80-generate || exit
+cargo build --release --bin sm80-serve || exit
 # Kernel sets must already exist under ../build/kernels/:
 #   layer0, qsa (docs/kernels-layer0.md), marlin_moe (docs/kernels-moe.md),
 #   marlin_dense (docs/marlin-dense.md).

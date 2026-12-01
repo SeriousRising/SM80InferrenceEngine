@@ -271,7 +271,6 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-dense-sk4-decode    Wave D8 opt-in coalesced N=64 parallel self-cleaning Split-K=4 3-stage SM80 m8 decode tile (160 CTAs for N=2560; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --prefill-dequant-cache-mib N  retain up to N MiB of pre-expanded P1a projections per device (default 0)\n\
  --marlin-dense-dequant-cublas  Wave P1a opt-in prefill (M>=512) lossless .marlin->BF16 dequant + cuBLASLt Tensor-Core GEMM (+80 MiB/GPU reusable scratch; large replaced W4A16 target heads use N panels; requires --w8a16-backend marlin --gemm cublas; default off)\n\
- --prefill-w8a8-int8-tc       Wave V4A opt-in LOSSY prefill (M>=512) SM80 W8A8 INT8 Tensor Core GEMMs (M_tile=512; decode remains 100% lossless; ~75 MiB/GPU reusable scratch when on, 0 B when off; requires --w8a16-backend marlin --gemm cublas; default off)\n\
  --marlin-dense-batch-decode  Wave P1b opt-in M=9..64 multi-CTA occupancy + coalesced Split-K=4 3-stage SM80 batch-decode tiles with exact shared memory (leaves M<=8 and M>64 untouched; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
@@ -300,14 +299,12 @@ pub const ENGINE_USAGE: &str = "\
  --qsa-prep-overlap           Wave Q23b opt-in secondary-stream overlap of decode qsa_qk_norm_rope_cache and qsa_index_prep (0 B extra VRAM; default off)\n\
  --fast-commit                Wave D4 opt-in single-launch batched multi-layer commit restore, zero-copy c1_shared_recurrent, async rank-0 commit overlap behind GPU-1 draft, and qsa_extended_ring prep overlap (default off)\n\
  --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
- --gdn-fused-norm             Wave D10c (Q50) opt-in fused GDN decode gated RMSNorm epilogue in gdn_recurrent_warp_k8_fused_norm (requires --gdn-decode-fast; default off)\n\
  --gdn-prefill-conv-fused     Wave P5a opt-in fused SM80 CUDA prefill conv1d+SiLU+final_state+q/k/v+ba (gdn_conv_prepare_ba_prefill_cuda; requires --gdn-kernels cuda-chunk; 0 B extra VRAM; default off)\n\
  --gdn-prefill-chunk-v5       Wave V3 opt-in direct-g + hoisted-P + 100%-warp-inv + coalesced w_out/u_out GDN chunk prefill v5 (requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused; flat*6144 B when on, 0 B when off; default off)\n\
  --gdn-prefill-norm-cuda      Wave P5c opt-in SM80 CUDA gdn_gated_rms_norm_cuda during prefill (requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=40 in deep score buckets (requires --qsa-cuda-select; ~1.80 MiB scratch when on, 0 B when off)\n\
  --qsa-prefill-fast           Unit P14 opt-in raw SM80 CUDA Tensor-Core QSA prefill attention (--qsa-prefill-cuda-kernels DIR)\n\
- --qsa-prefill-attn-tc        Wave V5A opt-in 100% lossless multi-query SM80 Tensor-Core QSA prefill attention (QM=4, 6 warps, adaptive 4-way union KV sharing; 0 B extra VRAM; default off)\n\
  --qsa-decode-cuda            Unit P19 opt-in raw SM80 CUDA Tensor-Core QSA decode attention at max_position >= 4096 reusing qsa_prefill_cuda with static graph-safe split-K (--qsa-decode-cuda-splits auto|1|2|4|8|16|32; --qsa-prefill-cuda-kernels DIR)\n\
  --qsa-stable-splits          keep QSA decode attention split counts fixed for each batch token count below position 4096 (default off)\n\
  --qsa-decode-splits-v2       Wave D3 opt-in balanced deep-context QSA decode split-K (M=1 -> 32, 2<=M<=8 -> 16; requires --qsa-decode-cuda; 0 B extra VRAM; default off)\n\
@@ -412,16 +409,26 @@ impl EngineConfig {
             }
             "--fast-startup-single-pass" => self.options.fast_startup_single_pass = true,
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
-            "--gdn-fused-norm" => self.options.gdn_fused_norm = true,
+            "--gdn-fused-norm" => {
+                return Err("--gdn-fused-norm was retired in v18; use --gdn-decode-fast".to_owned());
+            }
             "--gdn-delta-replay" => self.options.gdn_delta_replay = true,
-            "--gdn-delta-replay-v2" => self.options.gdn_delta_replay_v2 = true,
+            "--gdn-delta-replay-v2" => {
+                return Err(
+                    "--gdn-delta-replay-v2 was retired in v18; use --gdn-delta-replay".to_owned(),
+                );
+            }
             "--gdn-linear-conv-window-commit" => self.options.gdn_linear_conv_window_commit = true,
             "--gdn-prefill-conv-fused" => self.options.gdn_prefill_conv_fused = true,
             "--gdn-prefill-norm-cuda" => self.options.gdn_prefill_norm_cuda = true,
             "--qsa-cuda-select" => self.options.qsa_cuda_select = true,
             "--qsa-cuda-select-split" => self.options.qsa_cuda_select_split = true,
             "--qsa-prefill-fast" => self.options.qsa_prefill_fast = true,
-            "--qsa-prefill-attn-tc" => self.options.qsa_prefill_attn_tc = true,
+            "--qsa-prefill-attn-tc" => {
+                return Err(
+                    "--qsa-prefill-attn-tc was retired in v18; use --qsa-prefill-fast".to_owned(),
+                );
+            }
             "--qsa-decode-cuda" => self.options.qsa_decode_cuda = true,
             "--qsa-stable-splits" => self.options.qsa_stable_splits = true,
             "--qsa-decode-splits-v2" => self.options.qsa_decode_splits_v2 = true,
@@ -445,7 +452,9 @@ impl EngineConfig {
             "--marlin-dense-n32-decode" => self.options.marlin_dense_n32_decode = true,
             "--marlin-dense-sk4-decode" => self.options.marlin_dense_sk4_decode = true,
             "--marlin-dense-dequant-cublas" => self.options.marlin_dense_dequant_cublas = true,
-            "--prefill-w8a8-int8-tc" => self.options.prefill_w8a8_int8_tc = true,
+            "--prefill-w8a8-int8-tc" => {
+                return Err("--prefill-w8a8-int8-tc was retired in v18; use --marlin-dense-dequant-cublas --prefill-dequant-cache-mib 1536".to_owned());
+            }
             "--marlin-dense-batch-decode" => self.options.marlin_dense_batch_decode = true,
             "--fast-draft-sampling" => self.options.fast_draft_sampling = true,
             "--fast-argmax-cuda" => self.options.fast_argmax_cuda = true,
@@ -476,7 +485,12 @@ impl EngineConfig {
             "--qwen-router-align-v2" => self.options.qwen_router_align_v2 = true,
             "--qwen-router-align-v2-batch" => self.options.qwen_router_align_v2_batch = true,
             "--qwen-moe-reduce-v2-all-m" => self.options.qwen_moe_reduce_v2_all_m = true,
-            "--qwen-moe-reduce-v3" => self.options.qwen_moe_reduce_v3 = true,
+            "--qwen-moe-reduce-v3" => {
+                return Err(
+                    "--qwen-moe-reduce-v3 was retired in v18; use --qwen-moe-silu-reduce-v2"
+                        .to_owned(),
+                );
+            }
             "--qwen-moe-silu-reduce-v2" => self.options.qwen_moe_silu_reduce_v2 = true,
             "--fast-gpu-embed-ple-upload" => self.options.fast_gpu_embed_ple_upload = true,
             "--ple-prefill-cuda" => self.options.ple_prefill_cuda = true,
@@ -484,10 +498,16 @@ impl EngineConfig {
             "--mtp-tree-implicit-short-selection" => {
                 self.options.mtp_tree_implicit_short_selection = true
             }
-            "--qsa-merge-one-head-cta" => self.options.qsa_merge_one_head_cta = true,
+            "--qsa-merge-one-head-cta" => {
+                return Err(
+                    "--qsa-merge-one-head-cta was retired in v18; use --qsa-decode-cuda".to_owned(),
+                );
+            }
             "--gdn-prefill-chunk-v4" => self.options.gdn_prefill_chunk_v4 = true,
             "--gdn-prefill-chunk-v5" => self.options.gdn_prefill_chunk_v5 = true,
-            "--qwen-hc-up-bf16-fused-large-m" => self.options.qwen_hc_up_bf16_fused_large_m = true,
+            "--qwen-hc-up-bf16-fused-large-m" => {
+                return Err("--qwen-hc-up-bf16-fused-large-m was retired in v18; use --qwen-hc-cuda w8a16 --qwen-hc-cuda-v5".to_owned());
+            }
             "--qwen-moe-dp-v2" => self.options.qwen_moe_dp_v2 = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
             "--qwen-hc-cuda-v5" => self.options.qwen_hc_cuda_v5 = true,
