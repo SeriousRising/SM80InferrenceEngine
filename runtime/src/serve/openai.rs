@@ -65,13 +65,14 @@ impl SamplingPolicy {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub role: String,
-    /// Flattened text; empty for an assistant message without content.
+    /// Plain text. Hy4 keeps content-part lists intact in `extra` for the template.
     pub content: String,
     /// The request had fields or content forms outside native text-only chat.
     pub native_fallback: bool,
     /// `tool_calls` (each call's `arguments` as an object, which is what
     /// the chat template iterates), `tool_call_id`, `name` and
-    /// `reasoning_content`, handed to the template as they are.
+    /// `reasoning_content`, handed to the template as they are. Hy4 also reads
+    /// `reasoning`, `id` and structured text tool results.
     pub extra: Map<String, Value>,
 }
 
@@ -80,7 +81,9 @@ impl Message {
     pub fn to_json(&self) -> Value {
         let mut message = self.extra.clone();
         message.insert("role".to_owned(), self.role.as_str().into());
-        message.insert("content".to_owned(), self.content.as_str().into());
+        message
+            .entry("content")
+            .or_insert_with(|| self.content.as_str().into());
         Value::Object(message)
     }
 }
@@ -95,6 +98,7 @@ pub struct ChatRequest {
     pub tools: Vec<Value>,
     pub max_tokens: usize,
     pub stream: bool,
+    pub return_token_ids: bool,
     pub include_usage: bool,
     /// The request's object with `enable_thinking` set to `thinking`
     /// and, when thinking, `reasoning_effort` set to the template's
@@ -201,27 +205,28 @@ impl std::fmt::Display for ApiError {
 }
 impl std::error::Error for ApiError {}
 
+fn text_part(part: &Value) -> Result<&str, ApiError> {
+    let obj = part
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("message content parts must be objects"))?;
+    match obj.get("type").and_then(Value::as_str) {
+        Some("text") => obj
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::bad_request("text content part needs a string text field")),
+        other => Err(ApiError::bad_request(format!(
+            "unsupported message content part type {other:?}; only text is served"
+        ))),
+    }
+}
+
 fn content_text(content: &Value) -> Result<String, ApiError> {
     match content {
         Value::String(text) => Ok(text.clone()),
         Value::Array(parts) => {
             let mut text = String::new();
             for part in parts {
-                let obj = part.as_object().ok_or_else(|| {
-                    ApiError::bad_request("message content parts must be objects")
-                })?;
-                match obj.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        text.push_str(obj.get("text").and_then(Value::as_str).ok_or_else(|| {
-                            ApiError::bad_request("text content part needs a string text field")
-                        })?)
-                    }
-                    other => {
-                        return Err(ApiError::bad_request(format!(
-                            "unsupported message content part type {other:?}; only text is served"
-                        )));
-                    }
-                }
+                text.push_str(text_part(part)?);
             }
             Ok(text)
         }
@@ -255,7 +260,11 @@ fn positive_tokens(
 
 /// One assistant tool call as the chat template wants it: the call as
 /// sent, with `function.arguments` a mapping instead of JSON text.
-fn template_tool_call(call: &Value, message: usize) -> Result<Value, ApiError> {
+fn template_tool_call(
+    call: &Value,
+    message: usize,
+    format: ReplyFormat,
+) -> Result<Value, ApiError> {
     let bad =
         |what: String| ApiError::bad_request(format!("messages[{message}].tool_calls: {what}"));
     let function = call
@@ -285,6 +294,9 @@ fn template_tool_call(call: &Value, message: usize) -> Result<Value, ApiError> {
     };
     let mut call = call.clone();
     call["function"]["arguments"] = arguments;
+    if format == ReplyFormat::Qwen {
+        call.sort_all_objects();
+    }
     Ok(call)
 }
 
@@ -375,6 +387,63 @@ fn template_effort(obj: &Map<String, Value>) -> Option<&'static str> {
     }
 }
 
+fn request_template(
+    obj: &Map<String, Value>,
+    format: ReplyFormat,
+    default_thinking: bool,
+) -> Result<(bool, Value), ApiError> {
+    let mut kwargs = match obj.get("chat_template_kwargs") {
+        None | Some(Value::Null) => json!({}),
+        Some(value @ Value::Object(_)) => value.clone(),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "chat_template_kwargs must be an object",
+            ));
+        }
+    };
+    if format == ReplyFormat::Hy4 {
+        let effort = match kwargs
+            .get("reasoning_effort")
+            .or_else(|| obj.get("reasoning_effort").filter(|v| !v.is_null()))
+        {
+            None if default_thinking => "high",
+            None => "no_think",
+            Some(Value::String(e)) if matches!(e.as_str(), "high" | "no_think" | "max") => {
+                e.as_str()
+            }
+            Some(e) => {
+                return Err(ApiError::bad_request(format!(
+                    "unsupported Hy4 reasoning_effort {e}; expected high, no_think or max"
+                )));
+            }
+        };
+        let thinking =
+            effort != "no_think" || kwargs["fallback_strategy"] == "reasoning_toolcall_retry";
+        kwargs["reasoning_effort"] = effort.to_owned().into();
+        return Ok((thinking, kwargs));
+    }
+    let thinking = decide_thinking(obj, Some(&kwargs), default_thinking)?;
+    kwargs["enable_thinking"] = thinking.into();
+    if thinking {
+        match kwargs.get("reasoning_effort") {
+            None => {
+                if let Some(level) = template_effort(obj) {
+                    kwargs["reasoning_effort"] = level.into();
+                }
+            }
+            Some(Value::String(level)) if TEMPLATE_EFFORTS.contains(&level.as_str()) => {}
+            Some(level) => {
+                return Err(ApiError::bad_request(format!(
+                    "chat_template_kwargs.reasoning_effort {level} is not a level of the chat \
+                             template: send one of {TEMPLATE_EFFORTS:?}, or leave it out and send \
+                             reasoning_effort"
+                )));
+            }
+        }
+    }
+    Ok((thinking, kwargs))
+}
+
 /// Parses and validates one `POST /v1/chat/completions` body for Qwen
 /// (default [`ReplyFormat::Qwen`]).
 pub fn parse_chat_request(
@@ -406,10 +475,15 @@ pub fn parse_chat_request_with_format(
     max_context: usize,
     sampling: SamplingPolicy,
     default_thinking: bool,
-    _reply_format: ReplyFormat,
+    reply_format: ReplyFormat,
 ) -> Result<ChatRequest, ApiError> {
-    let value: Value = serde_json::from_slice(body)
+    let mut value: Value = serde_json::from_slice(body)
         .map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")))?;
+    // Hy4 renders JSON object keys in the caller's insertion order. Qwen's
+    // existing prompt contract used serde_json's sorted maps.
+    if reply_format == ReplyFormat::Qwen {
+        value.sort_all_objects();
+    }
     let obj = value
         .as_object()
         .ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
@@ -444,14 +518,47 @@ pub fn parse_chat_request_with_format(
             .and_then(Value::as_str)
             .filter(|role| !role.is_empty())
             .ok_or_else(|| ApiError::bad_request("each message needs a string role"))?;
+        let mut extra = Map::new();
         let content = match item.get("content") {
             // An assistant turn that only calls tools has no content.
             None | Some(Value::Null) if role == "assistant" => String::new(),
             None => return Err(ApiError::bad_request("each message needs content")),
+            Some(content @ Value::Array(parts)) if reply_format == ReplyFormat::Hy4 => {
+                for part in parts {
+                    if part.is_string() {
+                        continue;
+                    }
+                    if role == "tool"
+                        && part["type"] == "tool_search_output"
+                        && part["tools"].is_array()
+                    {
+                        continue;
+                    }
+                    if role == "tool"
+                        && let Some(output) = part.get("output")
+                    {
+                        content_text(output)?;
+                        continue;
+                    }
+                    text_part(part)?;
+                }
+                extra.insert("content".into(), content.clone());
+                String::new()
+            }
             Some(content) => content_text(content)?,
         };
-        let mut extra = Map::new();
-        for key in ["tool_call_id", "name", "reasoning_content"] {
+        let extra_keys: &[&str] = if reply_format == ReplyFormat::Hy4 {
+            &[
+                "tool_call_id",
+                "id",
+                "name",
+                "reasoning_content",
+                "reasoning",
+            ]
+        } else {
+            &["tool_call_id", "name", "reasoning_content"]
+        };
+        for &key in extra_keys {
             match item.get(key) {
                 None | Some(Value::Null) => {}
                 Some(value @ Value::String(_)) => {
@@ -470,7 +577,7 @@ pub fn parse_chat_request_with_format(
             Some(Value::Array(calls)) => {
                 let calls = calls
                     .iter()
-                    .map(|call| template_tool_call(call, index))
+                    .map(|call| template_tool_call(call, index, reply_format))
                     .collect::<Result<Vec<_>, _>>()?;
                 extra.insert("tool_calls".to_owned(), Value::Array(calls));
             }
@@ -502,35 +609,7 @@ pub fn parse_chat_request_with_format(
             .as_bool()
             .ok_or_else(|| ApiError::bad_request("stream must be a boolean"))?,
     };
-    let chat_template_kwargs = match obj.get("chat_template_kwargs") {
-        None | Some(Value::Null) => None,
-        Some(value @ Value::Object(_)) => Some(value.clone()),
-        Some(_) => {
-            return Err(ApiError::bad_request(
-                "chat_template_kwargs must be an object",
-            ));
-        }
-    };
-    let thinking = decide_thinking(obj, chat_template_kwargs.as_ref(), default_thinking)?;
-    let mut chat_template_kwargs = chat_template_kwargs.unwrap_or_else(|| json!({}));
-    chat_template_kwargs["enable_thinking"] = thinking.into();
-    if thinking {
-        match chat_template_kwargs.get("reasoning_effort") {
-            None => {
-                if let Some(level) = template_effort(obj) {
-                    chat_template_kwargs["reasoning_effort"] = level.into();
-                }
-            }
-            Some(Value::String(level)) if TEMPLATE_EFFORTS.contains(&level.as_str()) => {}
-            Some(level) => {
-                return Err(ApiError::bad_request(format!(
-                    "chat_template_kwargs.reasoning_effort {level} is not a level of the chat \
-                             template: send one of {TEMPLATE_EFFORTS:?}, or leave it out and send \
-                             reasoning_effort"
-                )));
-            }
-        }
-    }
+    let (thinking, chat_template_kwargs) = request_template(obj, reply_format, default_thinking)?;
 
     let start_group = match obj.get("start_group") {
         None | Some(Value::Null) => None,
@@ -568,7 +647,7 @@ pub fn parse_chat_request_with_format(
             })?,
     };
 
-    let sampling = request_sampling(obj, sampling, thinking)?;
+    let sampling = request_sampling(obj, sampling, thinking, reply_format)?;
     match obj.get("n") {
         None | Some(Value::Null) => {}
         Some(value) if value.as_u64() == Some(1) => {}
@@ -603,7 +682,15 @@ pub fn parse_chat_request_with_format(
         }
     };
 
+    let return_token_ids = match (reply_format, obj.get("return_token_ids")) {
+        (ReplyFormat::Hy4, Some(Value::Bool(value))) => *value,
+        (ReplyFormat::Hy4, Some(value)) if !value.is_null() => {
+            return Err(ApiError::bad_request("return_token_ids must be a boolean"));
+        }
+        _ => false,
+    };
     Ok(ChatRequest {
+        return_token_ids,
         model,
         messages,
         tools,
@@ -642,6 +729,7 @@ fn request_sampling(
     obj: &serde_json::Map<String, Value>,
     policy: SamplingPolicy,
     thinking: bool,
+    reply_format: ReplyFormat,
 ) -> Result<Sampling, ApiError> {
     const IGNORE: &str =
         "start sm80-serve with --allow-nongreedy-as-greedy to accept and ignore sampling fields";
@@ -725,7 +813,13 @@ fn request_sampling(
                  {IGNORE})"
             )));
         }
-        return Ok(Sampling::GREEDY);
+        // The greedy decision has no random draw. Keep the supplied seed for request provenance.
+        return Ok(Sampling {
+            seed: seed
+                .filter(|_| reply_format == ReplyFormat::Hy4)
+                .unwrap_or(Sampling::GREEDY.seed),
+            ..Sampling::GREEDY
+        });
     }
     if policy == SamplingPolicy::GreedyOnly {
         return Err(ApiError::bad_request(format!(

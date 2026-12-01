@@ -1,0 +1,1264 @@
+//! SM80 proposal against committed rank-1 KV. Embeddings, all five heads,
+//! conditional draws and predecessor IDs stay on device through the block.
+use super::super::capture::Array;
+use super::backbone::Trace;
+use super::{
+    BLOCK, DflyKernelPack, DflyModel, DraftBlock, HIDDEN, HeadCandidates, KV_RANK, MASK_TOKEN,
+    MAX_POSITIONS, MAX_SELECTED, ROPE, SLOTS, TARGET_LAYERS, VOCAB,
+};
+use crate::cuda::{
+    Blas, Context, DeviceBuffer, Element, Function, KernelArg, LaunchConfig, Stream,
+};
+use crate::execution_package::DType;
+use crate::executor::e1::f32_to_bf16;
+use crate::executor::hy4::Backend;
+use crate::executor::hy4_resident::ResidentTarget;
+use crate::executor::sample::{Sampling, TOP_K_MAX};
+use crate::hy4_cache::{Committed, PAGE, Span};
+use crate::reference::decode_bf16;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+const HEADS: usize = 32;
+const QK: usize = 256;
+const EXPANDED: usize = 448;
+const INNER: usize = 9216;
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+enum Parameter<'c> {
+    Bf16(DeviceBuffer<'c, u16>),
+    Codes(DeviceBuffer<'c, u8>),
+    Scales(DeviceBuffer<'c, f32>),
+    Global(f32),
+}
+
+fn upload<'c, T: Element>(
+    ctx: &'c Context,
+    stream: &Stream<'c>,
+    raw: &[u8],
+) -> Result<DeviceBuffer<'c, T>, String> {
+    let width = size_of::<T>();
+    if raw.is_empty() || !raw.len().is_multiple_of(width) {
+        return Err("invalid DFly upload extent".into());
+    }
+    let n = raw.len() / width;
+    let buf = ctx.allocate(n).map_err(err)?;
+    let mut pinned = ctx
+        .allocate_pinned::<T>(n.min((4 << 20) / width))
+        .map_err(err)?;
+    for (i, chunk) in raw.chunks(pinned.byte_len()).enumerate() {
+        pinned.as_mut_bytes().map_err(err)?[..chunk.len()].copy_from_slice(chunk);
+        stream
+            .copy_from_host_subrange_async(&pinned, 0, &buf, i * pinned.len(), chunk.len() / width)
+            .map_err(err)?;
+        stream.synchronize().map_err(err)?;
+    }
+    Ok(buf)
+}
+
+const KV_ROWS: usize = MAX_SELECTED + BLOCK;
+const TOP_ROWS: usize = VOCAB.div_ceil(512) * TOP_K_MAX;
+// Draw/argmax arrays followed by five (count, [id,q_bits] * 64) records.
+const DIST_WORDS: usize = 1 + 2 * TOP_K_MAX;
+const PROPOSAL_WORDS: usize = SLOTS * (2 + DIST_WORDS);
+pub const EMBEDDING_BYTES: u64 = (VOCAB * HIDDEN * size_of::<u16>()) as u64;
+
+macro_rules! scratch_buffers {
+    ($($field:ident : $ty:ty = $count:expr),+ $(,)?) => {
+        struct Scratch<'c> {
+            $( $field: DeviceBuffer<'c, $ty>, )+
+            shortlist: [DeviceBuffer<'c,u64>; 2],
+        }
+        impl<'c> Scratch<'c> {
+            const BYTES: u64 = (2 * TOP_ROWS * size_of::<u64>() $( + $count * size_of::<$ty>() )+) as u64;
+            fn new(ctx: &'c Context) -> Result<Self,String> {
+                Ok(Self {
+                    $( $field: ctx.allocate::<$ty>($count).map_err(err)?, )+
+                    shortlist: [ctx.allocate(TOP_ROWS).map_err(err)?,ctx.allocate(TOP_ROWS).map_err(err)?],
+                })
+            }
+        }
+    };
+}
+
+scratch_buffers! {
+    hidden:u16=BLOCK*HIDDEN, norm:u16=BLOCK*HIDDEN, delta:u16=BLOCK*HIDDEN,
+    features:u16=2*HIDDEN, token:u16=HIDDEN, qa:u16=BLOCK*1024,
+    q:u16=BLOCK*HEADS*QK, raw:u16=BLOCK*(KV_RANK+ROPE), block_kv:u16=BLOCK*(KV_RANK+ROPE),
+    latent:u16=KV_ROWS*KV_RANK, rotary:u16=KV_ROWS*ROPE, expanded:u16=KV_ROWS*HEADS*EXPANDED,
+    gate:u16=BLOCK*INNER, up:u16=BLOCK*INNER, dequant:u16=INNER*HIDDEN,
+    cosine:f32=BLOCK*ROPE/2, sine:f32=BLOCK*ROPE/2, pages:u32=MAX_POSITIONS/PAGE,
+    selected:i32=MAX_SELECTED, selected_count:i32=1, confidence:f32=SLOTS,
+    head_input:f32=HIDDEN, logits:f32=VOCAB, proposal:u64=PROPOSAL_WORDS,
+}
+
+/// Exact rank-1 DFly allocations at load, excluding the target-owned head/cache,
+/// CUDA driver and cuBLAS overhead. Scalar checkpoint parameters are launch arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DflyMemoryPlan {
+    pub native_weights_bytes: u64,
+    pub embedding_bytes: u64,
+    pub workspace_bytes: u64,
+    pub device_bytes: u64,
+}
+
+impl DflyModel {
+    pub fn memory_plan(
+        package: &crate::execution_package::ValidatedPackage<'_>,
+    ) -> Result<DflyMemoryPlan, String> {
+        use crate::execution_package::{ExecutionShape, hy4::Part};
+        let m = package.manifest();
+        if !matches!(m.shape, ExecutionShape::Hy4Flash(s) if s.part == Part::Dfly2) {
+            return Err("expected validated DFly2 package".into());
+        }
+        let mut native = 0u64;
+        for tensor in &m.device_tensors {
+            if tensor.dtype == DType::F32 && tensor.shape.is_empty() {
+                continue;
+            }
+            let [r] = tensor.ranges.as_slice() else {
+                return Err("split DFly tensor".into());
+            };
+            native = native
+                .checked_add(r.byte_length)
+                .ok_or("DFly memory extent overflow")?;
+        }
+        DflyMemoryPlan::for_embeddings(native, None)
+    }
+
+    fn resident_memory(&self, compact_rows: Option<usize>) -> Result<DflyMemoryPlan, String> {
+        let native = self
+            .weights
+            .tensors()
+            .filter(|(_, ty, shape, _)| *ty != DType::F32 || !shape.is_empty())
+            .try_fold(0u64, |n, (_, _, _, b)| {
+                n.checked_add(b.len() as u64)
+                    .ok_or("DFly weight extent overflow")
+            })?;
+        DflyMemoryPlan::for_embeddings(native, compact_rows)
+    }
+}
+
+impl DflyMemoryPlan {
+    fn for_embeddings(native: u64, compact_rows: Option<usize>) -> Result<Self, String> {
+        let embedding_bytes = match compact_rows {
+            Some(n) if (1..=VOCAB).contains(&n) => {
+                ((n * HIDDEN * size_of::<u16>()) + VOCAB * size_of::<i32>()) as u64
+            }
+            Some(_) => return Err("invalid compact DFly embedding count".into()),
+            None => EMBEDDING_BYTES,
+        };
+        let workspace = Scratch::BYTES + (ROPE / 2 * size_of::<f32>()) as u64;
+        let device_bytes = native
+            .checked_add(embedding_bytes)
+            .and_then(|n| n.checked_add(workspace))
+            .ok_or("DFly device allocation extent overflow")?;
+        Ok(DflyMemoryPlan {
+            native_weights_bytes: native,
+            embedding_bytes,
+            workspace_bytes: workspace,
+            device_bytes,
+        })
+    }
+
+    fn require_available(self, free: u64, additional: u64) -> Result<(), String> {
+        let required = self
+            .device_bytes
+            .checked_add(additional)
+            .ok_or("DFly allocation extent overflow")?;
+        if required > free {
+            return Err(format!(
+                "resident DFly GPU1 requires {required} free bytes, found {free}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct Embeddings<'c> {
+    weights: DeviceBuffer<'c, u16>,
+    // Only compact diagnostic fixtures use a vocabulary-to-captured-row map.
+    lookup: Option<DeviceBuffer<'c, i32>>,
+    mask_row: usize,
+}
+
+struct Kernels<'c>(BTreeMap<&'static str, (Function<'c>, usize)>);
+
+impl<'c> Kernels<'c> {
+    fn bind(pack: &DflyKernelPack, ctx: &'c Context) -> Result<Self, String> {
+        let module = ctx.load_module(&pack.image).map_err(err)?;
+        let kernels = pack
+            .entries()
+            .map(|(name, argc)| Ok((name, (module.get_function(name).map_err(err)?, argc))))
+            .collect::<Result<_, String>>()?;
+        Ok(Self(kernels))
+    }
+
+    fn launch(
+        &self,
+        stream: &Stream<'c>,
+        name: &str,
+        grid: [u32; 3],
+        args: &[KernelArg<'c, '_>],
+    ) -> Result<(), String> {
+        let (function, count) = self
+            .0
+            .get(name)
+            .ok_or_else(|| format!("undeclared DFly kernel {name}"))?;
+        if args.len() != *count {
+            return Err(format!(
+                "{name} expects {count} arguments, got {}",
+                args.len()
+            ));
+        }
+        stream
+            .launch(function, LaunchConfig::new(grid, [128, 1, 1], 0), args)
+            .map_err(|e| format!("{name}: {e}"))
+    }
+}
+
+struct DeviceSampler<'a, 'c> {
+    stream: &'a Stream<'c>,
+    kernels: &'a Kernels<'c>,
+    logits: &'a DeviceBuffer<'c, f32>,
+    shortlist: &'a [DeviceBuffer<'c, u64>; 2],
+    proposal: &'a DeviceBuffer<'c, u64>,
+}
+
+impl<'c> DeviceSampler<'_, 'c> {
+    fn shortlist(&self) -> Result<&DeviceBuffer<'c, u64>, String> {
+        let mut tiles = VOCAB.div_ceil(512);
+        self.kernels.launch(
+            self.stream,
+            "dfly_top_first",
+            [tiles as u32, 1, 1],
+            &[
+                self.logits.as_arg(),
+                self.shortlist[0].as_arg(),
+                (VOCAB as i32).into(),
+            ],
+        )?;
+        let mut index = 0;
+        while tiles > 1 {
+            let count = tiles * TOP_K_MAX;
+            tiles = count.div_ceil(512);
+            self.kernels.launch(
+                self.stream,
+                "dfly_top_merge",
+                [tiles as u32, 1, 1],
+                &[
+                    self.shortlist[index].as_arg(),
+                    self.shortlist[1 - index].as_arg(),
+                    (count as i32).into(),
+                ],
+            )?;
+            index = 1 - index;
+        }
+        Ok(&self.shortlist[index])
+    }
+
+    fn choose(&self, i: usize, position: u64, sampling: &Sampling) -> Result<(), String> {
+        let top = self.shortlist()?;
+        self.kernels.launch(
+            self.stream,
+            "dfly_choose",
+            [1, 1, 1],
+            &[
+                top.as_arg(),
+                self.logits.as_arg(),
+                self.proposal.as_arg(),
+                (i as i32).into(),
+                sampling.temperature.into(),
+                (sampling.top_k as i32).into(),
+                sampling.top_p.into(),
+                sampling.seed.into(),
+                position.into(),
+            ],
+        )
+    }
+}
+
+pub struct ResidentDfly<'ctx> {
+    ctx: &'ctx Context,
+    params: BTreeMap<String, Parameter<'ctx>>,
+    kernels: Kernels<'ctx>,
+    ordered_head: Function<'ctx>,
+    backend: Backend,
+    scratch: Scratch<'ctx>,
+    embeddings: Embeddings<'ctx>,
+    inverse: DeviceBuffer<'ctx, f32>,
+}
+
+impl<'c> ResidentDfly<'c> {
+    /// Upload checkpoint-native codes/scales to GPU1 once. The target owns
+    /// the BF16 vocabulary head. This model owns its own authenticated GPU1 embedding.
+    pub fn load(
+        model: &DflyModel,
+        ctx: &'c Context,
+        stream: &Stream<'c>,
+        pack: &DflyKernelPack,
+    ) -> Result<Self, String> {
+        Self::load_with_backend(model, ctx, stream, pack, Backend::CudaOrdered)
+    }
+
+    /// CudaOrdered matches the pinned reduction order. Cuda selects the tensor-core candidate.
+    pub fn load_with_backend(
+        model: &DflyModel,
+        ctx: &'c Context,
+        stream: &Stream<'c>,
+        pack: &DflyKernelPack,
+        backend: Backend,
+    ) -> Result<Self, String> {
+        Self::load_embeddings(model, ctx, stream, pack, backend, None, 0)
+    }
+
+    fn load_embeddings(
+        model: &DflyModel,
+        ctx: &'c Context,
+        stream: &Stream<'c>,
+        pack: &DflyKernelPack,
+        backend: Backend,
+        rows: Option<&[(i32, &[u8])]>,
+        additional_device_bytes: u64,
+    ) -> Result<Self, String> {
+        if !backend.uses_cuda() {
+            return Err("resident DFly requires a CUDA projection backend".into());
+        }
+        let device = ctx.device_info();
+        if (
+            device.compute_capability_major,
+            device.compute_capability_minor,
+        ) != (8, 0)
+        {
+            return Err("resident DFly requires SM80".into());
+        }
+        let footprint = model.resident_memory(rows.map(|r| r.len()))?;
+        let kernels = Kernels::bind(pack, ctx)?;
+        let ordered_head = ctx
+            .load_module(crate::executor::hy4::ORDERED_HEAD_PTX)
+            .and_then(|m| m.get_function("hy4_ordered_fp32_head"))
+            .map_err(err)?;
+        // Modules are loaded first so the actual free byte count reflects their driver allocations.
+        // A standalone capture also owns a target head, compact KV arena and optional BLAS workspace.
+        let (free, _) = ctx.memory_info().map_err(err)?;
+        footprint.require_available(free as u64, additional_device_bytes)?;
+        let mut params = BTreeMap::new();
+        for (key, dtype, shape, data) in model.weights.tensors() {
+            let parameter = match dtype {
+                DType::Bf16 => Parameter::Bf16(upload(ctx, stream, data)?),
+                DType::Fp8E4m3 | DType::U8 => Parameter::Codes(upload(ctx, stream, data)?),
+                DType::F32 if shape.is_empty() => {
+                    Parameter::Global(f32::from_le_bytes(data.try_into().unwrap()))
+                }
+                DType::F32 => Parameter::Scales(upload(ctx, stream, data)?),
+                other => return Err(format!("invalid resident DFly dtype {other:?} for {key}")),
+            };
+            params.insert(key.to_owned(), parameter);
+        }
+        let embeddings = if let Some(rows) = rows {
+            let mut lookup = vec![-1i32; VOCAB];
+            let mut bytes = Vec::with_capacity(rows.len() * HIDDEN * 2);
+            for (i, &(id, row)) in rows.iter().enumerate() {
+                if model.weights.embedding_row(id)? != row || lookup[id as usize] != -1 {
+                    return Err("unmatched or duplicate captured DFly embedding row".into());
+                }
+                lookup[id as usize] = i as i32;
+                bytes.extend_from_slice(row);
+            }
+            let mask_row = usize::try_from(lookup[MASK_TOKEN as usize])
+                .map_err(|_| "missing captured DFly mask embedding")?;
+            let offsets = lookup
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>();
+            Embeddings {
+                weights: upload(ctx, stream, &bytes)?,
+                lookup: Some(upload(ctx, stream, &offsets)?),
+                mask_row,
+            }
+        } else {
+            Embeddings {
+                weights: upload(ctx, stream, model.weights.embedding_bytes())?,
+                lookup: None,
+                mask_row: MASK_TOKEN as usize,
+            }
+        };
+        let inverse = crate::executor::hy4_resident::indexed_inverse_frequencies()
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .collect::<Vec<_>>();
+        Ok(Self {
+            ctx,
+            params,
+            kernels,
+            ordered_head,
+            backend,
+            scratch: Scratch::new(ctx)?,
+            embeddings,
+            inverse: upload(ctx, stream, &inverse)?,
+        })
+    }
+
+    /// `past` is the immutable view leased by CacheStore::begin_draft. Drain
+    /// errors must retire the worker before its cache allocation is reused.
+    pub fn propose(
+        &self,
+        target: &ResidentTarget<'c>,
+        past: &Committed<'_>,
+        anchor: i32,
+        sampling: Sampling,
+    ) -> Result<DraftBlock, String> {
+        super::verify::check_sampling(&sampling)?;
+        target.check_draft(past)?;
+        let at = past.origin() as usize + past.len();
+        if past.is_empty()
+            || at > MAX_POSITIONS - BLOCK
+            || !(0..VOCAB as i32).contains(&anchor)
+            || past.pending_anchor().is_some_and(|a| a != anchor as u32)
+        {
+            return Err("invalid committed DFly prefix or pending anchor".into());
+        }
+        let (ctx, stream, blas, workspace, cache) = target.rank1_device();
+        if !std::ptr::eq(self.ctx, ctx) {
+            return Err("DFly rank-1 CUDA context does not match the target".into());
+        }
+        let device = DeviceRun {
+            model: self,
+            stream,
+            blas: Some((blas, workspace)),
+        };
+        let prefix = DevicePrefix::committed(past)?;
+        let inputs = Inputs {
+            cache,
+            prefix: &prefix,
+            head: target.rank1_head(),
+        };
+        let result = device.propose(&inputs, anchor, sampling, None, None);
+        stream
+            .synchronize()
+            .map_err(|e| format!("failed to drain DFly rank-1 stream: {e}"))?;
+        result
+    }
+
+    fn bf(&self, key: &str) -> Result<&DeviceBuffer<'c, u16>, String> {
+        match self.params.get(key) {
+            Some(Parameter::Bf16(b)) => Ok(b),
+            _ => Err(format!("missing BF16 DFly parameter {key}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PairedLayer {
+    selection: Span,
+    // A capture can contain explicit individual positions. The resident store
+    // always supplies signed, padded groups; both forms address the same KV.
+    explicit_tokens: Option<usize>,
+    kv: Span,
+    page_stride: u64,
+}
+
+struct DevicePrefix {
+    len: usize,
+    position: usize,
+    hidden: Span,
+    layers: [PairedLayer; SLOTS],
+    pages: Vec<u32>,
+}
+
+impl DevicePrefix {
+    fn committed(past: &Committed<'_>) -> Result<Self, String> {
+        let mut pages = vec![0; past.len().div_ceil(PAGE)];
+        past.page_ids(0, &mut pages).map_err(err)?;
+        let mut layers = Vec::with_capacity(SLOTS);
+        for (i, &target_layer) in TARGET_LAYERS.iter().enumerate() {
+            let indices = past
+                .draft_selection(i)
+                .ok_or("missing committed DFly indices")?;
+            let layout = past
+                .layout()
+                .indexed_pages(target_layer)
+                .ok_or("missing paired DFly KV")?;
+            layers.push(PairedLayer {
+                selection: indices,
+                explicit_tokens: None,
+                kv: layout.kv,
+                page_stride: layout.kv_stride,
+            });
+        }
+        Ok(Self {
+            len: past.len(),
+            position: past.origin() as usize + past.len(),
+            hidden: past.hidden().ok_or("missing committed target hidden")?,
+            layers: layers.try_into().map_err(|_| "missing DFly layers")?,
+            pages,
+        })
+    }
+}
+
+struct Inputs<'a, 'c> {
+    prefix: &'a DevicePrefix,
+    cache: &'a DeviceBuffer<'c, u8>,
+    head: &'a DeviceBuffer<'c, u16>,
+}
+
+struct DeviceRun<'a, 'c> {
+    model: &'a ResidentDfly<'c>,
+    stream: &'a Stream<'c>,
+    blas: Option<(&'a Blas<'c>, &'a DeviceBuffer<'c, u8>)>,
+}
+
+impl<'c> DeviceRun<'_, 'c> {
+    fn launch(&self, name: &str, grid: [u32; 3], args: &[KernelArg<'c, '_>]) -> Result<(), String> {
+        self.model.kernels.launch(self.stream, name, grid, args)
+    }
+
+    fn norm(
+        &self,
+        kernel: &str,
+        name: &str,
+        x: KernelArg<'c, '_>,
+        out: KernelArg<'c, '_>,
+        rows: usize,
+        width: usize,
+    ) -> Result<(), String> {
+        let gain = self.model.bf(&format!("{name}.weight"))?;
+        self.launch(
+            kernel,
+            [rows as u32, 1, 1],
+            &[x, gain.as_arg(), out, (width as i32).into()],
+        )
+    }
+
+    fn mul(
+        &self,
+        key: &str,
+        x: &DeviceBuffer<'c, u16>,
+        out: &DeviceBuffer<'c, u16>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), String> {
+        let name = format!("{key}.weight");
+        let weights = &self.model.params;
+        let w = match weights.get(&name) {
+            Some(Parameter::Bf16(w)) => w,
+            Some(Parameter::Codes(codes)) => {
+                let dst = &self.model.scratch.dequant;
+                if dst.len() < n * k {
+                    return Err("DFly dequant scratch too small".into());
+                }
+                if let Some(Parameter::Scales(scales)) = weights.get(&format!("{name}_scale_inv")) {
+                    if self.model.backend == Backend::Cuda {
+                        return self.launch(
+                            "hy4_fp8_gemm",
+                            [n.div_ceil(32) as u32, m.div_ceil(16) as u32, 1],
+                            &[
+                                x.as_arg(),
+                                codes.as_arg(),
+                                scales.as_arg(),
+                                out.as_arg(),
+                                (m as i32).into(),
+                                (n as i32).into(),
+                                (k as i32).into(),
+                            ],
+                        );
+                    }
+                    self.launch(
+                        "dfly_expand_fp8",
+                        [(n * k).div_ceil(128) as u32, 1, 1],
+                        &[
+                            codes.as_arg(),
+                            scales.as_arg(),
+                            dst.as_arg(),
+                            (n as i32).into(),
+                            (k as i32).into(),
+                        ],
+                    )?;
+                } else {
+                    let (Some(Parameter::Codes(scales)), Some(Parameter::Global(g))) = (
+                        weights.get(&format!("{name}_scale")),
+                        weights.get(&format!("{name}_scale_2")),
+                    ) else {
+                        return Err(format!("missing NVFP4 scales for {key}"));
+                    };
+                    self.launch(
+                        "dfly_nvfp4",
+                        [((n * k / 2).div_ceil(128)) as u32, 1, 1],
+                        &[
+                            codes.as_arg(),
+                            scales.as_arg(),
+                            (*g).into(),
+                            dst.as_arg(),
+                            ((n * k) as i32).into(),
+                        ],
+                    )?;
+                }
+                dst
+            }
+            _ => return Err(format!("missing resident draft matrix {name}")),
+        };
+        if self.model.backend == Backend::CudaOrdered {
+            let threads = if m == 1 { 16 * n } else { n };
+            return self.launch(
+                "dfly_ordered_matmul",
+                [threads.div_ceil(128) as u32, m as u32, 1],
+                &[
+                    x.as_arg(),
+                    w.as_arg(),
+                    out.as_arg(),
+                    (m as i32).into(),
+                    (n as i32).into(),
+                    (k as i32).into(),
+                ],
+            );
+        }
+        let (blas, workspace) = self
+            .blas
+            .ok_or("missing cuBLAS for DFly tensor-core projections")?;
+        blas.gemm_bf16(
+            self.stream,
+            workspace,
+            x,
+            w,
+            out,
+            m as u32,
+            n as u32,
+            k as u32,
+        )
+        .map_err(err)
+    }
+
+    fn add(
+        &self,
+        x: &DeviceBuffer<'c, u16>,
+        delta: &DeviceBuffer<'c, u16>,
+        scale: Option<&DeviceBuffer<'c, u16>>,
+        n: usize,
+    ) -> Result<(), String> {
+        self.launch(
+            "dfly_residual",
+            [n.div_ceil(128) as u32, 1, 1],
+            &[
+                x.as_arg(),
+                delta.as_arg(),
+                scale.map_or_else(|| 0u64.into(), DeviceBuffer::as_arg),
+                (n as i32).into(),
+            ],
+        )
+    }
+
+    fn mlp(
+        &self,
+        key: &str,
+        x: &DeviceBuffer<'c, u16>,
+        m: usize,
+        k: usize,
+        inner: usize,
+    ) -> Result<(), String> {
+        let s = &self.model.scratch;
+        self.mul(&format!("{key}.gate_proj"), x, &s.gate, m, inner, k)?;
+        self.mul(&format!("{key}.up_proj"), x, &s.up, m, inner, k)?;
+        self.launch(
+            "dfly_swiglu",
+            [(m * inner).div_ceil(128) as u32, 1, 1],
+            &[s.gate.as_arg(), s.up.as_arg(), ((m * inner) as i32).into()],
+        )?;
+        self.mul(
+            &format!("{key}.down_proj"),
+            &s.gate,
+            &s.delta,
+            m,
+            HIDDEN,
+            inner,
+        )
+    }
+
+    fn embedding(
+        &self,
+        explicit: Option<i32>,
+        proposal_slot: usize,
+        sampling_slot: usize,
+    ) -> Result<(), String> {
+        let e = &self.model.embeddings;
+        let s = &self.model.scratch;
+        self.launch(
+            "dfly_embedding",
+            [(HIDDEN / 128) as u32, 1, 1],
+            &[
+                e.weights.as_arg(),
+                e.lookup
+                    .as_ref()
+                    .map_or_else(|| 0u64.into(), DeviceBuffer::as_arg),
+                s.proposal.as_arg(),
+                s.token.as_arg(),
+                explicit.unwrap_or(-1).into(),
+                (proposal_slot as i32).into(),
+                (sampling_slot as i32).into(),
+            ],
+        )
+    }
+
+    fn attention(
+        &self,
+        layer: usize,
+        input: &Inputs<'_, 'c>,
+        mut trace: Option<&mut Trace>,
+    ) -> Result<(), String> {
+        let s = &self.model.scratch;
+        let key = format!("{layer}.self_attn");
+        self.norm(
+            "dfly_eager_norm",
+            &format!("{layer}.input_layernorm"),
+            s.hidden.as_arg(),
+            s.norm.as_arg(),
+            BLOCK,
+            HIDDEN,
+        )?;
+        self.mul(
+            &format!("{key}.q_a_proj"),
+            &s.norm,
+            &s.qa,
+            BLOCK,
+            1024,
+            HIDDEN,
+        )?;
+        self.norm(
+            "dfly_mla_norm",
+            &format!("{key}.q_a_layernorm"),
+            s.qa.as_arg(),
+            s.qa.as_arg(),
+            BLOCK,
+            1024,
+        )?;
+        self.mul(
+            &format!("{key}.q_b_proj"),
+            &s.qa,
+            &s.q,
+            BLOCK,
+            HEADS * QK,
+            1024,
+        )?;
+        if let Some(tr) = trace.as_deref_mut() {
+            self.trace_projection(tr, layer, "q_b_proj", (&s.qa, 1024), (&s.q, HEADS * QK))?;
+        }
+        self.launch(
+            "hy4_apply_rope",
+            [BLOCK as u32, HEADS as u32, 1],
+            &[
+                s.q.as_arg(),
+                s.cosine.as_arg(),
+                s.sine.as_arg(),
+                s.q.as_arg(),
+                (QK as i32).into(),
+            ],
+        )?;
+        self.mul(
+            &format!("{key}.kv_a_proj_with_mqa"),
+            &s.norm,
+            &s.raw,
+            BLOCK,
+            KV_RANK + ROPE,
+            HIDDEN,
+        )?;
+        self.launch(
+            "dfly_prepare_kv",
+            [BLOCK as u32, 1, 1],
+            &[
+                s.raw.as_arg(),
+                self.model
+                    .bf(&format!("{key}.kv_a_layernorm.weight"))?
+                    .as_arg(),
+                s.cosine.as_arg(),
+                s.sine.as_arg(),
+                s.block_kv.as_arg(),
+            ],
+        )?;
+        let pair = &input.prefix.layers[layer];
+        let index_bytes = pair.explicit_tokens.map_or(512, |k| k.max(1)) * 4;
+        self.launch(
+            "dfly_selection",
+            [1, 1, 1],
+            &[
+                cache_arg(input.cache, pair.selection, index_bytes)?,
+                s.selected.as_arg(),
+                s.selected_count.as_arg(),
+                (input.prefix.len as i32).into(),
+                pair.explicit_tokens.map_or(-1, |n| n as i32).into(),
+            ],
+        )?;
+        let upper = input.prefix.len.min(MAX_SELECTED);
+        let rows = upper + BLOCK;
+        self.launch(
+            "dfly_gather",
+            [rows as u32, 1, 1],
+            &[
+                cache_arg(input.cache, pair.kv, PAGE * (KV_RANK + ROPE) * 2)?,
+                s.pages.as_arg(),
+                s.selected.as_arg(),
+                s.selected_count.as_arg(),
+                s.block_kv.as_arg(),
+                s.latent.as_arg(),
+                s.rotary.as_arg(),
+                pair.page_stride.into(),
+                (upper as i32).into(),
+            ],
+        )?;
+        self.mul(
+            &format!("{key}.kv_b_proj"),
+            &s.latent,
+            &s.expanded,
+            rows,
+            HEADS * EXPANDED,
+            KV_RANK,
+        )?;
+        self.mul(
+            &format!("{key}.linear_gate"),
+            &s.norm,
+            &s.gate,
+            BLOCK,
+            HEADS * QK,
+            HIDDEN,
+        )?;
+        if let Some(tr) = trace.as_deref_mut() {
+            self.trace_projection(
+                tr,
+                layer,
+                "linear_gate",
+                (&s.norm, HIDDEN),
+                (&s.gate, HEADS * QK),
+            )?;
+        }
+        self.launch(
+            "dfly_attention",
+            [BLOCK as u32, HEADS as u32, 1],
+            &[
+                s.q.as_arg(),
+                s.expanded.as_arg(),
+                s.rotary.as_arg(),
+                self.model
+                    .bf(&format!("{key}.learnable_sink_param"))?
+                    .as_arg(),
+                s.gate.as_arg(),
+                s.selected_count.as_arg(),
+                s.up.as_arg(),
+                (upper as i32).into(),
+                i32::from(self.model.backend == Backend::CudaOrdered).into(),
+            ],
+        )?;
+        self.mul(
+            &format!("{key}.o_proj"),
+            &s.up,
+            &s.delta,
+            BLOCK,
+            HIDDEN,
+            HEADS * QK,
+        )?;
+        if let Some(tr) = trace.as_deref_mut() {
+            self.trace_projection(tr, layer, "o_proj", (&s.up, HEADS * QK), (&s.delta, HIDDEN))?;
+        }
+        self.norm(
+            "dfly_mla_norm",
+            &format!("{key}.post_proj_norm"),
+            s.delta.as_arg(),
+            s.delta.as_arg(),
+            BLOCK,
+            HIDDEN,
+        )?;
+        self.add(&s.hidden, &s.delta, None, BLOCK * HIDDEN)
+    }
+
+    fn trace_projection(
+        &self,
+        trace: &mut Trace,
+        layer: usize,
+        name: &str,
+        input: (&DeviceBuffer<'c, u16>, usize),
+        output: (&DeviceBuffer<'c, u16>, usize),
+    ) -> Result<(), String> {
+        for (kind, (buf, w)) in [("input", input), ("output", output)] {
+            trace.insert(
+                format!("dfly.layer.{layer}.{name}.last_{kind}"),
+                self.activation(buf, (BLOCK - 1) * w, 1, w)?,
+            );
+        }
+        Ok(())
+    }
+
+    fn activation(
+        &self,
+        x: &DeviceBuffer<'c, u16>,
+        offset: usize,
+        rows: usize,
+        width: usize,
+    ) -> Result<Array, String> {
+        let h = self
+            .model
+            .ctx
+            .allocate_pinned::<u16>(rows * width)
+            .map_err(err)?;
+        self.stream.copy_to_host_range(x, offset, &h).map_err(err)?;
+        let values = h
+            .as_slice()
+            .map_err(err)?
+            .iter()
+            .copied()
+            .map(decode_bf16)
+            .collect();
+        Ok(Array::F32(vec![1, rows, width], values))
+    }
+
+    fn propose(
+        &self,
+        input: &Inputs<'_, 'c>,
+        anchor: i32,
+        sampling: Sampling,
+        teacher: Option<&[i32; SLOTS - 1]>,
+        mut trace: Option<&mut Trace>,
+    ) -> Result<DraftBlock, String> {
+        let s = &self.model.scratch;
+        let at = input.prefix.position;
+        let mut pages = self
+            .model
+            .ctx
+            .allocate_pinned::<u32>(input.prefix.pages.len())
+            .map_err(err)?;
+        pages
+            .as_mut_slice()
+            .map_err(err)?
+            .copy_from_slice(&input.prefix.pages);
+        self.stream
+            .copy_from_host_prefix_async(&pages, &s.pages, pages.len())
+            .map_err(err)?;
+        self.embedding(Some(anchor), 0, 0)?;
+        self.stream
+            .copy_device_range(&s.token, 0, &s.hidden, 0, HIDDEN)
+            .map_err(err)?;
+        for i in 1..BLOCK {
+            self.stream
+                .copy_device_range(
+                    &self.model.embeddings.weights,
+                    self.model.embeddings.mask_row * HIDDEN,
+                    &s.hidden,
+                    i * HIDDEN,
+                    HIDDEN,
+                )
+                .map_err(err)?;
+        }
+        self.norm(
+            "dfly_eager_norm",
+            "mtp_fusion.enorm",
+            s.token.as_arg(),
+            s.features.as_arg(),
+            1,
+            HIDDEN,
+        )?;
+        self.norm(
+            "dfly_eager_norm",
+            "mtp_fusion.hnorm",
+            cache_arg(input.cache, input.prefix.hidden, HIDDEN * 2)?,
+            s.features.as_arg_at(HIDDEN).map_err(err)?,
+            1,
+            HIDDEN,
+        )?;
+        self.mul(
+            "mtp_fusion.eh_proj",
+            &s.features,
+            &s.delta,
+            1,
+            HIDDEN,
+            2 * HIDDEN,
+        )?;
+        self.add(
+            &s.hidden,
+            &s.delta,
+            Some(self.model.bf("mtp_fusion.gate")?),
+            HIDDEN,
+        )?;
+        self.launch(
+            "hy4_text_frequencies",
+            [BLOCK as u32, 1, 1],
+            &[
+                self.model.inverse.as_arg(),
+                s.cosine.as_arg(),
+                s.sine.as_arg(),
+                (at as i32).into(),
+                1i32.into(),
+            ],
+        )?;
+        for layer in 0..SLOTS {
+            self.attention(layer, input, trace.as_deref_mut())?;
+            self.norm(
+                "dfly_eager_norm",
+                &format!("{layer}.post_attention_layernorm"),
+                s.hidden.as_arg(),
+                s.norm.as_arg(),
+                BLOCK,
+                HIDDEN,
+            )?;
+            self.mlp(&format!("{layer}.mlp"), &s.norm, BLOCK, HIDDEN, INNER)?;
+            self.add(&s.hidden, &s.delta, None, BLOCK * HIDDEN)?;
+            if let Some(tr) = trace.as_deref_mut() {
+                tr.insert(
+                    format!("dfly.layer.{layer}.hidden"),
+                    self.activation(&s.hidden, 0, BLOCK, HIDDEN)?,
+                );
+            }
+        }
+        self.norm(
+            "dfly_eager_norm",
+            "final_norm",
+            s.hidden.as_arg(),
+            s.hidden.as_arg(),
+            BLOCK,
+            HIDDEN,
+        )?;
+        if let Some(tr) = trace.as_deref_mut() {
+            tr.insert(
+                "dfly.hidden".into(),
+                self.activation(&s.hidden, 0, BLOCK, HIDDEN)?,
+            );
+        }
+        let mut corrected = Vec::new();
+        let mut logits = Vec::new();
+
+        for i in 0..SLOTS {
+            if i != 0 {
+                self.embedding(teacher.map(|tokens| tokens[i - 1]), i - 1, i)?;
+            }
+            self.stream
+                .copy_device_range(&s.hidden, (i + 1) * HIDDEN, &s.norm, 0, HIDDEN)
+                .map_err(err)?;
+            self.norm(
+                "dfly_eager_norm",
+                "hidden_correction.hidden_norm",
+                s.norm.as_arg(),
+                s.features.as_arg(),
+                1,
+                HIDDEN,
+            )?;
+            self.norm(
+                "dfly_eager_norm",
+                "hidden_correction.embed_norm",
+                s.token.as_arg(),
+                s.features.as_arg_at(HIDDEN).map_err(err)?,
+                1,
+                HIDDEN,
+            )?;
+            self.mlp("hidden_correction", &s.features, 1, 2 * HIDDEN, HIDDEN)?;
+            self.add(&s.norm, &s.delta, None, HIDDEN)?;
+            self.launch(
+                "dfly_widen",
+                [(HIDDEN / 128) as u32, 1, 1],
+                &[
+                    s.norm.as_arg(),
+                    s.head_input.as_arg(),
+                    (HIDDEN as i32).into(),
+                ],
+            )?;
+            self.stream
+                .launch(
+                    &self.model.ordered_head,
+                    LaunchConfig::new([VOCAB as u32, 1, 1], [4, 1, 1], 0),
+                    &[
+                        s.head_input.as_arg(),
+                        input.head.as_arg(),
+                        s.logits.as_arg(),
+                        (HIDDEN as i32).into(),
+                    ],
+                )
+                .map_err(err)?;
+            DeviceSampler {
+                stream: self.stream,
+                kernels: &self.model.kernels,
+                logits: &s.logits,
+                shortlist: &s.shortlist,
+                proposal: &s.proposal,
+            }
+            .choose(i, (at + i + 1) as u64, &sampling)?;
+            if trace.is_some() {
+                self.launch(
+                    "dfly_confidence",
+                    [1, 1, 1],
+                    &[
+                        s.norm.as_arg(),
+                        self.model.bf("confidence_head.proj.weight")?.as_arg(),
+                        self.model.bf("confidence_head.proj.bias")?.as_arg(),
+                        s.confidence.as_arg(),
+                        (i as i32).into(),
+                    ],
+                )?;
+                let h = self.model.ctx.allocate_pinned::<u16>(HIDDEN).map_err(err)?;
+                self.stream
+                    .copy_to_host_range(&s.norm, 0, &h)
+                    .map_err(err)?;
+                corrected.extend(h.as_slice().map_err(err)?.iter().copied().map(decode_bf16));
+                let l = self.model.ctx.allocate_pinned::<f32>(VOCAB).map_err(err)?;
+                self.stream.copy_to_host(&s.logits, &l).map_err(err)?;
+                logits.extend_from_slice(l.as_slice().map_err(err)?);
+            }
+        }
+        let words = if sampling.is_greedy() {
+            SLOTS
+        } else {
+            PROPOSAL_WORDS
+        };
+        let host = self.model.ctx.allocate_pinned::<u64>(words).map_err(err)?;
+        self.stream
+            .copy_to_host_range(&s.proposal, 0, &host)
+            .map_err(err)?;
+        let packed = host.as_slice().map_err(err)?;
+        let proposals = unpack(packed, at, &sampling)?;
+        if let Some(tr) = trace {
+            let greedy_ids = (0..SLOTS)
+                .map(|i| {
+                    if sampling.is_greedy() {
+                        proposals[i].token as i64
+                    } else {
+                        packed[SLOTS + i] as i64
+                    }
+                })
+                .collect();
+            let previous_ids = std::iter::once(i64::from(anchor))
+                .chain(
+                    (0..SLOTS - 1).map(|i| i64::from(teacher.map_or(proposals[i].token, |v| v[i]))),
+                )
+                .collect();
+            let mut ids = vec![i64::from(MASK_TOKEN); BLOCK];
+            ids[0] = i64::from(anchor);
+            tr.insert("dfly.block_ids".into(), Array::I64(vec![1, BLOCK], ids));
+            tr.insert(
+                "dfly.previous_ids".into(),
+                Array::I64(vec![1, SLOTS], previous_ids),
+            );
+            tr.insert(
+                "dfly.greedy_ids".into(),
+                Array::I64(vec![1, SLOTS], greedy_ids),
+            );
+            tr.insert(
+                "dfly.corrected".into(),
+                Array::F32(vec![1, SLOTS, HIDDEN], corrected),
+            );
+            tr.insert(
+                "dfly.logits".into(),
+                Array::F32(vec![1, SLOTS, VOCAB], logits),
+            );
+            let conf = self.model.ctx.allocate_pinned::<f32>(SLOTS).map_err(err)?;
+            self.stream
+                .copy_to_host(&s.confidence, &conf)
+                .map_err(err)?;
+            tr.insert(
+                "dfly.confidence_logits".into(),
+                Array::F32(vec![1, SLOTS], conf.as_slice().map_err(err)?.to_vec()),
+            );
+        }
+        Ok(DraftBlock {
+            anchor,
+            anchor_position: at,
+            sampling,
+            proposals,
+        })
+    }
+}
+
+fn unpack(
+    words: &[u64],
+    at: usize,
+    s: &Sampling,
+) -> Result<[crate::executor::sample::Proposal; SLOTS], String> {
+    use crate::executor::sample::Proposal;
+    let id = |word: u64| {
+        i32::try_from(word)
+            .ok()
+            .filter(|&id| id < VOCAB as i32)
+            .ok_or("invalid device DFly draw or missing captured embedding")
+    };
+    if words.len() != if s.is_greedy() { SLOTS } else { PROPOSAL_WORDS } {
+        return Err("invalid device DFly proposal record length".into());
+    }
+    let mut proposals = Vec::with_capacity(SLOTS);
+    for i in 0..SLOTS {
+        let token = id(words[i])?;
+        let q = if s.is_greedy() {
+            vec![(token, 1.)]
+        } else {
+            id(words[SLOTS + i])?;
+            let row = &words[2 * SLOTS + i * DIST_WORDS..][..DIST_WORDS];
+            let n = usize::try_from(row[0])
+                .ok()
+                .filter(|n| (1..=TOP_K_MAX.min(s.top_k as usize)).contains(n))
+                .ok_or("invalid device DFly nucleus size")?;
+            let mut result = Vec::with_capacity(n);
+            for pair in row[1..1 + 2 * n].chunks_exact(2) {
+                let t = id(pair[0])?;
+                let p = f64::from_bits(pair[1]);
+                if !(0.0..=1.0).contains(&p) || result.iter().any(|&(seen, _)| seen == t) {
+                    return Err("invalid device DFly probability".into());
+                }
+                result.push((t, p));
+            }
+            if !result.iter().any(|&(t, p)| t == token && p > 0.)
+                || (result.iter().map(|&(_, p)| p).sum::<f64>() - 1.).abs() > 1e-12
+            {
+                return Err("device DFly draw outside reported distribution".into());
+            }
+            result
+        };
+        proposals.push(Proposal {
+            position: (at + i + 1) as u64,
+            token,
+            q,
+        });
+    }
+    proposals
+        .try_into()
+        .map_err(|_| "incomplete device DFly proposal record".into())
+}
+
+fn cache_arg<'c, 'a>(
+    cache: &'a DeviceBuffer<'c, u8>,
+    span: Span,
+    bytes: usize,
+) -> Result<KernelArg<'c, 'a>, String> {
+    if span.rank != 1
+        || span.bytes != bytes as u64
+        || span
+            .offset
+            .checked_add(span.bytes)
+            .is_none_or(|end| end > cache.byte_len() as u64)
+    {
+        return Err("invalid rank-1 committed DFly cache span".into());
+    }
+    cache.as_arg_at(span.offset as usize).map_err(err)
+}
+
+#[path = "resident_capture.rs"]
+mod capture;
+pub use capture::ResidentCapture;
+
+#[cfg(test)]
+#[path = "sampler_device_test.rs"]
+mod sampler_test;
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn preflight_sizes_full_replica_compact_rows_and_fixture_allocations() {
+        let full = DflyMemoryPlan::for_embeddings(719_545_666, None).unwrap();
+        assert_eq!(full.embedding_bytes, 742_391_808);
+        assert_eq!(full.workspace_bytes, 119_174_160);
+        assert_eq!(full.device_bytes, 1_581_111_634);
+        let compact = DflyMemoryPlan::for_embeddings(full.native_weights_bytes, Some(3)).unwrap();
+        assert_eq!(compact.embedding_bytes, (3 * HIDDEN * 2 + VOCAB * 4) as u64);
+        let extra = EMBEDDING_BYTES + 1_000_000;
+        let required = compact.device_bytes + extra;
+        compact.require_available(required, extra).unwrap();
+        assert!(compact.require_available(required - 1, extra).is_err());
+        assert!(full.require_available(u64::MAX, u64::MAX).is_err());
+        assert!(DflyMemoryPlan::for_embeddings(0, Some(VOCAB + 1)).is_err());
+    }
+}

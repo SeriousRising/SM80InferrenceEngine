@@ -1,0 +1,468 @@
+use super::device::{alloc, err};
+use super::{Attention, HIDDEN, LAYERS, MoeKernels, MoeLayer, MoeWorkspace, RankDevice, STREAMS};
+use crate::cuda::{Context, DeviceBuffer, PinnedBuffer};
+use crate::host_tensors::HostTensors;
+use crate::hy4_cache::{Buffer, TargetPlan};
+use crate::hy4_engram::{EngramHost, HEAD_DIM, HEADS, Ngram, WIDTH};
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+pub(super) const STREAM_WIDTH: usize = HIDDEN * STREAMS;
+const DENSE_WIDTH: usize = 13824;
+const ENGRAM_LAYERS: [usize; 4] = [1, 11, 21, 31];
+
+/// Consecutive gains are required by the Engram kernels. Copy native BF16 values
+/// in checkpoint head order. Keeping them here also fixes their lifetime across launches.
+struct Engram<'c> {
+    host: EngramHost,
+    gains: DeviceBuffer<'c, u16>,
+    key_norm: DeviceBuffer<'c, u16>,
+    query_norm: DeviceBuffer<'c, u16>,
+    branch_scale: DeviceBuffer<'c, u16>,
+    codes: PinnedBuffer<'c, u8>,
+    scales: PinnedBuffer<'c, f32>,
+    mask: PinnedBuffer<'c, u8>,
+}
+
+struct EngramScratch<'c> {
+    codes: DeviceBuffer<'c, u8>,
+    scales: DeviceBuffer<'c, f32>,
+    keys: DeviceBuffer<'c, u16>,
+    gates: DeviceBuffer<'c, u16>,
+}
+
+impl<'c> Engram<'c> {
+    fn new(
+        dev: &RankDevice<'c>,
+        host: Arc<HostTensors>,
+        layer: usize,
+        rows: usize,
+    ) -> Result<Self, String> {
+        let base = format!("model.layers.{layer}.engram_layer");
+        let gather = |field: &str,
+                      suffix: &str,
+                      count: usize,
+                      width: usize|
+         -> Result<DeviceBuffer<'c, u16>, String> {
+            let joined = alloc(dev.ctx, count, width)?;
+            for h in 0..count {
+                let src = dev.bf16(&format!("{base}.{field}.{h}{suffix}"), &[width])?;
+                dev.stream
+                    .copy_device_range(src, 0, &joined, h * width, width)
+                    .map_err(err)?;
+            }
+            Ok(joined)
+        };
+        Ok(Self {
+            host: EngramHost::from_host(host, layer)?,
+            gains: gather("lookup_per_head_norms", ".weight", HEADS, HEAD_DIM)?,
+            key_norm: gather("norm_key", ".weight", STREAMS, HIDDEN)?,
+            query_norm: gather("norm_query", ".weight", STREAMS, HIDDEN)?,
+            branch_scale: gather("unified_per_hc_scales", "", STREAMS, HIDDEN)?,
+            codes: dev.ctx.allocate_pinned(rows * WIDTH).map_err(err)?,
+            scales: dev.ctx.allocate_pinned(rows * HEADS).map_err(err)?,
+            mask: dev.ctx.allocate_pinned(rows).map_err(err)?,
+        })
+    }
+
+    fn apply(
+        &mut self,
+        dev: &RankDevice<'c>,
+        scratch: &EngramScratch<'c>,
+        base: &str,
+        streams: &DeviceBuffer<'c, u16>,
+        value: &DeviceBuffer<'c, u16>,
+        grams: &[Ngram],
+        slot: usize,
+    ) -> Result<(), String> {
+        let rows = grams.len();
+        let embedding = dev
+            .layout
+            .span(dev.rank, Buffer::EngramRows, slot, 0, 0, rows)
+            .ok_or("Engram row staging exceeds cache layout")?;
+        let mask = dev
+            .layout
+            .span(dev.rank, Buffer::EngramMask, slot, 0, 0, rows)
+            .ok_or("Engram mask exceeds cache layout")?;
+        self.host.gather_raw_into(
+            grams,
+            &mut self.codes.as_mut_slice().map_err(err)?[..rows * WIDTH],
+            &mut self.scales.as_mut_slice().map_err(err)?[..rows * HEADS],
+        )?;
+        for (m, g) in self.mask.as_mut_slice().map_err(err)?.iter_mut().zip(grams) {
+            *m = u8::from(g.active());
+        }
+        dev.stream
+            .copy_from_host_prefix_async(&self.codes, &scratch.codes, rows * WIDTH)
+            .map_err(err)?;
+        dev.stream
+            .copy_from_host_prefix_async(&self.scales, &scratch.scales, rows * HEADS)
+            .map_err(err)?;
+        dev.stream
+            .copy_from_host_subrange_async(
+                &self.mask,
+                0,
+                &dev.cache,
+                dev.cache_range(mask)?.start,
+                rows,
+            )
+            .map_err(err)?;
+        let grid = |y: usize| [rows as u32, y as u32, 1];
+        dev.launch(
+            "hy4_engram_lookup",
+            grid(HEADS),
+            &[
+                scratch.codes.as_arg(),
+                scratch.scales.as_arg(),
+                self.gains.as_arg(),
+                dev.cache_arg(embedding)?,
+            ],
+        )?;
+        let project = |name: &str,
+                       out: &DeviceBuffer<'c, u16>,
+                       offset: usize,
+                       stride: usize|
+         -> Result<(), String> {
+            let weight = dev.bf16(&format!("{base}.{name}.weight"), &[HIDDEN, WIDTH])?;
+            let bias = dev.bf16(&format!("{base}.{name}.bias"), &[HIDDEN])?;
+            dev.launch(
+                "hy4_engram_project",
+                grid(if dev.fidelity() {
+                    HIDDEN / 64
+                } else {
+                    HIDDEN / 4
+                }),
+                &[
+                    dev.cache_arg(embedding)?,
+                    weight.as_arg(),
+                    bias.as_arg(),
+                    out.as_arg_at(offset).map_err(err)?,
+                    (stride as i32).into(),
+                ],
+            )
+        };
+        project("value_proj", value, 0, HIDDEN)?;
+        for h in 0..STREAMS {
+            project(
+                &format!("key_projs.{h}"),
+                &scratch.keys,
+                h * HIDDEN,
+                STREAM_WIDTH,
+            )?;
+        }
+        dev.launch(
+            "hy4_engram_gates",
+            grid(STREAMS),
+            &[
+                scratch.keys.as_arg(),
+                streams.as_arg(),
+                self.key_norm.as_arg(),
+                self.query_norm.as_arg(),
+                scratch.gates.as_arg(),
+            ],
+        )?;
+        let gamma = dev.bf16(&format!("{base}.unified_pre_gamma"), &[HIDDEN])?;
+        dev.launch(
+            "hy4_engram_apply",
+            grid(1),
+            &[
+                value.as_arg(),
+                gamma.as_arg(),
+                self.branch_scale.as_arg(),
+                scratch.gates.as_arg(),
+                dev.cache_arg(mask)?,
+                streams.as_arg(),
+                streams.as_arg(),
+            ],
+        )
+    }
+}
+
+pub(super) struct LayerScratch<'c> {
+    pub(super) streams: DeviceBuffer<'c, u16>,
+    pub(super) hidden: DeviceBuffer<'c, u16>,
+    block: DeviceBuffer<'c, u16>,
+    post: DeviceBuffer<'c, f32>,
+    engram: EngramScratch<'c>,
+    dense: Option<[DeviceBuffer<'c, u16>; 2]>,
+}
+
+impl<'c> LayerScratch<'c> {
+    pub(super) fn new(ctx: &'c Context, rank: usize, rows: usize) -> Result<Self, String> {
+        Ok(Self {
+            streams: alloc(ctx, rows, STREAM_WIDTH)?,
+            hidden: alloc(ctx, rows, HIDDEN)?,
+            block: alloc(ctx, rows, HIDDEN)?,
+            post: alloc(ctx, rows, STREAMS)?,
+            engram: EngramScratch {
+                codes: alloc(ctx, rows, WIDTH)?,
+                scales: alloc(ctx, rows, HEADS)?,
+                keys: alloc(ctx, rows, STREAM_WIDTH)?,
+                gates: alloc(ctx, rows, STREAMS)?,
+            },
+            dense: if rank == 0 {
+                Some([
+                    alloc(ctx, rows, DENSE_WIDTH)?,
+                    alloc(ctx, rows, DENSE_WIDTH)?,
+                ])
+            } else {
+                None
+            },
+        })
+    }
+    pub(super) fn bytes(rank: usize, rows: usize) -> usize {
+        let base = 2 * (STREAM_WIDTH + 2 * HIDDEN)
+            + 4 * STREAMS
+            + WIDTH
+            + 4 * HEADS
+            + 2 * (STREAM_WIDTH + STREAMS);
+        rows * (base + if rank == 0 { 4 * DENSE_WIDTH } else { 0 })
+    }
+
+    fn pre(
+        &self,
+        dev: &RankDevice<'c>,
+        layer: &str,
+        which: &str,
+        norm: &str,
+        rows: usize,
+    ) -> Result<(), String> {
+        let key = format!("{layer}.hc_{which}_layer.hc_pre.hc");
+        let gates = 2 * STREAMS;
+        let weight = dev.f32(&format!("{key}_fn"), &[gates, STREAM_WIDTH])?;
+        let base = dev.f32(&format!("{key}_base"), &[gates])?;
+        let scale = dev.f32(&format!("{key}_scale"), &[2])?;
+        if let Some(ordered) = &dev.ordered {
+            ordered.hc_pre(
+                &dev.stream,
+                &self.streams,
+                weight,
+                base,
+                scale,
+                &self.post,
+                &self.hidden,
+                rows,
+            )?;
+        } else {
+            dev.launch(
+                "hy4_ihc_pre",
+                [rows as u32, 1, 1],
+                &[
+                    self.streams.as_arg(),
+                    weight.as_arg(),
+                    base.as_arg(),
+                    scale.as_arg(),
+                    self.post.as_arg(),
+                    self.hidden.as_arg(),
+                ],
+            )?;
+        }
+        dev.norm(
+            &format!("{layer}.{norm}.weight"),
+            &self.hidden,
+            &self.hidden,
+            rows,
+            HIDDEN,
+        )
+    }
+
+    fn inject(&self, dev: &RankDevice<'c>, rows: usize) -> Result<(), String> {
+        dev.launch(
+            "hy4_ihc_post",
+            [rows as u32, STREAMS as u32, 1],
+            &[
+                self.post.as_arg(),
+                self.block.as_arg(),
+                self.streams.as_arg(),
+                self.streams.as_arg(),
+            ],
+        )
+    }
+}
+
+pub(super) struct Graph<'c> {
+    span: Range<usize>,
+    engrams: BTreeMap<usize, Engram<'c>>,
+    attention: Attention<'c>,
+    routed: BTreeMap<usize, MoeLayer<'c>>,
+    moe: MoeKernels<'c>,
+    moe_workspace: MoeWorkspace<'c>,
+    pub(super) scratch: LayerScratch<'c>,
+}
+
+impl<'c> Graph<'c> {
+    pub(super) fn new(
+        dev: &RankDevice<'c>,
+        span: Range<usize>,
+        routed: BTreeMap<usize, MoeLayer<'c>>,
+        moe: MoeKernels<'c>,
+        host: Arc<HostTensors>,
+        rows: usize,
+    ) -> Result<Self, String> {
+        let mut engrams = BTreeMap::new();
+        for layer in ENGRAM_LAYERS.into_iter().filter(|i| span.contains(i)) {
+            engrams.insert(layer, Engram::new(dev, host.clone(), layer, rows)?);
+        }
+        let graph = Self {
+            span,
+            engrams,
+            attention: Attention::new(dev, rows)?,
+            routed,
+            moe,
+            moe_workspace: MoeWorkspace::new(dev.ctx, rows)?,
+            scratch: LayerScratch::new(dev.ctx, dev.rank, rows)?,
+        };
+        dev.stream.synchronize().map_err(err)?;
+        Ok(graph)
+    }
+
+    pub(super) fn joined_engram_bytes(span: Range<usize>) -> usize {
+        ENGRAM_LAYERS.iter().filter(|i| span.contains(i)).count() * 2 * (WIDTH + 3 * STREAM_WIDTH)
+    }
+
+    #[cfg(test)]
+    pub(super) fn forward(
+        &mut self,
+        dev: &RankDevice<'c>,
+        plan: &TargetPlan<'_>,
+        routing: Option<&mut Vec<Vec<u16>>>,
+    ) -> Result<(), String> {
+        self.forward_observed(dev, plan, routing, |_, _| Ok(()))
+    }
+
+    /// Observe the residual after each complete global layer when replaying a checkpoint capture.
+    pub(super) fn forward_observed(
+        &mut self,
+        dev: &RankDevice<'c>,
+        plan: &TargetPlan<'_>,
+        mut routing: Option<&mut Vec<Vec<u16>>>,
+        mut after_layer: impl FnMut(usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.moe_workspace.set_routing_trace(routing.is_some());
+        let grams: Vec<_> = plan.rows().iter().map(|row| row.ngram).collect();
+        let rows = grams.len();
+        let s = &self.scratch;
+        for i in self.span.clone() {
+            let layer = format!("model.layers.{i}");
+            if let Some(engram) = self.engrams.get_mut(&i) {
+                engram.apply(
+                    dev,
+                    &s.engram,
+                    &format!("{layer}.engram_layer"),
+                    &s.streams,
+                    &s.block,
+                    &grams,
+                    plan.slot_index(),
+                )?;
+            }
+            s.pre(dev, &layer, "attn", "input_layernorm", rows)?;
+            self.attention
+                .forward(dev, i, plan, &s.hidden, &s.block)
+                .map_err(|e| format!("{layer} attention: {e}"))?;
+            dev.norm(
+                &format!("{layer}.self_attn.post_proj_norm.weight"),
+                &s.block,
+                &s.block,
+                rows,
+                HIDDEN,
+            )?;
+            s.inject(dev, rows)?;
+            s.pre(dev, &layer, "mlp", "post_attention_layernorm", rows)?;
+            if i == 0 {
+                let [gate, up] = s.dense.as_ref().ok_or("missing layer zero workspace")?;
+                dev.linear(
+                    "model.layers.0.mlp.gate_proj",
+                    &s.hidden,
+                    gate,
+                    rows,
+                    DENSE_WIDTH,
+                    HIDDEN,
+                )?;
+                dev.linear(
+                    "model.layers.0.mlp.up_proj",
+                    &s.hidden,
+                    up,
+                    rows,
+                    DENSE_WIDTH,
+                    HIDDEN,
+                )?;
+                self.moe
+                    .swiglu(&dev.stream, gate, up, gate, rows * DENSE_WIDTH, false)?;
+                dev.linear(
+                    "model.layers.0.mlp.down_proj",
+                    gate,
+                    &s.block,
+                    rows,
+                    HIDDEN,
+                    DENSE_WIDTH,
+                )?;
+                dev.norm(
+                    "model.layers.0.mlp.post_fc2_norm.weight",
+                    &s.block,
+                    &s.block,
+                    rows,
+                    HIDDEN,
+                )?;
+            } else {
+                self.routed
+                    .get(&i)
+                    .ok_or_else(|| format!("missing routed layer {i}"))?
+                    .forward(
+                        &dev.stream,
+                        &self.moe,
+                        &mut self.moe_workspace,
+                        &s.hidden,
+                        &s.block,
+                        rows,
+                    )
+                    .map_err(|e| format!("{layer} routed FFN: {e}"))?;
+                if let Some(report) = routing.as_deref_mut() {
+                    report.push(self.moe_workspace.take_routing_union());
+                }
+            }
+            s.inject(dev, rows)?;
+            after_layer(i, &s.streams)?;
+        }
+        if self.span.end == LAYERS {
+            let weight = dev.f32("model.hc_head.hc_head_fn", &[STREAMS, STREAM_WIDTH])?;
+            let base = dev.f32("model.hc_head.hc_head_base", &[STREAMS])?;
+            let scale = dev.f32("model.hc_head.hc_head_scale", &[1])?;
+            if let Some(ordered) = &dev.ordered {
+                ordered.hc_head(
+                    &dev.stream,
+                    &s.streams,
+                    weight,
+                    base,
+                    scale,
+                    &s.hidden,
+                    rows,
+                )?;
+            } else {
+                dev.launch(
+                    "hy4_ihc_head",
+                    [rows as u32, 1, 1],
+                    &[
+                        s.streams.as_arg(),
+                        weight.as_arg(),
+                        base.as_arg(),
+                        scale.as_arg(),
+                        s.hidden.as_arg(),
+                    ],
+                )?;
+            }
+            dev.norm("model.norm.weight", &s.hidden, &s.hidden, rows, HIDDEN)?;
+            let span = dev.cache_range(plan.write_hidden())?;
+            if span.len() != rows * HIDDEN * 2 {
+                return Err("invalid final hidden cache span".into());
+            }
+            dev.stream
+                .copy_device_bytes(&s.hidden, 0, &dev.cache, span.start, span.len())
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+#[path = "engram_checkpoint_gate.rs"]
+mod checkpoint_gate;

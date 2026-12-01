@@ -5,6 +5,8 @@ pub mod execution_package;
 pub mod executor;
 pub mod fake_worker;
 pub mod host_tensors;
+pub mod hy4_cache;
+pub mod hy4_engram;
 pub mod ple;
 pub mod policy;
 pub mod reference;
@@ -14,6 +16,7 @@ mod sha256_mb;
 
 pub use bend_policy::{BendPolicy, BendPolicyError};
 pub use contract::*;
+pub use executor::hy4::dfly as hy4_dfly;
 pub use fake_worker::{FakeBehavior, FakeWorker};
 pub use policy::{AdmissionPlan, Policy, ReferencePolicy};
 pub use runtime::{Runtime, SubmitError};

@@ -1,0 +1,97 @@
+// Slow fidelity control for real BF16 operands with the reduction used in the
+// pinned CPU fixture. One CTA writes one [token, output] scalar. The host
+// guarantees K is divisible by 32 and launches exactly 16 threads per CTA.
+.version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry hy4_ordered_bf16(
+    .param .u64 activations, .param .u64 weights, .param .u64 output,
+    .param .u32 columns, .param .u32 reduction_block, .param .u32 output_bf16
+)
+{
+    .reg .pred single, skip, more, narrow;
+    .reg .b16 rounded;
+    .reg .u32 lane, token, row, rows, width, block_width, pos, end, step, bytes;
+    .reg .u32 x_index, w_index, out_index, x_pair, w_pair, bits;
+    .reg .u64 x_ptr, w_ptr, out_ptr, offset;
+    .reg .f32 sum, total, x, w, neighbor;
+
+    mov.u32 lane, %tid.x;
+    mov.u32 token, %ctaid.y;
+    mov.u32 row, %ctaid.x;
+    mov.u32 rows, %nctaid.y;
+    setp.eq.u32 single, rows, 1;
+    setp.ne.u32 skip, lane, 0;
+    @single bra START;
+    @skip ret;
+START:
+    ld.param.u32 width, [columns];
+    ld.param.u32 block_width, [reduction_block];
+    ld.param.u64 x_ptr, [activations];
+    ld.param.u64 w_ptr, [weights];
+    ld.param.u64 out_ptr, [output];
+    mov.u32 rows, %nctaid.x;
+    mad.lo.u32 out_index, token, rows, row;
+    ld.param.u32 bits, [output_bf16];
+    setp.ne.u32 narrow, bits, 0;
+    selp.u32 bytes, 2, 4, narrow;
+    mul.wide.u32 offset, out_index, bytes;
+    add.u64 out_ptr, out_ptr, offset;
+    shl.b32 pos, lane, 1;
+    mad.lo.u32 x_index, token, width, pos;
+    mul.wide.u32 offset, x_index, 2;
+    add.u64 x_ptr, x_ptr, offset;
+    mad.lo.u32 w_index, row, width, pos;
+    mul.wide.u32 offset, w_index, 2;
+    add.u64 w_ptr, w_ptr, offset;
+    min.u32 end, width, block_width;
+    @single mov.u32 end, width;
+    selp.u32 step, 32, 2, single;
+    shl.b32 bytes, step, 1;
+    cvt.u64.u32 offset, bytes;
+    mov.f32 total, 0f00000000;
+BLOCK:
+    mov.f32 sum, 0f00000000;
+PAIR:
+    ld.global.u32 x_pair, [x_ptr];
+    ld.global.u32 w_pair, [w_ptr];
+    and.b32 bits, x_pair, 0xffff0000;
+    mov.b32 x, bits;
+    and.b32 bits, w_pair, 0xffff0000;
+    mov.b32 w, bits;
+    fma.rn.f32 sum, x, w, sum;
+    shl.b32 bits, x_pair, 16;
+    mov.b32 x, bits;
+    shl.b32 bits, w_pair, 16;
+    mov.b32 w, bits;
+    fma.rn.f32 sum, x, w, sum;
+    add.u64 x_ptr, x_ptr, offset;
+    add.u64 w_ptr, w_ptr, offset;
+    add.u32 pos, pos, step;
+    setp.lt.u32 more, pos, end;
+    @more bra PAIR;
+    @single bra HORIZONTAL;
+    add.rn.f32 total, total, sum;
+    setp.lt.u32 more, end, width;
+    add.u32 end, end, block_width;
+    min.u32 end, end, width;
+    @more bra BLOCK;
+    mov.f32 sum, total;
+    bra STORE;
+HORIZONTAL:
+    shfl.sync.bfly.b32 neighbor, sum, 8, 31, 0x0000ffff;
+    add.rn.f32 sum, sum, neighbor;
+    shfl.sync.bfly.b32 neighbor, sum, 4, 31, 0x0000ffff;
+    add.rn.f32 sum, sum, neighbor;
+    shfl.sync.bfly.b32 neighbor, sum, 1, 31, 0x0000ffff;
+    add.rn.f32 sum, sum, neighbor;
+    shfl.sync.bfly.b32 neighbor, sum, 2, 31, 0x0000ffff;
+    add.rn.f32 sum, sum, neighbor;
+    @skip ret;
+STORE:
+    @!narrow st.global.f32 [out_ptr], sum;
+    @narrow cvt.rn.bf16.f32 rounded, sum;
+    @narrow st.global.b16 [out_ptr], rounded;
+    ret;
+}

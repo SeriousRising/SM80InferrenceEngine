@@ -1,0 +1,1312 @@
+//! Resident Hy4 latent MoE. Each projection keeps the checkpoint's own FP32 global scales.
+//! The serving ABI matches the standalone SM80 full-codebook and ordered-BF16-ULP gate.
+#[cfg(test)]
+#[path = "moe_checkpoint_gate.rs"]
+mod checkpoint_device_gate;
+
+use crate::cuda::{
+    Context, DeviceBuffer, Element, Function, KernelArg, LaunchConfig, PinnedBuffer, Stream,
+    SyncEvent,
+};
+use crate::execution_package::{DType, Layout, hy4::ReferencePackage};
+use crate::executor::manifest::{KernelManifest, KernelSpec, verify_cubins};
+use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
+use sha2::{Digest, Sha256};
+use std::{borrow::Cow, collections::HashMap, error::Error, os::unix::fs::FileExt, path::Path};
+
+const H: usize = 3072;
+const L: usize = 1536;
+const E: usize = 512;
+const TOP: usize = 16;
+const MAX_CHUNK: usize = 96;
+const LOAD_EXPERTS: usize = 8;
+const CODE_BYTES: usize = L * L / 2;
+const SCALE_BYTES: usize = L * L / 16;
+const MARLIN_SHARED: u32 = 48 * 1024;
+const MARLIN_TMP: usize = 16 * 128;
+type Checked<T> = Result<T, Box<dyn Error>>;
+
+#[derive(Clone, Copy)]
+enum Op {
+    Input,
+    Route,
+    Align,
+    Gemm,
+    Gate,
+    Reduce,
+    Output,
+    Norm,
+    Pack,
+    Scale,
+    FidelityInput,
+    FidelityCounts,
+    FidelityExpert,
+    FidelityOutput,
+}
+
+impl Op {
+    const ALL: [Self; 14] = [
+        Self::Input,
+        Self::Route,
+        Self::Align,
+        Self::Gemm,
+        Self::Gate,
+        Self::Reduce,
+        Self::Output,
+        Self::Norm,
+        Self::Pack,
+        Self::Scale,
+        Self::FidelityInput,
+        Self::FidelityCounts,
+        Self::FidelityExpert,
+        Self::FidelityOutput,
+    ];
+    fn abi(self) -> (&'static str, u32, u32, &'static str) {
+        match self {
+            Self::FidelityInput => (
+                "hy4_fidelity_input",
+                128,
+                0,
+                "x:*bf16 pre:*bf16 shared_gate:*bf16 shared_up:*bf16 router:*bf16 latent_x:*bf16 gate:*bf16 up:*bf16 logits:*fp32 single:i32 router_only:i32",
+            ),
+            Self::FidelityCounts => (
+                "hy4_fidelity_counts",
+                128,
+                0,
+                "ids:*i32 counts:*i32 pairs:i32 append:i32",
+            ),
+            Self::FidelityExpert => (
+                "hy4_fidelity_expert",
+                128,
+                0,
+                "x:*bf16 w:*u8 scales:*u8 global:*fp32 ids:*i32 counts:*i32 out:*bf16 top:i32",
+            ),
+            Self::FidelityOutput => (
+                "hy4_fidelity_output",
+                128,
+                0,
+                "routed:*bf16 shared:*bf16 post:*bf16 shared_down:*bf16 joined:*bf16 single:i32",
+            ),
+            Self::Input => (
+                "hy4_input_projections",
+                32,
+                0,
+                "x:*bf16 pre:*bf16 shared_gate:*bf16 shared_up:*bf16 router:*bf16 latent_x:*bf16 gate:*bf16 up:*bf16 logits:*fp32 rows:i32",
+            ),
+            Self::Route => (
+                "hy4_router_top16",
+                128,
+                0,
+                "logits:*fp32 bias:*fp32 ids:*i32 weights:*fp32",
+            ),
+            Self::Align => (
+                "hy4_align8",
+                256,
+                24576,
+                "ids:*i32 sorted:*i32 blocks:*i32 total:*i32 rows:i32",
+            ),
+            Self::Gemm => (
+                "hy4_marlin",
+                128,
+                MARLIN_SHARED,
+                "A:*bf16 B:*u8 C:*bf16 C_tmp:*fp32 b_bias:*bf16 a_scales:*fp32 scales:*u8 global_scale:*fp32 zp:*u8 sorted_token_ids:*i32 expert_ids:*i32 num_tokens_past_padded:*i32 topk_weights:*fp32 top_k:i32 mul_topk_weights:i32 prob_m:i32 prob_n:i32 prob_k:i32 locks:*i32 has_bias:i32 use_atomic_add:i32 use_fp32_reduce:i32",
+            ),
+            Self::Gate => (
+                "hy4_swiglu",
+                256,
+                0,
+                "gate:*bf16 up:*bf16 out:*bf16 count:i32 capped:i32",
+            ),
+            Self::Reduce => (
+                "hy4_reduce",
+                256,
+                0,
+                "down:*bf16 weights:*fp32 out:*bf16 rows:i32",
+            ),
+            Self::Output => (
+                "hy4_output_projections",
+                32,
+                0,
+                "routed:*bf16 shared:*bf16 post:*bf16 shared_down:*bf16 joined:*bf16 rows:i32",
+            ),
+            Self::Norm => (
+                "hy4_output_norm",
+                256,
+                0,
+                "joined:*bf16 gain:*bf16 out:*bf16",
+            ),
+            Self::Pack => (
+                "marlin_repack_nvfp4",
+                256,
+                4096,
+                "input:*u8 output:*u8 size_k:i32 size_n:i32 input_expert_stride:i32 output_expert_stride:i32",
+            ),
+            Self::Scale => (
+                "hy4_repack_scales",
+                256,
+                0,
+                "raw:*u8 packed:*u8 n:i32 groups:i32",
+            ),
+        }
+    }
+
+    fn validate(self, spec: &KernelSpec) -> Result<(), String> {
+        let (name, threads, smem, args) = self.abi();
+        let actual = spec
+            .arguments
+            .iter()
+            .map(|a| (a.name.as_str(), a.argument_type.as_str()));
+        let expected = args
+            .split_ascii_whitespace()
+            .map(|a| a.split_once(':').unwrap());
+        if spec.name != name
+            || spec.entry_symbol != name
+            || spec.num_warps != threads / 32
+            || spec.shared_memory_bytes != smem
+            || !spec.variants.is_empty()
+            || !actual.eq(expected)
+        {
+            return Err(format!("incompatible Hy4 MoE kernel ABI for {name}"));
+        }
+        if matches!(self, Self::Gemm) {
+            for (key, value) in [
+                ("THREADS", 128),
+                ("THREAD_K", 64),
+                ("THREAD_N", 128),
+                ("MOE_BLOCK_SIZE", 8),
+                ("GROUP_BLOCKS", 1),
+            ] {
+                if spec.constexprs.get(key) != Some(&value) {
+                    return Err(format!("unexpected {key} for {name}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct MoeKernels<'ctx> {
+    funcs: Vec<Function<'ctx>>,
+    sms: u32,
+    grid: u32,
+    fidelity: bool,
+}
+
+impl<'ctx> MoeKernels<'ctx> {
+    pub(super) fn load(ctx: &'ctx Context, path: &Path) -> Result<Self, String> {
+        Self::load_for_math(ctx, path, false)
+    }
+
+    pub(super) fn load_for_math(
+        ctx: &'ctx Context,
+        path: &Path,
+        fidelity: bool,
+    ) -> Result<Self, String> {
+        Self::load_inner(ctx, path, fidelity).map_err(|e| e.to_string())
+    }
+
+    fn load_inner(ctx: &'ctx Context, path: &Path, fidelity: bool) -> Checked<Self> {
+        let device = ctx.device_info();
+        if (
+            device.compute_capability_major,
+            device.compute_capability_minor,
+        ) != (8, 0)
+        {
+            return Err("Hy4 MoE requires SM80".into());
+        }
+        let manifest = KernelManifest::read_native(path, "hy4_moe_cuda")?;
+        let specs: HashMap<_, _> = manifest
+            .kernels
+            .iter()
+            .map(|s| (s.name.as_str(), s))
+            .collect();
+        let fast_count = Op::FidelityInput as usize;
+        let entries = if specs.len() == fast_count && !fidelity {
+            &Op::ALL[..fast_count]
+        } else {
+            &Op::ALL[..]
+        };
+        if specs.len() != entries.len() {
+            return Err(format!(
+                "expected {} Hy4 MoE kernels for the selected math",
+                entries.len()
+            )
+            .into());
+        }
+        let images = verify_cubins(path, manifest.kernels.iter())?;
+        let mut modules = HashMap::new();
+        let mut funcs = Vec::with_capacity(Op::ALL.len());
+        for &op in entries {
+            let name = op.abi().0;
+            let spec = *specs.get(name).ok_or_else(|| format!("missing {name}"))?;
+            op.validate(spec)?;
+            if !fidelity && op as usize >= fast_count {
+                continue;
+            }
+            if !modules.contains_key(&spec.cubin) {
+                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
+            }
+            funcs.push(modules[&spec.cubin].get_function(name)?);
+        }
+        let sms: u32 = ctx.multi_processor_count()?.try_into()?;
+        let max_shared: u32 = ctx.max_shared_memory_per_block_optin()?.try_into()?;
+        if sms == 0 || max_shared < MARLIN_SHARED {
+            return Err("insufficient SM80 launch resources".into());
+        }
+        funcs[Op::Gemm as usize].set_max_dynamic_shared_memory(MARLIN_SHARED)?;
+        // SM80 has 65,536 registers/SM. Allocate registers in 256-register warp units.
+        // The per-block opt-in shared limit is a conservative bound on shared bytes/SM.
+        let regs = u32::try_from(funcs[Op::Gemm as usize].num_registers()?)?;
+        let regs_per_cta = (regs * 32).div_ceil(256) * 256 * 4;
+        let two_fit =
+            regs_per_cta > 0 && regs_per_cta <= 32768 && max_shared >= 2 * (MARLIN_SHARED + 1024);
+        Ok(Self {
+            funcs,
+            sms,
+            grid: sms * if two_fit { 2 } else { 1 },
+            fidelity,
+        })
+    }
+
+    fn launch(
+        &self,
+        stream: &Stream<'ctx>,
+        op: Op,
+        grid: [u32; 3],
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Checked<()> {
+        let (_, threads, shared, _) = op.abi();
+        stream.launch(
+            &self.funcs[op as usize],
+            LaunchConfig::new(grid, [threads, 1, 1], shared),
+            args,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn swiglu(
+        &self,
+        stream: &Stream<'ctx>,
+        gate: &DeviceBuffer<'ctx, u16>,
+        up: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        elements: usize,
+        capped: bool,
+    ) -> Result<(), String> {
+        if elements == 0
+            || elements > i32::MAX as usize
+            || [gate, up, out].iter().any(|b| b.len() < elements)
+        {
+            return Err("invalid Hy4 SwiGLU buffer or element count".into());
+        }
+        self.launch(
+            stream,
+            Op::Gate,
+            [(elements as u32).div_ceil(256), 1, 1],
+            &[
+                gate.as_arg(),
+                up.as_arg(),
+                out.as_arg(),
+                (elements as i32).into(),
+                i32::from(capped).into(),
+            ],
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+struct Plane<'a> {
+    source: DeviceRangeSource<'a>,
+    digest: [u8; 32],
+}
+
+impl<'a> Plane<'a> {
+    fn open(
+        package: &'a ReferencePackage<'_>,
+        name: &str,
+        dtype: DType,
+        layout: Layout,
+        shape: &[usize],
+    ) -> Checked<Self> {
+        let (desc, mut ranges) = package
+            .host_tensors()
+            .device(name)
+            .ok_or_else(|| format!("missing {name}"))?;
+        let bytes = shape.iter().product::<usize>() * dtype.byte_width() as usize;
+        if desc.dtype != dtype
+            || desc.layout != layout
+            || !desc
+                .shape
+                .iter()
+                .map(|n| n.get() as usize)
+                .eq(shape.iter().copied())
+            || ranges.len() != 1
+            || desc.zero_tail_bytes != 0
+            || ranges[0].byte_length != bytes
+        {
+            return Err(format!("invalid source layout for {name}").into());
+        }
+        Ok(Self {
+            source: ranges.pop().unwrap(),
+            digest: *desc.ranges[0].sha256.as_bytes(),
+        })
+    }
+
+    fn read(&self, offset: usize, dst: &mut [u8], hash: &mut Sha256) -> Checked<()> {
+        self.source
+            .file
+            .read_exact_at(dst, self.source.offset + offset as u64)?;
+        hash.update(dst);
+        Ok(())
+    }
+}
+
+fn checked_bytes<'p>(
+    source: &'p ReferencePackage<'_>,
+    name: &str,
+    dtype: DType,
+    layout: Layout,
+    shape: &[usize],
+) -> Checked<Cow<'p, [u8]>> {
+    let (ty, dims, storage, bytes) = source
+        .tensor(name)?
+        .ok_or_else(|| format!("missing {name}"))?;
+    if ty != dtype
+        || storage != layout
+        || !dims
+            .iter()
+            .map(|n| n.get() as usize)
+            .eq(shape.iter().copied())
+    {
+        return Err(format!("invalid shape or encoding for {name}").into());
+    }
+    Ok(bytes)
+}
+
+struct Loader<'a, 'ctx> {
+    ctx: &'ctx Context,
+    stream: &'a Stream<'ctx>,
+    kernels: &'a MoeKernels<'ctx>,
+    staging: PinnedBuffer<'ctx, u8>,
+    raw: DeviceBuffer<'ctx, u8>,
+}
+
+impl<'ctx> Loader<'_, 'ctx> {
+    fn native<T: Element>(
+        &mut self,
+        source: &ReferencePackage<'_>,
+        name: &str,
+        dtype: DType,
+        shape: &[usize],
+    ) -> Checked<DeviceBuffer<'ctx, T>> {
+        let bytes = checked_bytes(source, name, dtype, Layout::RowMajor, shape)?;
+        let buf = self.ctx.allocate::<T>(shape.iter().product())?;
+        if buf.byte_len() != bytes.len() || bytes.len() > self.staging.len() {
+            return Err(format!("invalid width for {name}").into());
+        }
+        self.staging.as_mut_slice()?[..bytes.len()].copy_from_slice(&bytes);
+        self.stream
+            .copy_from_host_bytes_async(&self.staging, 0, &buf)?;
+        self.stream.synchronize()?;
+        Ok(buf)
+    }
+
+    fn packed(&mut self, source: &ReferencePackage<'_>, prefix: &str) -> Checked<Projection<'ctx>> {
+        let weights = Plane::open(
+            source,
+            &format!("{prefix}.weight"),
+            DType::U8,
+            Layout::ModeloptNvfp4WeightV1,
+            &[E, L, L / 2],
+        )?;
+        let scales = Plane::open(
+            source,
+            &format!("{prefix}.weight_scale"),
+            DType::Fp8E4m3,
+            Layout::ModeloptNvfp4BlockScaleV1,
+            &[E, L, L / 16],
+        )?;
+        let global = checked_bytes(
+            source,
+            &format!("{prefix}.weight_scale_2"),
+            DType::F32,
+            Layout::ModeloptNvfp4GlobalScaleV1,
+            &[E],
+        )?;
+        let w = self.ctx.allocate::<u8>(E * CODE_BYTES)?;
+        let s = self.ctx.allocate::<u8>(E * SCALE_BYTES)?;
+        let g = self.ctx.allocate::<f32>(E * 2)?;
+        for (dst, src) in self.staging.as_mut_slice()?[..g.byte_len()]
+            .chunks_exact_mut(8)
+            .zip(global.chunks_exact(4))
+        {
+            dst[..4].copy_from_slice(src);
+            dst[4..].copy_from_slice(src);
+        }
+        self.stream
+            .copy_from_host_bytes_async(&self.staging, 0, &g)?;
+        self.stream.synchronize()?;
+        let mut weight_hash = Sha256::new();
+        let mut scale_hash = Sha256::new();
+        let codes_len = LOAD_EXPERTS * CODE_BYTES;
+        let words = (L * L / 8) as i32;
+        for first in (0..E).step_by(LOAD_EXPERTS) {
+            let (raw_w, raw_s) = self.staging.as_mut_slice()?.split_at_mut(codes_len);
+            weights.read(first * CODE_BYTES, raw_w, &mut weight_hash)?;
+            scales.read(first * SCALE_BYTES, raw_s, &mut scale_hash)?;
+            self.stream.copy_from_host_async(&self.staging, &self.raw)?;
+            self.kernels.launch(
+                self.stream,
+                Op::Pack,
+                [self.kernels.sms, LOAD_EXPERTS as u32, 1],
+                &[
+                    self.raw.as_arg(),
+                    w.as_arg_at(first * CODE_BYTES)?,
+                    (L as i32).into(),
+                    (L as i32).into(),
+                    words.into(),
+                    words.into(),
+                ],
+            )?;
+            self.kernels.launch(
+                self.stream,
+                Op::Scale,
+                [(SCALE_BYTES as u32).div_ceil(256), LOAD_EXPERTS as u32, 1],
+                &[
+                    self.raw.as_arg_at(codes_len)?,
+                    s.as_arg_at(first * SCALE_BYTES)?,
+                    (L as i32).into(),
+                    ((L / 16) as i32).into(),
+                ],
+            )?;
+            self.stream.synchronize()?;
+        }
+        if weight_hash.finalize()[..] != weights.digest
+            || scale_hash.finalize()[..] != scales.digest
+        {
+            return Err(format!("Hy4 expert weight or scale SHA-256 mismatch for {prefix}").into());
+        }
+        drop_device_range_page_cache(&weights.source);
+        drop_device_range_page_cache(&scales.source);
+        Ok(Projection { w, s, g })
+    }
+}
+
+struct Projection<'ctx> {
+    w: DeviceBuffer<'ctx, u8>,
+    s: DeviceBuffer<'ctx, u8>,
+    g: DeviceBuffer<'ctx, f32>,
+}
+
+pub(super) struct MoeLayer<'ctx> {
+    pre: DeviceBuffer<'ctx, u16>,
+    router: DeviceBuffer<'ctx, u16>,
+    bias: DeviceBuffer<'ctx, f32>,
+    shared_gate: DeviceBuffer<'ctx, u16>,
+    shared_up: DeviceBuffer<'ctx, u16>,
+    post: DeviceBuffer<'ctx, u16>,
+    shared_down: DeviceBuffer<'ctx, u16>,
+    norm: DeviceBuffer<'ctx, u16>,
+    gate: Projection<'ctx>,
+    up: Projection<'ctx>,
+    down: Projection<'ctx>,
+}
+
+impl<'ctx> MoeLayer<'ctx> {
+    pub(super) const DEVICE_BYTES: usize =
+        3 * E * (CODE_BYTES + SCALE_BYTES + 8) + 2 * (5 * H * L + E * H + H) + 4 * E;
+    pub(super) const PREPACK_EXTRA_DEVICE_BYTES: usize = LOAD_EXPERTS * (CODE_BYTES + SCALE_BYTES);
+
+    pub(super) fn load(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        kernels: &MoeKernels<'ctx>,
+        source: &ReferencePackage<'_>,
+        layer: usize,
+    ) -> Result<Self, String> {
+        if !(1..=41).contains(&layer) {
+            return Err(format!("layer {layer} has no Hy4 routed experts"));
+        }
+        let load = || -> Checked<Self> {
+            let mut loader = Loader {
+                ctx,
+                stream,
+                kernels,
+                staging: ctx.allocate_pinned(Self::PREPACK_EXTRA_DEVICE_BYTES)?,
+                raw: ctx.allocate(Self::PREPACK_EXTRA_DEVICE_BYTES)?,
+            };
+            let prefix = format!("model.layers.{layer}.mlp");
+            let name = |suffix: &str| format!("{prefix}.{suffix}");
+            Ok(Self {
+                pre: loader.native(
+                    source,
+                    &name("routed_expert_down_proj.weight"),
+                    DType::Bf16,
+                    &[L, H],
+                )?,
+                router: loader.native(source, &name("gate.weight"), DType::Bf16, &[E, H])?,
+                bias: loader.native(
+                    source,
+                    &name("gate.e_score_correction_bias"),
+                    DType::F32,
+                    &[E],
+                )?,
+                shared_gate: loader.native(
+                    source,
+                    &name("shared_experts.gate_proj.weight"),
+                    DType::Bf16,
+                    &[L, H],
+                )?,
+                shared_up: loader.native(
+                    source,
+                    &name("shared_experts.up_proj.weight"),
+                    DType::Bf16,
+                    &[L, H],
+                )?,
+                post: loader.native(
+                    source,
+                    &name("routed_expert_up_proj.weight"),
+                    DType::Bf16,
+                    &[H, L],
+                )?,
+                shared_down: loader.native(
+                    source,
+                    &name("shared_experts.down_proj.weight"),
+                    DType::Bf16,
+                    &[H, L],
+                )?,
+                norm: loader.native(
+                    source,
+                    &name("combine_output_norm.weight"),
+                    DType::Bf16,
+                    &[H],
+                )?,
+                gate: loader.packed(source, &name("experts.gate_proj"))?,
+                up: loader.packed(source, &name("experts.up_proj"))?,
+                down: loader.packed(source, &name("experts.down_proj"))?,
+            })
+        };
+        load().map_err(|e| {
+            let _ = stream.synchronize();
+            format!("loading Hy4 MoE layer {layer}: {e}")
+        })
+    }
+}
+
+pub(super) struct MoeWorkspace<'ctx> {
+    max_rows: usize,
+    pre: DeviceBuffer<'ctx, u16>,
+    shared_gate: DeviceBuffer<'ctx, u16>,
+    shared_up: DeviceBuffer<'ctx, u16>,
+    logits: DeviceBuffer<'ctx, f32>,
+    ids: DeviceBuffer<'ctx, i32>,
+    weights: DeviceBuffer<'ctx, f32>,
+    sorted: DeviceBuffer<'ctx, i32>,
+    blocks: DeviceBuffer<'ctx, i32>,
+    total: DeviceBuffer<'ctx, i32>,
+    gate: DeviceBuffer<'ctx, u16>,
+    up: DeviceBuffer<'ctx, u16>,
+    tmp: DeviceBuffer<'ctx, f32>,
+    locks: DeviceBuffer<'ctx, i32>,
+    complete: SyncEvent<'ctx>,
+    routing_union: Option<Box<[bool; E]>>,
+    route_host: Option<PinnedBuffer<'ctx, i32>>,
+}
+
+fn align_capacity(pairs: usize) -> usize {
+    pairs + 7 * E.min(pairs)
+}
+
+impl<'ctx> MoeWorkspace<'ctx> {
+    pub(super) fn device_bytes(max_rows: usize, sms: usize) -> usize {
+        let m = max_rows.min(MAX_CHUNK);
+        let pairs = m * TOP;
+        let padded = align_capacity(pairs);
+        2 * (3 * m * L + 2 * pairs * L)
+            + 4 * (m * E + 2 * pairs + padded + padded.div_ceil(8) + 1 + sms * 2 * (1 + MARLIN_TMP))
+    }
+
+    pub(super) fn new(ctx: &'ctx Context, max_rows: usize) -> Result<Self, String> {
+        let alloc = || -> Checked<Self> {
+            if max_rows == 0 {
+                return Err("Hy4 MoE needs at least one row".into());
+            }
+            let m = max_rows.min(MAX_CHUNK);
+            let pairs = m * TOP;
+            let padded = align_capacity(pairs);
+            let ctas = 2 * usize::try_from(ctx.multi_processor_count()?)?;
+            let locks = ctx.allocate(ctas)?;
+            // CUDA allocations have unspecified initial contents. Split-K barriers start at zero.
+            let zero = ctx.allocate_pinned::<i32>(ctas)?;
+            ctx.stream()?.copy_from_host(&zero, &locks)?;
+            Ok(Self {
+                max_rows,
+                pre: ctx.allocate(m * L)?,
+                shared_gate: ctx.allocate(m * L)?,
+                shared_up: ctx.allocate(m * L)?,
+                logits: ctx.allocate(m * E)?,
+                ids: ctx.allocate(pairs)?,
+                weights: ctx.allocate(pairs)?,
+                sorted: ctx.allocate(padded)?,
+                blocks: ctx.allocate(padded.div_ceil(8))?,
+                total: ctx.allocate(1)?,
+                gate: ctx.allocate(pairs * L)?,
+                up: ctx.allocate(pairs * L)?,
+                tmp: ctx.allocate(ctas * MARLIN_TMP)?,
+                locks,
+                complete: ctx.sync_event()?,
+                routing_union: None,
+                route_host: None,
+            })
+        };
+        alloc().map_err(|e| e.to_string())
+    }
+
+    pub(super) fn set_routing_trace(&mut self, enabled: bool) {
+        if enabled {
+            self.routing_union
+                .get_or_insert_with(|| Box::new([false; E]));
+        } else {
+            self.routing_union = None;
+            self.route_host = None;
+        }
+    }
+
+    pub(super) fn take_routing_union(&mut self) -> Vec<u16> {
+        let Some(seen) = &mut self.routing_union else {
+            return Vec::new();
+        };
+        seen.iter_mut()
+            .enumerate()
+            .filter_map(|(i, hit)| std::mem::take(hit).then_some(i as u16))
+            .collect()
+    }
+
+    fn clear_routing_union(&mut self) {
+        if let Some(seen) = &mut self.routing_union {
+            seen.fill(false)
+        }
+    }
+
+    // In fidelity mode the first 512 i32 words in the otherwise idle split-K
+    // scratch retain each expert's hit count, saturated at two.
+    fn count_routes(
+        &self,
+        stream: &Stream<'ctx>,
+        kernels: &MoeKernels<'ctx>,
+        pairs: usize,
+        append: bool,
+    ) -> Checked<()> {
+        kernels.launch(
+            stream,
+            Op::FidelityCounts,
+            [1, 1, 1],
+            &[
+                self.ids.as_arg(),
+                self.tmp.as_arg(),
+                (pairs as i32).into(),
+                i32::from(append).into(),
+            ],
+        )
+    }
+
+    fn collect_routes(&mut self, stream: &Stream<'ctx>, pairs: usize) -> Checked<()> {
+        let Some(seen) = &mut self.routing_union else {
+            return Ok(());
+        };
+        if self.route_host.is_none() {
+            self.route_host = Some(stream.allocate_pinned(self.ids.len())?);
+        }
+        let host = self.route_host.as_ref().unwrap();
+        stream.copy_to_host_range_len(&self.ids, 0, host, pairs)?;
+        for &id in &host.as_slice()?[..pairs] {
+            let hit = seen
+                .get_mut(id as usize)
+                .ok_or_else(|| format!("invalid Hy4 routed expert id {id}"))?;
+            *hit = true;
+        }
+        Ok(())
+    }
+}
+
+impl<'ctx> Projection<'ctx> {
+    fn run(
+        &self,
+        stream: &Stream<'ctx>,
+        kernels: &MoeKernels<'ctx>,
+        ws: &MoeWorkspace<'ctx>,
+        a: &DeviceBuffer<'ctx, u16>,
+        c: &DeviceBuffer<'ctx, u16>,
+        m: usize,
+        top: usize,
+    ) -> Checked<()> {
+        if kernels.fidelity {
+            return kernels.launch(
+                stream,
+                Op::FidelityExpert,
+                [(L / 32) as u32, (m * top) as u32, 1],
+                &[
+                    a.as_arg(),
+                    self.w.as_arg(),
+                    self.s.as_arg(),
+                    self.g.as_arg(),
+                    ws.ids.as_arg(),
+                    ws.tmp.as_arg(),
+                    c.as_arg(),
+                    (top as i32).into(),
+                ],
+            );
+        }
+        kernels.launch(
+            stream,
+            Op::Gemm,
+            [kernels.grid, 1, 1],
+            &[
+                a.as_arg(),
+                self.w.as_arg(),
+                c.as_arg(),
+                ws.tmp.as_arg(),
+                0u64.into(),
+                0u64.into(),
+                self.s.as_arg(),
+                self.g.as_arg(),
+                0u64.into(),
+                ws.sorted.as_arg(),
+                ws.blocks.as_arg(),
+                ws.total.as_arg(),
+                0u64.into(),
+                (top as i32).into(),
+                0i32.into(),
+                (m as i32).into(),
+                (L as i32).into(),
+                (L as i32).into(),
+                ws.locks.as_arg(),
+                0i32.into(),
+                0i32.into(),
+                1i32.into(),
+            ],
+        )
+    }
+}
+
+impl<'ctx> MoeLayer<'ctx> {
+    fn project_and_route(
+        &self,
+        stream: &Stream<'ctx>,
+        kernels: &MoeKernels<'ctx>,
+        ws: &MoeWorkspace<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        first: usize,
+        m: usize,
+        single: bool,
+        router_only: bool,
+    ) -> Checked<()> {
+        let r = m as u32;
+        let (op, grid, mode) = if kernels.fidelity {
+            let columns = if router_only { E } else { 3 * L + E };
+            (
+                Op::FidelityInput,
+                [(columns / 32) as u32, r, 1],
+                i32::from(single),
+            )
+        } else {
+            (Op::Input, [320, r.div_ceil(16), 1], m as i32)
+        };
+        let args = [
+            x.as_arg_at(first * H)?,
+            self.pre.as_arg(),
+            self.shared_gate.as_arg(),
+            self.shared_up.as_arg(),
+            self.router.as_arg(),
+            ws.pre.as_arg(),
+            ws.shared_gate.as_arg(),
+            ws.shared_up.as_arg(),
+            ws.logits.as_arg(),
+            mode.into(),
+            i32::from(router_only).into(),
+        ];
+        kernels.launch(
+            stream,
+            op,
+            grid,
+            if kernels.fidelity { &args } else { &args[..10] },
+        )?;
+        kernels.launch(
+            stream,
+            Op::Route,
+            [r, 1, 1],
+            &[
+                ws.logits.as_arg(),
+                self.bias.as_arg(),
+                ws.ids.as_arg(),
+                ws.weights.as_arg(),
+            ],
+        )
+    }
+
+    fn output_projections(
+        &self,
+        stream: &Stream<'ctx>,
+        kernels: &MoeKernels<'ctx>,
+        routed: &DeviceBuffer<'ctx, u16>,
+        shared: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        offset: usize,
+        m: usize,
+        single: bool,
+    ) -> Checked<()> {
+        let (op, grid, mode) = if kernels.fidelity {
+            (
+                Op::FidelityOutput,
+                [(H / 32) as u32, m as u32, 1],
+                i32::from(single),
+            )
+        } else {
+            (
+                Op::Output,
+                [(H / 16) as u32, (m as u32).div_ceil(16), 1],
+                m as i32,
+            )
+        };
+        kernels.launch(
+            stream,
+            op,
+            grid,
+            &[
+                routed.as_arg(),
+                shared.as_arg(),
+                self.post.as_arg(),
+                self.shared_down.as_arg(),
+                out.as_arg_at(offset)?,
+                mode.into(),
+            ],
+        )
+    }
+
+    pub(super) fn forward(
+        &self,
+        stream: &Stream<'ctx>,
+        kernels: &MoeKernels<'ctx>,
+        workspace: &mut MoeWorkspace<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        rows: usize,
+    ) -> Result<(), String> {
+        self.forward_observed(
+            stream,
+            kernels,
+            workspace,
+            x,
+            out,
+            rows,
+            |_, _, _, _| Ok(()),
+        )
+    }
+
+    // The normal path monomorphizes the empty observer away. The real checkpoint gate reads
+    // operands here, before the next projection reuses their device allocation.
+    fn forward_observed(
+        &self,
+        stream: &Stream<'ctx>,
+        kernels: &MoeKernels<'ctx>,
+        workspace: &mut MoeWorkspace<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        rows: usize,
+        mut observe: impl FnMut(&'static str, &DeviceBuffer<'ctx, u16>, usize, usize) -> Checked<()>,
+    ) -> Result<(), String> {
+        workspace.clear_routing_union();
+        if rows == 0 || rows > workspace.max_rows || rows > x.len() / H || rows > out.len() / H {
+            return Err("Hy4 MoE input/output rows exceed buffer or workspace capacity".into());
+        }
+        let mut forward = || -> Checked<()> {
+            stream.wait_sync_event(&workspace.complete)?;
+            let single = rows == 1;
+            let pre_count = kernels.fidelity && rows > MAX_CHUNK;
+            if pre_count {
+                // Microchunk boundaries must not turn a multi-hit expert into a singleton.
+                // Count the whole batch using only router logits/IDs before reusing scratch.
+                for offset in (0..rows).step_by(MAX_CHUNK) {
+                    let m = (rows - offset).min(MAX_CHUNK);
+                    self.project_and_route(stream, kernels, workspace, x, offset, m, false, true)?;
+                    workspace.count_routes(stream, kernels, m * TOP, offset != 0)?;
+                }
+            }
+            for offset in (0..rows).step_by(MAX_CHUNK) {
+                let m = (rows - offset).min(MAX_CHUNK);
+                let pairs = m * TOP;
+                let width = m * L;
+                let idx = offset * H;
+                self.project_and_route(stream, kernels, workspace, x, offset, m, single, false)?;
+                workspace.collect_routes(stream, pairs)?;
+                let ws = &*workspace;
+                observe("pre", &ws.pre, 0, width)?;
+                observe("shared_gate", &ws.shared_gate, 0, width)?;
+                observe("shared_up", &ws.shared_up, 0, width)?;
+                if kernels.fidelity {
+                    if !pre_count {
+                        ws.count_routes(stream, kernels, pairs, false)?;
+                    }
+                } else {
+                    stream.launch(
+                        &kernels.funcs[Op::Align as usize],
+                        LaunchConfig::new(
+                            [1, 1, 1],
+                            [256, 1, 1],
+                            (pairs as u32).div_ceil(32) * E as u32,
+                        ),
+                        &[
+                            ws.ids.as_arg(),
+                            ws.sorted.as_arg(),
+                            ws.blocks.as_arg(),
+                            ws.total.as_arg(),
+                            (m as i32).into(),
+                        ],
+                    )?;
+                }
+                self.gate
+                    .run(stream, kernels, ws, &ws.pre, &ws.gate, m, TOP)?;
+                self.up.run(stream, kernels, ws, &ws.pre, &ws.up, m, TOP)?;
+                observe("routed_gate", &ws.gate, 0, pairs * L)?;
+                observe("routed_up", &ws.up, 0, pairs * L)?;
+                kernels.swiglu(stream, &ws.gate, &ws.up, &ws.gate, pairs * L, true)?;
+                observe("routed_act", &ws.gate, 0, pairs * L)?;
+                self.down
+                    .run(stream, kernels, ws, &ws.gate, &ws.up, pairs, 1)?;
+                observe("routed_down", &ws.up, 0, pairs * L)?;
+                kernels.launch(
+                    stream,
+                    Op::Reduce,
+                    [(width as u32).div_ceil(256), 1, 1],
+                    &[
+                        ws.up.as_arg(),
+                        ws.weights.as_arg(),
+                        ws.pre.as_arg(),
+                        (m as i32).into(),
+                    ],
+                )?;
+                observe("weighted_reduce", &ws.pre, 0, width)?;
+                kernels.swiglu(
+                    stream,
+                    &ws.shared_gate,
+                    &ws.shared_up,
+                    &ws.shared_gate,
+                    width,
+                    false,
+                )?;
+                observe("shared_act", &ws.shared_gate, 0, width)?;
+                self.output_projections(
+                    stream,
+                    kernels,
+                    &ws.pre,
+                    &ws.shared_gate,
+                    out,
+                    idx,
+                    m,
+                    single,
+                )?;
+                observe("joined", out, idx, m * H)?;
+                kernels.launch(
+                    stream,
+                    Op::Norm,
+                    [m as u32, 1, 1],
+                    &[out.as_arg_at(idx)?, self.norm.as_arg(), out.as_arg_at(idx)?],
+                )?;
+                observe("output", out, idx, m * H)?;
+            }
+            stream.record_sync_event(&workspace.complete)?;
+            Ok(())
+        };
+        forward().map_err(|e| {
+            workspace.clear_routing_union();
+            let _ = stream.synchronize();
+            format!("Hy4 resident MoE dispatch failed: {e}")
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuda::{CaptureMode, ffi::mock};
+
+    #[test]
+    #[ignore = "set HY4_MOE_PACK to the offline-built pack directory"]
+    fn loads_the_compiled_pack_with_the_cuda_mock() {
+        use crate::executor::cuda_pack_test::TempDir;
+        use std::fs;
+
+        mock::reset();
+        mock::set_function_registers("hy4_marlin", 94);
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let pack = std::env::var_os("HY4_MOE_PACK").expect("expected HY4_MOE_PACK");
+        let root = Path::new(&pack);
+        let kernels = MoeKernels::load(&ctx, root).unwrap();
+        assert_eq!(kernels.funcs.len(), 10);
+        assert_eq!((kernels.sms, kernels.grid), (74, 148));
+        let fidelity = MoeKernels::load_for_math(&ctx, root, true).unwrap();
+        assert!(fidelity.fidelity);
+        assert_eq!(fidelity.funcs.len(), Op::ALL.len());
+
+        let legacy = TempDir::new("hy4-moe-marlin-pack");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        let entries = manifest["kernels"].as_array_mut().unwrap();
+        entries.retain(|entry| !entry["name"].as_str().unwrap().starts_with("hy4_fidelity_"));
+        for entry in entries {
+            let cubin = entry["cubin"].as_str().unwrap();
+            fs::copy(root.join(cubin), legacy.0.join(cubin)).unwrap();
+        }
+        fs::write(
+            legacy.0.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(MoeKernels::load(&ctx, &legacy.0).unwrap().funcs.len(), 10);
+        assert!(MoeKernels::load_for_math(&ctx, &legacy.0, true).is_err());
+    }
+
+    fn mock_layer(ctx: &Context) -> MoeLayer<'_> {
+        let projection = || Projection {
+            w: ctx.allocate(1).unwrap(),
+            s: ctx.allocate(1).unwrap(),
+            g: ctx.allocate(2).unwrap(),
+        };
+        MoeLayer {
+            pre: ctx.allocate(1).unwrap(),
+            router: ctx.allocate(1).unwrap(),
+            bias: ctx.allocate(1).unwrap(),
+            shared_gate: ctx.allocate(1).unwrap(),
+            shared_up: ctx.allocate(1).unwrap(),
+            post: ctx.allocate(1).unwrap(),
+            shared_down: ctx.allocate(1).unwrap(),
+            norm: ctx.allocate(1).unwrap(),
+            gate: projection(),
+            up: projection(),
+            down: projection(),
+        }
+    }
+
+    fn mock_kernels(ctx: &Context) -> MoeKernels<'_> {
+        let module = ctx.load_module(b"mock Hy4 cubin").unwrap();
+        MoeKernels {
+            funcs: Op::ALL
+                .iter()
+                .map(|op| module.get_function(op.abi().0).unwrap())
+                .collect(),
+            sms: 74,
+            grid: 148,
+            fidelity: false,
+        }
+    }
+
+    #[test]
+    fn fidelity_counts_the_logical_batch_before_microchunked_expert_dispatch() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let layer = mock_layer(&ctx);
+        let mut kernels = mock_kernels(&ctx);
+        kernels.fidelity = true;
+        let mut ws = MoeWorkspace::new(&ctx, 97).unwrap();
+        let x = ctx.allocate(97 * H).unwrap();
+        let out = ctx.allocate(97 * H).unwrap();
+        for rows in [1, 6, 96, 97] {
+            mock::clear_launches();
+            layer
+                .forward(&stream, &kernels, &mut ws, &x, &out, rows)
+                .unwrap();
+            let records = mock::launches();
+            let grids = |name: &str| {
+                records
+                    .iter()
+                    .filter(|launch| launch.name == name)
+                    .map(|launch| launch.grid)
+                    .collect::<Vec<_>>()
+            };
+            let chunks: Vec<_> = (0..rows)
+                .step_by(MAX_CHUNK)
+                .map(|first| (rows - first).min(MAX_CHUNK) as u32)
+                .collect();
+            let mut inputs = Vec::new();
+            if rows > MAX_CHUNK {
+                inputs.extend(chunks.iter().map(|&m| [(E / 32) as u32, m, 1]));
+                let names: Vec<_> = records[..6]
+                    .iter()
+                    .map(|launch| launch.name.as_str())
+                    .collect();
+                assert_eq!(
+                    names,
+                    [
+                        "hy4_fidelity_input",
+                        "hy4_router_top16",
+                        "hy4_fidelity_counts"
+                    ]
+                    .repeat(2)
+                );
+            }
+            inputs.extend(chunks.iter().map(|&m| [((3 * L + E) / 32) as u32, m, 1]));
+            assert_eq!(grids("hy4_fidelity_input"), inputs);
+            assert_eq!(grids("hy4_fidelity_counts"), vec![[1, 1, 1]; chunks.len()]);
+            let expert_grids: Vec<_> = chunks
+                .iter()
+                .flat_map(|&m| [[(L / 32) as u32, m * TOP as u32, 1]; 3])
+                .collect();
+            assert_eq!(grids("hy4_fidelity_expert"), expert_grids);
+            assert!(grids("hy4_marlin").is_empty());
+            assert!(grids("hy4_align8").is_empty());
+            assert!(mock::downloads().is_empty());
+        }
+    }
+
+    #[test]
+    fn captures_the_routed_and_shared_chain_across_the_microbatch_boundary() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let kernels = mock_kernels(&ctx);
+        let layer = mock_layer(&ctx);
+        let before = mock::allocated_bytes();
+        let mut ws = MoeWorkspace::new(&ctx, 97).unwrap();
+        assert_eq!(
+            mock::allocated_bytes() - before,
+            MoeWorkspace::device_bytes(96, 74)
+        );
+        let x = ctx.allocate(97 * H).unwrap();
+        let out = ctx.allocate(97 * H).unwrap();
+        let short = ctx.allocate(96 * H).unwrap();
+        for (input, output, rows) in [
+            (&x, &out, 0),
+            (&x, &out, 98),
+            (&short, &out, 97),
+            (&x, &short, 97),
+        ] {
+            assert!(
+                layer
+                    .forward(&stream, &kernels, &mut ws, input, output, rows)
+                    .is_err()
+            );
+        }
+        assert!(mock::launches().is_empty());
+        stream.begin_capture(CaptureMode::ThreadLocal).unwrap();
+        layer
+            .forward(&stream, &kernels, &mut ws, &x, &out, 97)
+            .unwrap();
+        let _graph = stream.end_capture().unwrap();
+        let launches = mock::captured_launches();
+        let chain = [
+            Op::Input,
+            Op::Route,
+            Op::Align,
+            Op::Gemm,
+            Op::Gemm,
+            Op::Gate,
+            Op::Gemm,
+            Op::Reduce,
+            Op::Gate,
+            Op::Output,
+            Op::Norm,
+        ];
+        assert_eq!(launches.len(), 2 * chain.len());
+        for (records, m) in launches.chunks_exact(chain.len()).zip([96u32, 1]) {
+            let tiled = m.div_ceil(16);
+            let latent_blocks = m * L as u32 / 256;
+            let grids = [
+                [320, tiled, 1],
+                [m, 1, 1],
+                [1, 1, 1],
+                [148, 1, 1],
+                [148, 1, 1],
+                [latent_blocks * 16, 1, 1],
+                [148, 1, 1],
+                [latent_blocks, 1, 1],
+                [latent_blocks, 1, 1],
+                [192, tiled, 1],
+                [m, 1, 1],
+            ];
+            for ((record, op), grid) in records.iter().zip(chain).zip(grids) {
+                let (name, threads, max_shared, _) = op.abi();
+                let shared = if matches!(op, Op::Align) {
+                    (m * TOP as u32).div_ceil(32) * E as u32
+                } else {
+                    max_shared
+                };
+                assert_eq!(record.name, name);
+                assert_eq!(record.grid, grid, "{name}");
+                assert_eq!(record.block, [threads, 1, 1], "{name}");
+                assert_eq!(record.shared_memory_bytes, shared, "{name}");
+            }
+        }
+        assert!(mock::captured_copies().is_empty());
+        assert!(mock::downloads().is_empty());
+        assert!(ws.route_host.is_none());
+    }
+
+    #[test]
+    fn routing_trace_unions_microbatches_and_clears_failed_or_unclaimed_results() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let layer = mock_layer(&ctx);
+        let kernels = mock_kernels(&ctx);
+        let mut ws = MoeWorkspace::new(&ctx, 97).unwrap();
+        let x = ctx.allocate(97 * H).unwrap();
+        let out = ctx.allocate(97 * H).unwrap();
+        let ptr = ws.ids.raw_address();
+        let queue = |rows: usize, first: i32, second: i32| {
+            let ids = [first, second]
+                .into_iter()
+                .cycle()
+                .take(rows * TOP)
+                .flat_map(i32::to_ne_bytes)
+                .collect();
+            mock::queue_download_contents(ptr, ids);
+        };
+        ws.set_routing_trace(true);
+        queue(96, 400, 0);
+        queue(1, 511, 400);
+        layer
+            .forward(&stream, &kernels, &mut ws, &x, &out, 97)
+            .unwrap();
+        assert_eq!(mock::downloads(), [96 * TOP * 4, TOP * 4]);
+        assert_eq!(ws.take_routing_union(), [0, 400, 511]);
+        assert!(ws.take_routing_union().is_empty());
+
+        for bad in [-1, 512] {
+            queue(96, 5, 6);
+            queue(1, 10, bad);
+            let error = layer
+                .forward(&stream, &kernels, &mut ws, &x, &out, 97)
+                .unwrap_err();
+            assert!(error.contains(&format!("invalid Hy4 routed expert id {bad}")));
+            assert!(ws.take_routing_union().is_empty());
+        }
+        queue(1, 2, 3);
+        layer
+            .forward(&stream, &kernels, &mut ws, &x, &out, 1)
+            .unwrap();
+        queue(1, 9, 11);
+        layer
+            .forward(&stream, &kernels, &mut ws, &x, &out, 1)
+            .unwrap();
+        assert_eq!(ws.take_routing_union(), [9, 11]);
+
+        queue(1, 20, 23);
+        layer
+            .forward(&stream, &kernels, &mut ws, &x, &out, 1)
+            .unwrap();
+        assert!(
+            layer
+                .forward(&stream, &kernels, &mut ws, &x, &out, 0)
+                .is_err()
+        );
+        assert!(ws.take_routing_union().is_empty());
+        ws.set_routing_trace(false);
+        let traced_copies = mock::downloads().len();
+        layer
+            .forward(&stream, &kernels, &mut ws, &x, &out, 97)
+            .unwrap();
+        assert_eq!(mock::downloads().len(), traced_copies);
+        assert!(ws.route_host.is_none());
+    }
+}

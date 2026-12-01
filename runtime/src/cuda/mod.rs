@@ -1718,6 +1718,60 @@ impl<'ctx> Stream<'ctx> {
         Ok(())
     }
 
+    /// Copies a byte range between typed allocations on this stream's device.
+    /// Both offsets and the length are in bytes, including for BF16 and FP32.
+    pub fn copy_device_bytes<S: Element, D: Element>(
+        &self,
+        source: &DeviceBuffer<'ctx, S>,
+        source_offset: usize,
+        destination: &DeviceBuffer<'ctx, D>,
+        destination_offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        if !Rc::ptr_eq(&self.inner.context, &source.allocation.context)
+            || !Rc::ptr_eq(&self.inner.context, &destination.allocation.context)
+        {
+            return Err(CudaError::InvalidLaunch(
+                "device byte copy crosses contexts",
+            ));
+        }
+        let address = |base: u64, capacity: usize, offset: usize| {
+            let end = offset.checked_add(bytes);
+            if bytes == 0 || end.is_none_or(|end| end > capacity) {
+                return Err(CudaError::InvalidLength {
+                    what: "device byte range",
+                    expected: capacity,
+                    actual: end.unwrap_or(usize::MAX),
+                });
+            }
+            base.checked_add(offset as u64)
+                .ok_or(CudaError::SizeOverflow("device byte pointer"))
+        };
+        let src = address(source.raw_address(), source.byte_len(), source_offset)?;
+        let dst = address(
+            destination.raw_address(),
+            destination.byte_len(),
+            destination_offset,
+        )?;
+        if Rc::ptr_eq(&source.allocation, &destination.allocation)
+            && src.abs_diff(dst) < bytes as u64
+        {
+            return Err(CudaError::InvalidLaunch("overlapping device byte copy"));
+        }
+        self.inner.context.make_current()?;
+        self.inner.context.driver.copy_device_to_device(
+            dst,
+            src,
+            bytes,
+            self.inner.handle.get(),
+        )?;
+        self.inner.submit([
+            Resource::Device(Rc::clone(&source.allocation)),
+            Resource::Device(Rc::clone(&destination.allocation)),
+        ]);
+        Ok(())
+    }
+
     /// `cuMemcpyPeerAsync` of one contiguous range from a peer context's
     /// buffer into this stream's context's buffer, ordered on this stream.
     /// Peer access must already be enabled between the two contexts

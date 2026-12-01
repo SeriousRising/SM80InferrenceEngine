@@ -52,7 +52,7 @@ use crate::executor::sample::Sampling;
 type BoxError = Box<dyn Error + Send + Sync>;
 type ResponseBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
 
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// How long a start group may stay incomplete after its first member.
 const GROUP_WAIT: Duration = Duration::from_secs(10);
@@ -67,13 +67,18 @@ pub struct ServeConfig {
     /// `--temperature`, `--top-p`, `--top-k`: what a request that omits
     /// the field takes (batched path only). Greedy unless a flag is given.
     pub sampling: Sampling,
+    /// The worker uses the sampled batch interface even with a single available slot.
+    pub single_slot_sampling: bool,
+    /// Resident Hy4 process identity used to join responses to optional per-request traces.
+    pub hy4_instance_id: Option<String>,
+    /// Separate live KV banks from decode batch width on resident workers.
+    pub resident_slots: Option<usize>,
     /// `--model-card-sampling`: defaults by reply mode, in place of `sampling`.
     pub model_card_sampling: bool,
     /// Requests waiting behind the running one; beyond this, 429.
     pub max_queued: usize,
     /// Requests decoded together (Unit GGG). 1 keeps the original
-    /// one-at-a-time worker; the admission limit is `max_batch +
-    /// max_queued` either way.
+    /// one-at-a-time worker on the default path.
     pub max_batch: usize,
     /// Whether a request that sends neither `enable_thinking` nor
     /// `reasoning_effort` thinks (`--thinking`).
@@ -87,11 +92,14 @@ pub struct ServeConfig {
 }
 
 impl ServeConfig {
+    pub(super) fn admission_slots(&self) -> usize {
+        self.resident_slots.unwrap_or(self.max_batch).max(1)
+    }
     /// How requests' sampling fields are treated (docs/sampling.md).
     pub fn sampling_policy(&self) -> SamplingPolicy {
         if self.allow_nongreedy_as_greedy {
             SamplingPolicy::Ignore
-        } else if self.max_batch > 1 {
+        } else if self.max_batch > 1 || self.single_slot_sampling {
             if self.model_card_sampling {
                 SamplingPolicy::MODEL_CARD
             } else {
@@ -111,6 +119,9 @@ impl Default for ServeConfig {
             max_context: DEFAULT_MAX_CONTEXT,
             allow_nongreedy_as_greedy: false,
             sampling: Sampling::GREEDY,
+            single_slot_sampling: false,
+            hy4_instance_id: None,
+            resident_slots: None,
             model_card_sampling: false,
             max_queued: 16,
             max_batch: 1,
@@ -124,6 +135,7 @@ impl Default for ServeConfig {
 /// Events from the worker thread to one HTTP request.
 pub(super) enum Event {
     Started {
+        worker_id: u64,
         prompt_tokens: usize,
     },
     Delta(String),
@@ -134,6 +146,7 @@ pub(super) enum Event {
     /// `text` is the whole reply, or with thinking or tools its content
     /// outside `reasoning` and the returned `tool_calls`.
     Finished {
+        token_ids: Vec<i32>,
         finish_reason: &'static str,
         prompt_tokens: usize,
         completion_tokens: usize,
@@ -563,7 +576,7 @@ impl WindowDetokenizer {
 /// (`context_length_exceeded`). `validate` only
 /// gets stricter as the cap grows, so a search finds the room without
 /// this layer repeating each engine's draft reserve.
-fn fit_max_tokens(
+pub(super) fn fit_max_tokens(
     max_tokens: usize,
     validate: impl Fn(usize) -> Result<(), ApiError>,
 ) -> Result<usize, ApiError> {
@@ -581,23 +594,6 @@ fn fit_max_tokens(
         }
     }
     Ok(fits)
-}
-
-/// A request's prompt ids and the completion cap it runs with.
-fn encode_and_fit(
-    tokenizer: &mut dyn Tokenizer,
-    request: &ChatRequest,
-    validate: impl Fn(usize, usize) -> Result<(), ApiError>,
-) -> Result<(Vec<i64>, usize), ApiError> {
-    let ids = tokenizer
-        .encode_chat(
-            &request.messages,
-            &request.tools,
-            request.chat_template_kwargs.as_ref(),
-        )
-        .map_err(|error| tokenizer_api_error("tokenization", error))?;
-    let max_tokens = fit_max_tokens(request.max_tokens, |cap| validate(ids.len(), cap))?;
-    Ok((ids, max_tokens))
 }
 
 /// Why the serial emit callback aborted a generation (Unit QQQ). The
@@ -637,6 +633,7 @@ fn run_job(
         cancel,
         _inflight,
         reply_format,
+        tokenize_only,
         ..
     } = job;
     let send = |event: Event| events.send(event).is_ok();
@@ -650,8 +647,24 @@ fn run_job(
         return false;
     }
     let started = Instant::now();
-    let (prompt_ids, max_tokens) = match encode_and_fit(tokenizer, &request, |prompt, cap| {
-        engine.validate(prompt, cap)
+    let prompt = tokenizer
+        .encode_chat(
+            &request.messages,
+            &request.tools,
+            request.chat_template_kwargs.as_ref(),
+        )
+        .map_err(|e| tokenizer_api_error("tokenization", e));
+    if tokenize_only {
+        drop(_inflight);
+        let _ = send(match prompt {
+            Ok(ids) => Event::Tokenized(ids),
+            Err(error) => Event::Failed(error),
+        });
+        return false;
+    }
+    let (prompt_ids, max_tokens) = match prompt.and_then(|ids| {
+        let cap = fit_max_tokens(request.max_tokens, |cap| engine.validate(ids.len(), cap))?;
+        Ok((ids, cap))
     }) {
         Ok(fitted) => fitted,
         Err(error) => {
@@ -661,7 +674,10 @@ fn run_job(
         }
     };
     let prompt_tokens = prompt_ids.len();
-    if !send(Event::Started { prompt_tokens }) {
+    if !send(Event::Started {
+        worker_id: id,
+        prompt_tokens,
+    }) {
         return false;
     }
     // Hand text delivery to the detokenization thread. This thread is
@@ -672,6 +688,7 @@ fn run_job(
         id,
         events: events.clone(),
         stream: request.stream,
+        return_token_ids: request.return_token_ids,
         thinking: request.thinking,
         reply_format,
         tools: request.tools,
@@ -796,6 +813,7 @@ enum DetokMsg {
         events: mpsc::UnboundedSender<Event>,
         /// Whether the client requested SSE streaming (`stream: true`).
         stream: bool,
+        return_token_ids: bool,
         /// The reply starts with reasoning, up to `</think>`.
         thinking: bool,
         /// Wire format of generated replies.
@@ -851,6 +869,8 @@ struct Reply {
 struct DetokState {
     events: mpsc::UnboundedSender<Event>,
     stream: bool,
+    return_token_ids: bool,
+    reply_format: ReplyFormat,
     ids: Vec<i32>,
     detokenizer: WindowDetokenizer,
     /// `Some` for a request that thinks or declared tools.
@@ -863,6 +883,9 @@ struct DetokState {
 }
 
 impl DetokState {
+    fn buffered(&self, fast_detok: bool) -> bool {
+        !self.stream && (fast_detok || self.reply_format == ReplyFormat::Hy4)
+    }
     /// Releases the in-flight admission lease before delivering a terminal
     /// event so a client that immediately sends a follow-up request after
     /// receiving the completed response cannot race a 429 against our drop.
@@ -934,7 +957,7 @@ impl DetokState {
         let was_reasoning = reasoning(self);
         let delivered = self.deliver(text, false);
         let is_reasoning = reasoning(self);
-        if was_reasoning && !is_reasoning {
+        if was_reasoning && !is_reasoning && self.reply_format == ReplyFormat::Qwen {
             let closed = if let Some(close_id) = qwen_think_close_id
                 && let Some(rel) = self.ids[from..].iter().position(|&tok| tok == close_id)
             {
@@ -965,9 +988,7 @@ impl DetokState {
         let Some(reply) = &mut self.reply else {
             return;
         };
-        let mut parts = reply.stream.push(&text);
-        parts.extend(reply.stream.finish());
-        for part in parts {
+        for part in reply.stream.complete(&text) {
             match part {
                 Part::Reasoning(text) => reply.reasoning.push_str(&text),
                 Part::Content(text) => reply.content.push_str(&text),
@@ -988,7 +1009,7 @@ impl DetokState {
         let Some(reply) = &mut self.reply else {
             return Ok(());
         };
-        if !reply.thinking {
+        if !reply.thinking || self.reply_format == ReplyFormat::Hy4 {
             return Ok(());
         }
         if !reply.stream.answering() {
@@ -1082,6 +1103,7 @@ fn run_detok_loop(
                 id,
                 events,
                 stream,
+                return_token_ids,
                 thinking,
                 reply_format,
                 tools,
@@ -1099,10 +1121,12 @@ fn run_detok_loop(
                     DetokState {
                         events,
                         stream,
+                        return_token_ids,
+                        reply_format,
                         ids: Vec::new(),
                         detokenizer: WindowDetokenizer::new(),
                         reply: needs_reply.then(|| Reply {
-                            stream: ReplyStream::new(thinking, tools),
+                            stream: ReplyStream::with_format(reply_format, thinking, tools),
                             thinking,
                             reasoning: String::new(),
                             reasoning_tokens: None,
@@ -1123,7 +1147,7 @@ fn run_detok_loop(
                 };
                 let mut updates = [(0, 0); MAX_DECODE_ROWS];
                 updates[0] = (id, first.append_tokens(&tokens));
-                if fast_detok && !first.stream {
+                if first.buffered(fast_detok) {
                     if first.events.is_closed() {
                         states.remove(&id).expect("registered slot").log("aborted");
                         let _ = notices.send(DetokNotice { id });
@@ -1228,7 +1252,7 @@ fn run_detok_loop(
                 };
                 match finished {
                     Ok((text, tail)) => {
-                        if fast_detok && !state.stream {
+                        if state.buffered(fast_detok) {
                             if state.events.is_closed() {
                                 state.log("aborted");
                                 continue;
@@ -1255,6 +1279,12 @@ fn run_detok_loop(
                         let completion_tokens = state.completion_tokens;
                         let prompt_tokens = state.prompt_tokens;
                         let cached_tokens = state.cached_tokens;
+                        let hy4_reasoning = (state.reply_format == ReplyFormat::Hy4).then(|| {
+                            super::hy4_reply::reasoning_tokens(
+                                &state.ids,
+                                state.reply.as_ref().is_some_and(|r| r.thinking),
+                            )
+                        });
                         let (text, reasoning, reasoning_tokens, tool_calls) =
                             match state.reply.take() {
                                 Some(reply) => (
@@ -1269,7 +1299,13 @@ fn run_detok_loop(
                                 ),
                                 None => (unmark(text), None, None, Vec::new()),
                             };
+                        let token_ids = if state.return_token_ids {
+                            std::mem::take(&mut state.ids)
+                        } else {
+                            Vec::new()
+                        };
                         state.finish_with(Event::Finished {
+                            token_ids,
                             finish_reason: if !tool_calls.is_empty() {
                                 "tool_calls"
                             } else if stop {
@@ -1280,7 +1316,7 @@ fn run_detok_loop(
                             prompt_tokens,
                             completion_tokens,
                             cached_tokens,
-                            reasoning_tokens,
+                            reasoning_tokens: hy4_reasoning.or(reasoning_tokens),
                             text,
                             reasoning,
                             tool_calls,
@@ -1418,6 +1454,7 @@ fn admit_job(
                 id,
                 events: events.clone(),
                 stream: request.stream,
+                return_token_ids: request.return_token_ids,
                 thinking: request.thinking,
                 reply_format,
                 tools: request.tools,
@@ -1432,7 +1469,10 @@ fn admit_job(
                 let _ = send(Event::Failed(error.clone()));
                 return AdmitOutcome::Fatal(error);
             }
-            let _ = send(Event::Started { prompt_tokens });
+            let _ = send(Event::Started {
+                worker_id: id,
+                prompt_tokens,
+            });
             AdmitOutcome::Active(Box::new(ActiveJob { id, cancel }))
         }
         Err(error) if error.status == 400 => {
@@ -1889,12 +1929,16 @@ fn admit_group(
         } = member.job;
         // A member whose client is already gone trips its cancel flag;
         // the sweep then fails the group through the scheduler.
-        let _ = events.send(Event::Started { prompt_tokens });
+        let _ = events.send(Event::Started {
+            worker_id: id,
+            prompt_tokens,
+        });
         detok
             .send(DetokMsg::Register {
                 id,
                 events,
                 stream: request.stream,
+                return_token_ids: request.return_token_ids,
                 thinking: request.thinking,
                 reply_format,
                 tools: request.tools,
@@ -2297,7 +2341,7 @@ impl Server {
     ) -> Result<Self, BoxError> {
         let router = Arc::new(DpRouter::single(
             worker,
-            config.max_batch.max(1),
+            config.admission_slots(),
             config.max_queued,
         ));
         Self::start_dp(listen, config, router)
@@ -2358,17 +2402,22 @@ async fn route(
 ) -> Result<Response<ResponseBody>, Infallible> {
     let response = match (request.method(), request.uri().path()) {
         (&Method::POST, "/v1/chat/completions") => chat(request, state, false).await,
-        (&Method::POST, "/tokenize") if state.config.max_batch > 1 => {
+        (&Method::POST, "/tokenize")
+            if state.config.max_batch > 1 || state.config.reply_format == ReplyFormat::Hy4 =>
+        {
             chat(request, state, true).await
         }
-        (&Method::GET, "/v1/models") => json_response(
-            StatusCode::OK,
-            models_json(
+        (&Method::GET, "/v1/models") => {
+            let mut listing = models_json(
                 &state.config.model,
                 now_seconds(),
                 state.config.max_batch > 1,
-            ),
-        ),
+            );
+            if let Some(instance) = &state.config.hy4_instance_id {
+                listing["data"][0]["instance_id"] = instance.as_str().into();
+            }
+            json_response(StatusCode::OK, listing)
+        }
         (&Method::GET, "/health") => {
             let (healthy, body) = state.router.health_status();
             let status = if healthy {
@@ -2483,15 +2532,21 @@ async fn chat(
         prepared.start_group = None;
     }
     if let Some(group) = &prepared.start_group
-        && group.count > state.config.max_batch
+        && group.count > state.config.admission_slots()
     {
+        let limit = state
+            .config
+            .resident_slots
+            .map_or("--max-batch", |_| "resident slots");
         return api_error_response(&ApiError::bad_request(format!(
-            "start_group.count ({}) exceeds --max-batch ({})",
-            group.count, state.config.max_batch
+            "start_group.count ({}) exceeds {limit} ({})",
+            group.count,
+            state.config.admission_slots()
         )));
     }
     let streaming = prepared.stream;
     let include_usage = prepared.include_usage;
+    let return_token_ids = prepared.return_token_ids;
 
     let cancel = Arc::new(AtomicBool::new(false));
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
@@ -2518,7 +2573,6 @@ async fn chat(
         _wake: wake,
     };
     let sequence = state.next_id.fetch_add(1, Ordering::Relaxed);
-    let id = format!("chatcmpl-{sequence}");
     let created = now_seconds();
     // `created` keeps ids from repeating in one conversation across a restart.
     let call_id = move |index: usize| format!("call_{created}_{sequence}_{index}");
@@ -2526,8 +2580,11 @@ async fn chat(
 
     // Nothing is sent to the client until the worker has tokenized and
     // validated the request, so those failures stay HTTP errors.
-    let prompt_tokens = match events_rx.recv().await {
-        Some(Event::Started { prompt_tokens }) => prompt_tokens,
+    let (prompt_tokens, worker_id) = match events_rx.recv().await {
+        Some(Event::Started {
+            prompt_tokens,
+            worker_id,
+        }) => (prompt_tokens, worker_id),
         Some(Event::Tokenized(tokens)) => {
             return json_response(
                 StatusCode::OK,
@@ -2546,11 +2603,16 @@ async fn chat(
         }
     };
 
+    let id = match &state.config.hy4_instance_id {
+        Some(instance) => super::hy4_native::response_id(instance, worker_id),
+        None => format!("chatcmpl-{sequence}"),
+    };
     if !streaming {
         loop {
             match events_rx.recv().await {
                 Some(Event::Delta(_) | Event::Reasoning(_) | Event::ToolCall(_)) => {}
                 Some(Event::Finished {
+                    token_ids,
                     finish_reason,
                     completion_tokens,
                     cached_tokens,
@@ -2560,7 +2622,7 @@ async fn chat(
                     tool_calls,
                     ..
                 }) => {
-                    let completion = completion_json(
+                    let mut completion = completion_json(
                         &id,
                         created,
                         &model,
@@ -2578,6 +2640,9 @@ async fn chat(
                             reasoning_tokens,
                         },
                     );
+                    if return_token_ids {
+                        completion["choices"][0]["token_ids"] = token_ids.into();
+                    }
                     return json_response(
                         StatusCode::OK,
                         match reasoning {
@@ -2649,6 +2714,7 @@ async fn chat(
                     }
                 }
                 Some(Event::Finished {
+                    token_ids,
                     finish_reason,
                     prompt_tokens,
                     completion_tokens,
@@ -2656,13 +2722,12 @@ async fn chat(
                     reasoning_tokens,
                     ..
                 }) => {
-                    let _ = send(sse_event(&chunk_json(
-                        &id,
-                        created,
-                        &model,
-                        json!({}),
-                        Some(finish_reason),
-                    )));
+                    let mut finish =
+                        chunk_json(&id, created, &model, json!({}), Some(finish_reason));
+                    if return_token_ids {
+                        finish["choices"][0]["token_ids"] = token_ids.into();
+                    }
+                    let _ = send(sse_event(&finish));
                     if include_usage {
                         let _ = send(sse_event(&usage_chunk_json(
                             &id,

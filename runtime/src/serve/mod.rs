@@ -6,7 +6,13 @@
 
 pub mod dp;
 pub mod engine;
+pub mod engine_hy4;
 pub mod http;
+mod hy4;
+pub mod hy4_native;
+mod hy4_reply;
+#[cfg(test)]
+mod hy4_tests;
 mod lookup_shadow;
 pub mod openai;
 pub mod thinking;
@@ -27,6 +33,6 @@ pub use http::{
 pub use openai::{MODEL_CARD_NON_THINKING, MODEL_CARD_THINKING, SamplingPolicy};
 pub use thinking::ReplyFormat;
 pub use tokenizer::{
-    ControlledMockTokenizer, DetokControl, MockTokenizer, NativeByteLevelDetokenizer,
+    ControlledMockTokenizer, DetokControl, Hy4Tokenizer, MockTokenizer, NativeByteLevelDetokenizer,
     PersistentTokenizer, Tokenizer, TokenizerCommand, TokenizerError,
 };

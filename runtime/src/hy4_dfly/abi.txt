@@ -1,0 +1,20 @@
+dfly_eager_norm x:*bf16 gain:*bf16 out:*bf16 width:i32
+dfly_expand_fp8 codes:*u8 scales:*fp32 weights:*bf16 n:i32 k:i32
+dfly_ordered_matmul x:*bf16 w:*bf16 out:*bf16 m:i32 n:i32 k:i32
+hy4_apply_rope input:*bf16 cosine:*fp32 sine:*fp32 output:*bf16 dim:i32
+dfly_prepare_kv raw:*bf16 gain:*bf16 cosine:*fp32 sine:*fp32 out:*bf16
+dfly_mla_norm x:*bf16 gain:*bf16 out:*bf16 width:i32
+hy4_text_frequencies inv_freq:*fp32 cosine:*fp32 sine:*fp32 absolute:i32 step:i32
+hy4_fp8_gemm x:*bf16 q:*u8 scale_inv:*fp32 y:*bf16 m:i32 n:i32 k:i32
+dfly_nvfp4 codes:*u8 scales:*u8 global:fp32 output:*bf16 count:i32
+dfly_residual x:*bf16 delta:*bf16 gain:*bf16 count:i32
+dfly_swiglu gate:*bf16 up:*bf16 count:i32
+dfly_widen input:*bf16 output:*fp32 n:i32
+dfly_confidence x:*bf16 weight:*bf16 bias:*bf16 out:*fp32 slot:i32
+dfly_choose top:*u64 logits:*fp32 record:*u64 slot:i32 temperature:fp32 top_k:i32 top_p:fp32 seed:u64 position:u64
+dfly_embedding table:*bf16 lookup:*i32 draws:*u64 row:*bf16 explicit_id:i32 previous_slot:i32 slot:i32
+dfly_selection groups:*i32 tokens:*i32 size:*i32 past:i32 explicit_tokens:i32
+dfly_gather page0:*u8 pages:*u32 tokens:*i32 size:*i32 block:*bf16 latent:*bf16 rope_out:*bf16 page_stride:u64 upper:i32
+dfly_attention query:*bf16 kv:*bf16 rotary:*bf16 sinks:*bf16 gate:*bf16 size:*i32 output:*bf16 upper:i32 ordered:i32
+dfly_top_first logits:*fp32 out:*u64 n:i32
+dfly_top_merge keys:*u64 out:*u64 n:i32

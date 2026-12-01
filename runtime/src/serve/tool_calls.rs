@@ -225,9 +225,11 @@ pub fn parse_block(block: &str, tools: &[Value]) -> Option<ToolCall> {
         arguments.insert(argument.to_owned(), typed(raw, &properties[argument]));
         rest = &after[end + PARAMETER_END.len()..];
     }
+    let mut arguments = Value::Object(arguments);
+    arguments.sort_all_objects();
     Some(ToolCall {
         name: name.to_owned(),
-        arguments: Value::Object(arguments).to_string(),
+        arguments: arguments.to_string(),
     })
 }
 

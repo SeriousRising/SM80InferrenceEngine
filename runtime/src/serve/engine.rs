@@ -2327,6 +2327,21 @@ pub struct EngineContexts {
     rank1: Option<Context>,
 }
 
+impl EngineContexts {
+    pub(super) fn sm80_pair(&mut self, ordinals: [i32; 2]) -> Result<[&Context; 2], String> {
+        let [left, right] = ordinals;
+        let rank0 = self
+            .rank0
+            .insert(Context::new(left).map_err(|e| e.to_string())?);
+        require_sm80(rank0)?;
+        let rank1 = self
+            .rank1
+            .insert(Context::new(right).map_err(|e| e.to_string())?);
+        require_sm80(rank1)?;
+        Ok([rank0, rank1])
+    }
+}
+
 struct EmptyRank0<'ctx>(&'ctx mut Option<Context>);
 
 // SAFETY: constructed only for an empty, exclusively borrowed slot. Its newly created context
@@ -3212,7 +3227,7 @@ pub(crate) fn mtp_context_reserve(max_tokens: usize, max_drafts: usize) -> usize
 /// an unchecked sum wraps in release for a huge cap. The error names the
 /// limit a prompt can use: the reserved positions are not the client's,
 /// and a refused prompt is then never below the limit it is told.
-fn check_context(
+pub(super) fn check_context(
     prompt_tokens: usize,
     max_tokens: usize,
     reserve: usize,
@@ -3475,6 +3490,25 @@ pub trait BatchBackend {
     /// together (`--slots`).
     fn slots(&self) -> usize;
     fn admit(&mut self) -> Result<Self::Slot, ApiError>;
+    /// A model with its own cache banks can restore a committed prompt cut on admission.
+    /// An exact hit receives an empty final prefill chunk to project its saved hidden row.
+    fn admit_prompt(&mut self, _prompt: &[i64]) -> Result<(Self::Slot, usize), ApiError> {
+        self.admit().map(|slot| (slot, 0))
+    }
+    fn attach_request(
+        &mut self,
+        _slot: Self::Slot,
+        _id: u64,
+        _prompt: &[i64],
+        _sampling: Sampling,
+    ) {
+    }
+    fn finish_request(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
+        self.release(slot)
+    }
+    fn validate_prompt(&self, _prompt: &[i64]) -> Result<(), ApiError> {
+        Ok(())
+    }
     /// Copies `source`'s committed state into a fresh slot. `source` must
     /// have no pending step; a failed fork leaks nothing.
     fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError>;
@@ -6960,6 +6994,9 @@ impl<S: Copy> SchedRequest<S> {
 pub struct BatchedScheduler<B: BatchBackend> {
     backend: B,
     max_batch: usize,
+    resident_slots: Option<usize>,
+    last_prefill: Option<u64>,
+    last_decode: Option<u64>,
     prefill_chunk: usize,
     max_context: usize,
     eos_ids: Vec<i64>,
@@ -6998,6 +7035,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         Self {
             backend,
             max_batch,
+            resident_slots: None,
+            last_prefill: None,
+            last_decode: None,
             prefill_chunk,
             max_context,
             eos_ids,
@@ -7160,6 +7200,38 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         &mut self.backend
     }
 
+    /// Interleave prefill chunks across the resident slots. At most `max_batch` of
+    /// those slots advance in each decode step, even when more KV banks are live.
+    pub(super) fn with_resident_slots(mut self, slots: usize) -> Self {
+        self.resident_slots = Some(slots);
+        self.batched_prefill = true;
+        self
+    }
+
+    fn rotate_after(&mut self, id: Option<u64>) {
+        if self.requests.len() > self.max_batch
+            && let Some(index) = self.requests.iter().position(|r| Some(r.id) == id)
+        {
+            self.requests.rotate_left(index + 1);
+        }
+    }
+
+    fn decoding_window(&self) -> impl Iterator<Item = &SchedRequest<B::Slot>> {
+        self.requests
+            .iter()
+            .filter(|r| r.is_decoding())
+            .take(self.max_batch)
+    }
+
+    fn rotate_decode_window(&mut self) {
+        if self.resident_slots.is_none() || self.requests.len() <= self.max_batch {
+            return;
+        }
+        self.rotate_after(self.last_decode);
+        let last = self.decoding_window().last().map(|r| r.id);
+        self.last_decode = last;
+    }
+
     fn finish(
         &mut self,
         id: u64,
@@ -7171,7 +7243,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         };
         let request = self.requests.remove(position);
         self.end_lookup_shadow(request.shadow, "finished");
-        self.backend.release(request.slot)?;
+        self.backend.finish_request(request.slot)?;
         events.push(BatchEvent::Finished { id, stop });
         Ok(())
     }
@@ -7226,7 +7298,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         prompt: &[i64],
     ) -> Result<(B::Slot, usize, Option<usize>), ApiError> {
         if self.prefix_cache.limit == 0 {
-            return Ok((self.backend.admit()?, 0, None));
+            let (slot, cached) = self.backend.admit_prompt(prompt)?;
+            return Ok((slot, cached, None));
         }
         let grid = self.prefix_cache.cut_grid(self.prefill_chunk);
         let at = prefix_cut(&[prompt], &[prompt.len()], grid);
@@ -7462,6 +7535,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     let group = &mut self.groups[index];
                     let member = group.unforked.remove(0);
                     group.members.push(member.id);
+                    self.backend.attach_request(
+                        slot,
+                        member.id,
+                        &member.prompt_ids,
+                        member.sampling,
+                    );
                     let mut request = SchedRequest::new(
                         member.id,
                         slot,
@@ -7527,7 +7606,13 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// releases happen in the same turn as without the flag.
     fn step_prefill_batch(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         let overlap = self.backend.prefill_overlap_enabled();
-        let step_limit = self.prefill_chunk.max(MAX_STEP_TOKENS);
+        let step_limit = if self.resident_slots.is_some() {
+            // Each resident slot has its own staging bank; work is submitted per slot.
+            self.rotate_after(self.last_prefill);
+            self.max_batch.saturating_mul(self.prefill_chunk)
+        } else {
+            self.prefill_chunk.max(MAX_STEP_TOKENS)
+        };
         let mut rows = 0usize;
         let mut plans = Vec::new();
         let mut boundary = false;
@@ -7536,6 +7621,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             .requests
             .iter()
             .filter(|request| request.is_prefilling())
+            .take(self.max_batch)
         {
             if rows == step_limit || (!self.batched_prefill && !plans.is_empty()) {
                 break;
@@ -7563,6 +7649,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 want_drafts,
             ));
         }
+        self.last_prefill = plans.last().map(|plan| plan.0);
         let next_chunk_hint = if overlap && !boundary && plans.len() == 1 {
             single_next_hint
         } else {
@@ -7675,7 +7762,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let mut forced = Vec::new();
         let mut remaining = Vec::new();
         let mut forbid_tree_verify = false;
-        for request in self.requests.iter().filter(|request| request.is_decoding()) {
+        for request in self.decoding_window() {
             let decoding = request.decoding().expect("decoding phase selected");
             if decoding.drafts.is_empty()
                 || decoding.drafts.len() > draft_count
@@ -7916,7 +8003,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             let index = self
                 .requests
                 .iter()
-                .position(|request| request.is_prefilling())
+                .position(|r| r.is_prefilling())
                 .expect("has_prefill checked");
             let (id, slot, start, end) = {
                 let request = &self.requests[index];
@@ -7972,6 +8059,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         // A staged prefill step owes rank 1 and the drafter its chunk, and
         // in peer mode still names rank 0's payload rows.
         self.backend.prefill_drain()?;
+        if has_decode {
+            self.rotate_decode_window();
+        }
         if has_decode && self.backend.draft_count() > 0 {
             self.prefill_turn = true;
             return self.step_mtp_round(events);
@@ -7979,23 +8069,16 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         if has_decode {
             self.prefill_turn = true;
             let inputs: Vec<_> = self
-                .requests
-                .iter()
+                .decoding_window()
                 .filter_map(|request| {
                     request
                         .decoding()
                         .map(|decoding| (request.slot, i64::from(decoding.last_token)))
                 })
                 .collect();
-            let ids: Vec<u64> = self
-                .requests
-                .iter()
-                .filter(|request| request.is_decoding())
-                .map(|request| request.id)
-                .collect();
+            let ids: Vec<u64> = self.decoding_window().map(|request| request.id).collect();
             let forced: Vec<ForcedRows> = if self.header.is_some() || self.budget.is_some() {
-                self.requests
-                    .iter()
+                self.decoding_window()
                     .filter_map(SchedRequest::decoding)
                     .map(|decoding| forced_rows(self.header.as_ref(), self.budget, decoding, &[]))
                     .collect()
@@ -8066,7 +8149,10 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             .backend
             .slots()
             .saturating_sub(self.prefix_cache.entries.len());
-        self.max_batch.min(slots).saturating_sub(self.occupied())
+        self.resident_slots
+            .unwrap_or(self.max_batch)
+            .min(slots)
+            .saturating_sub(self.occupied())
     }
 
     fn submit_request(&mut self, request: GroupMember) -> Result<usize, ApiError> {
@@ -8088,8 +8174,10 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             ));
         }
         self.validate(prompt_ids.len(), max_tokens)?;
+        self.backend.validate_prompt(&prompt_ids)?;
         let (slot, cached, retain_at) = self.admit_cached(&prompt_ids)?;
         self.arm_sampling(slot, sampling, prompt_ids.len())?;
+        self.backend.attach_request(slot, id, &prompt_ids, sampling);
         let think_close = self.think_close(thinking);
         let mut request = SchedRequest::new(id, slot, prompt_ids, max_tokens, think_close);
         request.phase = SchedPhase::Prefilling {
@@ -8130,6 +8218,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         }
         for member in &members {
             self.validate(member.prompt_ids.len(), member.max_tokens)?;
+            self.backend.validate_prompt(&member.prompt_ids)?;
         }
         let prompts: Vec<&[i64]> = members
             .iter()
@@ -8171,6 +8260,8 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
                 let _ = self.fail_group(index, None, &mut Vec::new());
                 return Err(error);
             }
+            self.backend
+                .attach_request(slot, member.id, &member.prompt_ids, member.sampling);
             self.groups[index].members.push(member.id);
             let mut request = SchedRequest::new(
                 member.id,

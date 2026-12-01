@@ -1,0 +1,930 @@
+//! Checkpoint-native 22/20 PP2 Hy4 target. Each launch advances one store-issued
+//! causal block. The caller commits accepted inputs only after the launch drains.
+mod attention;
+mod device;
+mod kernels;
+mod layer;
+mod moe;
+mod prefill;
+#[cfg(test)]
+mod tests;
+
+use super::hy4::{DEFAULT_SPLIT, HIDDEN, LAYERS, STREAMS, VOCAB};
+use crate::cuda::{Blas, Context, DeviceBuffer, PinnedBuffer, Stream};
+use crate::execution_package::{
+    ExecutionPackage, ExecutionShape, Manifest,
+    hy4::{Part, ReferencePackage},
+};
+use crate::host_tensors::{HostTensorRef, HostTensors, MappedFile};
+use crate::hy4_cache::{CacheIo, CacheLayout, Committed, CopyOp, TargetPlan, Ticket};
+use attention::Attention;
+use device::{RankDevice, Weights, alloc, err};
+use kernels::Kernels;
+use layer::{Graph, LayerScratch};
+use moe::{MoeKernels, MoeLayer, MoeWorkspace};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Native BF16 execution with checkpoint FP32 IndexPool normalization gains.
+pub const MATH_VERSION: &str = "hy4-serving-v1";
+
+/// FP32 bit patterns for the 32 indexed text RoPE frequencies shared with DFly.
+pub(crate) fn indexed_inverse_frequencies() -> &'static [u32] {
+    inverse_frequencies(true)
+}
+
+/// Checkpoint text RoPE frequencies shared by the resident and diagnostic backends.
+pub(crate) fn inverse_frequencies(indexed: bool) -> &'static [u32] {
+    if indexed {
+        &attention::INV_BITS[..32]
+    } else {
+        &attention::INV_BITS[32..]
+    }
+}
+
+pub struct RankSource {
+    pub package: PathBuf,
+    pub manifest_sha256: String,
+}
+
+pub struct ResidentConfig {
+    pub ranks: [RankSource; 2],
+    pub checkpoint: PathBuf,
+    /// Contains the fp8, engram_ihc, mla and moe native SM80 pack directories.
+    pub packs: PathBuf,
+    pub cublaslt: Option<PathBuf>,
+    /// Explicitly enable the optional tiled attention and IndexPool prefill pack.
+    pub experimental_prefill: bool,
+    /// Ordered device arithmetic matching the pinned production CPU reference.
+    pub fidelity: bool,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum MathMode {
+    Native,
+    Tiled,
+    Fidelity,
+}
+
+impl MathMode {
+    fn select(tiled: bool, fidelity: bool) -> Result<Self, String> {
+        match (tiled, fidelity) {
+            (false, false) => Ok(Self::Native),
+            (true, false) => Ok(Self::Tiled),
+            (false, true) => Ok(Self::Fidelity),
+            (true, true) => {
+                Err("tiled prefill and ordered fidelity cannot be selected together".into())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum HeadRows {
+    None,
+    Last,
+    All,
+}
+
+fn weights_for_rank(manifest: &Manifest, rank: usize) -> Result<u64, String> {
+    let expected = if rank == 0 {
+        (Part::Rank0, 0, DEFAULT_SPLIT)
+    } else {
+        (Part::Rank1, DEFAULT_SPLIT, LAYERS)
+    };
+    if !matches!(manifest.shape,ExecutionShape::Hy4Flash(s) if (s.part,s.first_layer as usize,s.last_layer as usize+1)==expected)
+    {
+        return Err(format!(
+            "expected Hy4 rank {rank} for layers {}..{}",
+            expected.1, expected.2
+        ));
+    }
+    manifest
+        .device_tensors
+        .iter()
+        .flat_map(|d| &d.ranges)
+        .try_fold(0u64, |total, range| {
+            total
+                .checked_add(range.byte_length)
+                .ok_or_else(|| "Hy4 resident weight bytes overflow".into())
+        })
+}
+
+impl ResidentConfig {
+    /// Authenticates exported package manifests and validates the pinned shape and placement.
+    /// Returns native device-weight bytes per rank. No CUDA, pack or checkpoint I/O occurs.
+    pub fn inspect(&self) -> Result<[u64; 2], String> {
+        MathMode::select(self.experimental_prefill, self.fidelity)?;
+        let mut bytes = [0; 2];
+        for (rank, source) in self.ranks.iter().enumerate() {
+            let mapped = MappedFile::open(&source.package).map_err(err)?;
+            let package = ExecutionPackage::parse_with_manifest_sha256(
+                mapped.bytes(),
+                &source.manifest_sha256,
+            )
+            .and_then(ExecutionPackage::validate)
+            .map_err(err)?;
+            bytes[rank] = weights_for_rank(package.manifest(), rank)?;
+        }
+        Ok(bytes)
+    }
+}
+
+const HEAD_TILE: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RankMemory {
+    pub weights: u64,
+    pub cache: u64,
+    pub workspaces: u64,
+    /// Maximum of prepacking and steady-state allocations explicitly owned by this executor.
+    /// Driver modules and cuBLASLt internal allocations are excluded.
+    pub peak: u64,
+}
+
+impl RankMemory {
+    /// Steady allocation and startup peak when a draft is loaded after target prepacking.
+    pub fn with_draft(self, draft_bytes: u64) -> Result<(u64, u64), String> {
+        let steady = self
+            .weights
+            .checked_add(self.cache)
+            .and_then(|n| n.checked_add(self.workspaces))
+            .and_then(|n| n.checked_add(draft_bytes))
+            .ok_or("Hy4 target and draft footprint overflow")?;
+        Ok((steady, self.peak.max(steady)))
+    }
+
+    fn check_free(self, ctx: &Context, rank: usize, draft_bytes: u64) -> Result<(), String> {
+        let (_, required) = self.with_draft(draft_bytes)?;
+        let free = ctx.memory_info().map_err(err)?.0 as u64;
+        if free < required {
+            return Err(format!(
+                "Hy4 rank {rank} needs at least {required} device bytes, {free} available (target {self:?}, draft {draft_bytes} bytes)"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn layer_span(rank: usize) -> std::ops::Range<usize> {
+    if rank == 0 {
+        0..DEFAULT_SPLIT
+    } else {
+        DEFAULT_SPLIT..LAYERS
+    }
+}
+
+fn memory(
+    manifest: &Manifest,
+    rank: usize,
+    layout: &CacheLayout,
+    sms: usize,
+    mode: MathMode,
+) -> Result<RankMemory, String> {
+    weights_for_rank(manifest, rank)?;
+    let rows = layout.max_stage_rows();
+    if sms == 0 || sms > i32::MAX as usize || rows > i32::MAX as usize / 13824 {
+        return Err("Hy4 launch geometry exceeds the SM80 kernel index range".into());
+    }
+    let native = manifest
+        .device_tensors
+        .iter()
+        .filter(|d| !device::routed_parameter(&d.name))
+        .flat_map(|d| &d.ranges)
+        .map(|r| r.byte_length)
+        .sum::<u64>();
+    let span = layer_span(rank);
+    let routed = span.clone().filter(|i| *i != 0).count();
+    let weights = native + (routed * MoeLayer::DEVICE_BYTES) as u64;
+    let cache = layout.device_bytes()[rank];
+    let head = if rank == 1 {
+        rows.min(HEAD_TILE)
+            * (HIDDEN * 2
+                + VOCAB * 4
+                + if mode == MathMode::Fidelity {
+                    HIDDEN * 4
+                } else {
+                    0
+                })
+    } else {
+        0
+    };
+    let workspaces = (Attention::workspace_bytes(rows)?
+        + MoeWorkspace::device_bytes(rows, sms)
+        + LayerScratch::bytes(rank, rows)
+        + Graph::joined_engram_bytes(span)
+        + device::BLAS_BYTES
+        + 2 * device::DEQUANT_ELEMENTS
+        + head) as u64;
+    let peak = weights
+        .checked_add(
+            cache
+                .checked_add(workspaces)
+                .ok_or("Hy4 footprint overflow")?
+                .max(MoeLayer::PREPACK_EXTRA_DEVICE_BYTES as u64),
+        )
+        .ok_or("Hy4 footprint overflow")?;
+    Ok(RankMemory {
+        weights,
+        cache,
+        workspaces,
+        peak,
+    })
+}
+
+impl ResidentConfig {
+    /// Dry-run allocation counts for the chosen profile and SM counts.
+    pub fn memory_plan(
+        &self,
+        layout: &CacheLayout,
+        sms: [usize; 2],
+    ) -> Result<[RankMemory; 2], String> {
+        let mode = MathMode::select(self.experimental_prefill, self.fidelity)?;
+        let plan = |rank: usize| -> Result<RankMemory, String> {
+            let source = &self.ranks[rank];
+            let mapped = MappedFile::open(&source.package).map_err(err)?;
+            let package = ExecutionPackage::parse_with_manifest_sha256(
+                mapped.bytes(),
+                &source.manifest_sha256,
+            )
+            .and_then(ExecutionPackage::validate)
+            .map_err(err)?;
+            memory(package.manifest(), rank, layout, sms[rank], mode)
+        };
+        Ok([plan(0)?, plan(1)?])
+    }
+}
+
+struct Rank<'c> {
+    dev: RankDevice<'c>,
+    graph: Graph<'c>,
+}
+
+impl<'c> Rank<'c> {
+    fn load(
+        ctx: &'c Context,
+        config: &ResidentConfig,
+        rank: usize,
+        layout: &CacheLayout,
+        plan: RankMemory,
+        draft_bytes: u64,
+    ) -> Result<(Self, Arc<HostTensors>), String> {
+        let source = &config.ranks[rank];
+        let file = MappedFile::open(&source.package).map_err(err)?;
+        let package =
+            ReferencePackage::open(file.bytes(), &source.manifest_sha256, &config.checkpoint)
+                .map_err(err)?;
+        let mode = MathMode::select(config.experimental_prefill, config.fidelity)?;
+        plan.check_free(ctx, rank, draft_bytes)?;
+        let result = Self::from_source(
+            ctx,
+            rank,
+            layout,
+            layer_span(rank),
+            &package,
+            &config.packs,
+            mode,
+            Blas::new(ctx, config.cublaslt.as_deref()).map_err(err)?,
+        )?;
+        Ok((result, package.host_tensors().clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_source(
+        ctx: &'c Context,
+        rank: usize,
+        layout: &CacheLayout,
+        span: Range<usize>,
+        source: &ReferencePackage<'_>,
+        packs: &Path,
+        mode: MathMode,
+        blas: Blas<'c>,
+    ) -> Result<Self, String> {
+        let stream = ctx.stream().map_err(err)?;
+        let kernels = Kernels::load(ctx, packs, mode)?;
+        let moe = if mode == MathMode::Fidelity {
+            MoeKernels::load_for_math(ctx, &packs.join("moe"), true)?
+        } else {
+            MoeKernels::load(ctx, &packs.join("moe"))?
+        };
+        let weights = Weights::load(ctx, &stream, source)?;
+        let mut routed = std::collections::BTreeMap::new();
+        for layer in span.clone().filter(|i| *i != 0) {
+            routed.insert(layer, MoeLayer::load(ctx, &stream, &moe, source, layer)?);
+        }
+        let dev = RankDevice::new(ctx, stream, rank, layout, weights, kernels, blas)?;
+        let graph = Graph::new(
+            &dev,
+            span,
+            routed,
+            moe,
+            source.host_tensors().clone(),
+            layout.max_stage_rows(),
+        )?;
+        Ok(Self { dev, graph })
+    }
+}
+
+struct Input<'c> {
+    tensors: Arc<HostTensors>,
+    table: HostTensorRef,
+    upload: PinnedBuffer<'c, u16>,
+}
+
+impl<'c> Input<'c> {
+    fn new(ctx: &'c Context, tensors: Arc<HostTensors>, rows: usize) -> Result<Self, String> {
+        let table = tensors
+            .tensor_ref("model.embed_tokens.weight")
+            .ok_or("rank 0 lacks verified native embedding")?;
+        if tensors.bytes_at(table).len() != VOCAB * HIDDEN * 2 {
+            return Err("invalid Hy4 embedding extent".into());
+        }
+        Ok(Self {
+            tensors,
+            table,
+            upload: ctx.allocate_pinned(rows * HIDDEN).map_err(err)?,
+        })
+    }
+    fn embed(
+        &mut self,
+        dev: &RankDevice<'c>,
+        state: &LayerScratch<'c>,
+        plan: &TargetPlan<'_>,
+    ) -> Result<(), String> {
+        let table = self.tensors.bytes_at(self.table);
+        let rows = plan.rows();
+        let dst = self.upload.as_mut_bytes().map_err(err)?;
+        for (row, out) in rows.iter().zip(dst.chunks_exact_mut(HIDDEN * 2)) {
+            let off = row.token as usize * HIDDEN * 2;
+            out.copy_from_slice(&table[off..off + HIDDEN * 2]);
+        }
+        dev.stream
+            .copy_from_host_prefix_async(&self.upload, &state.hidden, rows.len() * HIDDEN)
+            .map_err(err)?;
+        for h in 0..STREAMS {
+            dev.stream
+                .copy_device_strided(
+                    &state.hidden,
+                    0,
+                    HIDDEN,
+                    &state.streams,
+                    h * HIDDEN,
+                    STREAMS * HIDDEN,
+                    HIDDEN,
+                    rows.len(),
+                )
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    fn row(&self, id: u32) -> Result<&[u8], String> {
+        let start = (id as usize)
+            .checked_mul(HIDDEN * 2)
+            .ok_or("embedding offset overflow")?;
+        self.tensors
+            .bytes_at(self.table)
+            .get(start..start + HIDDEN * 2)
+            .ok_or_else(|| format!("invalid Hy4 token {id}"))
+    }
+}
+
+struct Head<'c> {
+    wide: Option<DeviceBuffer<'c, f32>>,
+    weight: DeviceBuffer<'c, u16>,
+    input: DeviceBuffer<'c, u16>,
+    logits: DeviceBuffer<'c, f32>,
+    download: PinnedBuffer<'c, f32>,
+    tile: usize,
+}
+
+impl<'c> Head<'c> {
+    fn new(rank: &Rank<'c>, rows: usize) -> Result<Self, String> {
+        let ctx = rank.dev.ctx;
+        let tile = HEAD_TILE.min(rows);
+        Ok(Self {
+            wide: if rank.dev.fidelity() {
+                Some(alloc(ctx, tile, HIDDEN)?)
+            } else {
+                None
+            },
+            weight: rank.dev.bf16("lm_head.weight", &[VOCAB, HIDDEN])?.share(),
+            input: alloc(ctx, tile, HIDDEN)?,
+            logits: alloc(ctx, tile, VOCAB)?,
+            download: ctx.allocate_pinned(tile * VOCAB).map_err(err)?,
+            tile,
+        })
+    }
+
+    fn read<const CHECK_FINITE: bool, T: crate::cuda::Element>(
+        &self,
+        dev: &RankDevice<'c>,
+        source: &DeviceBuffer<'c, T>,
+        offset: usize,
+        rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        let elements = rows.checked_mul(VOCAB).ok_or("head output size overflow")?;
+        let mut logits = Vec::new();
+        logits.try_reserve_exact(elements).map_err(err)?;
+        for first in (0..rows).step_by(self.tile) {
+            let m = (rows - first).min(self.tile);
+            dev.stream
+                .copy_device_bytes(
+                    source,
+                    offset + first * HIDDEN * 2,
+                    &self.input,
+                    0,
+                    m * HIDDEN * 2,
+                )
+                .map_err(err)?;
+            if let Some(ordered) = &dev.ordered {
+                let wide = self.wide.as_ref().ok_or("missing ordered head input")?;
+                ordered.widen(&dev.stream, &self.input, wide, m * HIDDEN)?;
+                ordered.head_rows(
+                    &dev.stream,
+                    wide,
+                    &self.weight,
+                    &self.logits,
+                    m,
+                    VOCAB,
+                    HIDDEN,
+                    rows,
+                )?;
+            } else {
+                dev.blas
+                    .gemm_bf16_to_f32(
+                        &dev.stream,
+                        &dev.workspace,
+                        &self.input,
+                        &self.weight,
+                        &self.logits,
+                        m as u32,
+                        VOCAB as u32,
+                        HIDDEN as u32,
+                    )
+                    .map_err(err)?;
+            }
+            dev.stream
+                .copy_to_host_range_len(&self.logits, 0, &self.download, m * VOCAB)
+                .map_err(err)?;
+            let block = &self.download.as_slice().map_err(err)?[..m * VOCAB];
+            if CHECK_FINITE && !block.iter().all(|v| v.is_finite()) {
+                return Err("non-finite native BF16-head logits".into());
+            }
+            logits.extend_from_slice(block);
+        }
+        Ok(logits)
+    }
+}
+
+enum Transfer<'c> {
+    Peer,
+    Host {
+        from: PinnedBuffer<'c, u16>,
+        to: PinnedBuffer<'c, u16>,
+    },
+}
+
+impl<'c> Transfer<'c> {
+    /// Deliver the live rows from all four residual streams. Rank zero may reuse its
+    /// activation only after the destination-stream fence has completed.
+    fn deliver(
+        &mut self,
+        source_ctx: &'c Context,
+        source_stream: &Stream<'c>,
+        source: &DeviceBuffer<'c, u16>,
+        dest_stream: &Stream<'c>,
+        dest: &DeviceBuffer<'c, u16>,
+        rows: usize,
+    ) -> Result<(), String> {
+        let elements = rows
+            .checked_mul(HIDDEN * STREAMS)
+            .ok_or("rank handoff length overflow")?;
+        if elements == 0 || elements > source.len() || elements > dest.len() {
+            return Err("invalid Hy4 rank handoff extent".into());
+        }
+        match self {
+            Self::Peer => {
+                source_stream.synchronize().map_err(err)?;
+                dest_stream
+                    .copy_peer_range(source, source_ctx, 0, dest, 0, elements)
+                    .map_err(err)?;
+            }
+            Self::Host { from, to } => {
+                if elements > from.len() || elements > to.len() {
+                    return Err("Hy4 host handoff exceeds pinned staging".into());
+                }
+                source_stream
+                    .copy_to_host_range_len(source, 0, from, elements)
+                    .map_err(err)?;
+                to.as_mut_slice().map_err(err)?[..elements]
+                    .copy_from_slice(&from.as_slice().map_err(err)?[..elements]);
+                dest_stream
+                    .copy_from_host_prefix_async(to, dest, elements)
+                    .map_err(err)?;
+            }
+        }
+        dest_stream.synchronize().map_err(err)
+    }
+}
+
+/// The two CUDA ranks and their physical cache arenas are paired with exactly one CacheStore.
+/// Keep execution on the thread owning the CUDA contexts. Commit or discard each ticket after
+/// forward completes; use a draft loan for rank-one KV and last-hidden reads.
+pub struct ResidentTarget<'ctx> {
+    ranks: [Rank<'ctx>; 2],
+    input: Input<'ctx>,
+    head: Head<'ctx>,
+    transfer: Transfer<'ctx>,
+    pending: Option<Ticket>,
+    trace_enabled: bool,
+    routing: HashMap<Ticket, Vec<Vec<u16>>>,
+    retired: Option<String>,
+}
+
+impl<'c> ResidentTarget<'c> {
+    pub fn load(
+        ctx: [&'c Context; 2],
+        config: &ResidentConfig,
+        layout: &CacheLayout,
+    ) -> Result<Self, String> {
+        Self::load_with_draft(ctx, config, layout, 0)
+    }
+
+    /// Checks both devices before uploading either rank. The draft's authenticated
+    /// allocation plan includes its GPU1 embedding, weights and workspace.
+    pub fn load_with_draft(
+        ctx: [&'c Context; 2],
+        config: &ResidentConfig,
+        layout: &CacheLayout,
+        rank1_draft_bytes: u64,
+    ) -> Result<Self, String> {
+        let [a, b] = ctx.map(Context::device_info);
+        if a.ordinal == b.ordinal
+            || [a, b]
+                .iter()
+                .any(|d| (d.compute_capability_major, d.compute_capability_minor) != (8, 0))
+        {
+            return Err(format!(
+                "Hy4 PP2 requires two distinct SM80 devices, got {a:?} and {b:?}"
+            ));
+        }
+        let sms =
+            |ctx: &Context| usize::try_from(ctx.multi_processor_count().map_err(err)?).map_err(err);
+        let plans = config.memory_plan(layout, [sms(ctx[0])?, sms(ctx[1])?])?;
+        plans[0].check_free(ctx[0], 0, 0)?;
+        plans[1].check_free(ctx[1], 1, rank1_draft_bytes)?;
+        let rows = layout.max_stage_rows();
+        let (first, host) = Rank::load(ctx[0], config, 0, layout, plans[0], 0)
+            .map_err(|e| format!("Hy4 rank 0: {e}"))?;
+        let (second, _) = Rank::load(ctx[1], config, 1, layout, plans[1], rank1_draft_bytes)
+            .map_err(|e| format!("Hy4 rank 1: {e}"))?;
+        let input = Input::new(ctx[0], host, rows)?;
+        let head = Head::new(&second, rows)?;
+        let transfer = if ctx[1].can_access_peer(a.ordinal).map_err(err)? {
+            ctx[1].enable_peer_access(ctx[0]).map_err(err)?;
+            Transfer::Peer
+        } else {
+            Transfer::Host {
+                from: ctx[0]
+                    .allocate_pinned(rows * HIDDEN * STREAMS)
+                    .map_err(err)?,
+                to: ctx[1]
+                    .allocate_pinned(rows * HIDDEN * STREAMS)
+                    .map_err(err)?,
+            }
+        };
+        Ok(Self {
+            ranks: [first, second],
+            input,
+            head,
+            transfer,
+            pending: None,
+            trace_enabled: false,
+            routing: HashMap::new(),
+            retired: None,
+        })
+    }
+
+    pub fn cache_bytes(&self) -> [u64; 2] {
+        self.ranks.each_ref().map(|r| r.dev.cache.byte_len() as u64)
+    }
+
+    pub fn rank1_device(
+        &self,
+    ) -> (
+        &'c Context,
+        &Stream<'c>,
+        &Blas<'c>,
+        &DeviceBuffer<'c, u8>,
+        &DeviceBuffer<'c, u8>,
+    ) {
+        let dev = &self.ranks[1].dev;
+        (dev.ctx, &dev.stream, &dev.blas, &dev.workspace, &dev.cache)
+    }
+
+    pub fn rank1_head(&self) -> &DeviceBuffer<'c, u16> {
+        &self.head.weight
+    }
+
+    pub fn embedding_row(&self, token: u32) -> Result<&[u8], String> {
+        self.input.row(token)
+    }
+
+    /// Copy actual expert IDs back after each routed layer. This adds a synchronization
+    /// per microchunk and must be included when reporting elapsed time for a traced run.
+    pub fn set_routing_trace(&mut self, enabled: bool) {
+        self.trace_enabled = enabled;
+        self.routing.clear();
+    }
+
+    /// The last successful single or paired submission. Element zero is global layer 1.
+    pub fn take_routing_trace(&mut self, ticket: Ticket) -> Option<Vec<Vec<u16>>> {
+        if self.routing.get(&ticket)?.len() != LAYERS - 1 {
+            return None;
+        }
+        self.routing.remove(&ticket)
+    }
+
+    fn start_trace(&mut self, tickets: &[Ticket]) {
+        self.routing.clear();
+        if self.trace_enabled {
+            self.routing
+                .extend(tickets.iter().map(|&t| (t, Vec::with_capacity(LAYERS - 1))));
+        }
+    }
+
+    pub fn check_draft(&self, past: &Committed<'_>) -> Result<(), String> {
+        self.usable()?;
+        if self.pending.is_some()
+            || past.layout() != &self.ranks[1].dev.layout
+            || past.hidden().is_none()
+        {
+            return Err("DFly needs a committed target hidden row on the idle rank 1 cache".into());
+        }
+        Ok(())
+    }
+
+    fn usable(&self) -> Result<(), String> {
+        match &self.retired {
+            Some(reason) => Err(format!("retired Hy4 CUDA executor: {reason}")),
+            None => Ok(()),
+        }
+    }
+
+    fn validate(&self, plan: &TargetPlan<'_>) -> Result<(), String> {
+        self.usable()?;
+        if plan.layout() != &self.ranks[0].dev.layout
+            || plan.rows().is_empty()
+            || plan.rows().len() > plan.layout().max_stage_rows()
+        {
+            return Err("invalid cache geometry or empty target block".into());
+        }
+        for (i, row) in plan.rows().iter().enumerate() {
+            if row.position.relative != plan.past().len() + i
+                || row.token >= VOCAB as u32
+                || matches!(row.token, 120120 | 120124)
+            {
+                return Err(format!(
+                    "invalid Hy4 text token or causal position in row {i}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Release all submitted CUDA resources on both ranks, even after partial submission.
+    /// A failed CUDA fence permanently retires this executor and its physical cache arenas.
+    pub fn drain(&mut self) -> Result<(), String> {
+        let faults: Vec<_> = self
+            .ranks
+            .iter()
+            .filter_map(|r| {
+                r.dev
+                    .stream
+                    .synchronize()
+                    .err()
+                    .map(|e| format!("rank {}: {e}", r.dev.rank))
+            })
+            .collect();
+        if !faults.is_empty() {
+            self.retired = Some(faults.join(", "));
+        }
+        self.usable()
+    }
+
+    fn drained<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
+        let fence = self.drain();
+        if result.is_err() || fence.is_err() {
+            self.routing.clear();
+        }
+        match (result, fence) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(e), Ok(())) | (Ok(_), Err(e)) => Err(e),
+            (Err(e), Err(f)) => Err(format!("{e}; {f}")),
+        }
+    }
+
+    fn rank_layers(
+        &mut self,
+        rank: usize,
+        plan: &TargetPlan<'_>,
+        mut observe: impl FnMut(&RankDevice<'c>, usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let r = &mut self.ranks[rank];
+        if rank == 0 {
+            self.input.embed(&r.dev, &r.graph.scratch, plan)?;
+        }
+        r.graph.forward_observed(
+            &r.dev,
+            plan,
+            self.routing.get_mut(&plan.ticket()),
+            |layer, streams| observe(&r.dev, layer, streams),
+        )
+    }
+
+    fn transfer(&mut self, rows: usize) -> Result<(), String> {
+        let [left, right] = &self.ranks;
+        self.transfer.deliver(
+            left.dev.ctx,
+            &left.dev.stream,
+            &left.graph.scratch.streams,
+            &right.dev.stream,
+            &right.graph.scratch.streams,
+            rows,
+        )
+    }
+
+    fn logits<const CHECK_FINITE: bool>(
+        &self,
+        plan: &TargetPlan<'_>,
+        which: HeadRows,
+    ) -> Result<Vec<f32>, String> {
+        let r = &self.ranks[1];
+        let n = plan.rows().len();
+        // Upstream slices logits_to_keep before calling the vocabulary projection.
+        // Last therefore has one logical head row even for a multi-row prefill.
+        let (first, count) = match which {
+            HeadRows::None => return Ok(Vec::new()),
+            HeadRows::Last => (n - 1, 1),
+            HeadRows::All => (0, n),
+        };
+        self.head.read::<CHECK_FINITE, _>(
+            &r.dev,
+            &r.graph.scratch.hidden,
+            first * HIDDEN * 2,
+            count,
+        )
+    }
+
+    /// Runs rank 0 and delivers its four BF16 streams into rank 1's activation buffer.
+    pub fn run_rank0(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
+        self.validate(plan)?;
+        if self.pending.is_some() {
+            return Err("Hy4 rank 1 has an unconsumed handoff".into());
+        }
+        self.start_trace(&[plan.ticket()]);
+        let result = self
+            .rank_layers(0, plan, |_, _, _| Ok(()))
+            .and_then(|()| self.transfer(plan.rows().len()));
+        self.drained(result)?;
+        self.pending = Some(plan.ticket());
+        Ok(())
+    }
+
+    pub fn run_rank1(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        which: HeadRows,
+    ) -> Result<Vec<f32>, String> {
+        self.rank1::<true>(plan, which)
+    }
+
+    fn rank1<const CHECK_FINITE: bool>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        which: HeadRows,
+    ) -> Result<Vec<f32>, String> {
+        self.validate(plan)?;
+        if self.pending != Some(plan.ticket()) {
+            return Err("rank 1 handoff does not belong to this target ticket".into());
+        }
+        self.pending = None;
+        let result = self
+            .rank_layers(1, plan, |_, _, _| Ok(()))
+            .and_then(|()| self.logits::<CHECK_FINITE>(plan, which));
+        self.drained(result)
+    }
+
+    /// Releases a delivered split handoff when the caller cancels before rank 1.
+    pub fn discard_handoff(&mut self, ticket: Ticket) -> Result<(), String> {
+        if self.pending != Some(ticket) {
+            return Err("invalid Hy4 handoff ticket".into());
+        }
+        self.pending = None;
+        self.routing.remove(&ticket);
+        self.drain()
+    }
+
+    pub fn forward(&mut self, plan: &TargetPlan<'_>, which: HeadRows) -> Result<Vec<f32>, String> {
+        self.run_rank0(plan)?;
+        self.run_rank1(plan, which)
+    }
+
+    /// Run independent causal blocks A/B. While B's rank 0 computes, A's rank 1
+    /// owns its delivered activation and all its cache writes target a separate slot.
+    pub fn forward_pair(
+        &mut self,
+        a: &TargetPlan<'_>,
+        b: &TargetPlan<'_>,
+        which: HeadRows,
+    ) -> Result<[Vec<f32>; 2], String> {
+        self.forward_pair_observed::<true>(a, b, which, |_, _, _, _| Ok(()))
+    }
+
+    fn forward_pair_observed<const CHECK_FINITE: bool>(
+        &mut self,
+        a: &TargetPlan<'_>,
+        b: &TargetPlan<'_>,
+        which: HeadRows,
+        mut observe: impl FnMut(
+            &TargetPlan<'_>,
+            &RankDevice<'c>,
+            usize,
+            &DeviceBuffer<'c, u16>,
+        ) -> Result<(), String>,
+    ) -> Result<[Vec<f32>; 2], String> {
+        self.validate(a)?;
+        self.validate(b)?;
+        if self.pending.is_some()
+            || !std::ptr::eq(a.layout(), b.layout())
+            || a.slot_index() == b.slot_index()
+        {
+            return Err("Hy4 pipeline requires two distinct slots and a free handoff".into());
+        }
+        self.start_trace(&[a.ticket(), b.ticket()]);
+        let result = (|| {
+            self.rank_layers(0, a, |d, i, v| observe(a, d, i, v))?;
+            self.transfer(a.rows().len())?;
+            self.rank_layers(1, a, |d, i, v| observe(a, d, i, v))?;
+            self.rank_layers(0, b, |d, i, v| observe(b, d, i, v))?;
+            let out_a = self.logits::<CHECK_FINITE>(a, which)?;
+            self.transfer(b.rows().len())?;
+            self.rank_layers(1, b, |d, i, v| observe(b, d, i, v))?;
+            Ok([out_a, self.logits::<CHECK_FINITE>(b, which)?])
+        })();
+        self.drained(result)
+    }
+
+    /// Produce native FP32 logits directly from the normalized hidden row retained on an exact prefix hit.
+    pub fn head_from_committed(&mut self, past: &Committed<'_>) -> Result<Vec<f32>, String> {
+        self.cached_head::<true>(past)
+    }
+
+    fn cached_head<const CHECK_FINITE: bool>(
+        &mut self,
+        past: &Committed<'_>,
+    ) -> Result<Vec<f32>, String> {
+        self.usable()?;
+        let r = &self.ranks[1];
+        if past.layout() != &r.dev.layout {
+            return Err("incompatible Hy4 prefix cache layout".into());
+        }
+        let span = past.hidden().ok_or("a committed target row is required")?;
+        let range = r.dev.cache_range(span)?;
+        if range.len() != HIDDEN * 2 {
+            return Err("invalid cached Hy4 hidden row".into());
+        }
+        let result = self
+            .head
+            .read::<CHECK_FINITE, _>(&r.dev, &r.dev.cache, range.start, 1);
+        self.drained(result)
+    }
+}
+
+impl CacheIo for ResidentTarget<'_> {
+    fn copy(&mut self, ops: &[CopyOp]) -> Result<(), String> {
+        self.usable()?;
+        let result = (|| {
+            for op in ops {
+                let r = self
+                    .ranks
+                    .get(op.src.rank)
+                    .ok_or("invalid Hy4 cache rank")?;
+                let src = r.dev.cache_range(op.src)?;
+                let dst = r.dev.cache_range(op.dst)?;
+                if src.len() != dst.len() {
+                    return Err("cache copy extents differ".into());
+                }
+                r.dev
+                    .stream
+                    .copy_device_bytes(&r.dev.cache, src.start, &r.dev.cache, dst.start, src.len())
+                    .map_err(err)?;
+            }
+            Ok(())
+        })();
+        self.drained(result)
+    }
+}

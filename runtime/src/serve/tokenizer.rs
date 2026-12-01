@@ -1,6 +1,7 @@
 //! Tokenizer access for sm80-serve. By default, workers use persistent
 //! Python helpers over a JSON line protocol. Native ByteLevel encoding and
 //! decoding are opt-in and delegate unsupported requests to the same helper.
+//! [`Hy4Tokenizer`] runs the pinned Hugging Face pipeline in-process.
 //! Tests also use [`MockTokenizer`], a byte-level stand-in.
 
 use std::cmp::Reverse;
@@ -16,6 +17,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub use super::hy4::Hy4Tokenizer;
 use super::openai::Message;
 
 /// How a tokenizer call failed, so the HTTP layer can keep helper-level
@@ -1172,7 +1174,7 @@ fn escape_marked_text(text: &str) -> String {
 }
 
 #[inline]
-fn push_escaped_marked_text(out: &mut String, text: &str) {
+pub(super) fn push_escaped_marked_text(out: &mut String, text: &str) {
     if !text.contains([MARK, ESCAPE]) {
         out.push_str(text);
     } else {

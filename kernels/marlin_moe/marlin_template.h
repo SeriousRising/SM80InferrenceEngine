@@ -55,7 +55,8 @@ template <typename scalar_t,  // compute dtype, half or nv_float16
                              // fetch pipeline
           const int group_blocks,  // number of consecutive 16x16 blocks
                                    // with a separate quantization scale
-          const bool is_zp_float   // is zero point of float16 type?
+          const bool is_zp_float,  // is zero point of float16 type?
+          typename RawNvfp4Scales = void
           >
 __device__ inline void MarlinDevice(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -223,7 +224,8 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
                              // fetch pipeline
           const int group_blocks,  // number of consecutive 16x16 blocks
                                    // with a separate quantization scale
-          const bool is_zp_float   // is zero point of float16 type?
+          const bool is_zp_float,  // is zero point of float16 type?
+          typename RawNvfp4Scales = void
           >
 __device__ inline void MarlinDevice(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -337,7 +339,8 @@ __device__ inline void MarlinDevice(
   // see comments of dequant.h for more details
   constexpr bool dequant_skip_flop =
       is_a_8bit || (b_type == vllm::kFE4M3fn && !(s_type == vllm::kFE8M0fnu)) ||
-      b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn ||
+      b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn &&
+          std::is_void_v<RawNvfp4Scales> ||
       has_zp && !is_zp_float && !std::is_same<scalar_t, nv_bfloat16>::value ||
       has_zp && !is_zp_float && !(b_type == vllm::kU8);
 
@@ -1152,10 +1155,14 @@ __device__ inline void MarlinDevice(
       int s_quant_0 = reinterpret_cast<int*>(frag_s[k2])[0];
       int s_quant_1 = reinterpret_cast<int*>(frag_s[k2])[1];
 
-      dequant_fp8_scales<c_scalar_t2, s_type_id>(
-          s_quant_0, reinterpret_cast<c_scalar_t2*>(&frag_s[k2]));
-      dequant_fp8_scales<c_scalar_t2, s_type_id>(
-          s_quant_1, reinterpret_cast<c_scalar_t2*>(&frag_s[k2]) + 2);
+      auto* dst = reinterpret_cast<c_scalar_t2*>(&frag_s[k2]);
+      if constexpr (std::is_void_v<RawNvfp4Scales>) {
+        dequant_fp8_scales<c_scalar_t2, s_type_id>(s_quant_0, dst);
+        dequant_fp8_scales<c_scalar_t2, s_type_id>(s_quant_1, dst + 2);
+      } else {
+        RawNvfp4Scales::decode(s_quant_0, dst);
+        RawNvfp4Scales::decode(s_quant_1, dst + 2);
+      }
     }
 
   // We have the m dimension as the inner loop in order to encourage overlapping

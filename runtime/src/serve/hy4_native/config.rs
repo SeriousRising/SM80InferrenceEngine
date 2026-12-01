@@ -1,0 +1,360 @@
+use super::super::{ReplyFormat, ServeConfig};
+use crate::executor::hy4::DEFAULT_SPLIT;
+use crate::executor::hy4_resident::{RankSource, ResidentConfig};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+pub(super) const USAGE: &str = r#"sm80-serve hy4 [--profile A|1M|B] [OPTIONS]
+
+The default prints a checked allocation plan without opening CUDA or a socket.
+--profile A|1M|B              A: 262144 context, 5 slots, batch 3 (default)
+                              1M: 1048576 context, 1 slot, batch 1
+                              B: 16384 context, 16 slots, batch 16
+--max-context N --slots N --max-batch N   select or check a profile by its geometry
+--pp-split N                  first layer on rank 1 (22)
+--pp-pipeline                 overlap rank 0 of request B with rank 1 of A during decode/verify
+                              (default for A and B); --no-pp-pipeline dispatches each slot serially
+--prefill-chunk N             maximum input rows per prefill step (default 64)
+--hy4-tiled-prefill           use the experimental SM80 prefill pack (default off)
+--hy4-fidelity                use ordered target arithmetic (default off, incompatible with tiled prefill)
+--prefix-cache N              retain up to N prompt cuts (default 0)
+--rank0-package FILE --rank0-manifest-sha256 HEX
+--rank1-package FILE --rank1-manifest-sha256 HEX
+                              both pinned target manifests; optional for geometry-only plans
+--checkpoint-dir DIR          immutable checkpoint referenced by the rank packages
+--packs DIR                   root of the resident SM80 kernel packs
+--dfly2-package FILE --dfly2-manifest-sha256 HEX --dfly2-cubin FILE
+--dfly2-cubin-sha256 HEX      trusted digest of the SM80 cubin with its sibling ABI manifest
+                              enable the five-token rank-1 DFly2 proposer and target verification
+--dfly2-arithmetic ordered|tensor-core    DFly2 uses ordered arithmetic by default;
+                              tensor-core selects the experimental proposal backend
+--device0 N --device1 N       distinct CUDA ordinals (defaults 0 and 1)
+--cublaslt FILE               optional cuBLASLt library
+--tokenizer-dir DIR           pinned tokenizer.json, tokenizer_config.json and chat_template.jinja
+--dfly-k 0|5                  target-only or five draft tokens (defaults from the supplied artifacts)
+--round-trace FILE            create a request-linked JSONL trace at a new path
+--trace-experts               record actual MoE routing during verification (requires --round-trace)
+--instance-id ID              override the Linux boot ID/PID/start-time instance key
+--validate-request FILE       parse and tokenize a chat-completions JSON body during a dry run
+--listen ADDR                 bind on execution (default 127.0.0.1:18431)
+--thinking high|no_think      default reasoning mode (default high)
+--default-max-tokens N        completion budget when absent from the request (default 256)
+--max-queued N                queue depth above the profile's live slots (default 16)
+--model ID                    model name in API responses (default Hy4-flash-NVFP4)
+--execute                     load the resident target and start the HTTP worker
+--dry-run                     explicitly select the default planning mode"#;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct Profile {
+    pub name: &'static str,
+    pub context: usize,
+    pub slots: usize,
+    pub batch: usize,
+}
+
+const PROFILES: [Profile; 3] = [
+    Profile {
+        name: "A",
+        context: 262_144,
+        slots: 5,
+        batch: 3,
+    },
+    Profile {
+        name: "1M",
+        context: 1_048_576,
+        slots: 1,
+        batch: 1,
+    },
+    Profile {
+        name: "B",
+        context: 16_384,
+        slots: 16,
+        batch: 16,
+    },
+];
+
+#[derive(Default)]
+struct Package {
+    path: Option<PathBuf>,
+    digest: Option<String>,
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+impl Package {
+    fn source(self, rank: usize) -> Result<Option<RankSource>, String> {
+        match (self.path, self.digest) {
+            (None, None) => Ok(None),
+            (Some(package), Some(manifest_sha256)) if is_sha256(&manifest_sha256) => {
+                Ok(Some(RankSource {
+                    package,
+                    manifest_sha256,
+                }))
+            }
+            _ => Err(format!(
+                "rank {rank} needs a package and a trusted 64-digit SHA-256 digest"
+            )),
+        }
+    }
+}
+
+pub(super) struct Options {
+    pub profile: Profile,
+    pub prefill_chunk: usize,
+    pub tiled_prefill: bool,
+    pub fidelity: bool,
+    pub prefixes: usize,
+    pub pipeline: bool,
+    pub devices: [i32; 2],
+    pub resident: Option<ResidentConfig>,
+    pub draft: Option<DraftConfig>,
+    pub tokenizer: Option<PathBuf>,
+    pub request: Option<PathBuf>,
+    pub listen: SocketAddr,
+    pub serve: ServeConfig,
+    pub execute: bool,
+    pub trace: Option<PathBuf>,
+    pub experts: bool,
+}
+
+pub(super) struct DraftConfig {
+    pub source: RankSource,
+    pub cubin: PathBuf,
+    pub cubin_sha256: String,
+    tensor_core: bool,
+}
+
+impl DraftConfig {
+    pub fn arithmetic(&self) -> &'static str {
+        if self.tensor_core {
+            "tensor-core"
+        } else {
+            "ordered"
+        }
+    }
+    pub fn backend(&self) -> crate::executor::hy4::Backend {
+        if self.tensor_core {
+            crate::executor::hy4::Backend::Cuda
+        } else {
+            crate::executor::hy4::Backend::CudaOrdered
+        }
+    }
+}
+
+impl Options {
+    pub fn arithmetic(&self) -> &'static str {
+        if self.fidelity {
+            "ordered-fidelity"
+        } else {
+            "native"
+        }
+    }
+
+    pub fn parse(args: Vec<String>) -> Result<Self, String> {
+        let mut profile = None;
+        let mut trace = None;
+        let mut experts = false;
+        let (mut context, mut slots, mut batch) = (None, None, None);
+        let mut split = DEFAULT_SPLIT;
+        let mut prefill_chunk = 64;
+        let mut tiled_prefill = false;
+        let mut fidelity = false;
+        let mut prefixes = 0;
+        let mut pipeline = None;
+        let mut devices = [0, 1];
+        let mut sources: [Package; 2] = Default::default();
+        let (mut draft, mut draft_cubin, mut draft_count) = (Package::default(), None, None);
+        let mut draft_cubin_sha256 = None;
+        let mut draft_tensor_core = None;
+        let (mut checkpoint, mut packs, mut cublaslt) = (None, None, None);
+        let (mut tokenizer, mut request) = (None, None);
+        let mut listen = SocketAddr::from(([127, 0, 0, 1], 18431));
+        let mut serve = ServeConfig {
+            model: "Hy4-flash-NVFP4".into(),
+            thinking: true,
+            reply_format: ReplyFormat::Hy4,
+            single_slot_sampling: true,
+            ..ServeConfig::default()
+        };
+        let (mut execute, mut dry_run) = (false, false);
+        let mut args = args.into_iter();
+        while let Some(flag) = args.next() {
+            let mut value = || {
+                args.next()
+                    .ok_or_else(|| format!("missing value for {flag}"))
+            };
+            let number = |s: String| s.parse::<usize>().map_err(|_| format!("invalid {flag}"));
+            match flag.as_str() {
+                "--hy4-tiled-prefill" => tiled_prefill = true,
+                "--hy4-fidelity" => fidelity = true,
+                "--profile" => {
+                    let name = value()?;
+                    profile = Some(
+                        *PROFILES
+                            .iter()
+                            .find(|p| name.eq_ignore_ascii_case(p.name))
+                            .ok_or_else(|| {
+                                format!("unknown Hy4 profile {name}; choose A, 1M or B")
+                            })?,
+                    );
+                }
+                "--max-context" => context = Some(number(value()?)?),
+                "--slots" => slots = Some(number(value()?)?),
+                "--max-batch" => batch = Some(number(value()?)?),
+                "--pp-split" => split = number(value()?)?,
+                "--prefill-chunk" => prefill_chunk = number(value()?)?,
+                "--prefix-cache" => prefixes = number(value()?)?,
+                "--device0" | "--device1" => {
+                    let rank = usize::from(flag == "--device1");
+                    devices[rank] = value()?
+                        .parse::<i32>()
+                        .map_err(|_| format!("invalid {flag}"))?;
+                }
+                "--rank0-package" => sources[0].path = Some(value()?.into()),
+                "--rank1-package" => sources[1].path = Some(value()?.into()),
+                "--rank0-manifest-sha256" => sources[0].digest = Some(value()?),
+                "--rank1-manifest-sha256" => sources[1].digest = Some(value()?),
+                "--dfly2-package" => draft.path = Some(value()?.into()),
+                "--dfly2-manifest-sha256" => draft.digest = Some(value()?),
+                "--dfly2-cubin" => draft_cubin = Some(PathBuf::from(value()?)),
+                "--dfly2-cubin-sha256" => draft_cubin_sha256 = Some(value()?),
+                "--dfly2-arithmetic" => {
+                    draft_tensor_core = Some(match value()?.as_str() {
+                        "ordered" => false,
+                        "tensor-core" => true,
+                        _ => {
+                            return Err("--dfly2-arithmetic requires ordered or tensor-core".into());
+                        }
+                    });
+                }
+                "--round-trace" => trace = Some(PathBuf::from(value()?)),
+                "--trace-experts" => experts = true,
+                "--instance-id" => {
+                    let id = value()?;
+                    if id.trim().is_empty() || id.len() > 256 {
+                        return Err("invalid --instance-id".into());
+                    }
+                    serve.hy4_instance_id = Some(id);
+                }
+                "--dfly-k" | "--mtp" => draft_count = Some(number(value()?)?),
+                "--checkpoint-dir" => checkpoint = Some(PathBuf::from(value()?)),
+                "--packs" | "--kernels" => packs = Some(PathBuf::from(value()?)),
+                "--cublaslt" => cublaslt = Some(PathBuf::from(value()?)),
+                "--tokenizer-dir" => tokenizer = Some(PathBuf::from(value()?)),
+                "--validate-request" => request = Some(PathBuf::from(value()?)),
+                "--listen" => listen = value()?.parse().map_err(|_| "invalid --listen IP:port")?,
+                "--model" => serve.model = value()?,
+                "--default-max-tokens" => serve.default_max_tokens = number(value()?)?,
+                "--max-queued" => serve.max_queued = number(value()?)?,
+                "--thinking" => {
+                    serve.thinking = match value()?.as_str() {
+                        "high" | "on" => true,
+                        "no_think" | "off" => false,
+                        _ => return Err("use --thinking high or no_think".into()),
+                    }
+                }
+                "--execute" => execute = true,
+                "--dry-run" => dry_run = true,
+                "--pp-pipeline" | "--pp-pipeline-decode" | "--pp-pipeline-mtp" => {
+                    pipeline = Some(true)
+                }
+                "--no-pp-pipeline" => pipeline = Some(false),
+                _ => return Err(format!("unknown Hy4 option {flag}; use --help")),
+            }
+        }
+        let profile = PROFILES.iter().copied().find(|p| {
+            profile.is_none_or(|given| given == *p)
+                && context.is_none_or(|n| n == p.context)
+                && slots.is_none_or(|n| n == p.slots)
+                && batch.is_none_or(|n| n == p.batch)
+        }).ok_or("Hy4 geometry must match profile A (262144x5, batch 3), 1M (1048576x1, batch 1), or B (16384x16, batch 16)")?;
+        if split != DEFAULT_SPLIT {
+            return Err(format!(
+                "the resident Hy4 rank and cache layout requires --pp-split {DEFAULT_SPLIT}"
+            ));
+        }
+        let pipeline = pipeline.unwrap_or(profile.batch > 1);
+        if fidelity && tiled_prefill {
+            return Err(
+                "--hy4-fidelity and --hy4-tiled-prefill select incompatible target arithmetic"
+                    .into(),
+            );
+        }
+        if pipeline && profile.batch == 1 {
+            return Err("paired rank dispatch requires two active request slots".into());
+        }
+        if devices[0] < 0 || devices[1] < 0 || devices[0] == devices[1] {
+            return Err("Hy4 requires two distinct, nonnegative device ordinals".into());
+        }
+        if prefill_chunk == 0
+            || prefill_chunk > profile.context
+            || serve.default_max_tokens == 0
+            || serve.model.trim().is_empty()
+            || serve.max_queued.checked_add(profile.slots).is_none()
+        {
+            return Err(
+                "invalid Hy4 prefill chunk, completion budget, model name or queue size".into(),
+            );
+        }
+        if execute && (dry_run || request.is_some()) {
+            return Err("--execute conflicts with --dry-run and --validate-request".into());
+        }
+        if (execute || request.is_some()) && tokenizer.is_none() {
+            return Err("supply --tokenizer-dir for serving or request validation".into());
+        }
+        if execute && (checkpoint.is_none() || packs.is_none()) {
+            return Err("serving requires --checkpoint-dir and --packs".into());
+        }
+        if experts && trace.is_none() {
+            return Err("--trace-experts requires --round-trace".into());
+        }
+        let [left, right] = sources;
+        let draft = match (draft.path, draft.digest, draft_cubin, draft_cubin_sha256) {
+            (None, None, None, None) if draft_count.is_none_or(|n| n == 0) && draft_tensor_core.is_none() => None,
+            (Some(package), Some(manifest_sha256), Some(cubin), Some(cubin_sha256))
+                if draft_count.is_none_or(|n| n == crate::hy4_dfly::SLOTS)
+                    && is_sha256(&manifest_sha256) && is_sha256(&cubin_sha256) =>
+                Some(DraftConfig { source: RankSource { package, manifest_sha256 }, cubin, cubin_sha256: cubin_sha256.to_ascii_lowercase(), tensor_core: draft_tensor_core.unwrap_or(false) }),
+            _ => return Err("DFly2 requires its package, --dfly2-manifest-sha256, SM80 cubin and --dfly2-cubin-sha256, with --dfly-k 5 if specified".into()),
+        };
+        let resident = match (left.source(0)?, right.source(1)?) {
+            (Some(left), Some(right)) => Some(ResidentConfig {
+                ranks: [left, right],
+                checkpoint: checkpoint.unwrap_or_default(),
+                packs: packs.unwrap_or_default(),
+                cublaslt,
+                experimental_prefill: tiled_prefill,
+                fidelity,
+            }),
+            (None, None) if !execute => None,
+            _ => {
+                return Err(
+                    "supply both Hy4 rank packages and their trusted manifest digests".into(),
+                );
+            }
+        };
+        serve.max_batch = profile.batch;
+        serve.resident_slots = Some(profile.slots);
+        serve.max_context = profile.context;
+        Ok(Self {
+            profile,
+            prefill_chunk,
+            tiled_prefill,
+            fidelity,
+            prefixes,
+            pipeline,
+            devices,
+            resident,
+            draft,
+            tokenizer,
+            request,
+            listen,
+            serve,
+            execute,
+            trace,
+            experts,
+        })
+    }
+}

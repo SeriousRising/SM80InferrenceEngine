@@ -1,0 +1,355 @@
+//! Device resources shared by the layer, Engram and attention operators.
+use super::super::TensorBuffer;
+use super::MathMode;
+use super::kernels::Kernels;
+use crate::cuda::{Blas, Context, DeviceBuffer, Element, KernelArg, Stream};
+use crate::execution_package::{DType, hy4::ReferencePackage};
+use crate::executor::hy4::OrderedDevice;
+use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
+use crate::hy4_cache::{CacheLayout, Span};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::os::unix::fs::FileExt;
+
+pub(super) const BLAS_BYTES: usize = 8 << 20;
+// Largest native FP8 projection is the sliding layer gate or output projection.
+pub(super) const DEQUANT_ELEMENTS: usize = 64 * 256 * 3072;
+
+pub(super) fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+pub(super) fn alloc<'c, T: Element>(
+    ctx: &'c Context,
+    rows: usize,
+    width: usize,
+) -> Result<DeviceBuffer<'c, T>, String> {
+    let len = rows
+        .checked_mul(width)
+        .ok_or("Hy4 allocation length overflow")?;
+    ctx.allocate(len).map_err(err)
+}
+
+fn upload<'c, T: Element>(
+    ctx: &'c Context,
+    stream: &Stream<'c>,
+    range: &DeviceRangeSource<'_>,
+    expected: &[u8; 32],
+    name: &str,
+) -> Result<DeviceBuffer<'c, T>, String> {
+    let width = size_of::<T>();
+    let bytes = range.byte_length;
+    if bytes == 0 || !bytes.is_multiple_of(width) {
+        return Err(format!("invalid byte count for native tensor {name}"));
+    }
+    let buffer = ctx.allocate::<T>(bytes / width).map_err(err)?;
+    let mut staging = ctx
+        .allocate_pinned::<T>(buffer.len().min((4 << 20) / width))
+        .map_err(err)?;
+    let chunk_bytes = staging.byte_len();
+    let mut sha = Sha256::new();
+    for start in (0..bytes).step_by(chunk_bytes) {
+        let len = chunk_bytes.min(bytes - start);
+        let chunk = &mut staging.as_mut_bytes().map_err(err)?[..len];
+        let offset = range
+            .offset
+            .checked_add(start as u64)
+            .ok_or("tensor range offset overflow")?;
+        range
+            .file
+            .read_exact_at(chunk, offset)
+            .map_err(|e| format!("{name}: {e}"))?;
+        sha.update(chunk);
+        stream
+            .copy_from_host_subrange_async(&staging, 0, &buffer, start / width, len / width)
+            .map_err(err)?;
+        stream.synchronize().map_err(err)?;
+    }
+    if &<[u8; 32]>::from(sha.finalize()) != expected {
+        return Err(format!(
+            "checkpoint SHA-256 mismatch during upload of {name}"
+        ));
+    }
+    drop_device_range_page_cache(range);
+    Ok(buffer)
+}
+
+pub(super) fn routed_parameter(name: &str) -> bool {
+    name.strip_prefix("model.layers.")
+        .and_then(|s| s.split_once('.'))
+        .is_some_and(|(layer, suffix)| layer != "0" && suffix.starts_with("mlp."))
+}
+
+struct Weight<'c> {
+    shape: Vec<usize>,
+    data: TensorBuffer<'c>,
+}
+
+pub(super) struct Weights<'c>(HashMap<String, Weight<'c>>);
+
+impl<'c> Weights<'c> {
+    pub(super) fn load(
+        ctx: &'c Context,
+        stream: &Stream<'c>,
+        source: &ReferencePackage<'_>,
+    ) -> Result<Self, String> {
+        let mut weights = HashMap::new();
+        for desc in &source.manifest().device_tensors {
+            if routed_parameter(&desc.name) {
+                continue;
+            }
+            let (_, ranges) = source
+                .host_tensors()
+                .device(&desc.name)
+                .ok_or_else(|| format!("missing verified tensor {}", desc.name))?;
+            let [range] = ranges.as_slice() else {
+                return Err(format!(
+                    "expected one native checkpoint range for {}",
+                    desc.name
+                ));
+            };
+            let expected = desc.ranges[0].sha256.as_bytes();
+            let shape = desc
+                .shape
+                .iter()
+                .map(|v| usize::try_from(v.get()).map_err(err))
+                .collect::<Result<Vec<_>, _>>()?;
+            let data = match desc.dtype {
+                DType::Bf16 => {
+                    TensorBuffer::Bf16(upload(ctx, stream, range, expected, &desc.name)?)
+                }
+                DType::F32 => TensorBuffer::F32(upload(ctx, stream, range, expected, &desc.name)?),
+                DType::Fp8E4m3 => {
+                    TensorBuffer::U8(upload(ctx, stream, range, expected, &desc.name)?)
+                }
+                dtype => {
+                    return Err(format!(
+                        "unexpected native dtype {dtype:?} for {}",
+                        desc.name
+                    ));
+                }
+            };
+            weights.insert(desc.name.clone(), Weight { shape, data });
+        }
+        Ok(Self(weights))
+    }
+
+    fn get(&self, name: &str, shape: &[usize]) -> Result<&TensorBuffer<'c>, String> {
+        let weight = self
+            .0
+            .get(name)
+            .ok_or_else(|| format!("missing resident Hy4 weight {name}"))?;
+        if weight.shape != shape {
+            return Err(format!(
+                "{name}: resident shape {:?}, expected {shape:?}",
+                weight.shape
+            ));
+        }
+        Ok(&weight.data)
+    }
+}
+
+pub(super) struct RankDevice<'ctx> {
+    pub(super) ctx: &'ctx Context,
+    pub(super) stream: Stream<'ctx>,
+    pub(super) blas: Blas<'ctx>,
+    pub(super) ordered: Option<OrderedDevice<'ctx>>,
+    pub(super) workspace: DeviceBuffer<'ctx, u8>,
+    pub(super) cache: DeviceBuffer<'ctx, u8>,
+    pub(super) rank: usize,
+    pub(super) layout: CacheLayout,
+    dequant: DeviceBuffer<'ctx, u16>,
+    weights: Weights<'ctx>,
+    kernels: Kernels<'ctx>,
+}
+
+impl<'c> RankDevice<'c> {
+    pub(super) fn experimental_prefill(&self) -> bool {
+        self.kernels.mode == MathMode::Tiled
+    }
+
+    pub(super) fn fidelity(&self) -> bool {
+        self.ordered.is_some()
+    }
+    pub(super) fn new(
+        ctx: &'c Context,
+        stream: Stream<'c>,
+        rank: usize,
+        layout: &CacheLayout,
+        weights: Weights<'c>,
+        kernels: Kernels<'c>,
+        blas: Blas<'c>,
+    ) -> Result<Self, String> {
+        let workspace = ctx.allocate(BLAS_BYTES).map_err(err)?;
+        let cache_bytes = usize::try_from(layout.device_bytes()[rank]).map_err(err)?;
+        let available = ctx.memory_info().map_err(err)?.0;
+        if cache_bytes > available {
+            return Err(format!(
+                "Hy4 rank {rank} cache needs {cache_bytes} bytes, {available} free after weight load"
+            ));
+        }
+        let cache = ctx.allocate(cache_bytes).map_err(err)?;
+        let ordered = if kernels.mode == MathMode::Fidelity {
+            Some(OrderedDevice::new(ctx)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            ctx,
+            stream,
+            blas,
+            ordered,
+            workspace,
+            cache,
+            rank,
+            layout: layout.clone(),
+            dequant: ctx.allocate(DEQUANT_ELEMENTS).map_err(err)?,
+            weights,
+            kernels,
+        })
+    }
+
+    pub(super) fn bf16(
+        &self,
+        name: &str,
+        shape: &[usize],
+    ) -> Result<&DeviceBuffer<'c, u16>, String> {
+        match self.weights.get(name, shape)? {
+            TensorBuffer::Bf16(b) => Ok(b),
+            _ => Err(format!("{name}: expected BF16")),
+        }
+    }
+
+    pub(super) fn f32(
+        &self,
+        name: &str,
+        shape: &[usize],
+    ) -> Result<&DeviceBuffer<'c, f32>, String> {
+        match self.weights.get(name, shape)? {
+            TensorBuffer::F32(b) => Ok(b),
+            _ => Err(format!("{name}: expected FP32")),
+        }
+    }
+
+    pub(super) fn launch(
+        &self,
+        name: &str,
+        grid: [u32; 3],
+        args: &[KernelArg<'c, '_>],
+    ) -> Result<(), String> {
+        self.kernels.launch(&self.stream, name, grid, args)
+    }
+
+    pub(super) fn cache_range(&self, span: Span) -> Result<std::ops::Range<usize>, String> {
+        let start = usize::try_from(span.offset).map_err(err)?;
+        let bytes = usize::try_from(span.bytes).map_err(err)?;
+        let end = start.checked_add(bytes).ok_or("cache span overflow")?;
+        if span.rank != self.rank || bytes == 0 || end > self.cache.len() {
+            return Err(format!("invalid cache span {span:?} on rank {}", self.rank));
+        }
+        Ok(start..end)
+    }
+
+    pub(super) fn cache_arg(&self, span: Span) -> Result<KernelArg<'c, '_>, String> {
+        self.cache
+            .as_arg_at(self.cache_range(span)?.start)
+            .map_err(err)
+    }
+
+    pub(super) fn norm(
+        &self,
+        name: &str,
+        x: &DeviceBuffer<'c, u16>,
+        out: &DeviceBuffer<'c, u16>,
+        rows: usize,
+        width: usize,
+    ) -> Result<(), String> {
+        require_matrix(x, rows, width)?;
+        require_matrix(out, rows, width)?;
+        let weight = self.bf16(name, &[width])?;
+        if let Some(ordered) = &self.ordered {
+            return ordered.norm(&self.stream, x, weight, out, rows, width);
+        }
+        self.launch(
+            "hy4_ihc_rmsnorm",
+            [rows as u32, 1, 1],
+            &[
+                x.as_arg(),
+                weight.as_arg(),
+                out.as_arg(),
+                (width as i32).into(),
+            ],
+        )
+    }
+
+    pub(super) fn linear(
+        &self,
+        base: &str,
+        x: &DeviceBuffer<'c, u16>,
+        out: &DeviceBuffer<'c, u16>,
+        rows: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), String> {
+        require_matrix(x, rows, k)?;
+        require_matrix(out, rows, n)?;
+        let name = format!("{base}.weight");
+        let weight = match self.weights.get(&name, &[n, k])? {
+            TensorBuffer::Bf16(weight) => weight,
+            TensorBuffer::U8(codes) => {
+                require_matrix(&self.dequant, n, k)?;
+                let scales = self.f32(
+                    &format!("{base}.weight_scale_inv"),
+                    &[n.div_ceil(128), k.div_ceil(128)],
+                )?;
+                self.launch(
+                    "hy4_fp8_dequant_bf16",
+                    [k.div_ceil(128) as u32, n.div_ceil(32) as u32, 1],
+                    &[
+                        codes.as_arg(),
+                        scales.as_arg(),
+                        self.dequant.as_arg(),
+                        (n as i32).into(),
+                        (k as i32).into(),
+                    ],
+                )?;
+                &self.dequant
+            }
+            _ => return Err(format!("{base}: unsupported resident projection dtype")),
+        };
+        if let Some(ordered) = &self.ordered {
+            return ordered.run(&self.stream, x, weight, out, rows, n, k);
+        }
+        self.blas
+            .gemm_bf16(
+                &self.stream,
+                &self.workspace,
+                x,
+                weight,
+                out,
+                rows as u32,
+                n as u32,
+                k as u32,
+            )
+            .map_err(err)
+    }
+}
+
+pub(super) fn require_matrix<T: Element>(
+    b: &DeviceBuffer<'_, T>,
+    rows: usize,
+    width: usize,
+) -> Result<(), String> {
+    if rows == 0
+        || width == 0
+        || rows > i32::MAX as usize
+        || width > i32::MAX as usize
+        || rows.checked_mul(width).is_none_or(|v| v > b.len())
+    {
+        return Err(format!(
+            "invalid {rows} by {width} matrix for buffer with {} elements",
+            b.len()
+        ));
+    }
+    Ok(())
+}

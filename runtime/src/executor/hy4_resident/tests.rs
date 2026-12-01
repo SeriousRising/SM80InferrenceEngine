@@ -1,0 +1,327 @@
+//! The default checks use the pinned checkpoint headers or the CUDA driver mock.
+//! The opt-in replay in checkpoint_gate.rs uses the serving executor on two physical devices.
+use super::*;
+use crate::cuda::{cublaslt, ffi::mock};
+use crate::executor::cuda_pack_test::TempDir;
+use crate::hy4_cache::{CacheStore, Decision};
+use std::{env, fs, path::Path, process::Command};
+
+#[path = "checkpoint_gate.rs"]
+mod checkpoint_gate;
+
+#[test]
+fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
+    let temp = TempDir::new("hy4-resident-headers");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/test_hy4_package.py");
+    let export = Command::new("python3")
+        .arg(script)
+        .arg("--write-header-test-packages")
+        .arg(&temp.0)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let mut config = ResidentConfig {
+        ranks: [0, 1].map(|rank| RankSource {
+            package: temp.0.join(format!("rank{rank}.ref.qep")),
+            manifest_sha256: fs::read_to_string(
+                temp.0.join(format!("rank{rank}.ref.qep.manifest.sha256")),
+            )
+            .unwrap()
+            .trim()
+            .to_owned(),
+        }),
+        checkpoint: temp.0.join("unused-checkpoint"),
+        packs: temp.0.join("unused-kernels"),
+        cublaslt: None,
+        experimental_prefill: false,
+        fidelity: false,
+    };
+    let draft = MappedFile::open(&temp.0.join("dfly2.ref.qep")).unwrap();
+    let digest = fs::read_to_string(temp.0.join("dfly2.ref.qep.manifest.sha256")).unwrap();
+    let draft = ExecutionPackage::parse_with_manifest_sha256(draft.bytes(), digest.trim())
+        .and_then(ExecutionPackage::validate)
+        .unwrap();
+    let draft_bytes = crate::hy4_dfly::DflyModel::memory_plan(&draft)
+        .unwrap()
+        .device_bytes;
+    let native = [47_306_629_728, 45_373_799_124];
+    assert_eq!(config.inspect().unwrap(), native);
+    for (context, slots) in [(16_384, 16), (262_144, 5), (1_048_576, 1)] {
+        for rows in [64, 3072] {
+            let layout = CacheLayout::new(context, slots, 0, rows).unwrap();
+            let plan = config.memory_plan(&layout, [74, 74]).unwrap();
+            config.fidelity = true;
+            let ordered = config.memory_plan(&layout, [74, 74]).unwrap();
+            assert_eq!(ordered[0], plan[0]);
+            assert!(ordered[0].peak <= 64 << 30);
+            assert!(ordered[1].with_draft(draft_bytes).unwrap().1 <= 64 << 30);
+            assert_eq!(
+                ordered[1].peak - plan[1].peak,
+                (HEAD_TILE * HIDDEN * 4) as u64
+            );
+            config.experimental_prefill = true;
+            assert!(config.memory_plan(&layout, [74, 74]).is_err());
+            config.experimental_prefill = false;
+            config.fidelity = false;
+            for (rank, report) in plan.into_iter().enumerate() {
+                let routed_layers = [21, 20][rank];
+                // Marlin duplicates each checkpoint FP32 global scale across its two input lanes.
+                let extra_scale_bytes = routed_layers * 3 * 512 * (8 - 4);
+                assert_eq!(report.weights, native[rank] + extra_scale_bytes);
+                assert_eq!(report.cache, layout.device_bytes()[rank]);
+                assert!(report.workspaces >= (device::DEQUANT_ELEMENTS * 2) as u64);
+                assert_eq!(
+                    report.peak,
+                    report.weights + report.workspaces + report.cache
+                );
+            }
+        }
+    }
+    let layout = CacheLayout::new(16_384, 16, 0, 8).unwrap();
+    let plans = config.memory_plan(&layout, [74, 74]).unwrap();
+    assert_eq!(plans[0].with_draft(0).unwrap().1, plans[0].peak);
+    assert!(plans[1].with_draft(u64::MAX).is_err());
+    mock::reset();
+    let ctx = [0, 1].map(|rank| Context::with_driver(mock::driver(), rank).unwrap());
+    let load_error = |free: u64, draft: u64| {
+        mock::set_memory_info(free as usize, 64 << 30);
+        let error = ResidentTarget::load_with_draft(ctx.each_ref(), &config, &layout, draft)
+            .err()
+            .expect("preflight should fail before checkpoint access");
+        assert_eq!(mock::allocated_bytes(), 0);
+        assert!(mock::uploads().is_empty());
+        error
+    };
+    assert!(load_error(plans[0].peak - 1, 0).contains("rank 0 needs"));
+    let free = plans[0].peak.max(plans[1].peak);
+    let draft = free - plans[1].with_draft(0).unwrap().0 + 1;
+    assert_eq!(plans[1].with_draft(draft).unwrap().1, free + 1);
+    assert!(load_error(free, draft).contains("rank 1 needs"));
+
+    config.ranks.swap(0, 1);
+    assert!(
+        config
+            .inspect()
+            .unwrap_err()
+            .contains("expected Hy4 rank 0")
+    );
+    config.ranks.swap(0, 1);
+    config.ranks[1].manifest_sha256 = "0".repeat(64);
+    assert!(config.inspect().is_err());
+}
+
+#[test]
+fn typed_cache_copies_use_byte_offsets_and_check_device_and_extent() {
+    mock::reset();
+    let a = Context::with_driver(mock::driver(), 0).unwrap();
+    let b = Context::with_driver(mock::driver(), 1).unwrap();
+    let stream = a.stream().unwrap();
+    let cache = a.allocate::<u8>(2 * HIDDEN * 2).unwrap();
+    let hidden = a.allocate::<u16>(HIDDEN + 4).unwrap();
+    let foreign = b.allocate::<u16>(HIDDEN).unwrap();
+    let len = HIDDEN * 2;
+    stream
+        .copy_device_bytes(&hidden, 8, &cache, len, len)
+        .unwrap();
+    stream
+        .copy_device_bytes(&cache, len, &hidden, 8, len)
+        .unwrap();
+    stream
+        .copy_device_bytes(&cache, 0, &cache, len, len)
+        .unwrap();
+    assert!(stream.copy_device_bytes(&cache, 0, &cache, 1, len).is_err());
+    assert!(stream.copy_device_bytes(&cache, 0, &cache, 0, len).is_err());
+    assert!(
+        stream
+            .copy_device_bytes(&cache, usize::MAX, &hidden, 0, len)
+            .is_err()
+    );
+    assert!(
+        stream
+            .copy_device_bytes(&cache, 0, &hidden, 9, len)
+            .is_err()
+    );
+    assert!(stream.copy_device_bytes(&cache, 0, &hidden, 0, 0).is_err());
+    assert!(
+        stream
+            .copy_device_bytes(&foreign, 0, &cache, 0, len)
+            .is_err()
+    );
+    assert!(
+        stream
+            .copy_device_bytes(&cache, 0, &foreign, 0, len)
+            .is_err()
+    );
+    let copies = mock::device_copies();
+    assert_eq!(copies.len(), 3);
+    assert_eq!(
+        (copies[0].source, copies[0].destination, copies[0].bytes),
+        (
+            hidden.raw_address() + 8,
+            cache.raw_address() + len as u64,
+            len
+        )
+    );
+    assert_eq!(
+        (copies[1].source, copies[1].destination, copies[1].bytes),
+        (copies[0].destination, copies[0].source, len)
+    );
+    drop(hidden);
+    drop(cache);
+    stream.synchronize().unwrap();
+}
+
+/// Load the same detached, native checkpoint slice for an operator gate or the driver mock.
+pub(super) fn with_slice<T>(
+    run: impl FnOnce(&ReferencePackage<'_>, &Path, usize) -> Result<T, String>,
+) -> Result<T, String> {
+    let qep =
+        MappedFile::open(Path::new(&env::var("HY4_RESIDENT_SLICE").map_err(err)?)).map_err(err)?;
+    let digest = env::var("HY4_RESIDENT_SLICE_SHA256").map_err(err)?;
+    let checkpoint = env::var("HY4_RESIDENT_CHECKPOINT").map_err(err)?;
+    let packs = PathBuf::from(env::var("HY4_RESIDENT_PACKS").map_err(err)?);
+    let source =
+        ReferencePackage::open(qep.bytes(), &digest, Path::new(&checkpoint)).map_err(err)?;
+    let layers = match source.manifest().shape {
+        ExecutionShape::Hy4Flash(s)
+            if s.part == Part::Rank0
+                && s.first_layer == 0
+                && s.last_layer < DEFAULT_SPLIT as u32 =>
+        {
+            s.last_layer as usize + 1
+        }
+        _ => return Err("expected a native rank-zero slice within layers 0..22".into()),
+    };
+    run(&source, &packs, layers)
+}
+
+struct NoCopies;
+impl CacheIo for NoCopies {
+    fn copy(&mut self, ops: &[CopyOp]) -> Result<(), String> {
+        if ops.is_empty() {
+            Ok(())
+        } else {
+            Err("an empty committed prefix cannot need copies".into())
+        }
+    }
+}
+
+/// An authenticated rank-zero slice exercises all operators present in that slice.
+/// This verifies real weight names, extents, loads and submissions using a mock CUDA driver.
+#[test]
+#[ignore = "requires an authenticated native rank-zero slice and compiled SM80 packs; uses the CUDA mock"]
+fn submits_checkpoint_rank_slice_on_driver_mock() -> Result<(), String> {
+    with_slice(|source, packs, layers| {
+        mock::reset();
+        cublaslt::mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).map_err(err)?;
+        let layout = CacheLayout::new(16_384, 16, 0, 6).map_err(err)?;
+        let blas = Blas::with_library(&ctx, cublaslt::mock::library()).map_err(err)?;
+        let mode = checkpoint_gate::mode()?;
+        let tiled = mode == MathMode::Tiled;
+        let mut rank = Rank::from_source(&ctx, 0, &layout, 0..layers, source, packs, mode, blas)?;
+        let mut input = Input::new(&ctx, source.host_tensors().clone(), layout.max_stage_rows())?;
+        let mut store = CacheStore::new(layout.clone(), layout.device_bytes()).map_err(err)?;
+        let (slot, _) = store.open(&mut NoCopies, 0, &[]).map_err(err)?;
+        let ticket = store
+            .begin_prefill(&mut NoCopies, slot, &[12, 29, 41, 58, 73])
+            .map_err(err)?;
+        let plan = store.target(ticket).map_err(err)?;
+        input.embed(&rank.dev, &rank.graph.scratch, &plan)?;
+        rank.graph.forward(&rank.dev, &plan, None)?;
+        rank.dev.stream.synchronize().map_err(err)?;
+        let launches = mock::launches();
+        let count = |name: &str| launches.iter().filter(|l| l.name == name).count();
+        let indexed = crate::hy4_cache::DSA_LAYERS
+            .iter()
+            .filter(|&&i| i < layers)
+            .count();
+        let engrams = [1, 11, 21].into_iter().filter(|&i| i < layers).count();
+        let fidelity = mode == MathMode::Fidelity;
+        assert_eq!(count("hy4_ihc_pre"), if fidelity { 0 } else { 2 * layers });
+        assert_eq!(count("hy4_ihc_post"), 2 * layers);
+        assert_eq!(count("hy4_index_select"), indexed);
+        assert_eq!(
+            count("hy4_mla_eager_attention"),
+            if mode == MathMode::Native {
+                5 * layers
+            } else {
+                0
+            }
+        );
+        assert_eq!(
+            count("hy4_fidelity_eager"),
+            if fidelity { 5 * layers } else { 0 }
+        );
+        assert_eq!(count("hy4_prefill_dsa"), if tiled { indexed } else { 0 });
+        assert_eq!(
+            count("hy4_prefill_swa"),
+            if tiled { layers - indexed } else { 0 }
+        );
+        assert_eq!(count("hy4_engram_lookup"), engrams);
+        assert_eq!(count("hy4_engram_project"), 5 * engrams);
+        assert_eq!(count("hy4_engram_apply"), engrams);
+        assert_eq!(count("hy4_swiglu"), 1 + 2 * (layers - 1));
+        assert_eq!(
+            count("hy4_marlin"),
+            if fidelity { 0 } else { 3 * (layers - 1) }
+        );
+        assert_eq!(
+            count("hy4_fidelity_expert"),
+            if fidelity { 3 * (layers - 1) } else { 0 }
+        );
+        assert_eq!(count("hy4_fp8_dequant_bf16") > 0, layers > 1);
+        assert_eq!(cublaslt::mock::matmul_algorithms().is_empty(), fidelity);
+        Ok(())
+    })
+}
+
+#[test]
+fn pp_delivers_exactly_the_live_four_stream_rows_by_peer_or_pinned_host() {
+    mock::reset();
+    let a = Context::with_driver(mock::driver(), 0).unwrap();
+    let b = Context::with_driver(mock::driver(), 1).unwrap();
+    let left = a.stream().unwrap();
+    let right = b.stream().unwrap();
+    let width = HIDDEN * STREAMS;
+    let source = a.allocate::<u16>(5 * width).unwrap();
+    let dest = b.allocate::<u16>(5 * width).unwrap();
+    let rows = 3;
+    let bytes = rows * width * 2;
+    let mut peer = Transfer::Peer;
+    peer.deliver(&a, &left, &source, &right, &dest, rows)
+        .unwrap();
+    let copies = mock::peer_copies();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(
+        (copies[0].bytes, copies[0].source, copies[0].destination),
+        (bytes, source.raw_address(), dest.raw_address())
+    );
+    assert!(peer.deliver(&a, &left, &source, &right, &dest, 6).is_err());
+    assert!(
+        peer.deliver(&a, &left, &source, &right, &dest, usize::MAX)
+            .is_err()
+    );
+    assert!(peer.deliver(&a, &left, &source, &right, &dest, 0).is_err());
+    assert_eq!(mock::peer_copies().len(), 1);
+    let payload: Vec<_> = (0..bytes)
+        .map(|i| ((i / 3072 + 31 * i) % 251) as u8)
+        .collect();
+    mock::queue_download_contents(source.raw_address(), payload.clone());
+    mock::enable_upload_contents();
+    let mut pinned = Transfer::Host {
+        from: a.allocate_pinned(5 * width).unwrap(),
+        to: b.allocate_pinned(5 * width).unwrap(),
+    };
+    pinned
+        .deliver(&a, &left, &source, &right, &dest, rows)
+        .unwrap();
+    assert_eq!(mock::downloads(), [bytes]);
+    assert_eq!(mock::upload_contents(), [payload]);
+    assert_eq!(mock::uploads()[0].destination, dest.raw_address());
+    assert_eq!(mock::peer_copies().len(), 1);
+}
