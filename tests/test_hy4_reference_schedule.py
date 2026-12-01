@@ -148,6 +148,48 @@ class ScheduleReference(unittest.TestCase):
                 runner.stage(prefix, [True], "invalid")
 
     @pinned_cpu_imports
+    def test_q1_tree_observes_actual_masks_and_forks_the_full_cache(self):
+        import torch
+        from hy4_reference_q1 import Q1Tree, cache_digest, visibility
+        with torch.inference_mode():
+            _, _, runner = self.fixture()
+            tree = Q1Tree(runner, bos=4)
+            ids = (4, 31, 7, 11, 29)
+            a = tree.get(ids)
+            b = tree.get((*ids[:-1], 5))
+            self.assertEqual([call["past"] for call in a.calls], list(range(len(ids))))
+            self.assertTrue(all(call["head_rows"] == call["retained_query_rows"] == len(call["query"]) == 1
+                                for call in a.calls))
+            prefix = tree.get(ids[:-1])
+            self.assertEqual(cache_digest(prefix.cache), tree.digests[ids[:-1]])
+            self.assertNotEqual(cache_digest(a.cache), cache_digest(b.cache))
+            for key in ("layer.0.streams", "target.hidden", "target.logits"):
+                self.assertTrue(torch.equal(a.state.outputs[key][:, :-1], b.state.outputs[key][:, :-1]))
+            masks = visibility(tree, ids)
+            self.assertEqual(tuple(masks.shape), (5, runner.target.config.num_hidden_layers, 5))
+            self.assertFalse(masks.transpose(0, 1).triu(1).any())
+            for layer, history in a.state.history.items():
+                self.assertTrue(torch.equal(masks[-1, layer].nonzero().flatten(), history.selected))
+
+    @pinned_cpu_imports
+    def test_q1_preserves_issued_checksum_and_rejects_changed_pending_anchor(self):
+        import torch
+        from safetensors.torch import save_file
+        from hy4_reference_q1 import file_sha, publish_capture
+        with tempfile.TemporaryDirectory() as td:
+            path, candidate = Path(td) / "published", Path(td) / "candidate"
+            tensor = {"x": torch.tensor([[-0., 1.]])}
+            save_file(tensor, candidate, metadata={"schedule_pending_anchor": "17"})
+            first = publish_capture(candidate, path)
+            candidate.unlink()
+            save_file(tensor, candidate, metadata={"schedule_pending_anchor": "17"})
+            self.assertEqual(publish_capture(candidate, path), first)
+            save_file(tensor, candidate, metadata={"schedule_pending_anchor": "18"})
+            with self.assertRaisesRegex(ValueError, "different qualification"):
+                publish_capture(candidate, path)
+            self.assertEqual(file_sha(path), first)
+
+    @pinned_cpu_imports
     def test_schedule_capture_restores_with_proof_and_explicit_last_row_head(self):
         import torch
         from safetensors import safe_open

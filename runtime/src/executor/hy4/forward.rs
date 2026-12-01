@@ -235,7 +235,7 @@ impl Layer<'_, '_> {
         let mut ids = Vec::new();
         let mut probs = Vec::new();
         for (t, row) in logits.chunks_exact(EXPERTS).enumerate() {
-            for (e, prob) in route(row, &bias, a) {
+            for (e, prob) in route(row, &bias) {
                 gather[e].push((t, prob));
                 if trace {
                     ids.push(e as i64);
@@ -457,36 +457,53 @@ fn qk_fp32(query: &[f32], key_nope: &[f32], key_rope: &[f32], rows: usize) -> f3
         + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]))
 }
 
-fn route(logits: &[f32], bias: &[f32], arithmetic: Arithmetic) -> Vec<(usize, f32)> {
+fn route(logits: &[f32], bias: &[f32]) -> Vec<(usize, f32)> {
     let mut candidates: Vec<_> = logits
         .iter()
         .zip(bias)
         .enumerate()
         .map(|(i, (&l, &b))| {
-            let prob = vector_sigmoid(l, arithmetic);
+            let prob = vector_sigmoid(l, Arithmetic::Fp32);
             (i, prob + b, prob)
         })
         .collect();
-    let total = if arithmetic == Arithmetic::Fp32 {
-        // ATen's CPU topk(sorted=false) leaves this partition in selection
-        // order. Its two 8-wide vectors are added before the horizontal sum.
-        partition_topk(&mut candidates);
-        (0..8)
-            .map(|i| candidates[i].2 + candidates[i + 8].2)
-            .sum::<f32>()
-    } else {
-        candidates.select_nth_unstable_by(TOP_K, |a, b| {
-            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-        });
-        candidates[..TOP_K]
-            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        candidates[..TOP_K].iter().map(|(_, _, p)| p).sum::<f32>()
-    } + 1e-20;
+    // HF keeps the router in FP32 for both backbones. CPU topk(sorted=false)
+    // supplies the reduction order. A one-bit change to an FP32 weight can
+    // move a trained expert output across its BF16 rounding midpoint.
+    partition_topk(&mut candidates);
+    let total = (0..8)
+        .map(|i| candidates[i].2 + candidates[i + 8].2)
+        .sum::<f32>()
+        + 1e-20;
     let chosen = &candidates[..TOP_K];
     chosen
         .iter()
         .map(|&(i, _, p)| (i, p / total * 3.998))
         .collect()
+}
+
+#[test]
+fn router_preserves_hf_unsorted_fp32_sum_for_bf16_expert_products() {
+    let logits: Vec<_> = (0..512)
+        .map(|i| (((i * 179 + 17) % 521) as f32 - 260.) / 64.)
+        .collect();
+    let bias: Vec<_> = (0..512)
+        .map(|i| (((i * 71 + 13) % 109) as f32 - 54.) / 512.)
+        .collect();
+    let result = route(&logits, &bias);
+    // Pinned HF sigmoid, unsorted top-k and (scores / scores.sum()) * 3.998.
+    let ids = [
+        477, 250, 253, 256, 445, 448, 451, 474, 52, 61, 58, 55, 480, 279, 471, 276,
+    ];
+    let weights = [
+        0x3e7f7d79, 0x3e800f06, 0x3e80eb9a, 0x3e819975, 0x3e7fdf3b, 0x3e80d2cd, 0x3e8185ef,
+        0x3e7d259b, 0x3e7e3d32, 0x3e81ac66, 0x3e8103ad, 0x3e802d88, 0x3e80ac32, 0x3e7d7862,
+        0x3e7a3351, 0x3e7a9b2f,
+    ];
+    for ((id, weight), (expected_id, bits)) in result.into_iter().zip(ids.into_iter().zip(weights))
+    {
+        assert_eq!((id, weight.to_bits()), (expected_id, bits));
+    }
 }
 
 // Median-of-three quickselect with the same pivot and tie ordering as the

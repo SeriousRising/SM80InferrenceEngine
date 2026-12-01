@@ -92,6 +92,10 @@ impl CheckedCapture {
     pub fn policy(&self) -> (Arithmetic, MathVersion) {
         self.policy
     }
+    /// Metadata from the same externally checksum-anchored bytes as the tensors.
+    pub fn metadata(&self) -> Result<Value, String> {
+        Ok(self.view()?.header["__metadata__"].clone())
+    }
     pub fn restore(&self) -> Result<Boundary, String> {
         Boundary::read_view(self.view()?, None, CHECKPOINT_CONTEXT)
     }
@@ -108,6 +112,36 @@ impl CheckedCapture {
             view.next_layer()?,
             view.token_count(CHECKPOINT_CONTEXT)?,
         )
+    }
+    /// Logical token positions visible to the last captured query of an indexed layer.
+    pub fn selected_tokens(&self, layer: usize) -> Result<Option<Vec<u32>>, String> {
+        if !crate::hy4_cache::DSA_LAYERS.contains(&layer) {
+            return Err(format!("Hy4 layer {layer} has no compressed indexer"));
+        }
+        let view = self.view()?;
+        let key = format!("layer.{layer}.selected");
+        let Some(spec) = view.header.get(&key) else {
+            return Ok(None);
+        };
+        if layer >= view.next_layer()? {
+            return Err(format!("{key} belongs to an unexecuted layer"));
+        }
+        let n = view.token_count(CHECKPOINT_CONTEXT)?;
+        let k = spec["shape"]
+            .get(0)
+            .and_then(Value::as_u64)
+            .filter(|&k| k <= n.min(2048) as u64)
+            .ok_or_else(|| format!("invalid count for {key}"))? as usize;
+        let mut ids = Vec::with_capacity(k);
+        let mut seen = std::collections::HashSet::with_capacity(k);
+        for word in view.tensor(&key, "I64", &[k], 8)?.chunks_exact(8) {
+            let id = i64::from_le_bytes(word.try_into().unwrap());
+            if id < 0 || id as u64 >= n as u64 || !seen.insert(id) {
+                return Err(format!("invalid logical token {id} in {key}"));
+            }
+            ids.push(id as u32);
+        }
+        Ok(Some(ids))
     }
     pub fn compare(&self, boundary: &Boundary) -> Result<(Value, bool), String> {
         let (mut report, pass) = boundary.compare_view(self.view()?)?;
