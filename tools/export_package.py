@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Export a contiguous range of Qwen4Exp GDN and QSA decoder layers into an sm80-exec/v2 package.
 
-The PLE n-gram table (~51 GB of FP8 rows) is not copied: each checkpoint shard tensor becomes a
+Select `--kind hy4_flash --reference-weights` for the pinned Hy4 rank and DFly2 packages.
+
+The Qwen PLE n-gram table (~51 GB of FP8 rows) is not copied: each checkpoint shard tensor becomes a
 `host_tensor` record naming its original safetensors file, byte range and SHA-256. The executor
 maps those files read-only and checks every hash before use. `--embedding` (ranges starting at
 layer 0, PP rank 0) adds the BF16 token embedding the same way, as host tensor
@@ -84,10 +86,10 @@ class ExportError(Exception):
 _FILE_HASHES = {}
 
 
-def sha256_file(path):
+def sha256_file(path, *, fresh=False):
     stat = os.stat(path)
     key = (str(path), stat.st_size, stat.st_mtime_ns)
-    if key not in _FILE_HASHES:
+    if fresh or key not in _FILE_HASHES:
         digest = hashlib.sha256()
         with open(path, "rb") as source:
             for chunk in iter(lambda: source.read(CHUNK_BYTES), b""):
@@ -129,10 +131,21 @@ class Shard:
     def __init__(self, path):
         self.path = path
         self.handle = open(path, "rb")
+        try:
+            self._read_header()
+        except BaseException:
+            self.handle.close()
+            raise
+
+    def _read_header(self):
+        path = self.path
         header_length_bytes = self.handle.read(8)
         if len(header_length_bytes) != 8:
             raise ExportError(f"truncated safetensors header: {path}")
         header_length = struct.unpack("<Q", header_length_bytes)[0]
+        file_size = os.fstat(self.handle.fileno()).st_size
+        if header_length > min(file_size - 8, 100_000_000):
+            raise ExportError(f"invalid safetensors header length: {path}")
         header_bytes = self.handle.read(header_length)
         if len(header_bytes) != header_length:
             raise ExportError(f"truncated safetensors JSON header: {path}")
@@ -142,7 +155,6 @@ class Shard:
             raise ExportError(f"invalid safetensors JSON header: {path}: {error}") from error
         self.data_start = 8 + header_length
         self.entries = {}
-        file_size = os.fstat(self.handle.fileno()).st_size
         for name, entry in self.header.items():
             if name == "__metadata__":
                 continue
@@ -193,13 +205,18 @@ class SourceTensor:
 
 
 class Checkpoint:
-    def __init__(self, root):
+    def __init__(self, root, *, metadata_hashes=None):
         self.root = Path(root)
         self.config_bytes = (self.root / "config.json").read_bytes()
         try:
+            index_bytes = (self.root / "model.safetensors.index.json").read_bytes()
+            if metadata_hashes is not None:
+                for filename, data in (("config.json", self.config_bytes),
+                                       ("model.safetensors.index.json", index_bytes)):
+                    if hashlib.sha256(data).hexdigest() != metadata_hashes[filename]:
+                        raise ExportError(f"{filename} does not match the pinned revision")
             self.config = json.loads(self.config_bytes)
-            with open(self.root / "model.safetensors.index.json", "rb") as source:
-                self.weight_map = json.load(source)["weight_map"]
+            self.weight_map = json.loads(index_bytes)["weight_map"]
         except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ExportError(f"invalid checkpoint metadata: {error}") from error
         self.shards = {}
@@ -1112,11 +1129,16 @@ def manifest_lines(
 
 
 def build_manifest(checkpoint, tensors, host, device, layers, project_root, force_hybrid=False):
+    return render_manifest(tensors, lambda size: manifest_lines(
+        checkpoint, tensors, host, device, layers, size, project_root, force_hybrid
+    ))
+
+
+def render_manifest(tensors, records):
+    """Resolve absolute inline offsets and file size in the ASCII manifest."""
     file_bytes = 0
     for _ in range(100):
-        lines = manifest_lines(
-            checkpoint, tensors, host, device, layers, file_bytes, project_root, force_hybrid
-        )
+        lines = records(file_bytes)
         header_len = len("\n".join(lines).encode("ascii")) + 1
         if tensors:
             offset = align(header_len)
@@ -1130,6 +1152,38 @@ def build_manifest(checkpoint, tensors, host, device, layers, project_root, forc
             return ("\n".join(lines) + "\n").encode("ascii")
         file_bytes = new_file_bytes
     raise ExportError("manifest offsets did not converge")
+
+
+def write_package(output, tensors, header):
+    if tensors and tensors[0].offset != align(len(header)):
+        raise ExportError("internal manifest alignment error")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(header)
+            for tensor in tensors:
+                if target.tell() > tensor.offset:
+                    raise ExportError(f"tensor overlap while writing {tensor.name}")
+                target.write(bytes(tensor.offset - target.tell()))
+                digest = hashlib.sha256()
+                for chunk in tensor.chunker():
+                    digest.update(chunk)
+                    target.write(chunk)
+                if digest.hexdigest() != tensor.sha256:
+                    raise ExportError(f"source changed during export: {tensor.name}")
+            expected_size = (
+                tensors[-1].offset + tensors[-1].byte_length if tensors else len(header)
+            )
+            if target.tell() != expected_size:
+                raise ExportError("package size mismatch while writing")
+        os.replace(temporary, output)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def export_package(
@@ -1218,35 +1272,7 @@ def export_package(
         header = build_manifest(
             checkpoint, tensors, host, device, layers, project_root, force_hybrid=mtp_package
         )
-        if tensors and tensors[0].offset != align(len(header)):
-            raise ExportError("internal manifest alignment error")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
-        try:
-            with os.fdopen(descriptor, "wb") as target:
-                target.write(header)
-                for tensor in tensors:
-                    if target.tell() > tensor.offset:
-                        raise ExportError(f"tensor overlap while writing {tensor.name}")
-                    target.write(bytes(tensor.offset - target.tell()))
-                    digest = hashlib.sha256()
-                    for chunk in tensor.chunker():
-                        digest.update(chunk)
-                        target.write(chunk)
-                    if digest.hexdigest() != tensor.sha256:
-                        raise ExportError(f"source changed during export: {tensor.name}")
-                expected_size = (
-                    tensors[-1].offset + tensors[-1].byte_length if tensors else len(header)
-                )
-                if target.tell() != expected_size:
-                    raise ExportError("package size mismatch while writing")
-            os.replace(temporary, output)
-        except Exception:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
-            raise
+        write_package(output, tensors, header)
         return {
             "file_bytes": output.stat().st_size,
             "output": str(output),
@@ -1262,6 +1288,13 @@ def export_package(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kind", choices=("qwen", "hy4_flash"), default="qwen",
+                        help="Hy4 export writes rank0.ref.qep, rank1.ref.qep and dfly2.ref.qep to --output")
+    parser.add_argument("--hy4-part", choices=("rank0", "rank1", "dfly2"),
+                        help="write one Hy4 reference package to the --output file")
+    parser.add_argument("--pp-split", type=int, help="first target layer on Hy4 rank 1 (default 22)")
+    parser.add_argument("--w8-head", action="store_true",
+                        help="also embed derived per-row W8A16 lm_head weights on Hy4 rank 1")
     parser.add_argument("--layer", type=int, help="one layer (same as --layers N)")
     parser.add_argument("--layers", help="inclusive layer range such as 0-2")
     parser.add_argument("--checkpoint", required=True)
@@ -1276,6 +1309,23 @@ def main():
         help="export the executable MTP drafter package (layer 48; no --layer/--layers)",
     )
     args = parser.parse_args()
+    if args.kind == "hy4_flash":
+        from hy4_package import ExportError as Hy4ExportError, export_hy4
+
+        if not args.reference_weights:
+            parser.error("--kind hy4_flash requires --reference-weights")
+        if (args.layer is not None or args.layers is not None or args.embedding or args.head
+                or args.mtp or args.mtp_package):
+            parser.error("Hy4 selects its tensors by --hy4-part and --pp-split")
+        try:
+            result = export_hy4(args.checkpoint, args.output, args.hy4_part,
+                                22 if args.pp_split is None else args.pp_split, args.w8_head)
+        except (Hy4ExportError, ValueError, OSError) as error:
+            parser.exit(1, f"export failed: {error}\n")
+        print(json.dumps(result, sort_keys=True))
+        return
+    if args.hy4_part or args.pp_split is not None or args.w8_head:
+        parser.error("--hy4-part, --pp-split and --w8-head require --kind hy4_flash")
     if args.mtp_package:
         if args.layer is not None or args.layers is not None:
             parser.error("--mtp-package takes no --layer/--layers")

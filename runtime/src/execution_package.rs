@@ -5,6 +5,9 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::os::unix::fs::FileExt;
 
+#[path = "package/hy4.rs"]
+pub mod hy4;
+
 pub const FORMAT_VERSION: &str = "sm80-exec/v2";
 pub const FORMAT_VERSION_V3: &str = "sm80-exec/v3";
 pub const TENSOR_ALIGNMENT: u64 = 256;
@@ -233,6 +236,7 @@ pub enum ExecutionShape {
     QsaDecode(QsaDecodeShape),
     /// A layer range mixing GDN and QSA layers; each layer's kind follows from its tensors.
     HybridDecode(GdnDecodeShape),
+    Hy4Flash(hy4::Shape),
 }
 
 impl ExecutionShape {
@@ -240,12 +244,13 @@ impl ExecutionShape {
     pub fn layer_range(self) -> Option<GdnDecodeShape> {
         match self {
             Self::GdnDecode(shape) | Self::HybridDecode(shape) => Some(shape),
-            Self::QsaDecode(_) => None,
+            Self::QsaDecode(_) | Self::Hy4Flash(_) => None,
         }
     }
 
     fn required_states(self) -> &'static [&'static str] {
         match self {
+            Self::Hy4Flash(_) => &[],
             Self::GdnDecode(_) => &["gdn_conv", "gdn_recurrent", "hc_streams", "position"],
             Self::QsaDecode(_) => &[
                 "qsa_key",
@@ -270,6 +275,7 @@ impl ExecutionShape {
 
     fn required_tolerances(self) -> &'static [&'static str] {
         match self {
+            Self::Hy4Flash(_) => &[],
             Self::GdnDecode(_) => &[
                 "layer_output",
                 "gdn_recurrent",
@@ -422,6 +428,16 @@ pub type TensorWithHost<'a> = (DType, &'a [NonZeroU64], Layout, Cow<'a, [u8]>);
 
 impl<'a> ExecutionPackage<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, PackageError> {
+        Self::parse_inner(bytes, None)
+    }
+
+    /// Hash the exact manifest through `end\n` against an independently supplied digest.
+    /// Hy4 reference packages require this entry point.
+    pub fn parse_with_manifest_sha256(bytes: &'a [u8], digest: &str) -> Result<Self, PackageError> {
+        Self::parse_inner(bytes, Some(Sha256::parse(digest, 1)?))
+    }
+
+    fn parse_inner(bytes: &'a [u8], expected: Option<Sha256>) -> Result<Self, PackageError> {
         let marker = b"end\n";
         let header_bytes = bytes
             .windows(marker.len())
@@ -431,6 +447,9 @@ impl<'a> ExecutionPackage<'a> {
                     .then_some(position + marker.len())
             })
             .ok_or(PackageError::MissingEnd)?;
+        if expected.is_some_and(|digest| sha256(&bytes[..header_bytes]) != digest) {
+            return Err(PackageError::HashMismatch("manifest".to_owned()));
+        }
         let text = std::str::from_utf8(&bytes[..header_bytes])
             .map_err(|_| PackageError::NonUtf8Manifest)?;
         if !text.is_ascii() {
@@ -550,6 +569,12 @@ impl<'a> ExecutionPackage<'a> {
                     }
                     let kind = fields[1];
                     match kind {
+                        "hy4_flash" if !is_v3 => {
+                            expect_fields(&fields, 5, line_number)?;
+                            shape = Some(ExecutionShape::Hy4Flash(hy4::Shape::parse(
+                                fields[2], fields[3], fields[4],
+                            )?));
+                        }
                         "gdn_decode" | "qsa_decode" | "hybrid_decode" => {
                             expect_fields(&fields, 6, line_number)?;
                             let (first_layer, last_layer) = match fields[2].split_once('-') {
@@ -676,7 +701,11 @@ impl<'a> ExecutionPackage<'a> {
                     device_tensors.push(DeviceTensorDescriptor {
                         name: fields[1].to_owned(),
                         dtype: DType::parse(fields[2], line_number)?,
-                        shape: parse_shape(fields[3], line_number)?,
+                        shape: if fields[3] == "scalar" {
+                            Vec::new()
+                        } else {
+                            parse_shape(fields[3], line_number)?
+                        },
                         layout: parse_versioned_layout(fields[4])?,
                         range_count: parse_number(fields[5], line_number)?,
                         zero_tail_bytes: parse_number(fields[6], line_number)?,
@@ -750,6 +779,24 @@ impl<'a> ExecutionPackage<'a> {
             declared_tensor_count: declared_tensor_count
                 .ok_or(PackageError::MissingRecord("tensor_count"))?,
         };
+        match manifest.shape {
+            ExecutionShape::Hy4Flash(_) if expected.is_none() => {
+                return Err(PackageError::MissingRecord(
+                    "independent Hy4 manifest SHA-256",
+                ));
+            }
+            ExecutionShape::Hy4Flash(_) => {}
+            _ if manifest
+                .device_tensors
+                .iter()
+                .any(|tensor| tensor.shape.is_empty()) =>
+            {
+                return Err(PackageError::InvalidShape(
+                    "scalar outside hy4_flash".to_owned(),
+                ));
+            }
+            _ => {}
+        }
         if alignment.is_none() {
             return Err(PackageError::MissingRecord("alignment"));
         }
@@ -925,7 +972,9 @@ impl<'a> ExecutionPackage<'a> {
         if self.manifest.model.checkpoint_shards.is_empty() {
             return Err(PackageError::MissingRecord("checkpoint"));
         }
-        if self.manifest.kernels.is_empty() {
+        if self.manifest.kernels.is_empty()
+            && !matches!(self.manifest.shape, ExecutionShape::Hy4Flash(_))
+        {
             return Err(PackageError::MissingRecord("kernel"));
         }
         ensure_unique(
@@ -1137,6 +1186,9 @@ impl<'a> ExecutionPackage<'a> {
                 });
             }
         }
+        if let ExecutionShape::Hy4Flash(shape) = self.manifest.shape {
+            hy4::validate_manifest(&self.manifest, shape, self.header_bytes)?;
+        }
         Ok(())
     }
 }
@@ -1191,43 +1243,73 @@ impl<'a> ValidatedPackage<'a> {
         name: &str,
         host: Option<&'b crate::host_tensors::HostTensors>,
     ) -> Option<TensorWithHost<'b>> {
+        self.read_tensor_with_host(name, host).ok().flatten()
+    }
+
+    fn read_tensor_with_host<'b>(
+        &'b self,
+        name: &str,
+        host: Option<&'b crate::host_tensors::HostTensors>,
+    ) -> Result<Option<TensorWithHost<'b>>, crate::host_tensors::HostTensorError> {
+        use crate::host_tensors::HostTensorError;
         if let Some((descriptor, bytes)) = self.tensor(name) {
-            return Some((
+            return Ok(Some((
                 descriptor.dtype,
                 &descriptor.shape,
                 descriptor.layout,
                 Cow::Borrowed(bytes),
-            ));
+            )));
         }
-        let host = host?;
+        let Some(host) = host else { return Ok(None) };
+        let hy4 = matches!(self.manifest.shape, ExecutionShape::Hy4Flash(_));
         if let Some((descriptor, bytes)) = host.get(name) {
-            return Some((
+            if hy4 && !self.manifest.host_tensors.contains(descriptor) {
+                return Err(HostTensorError::Package(PackageError::InvalidShape(
+                    name.to_owned(),
+                )));
+            }
+            return Ok(Some((
                 descriptor.dtype,
                 descriptor.shape.as_slice(),
                 descriptor.layout,
                 Cow::Borrowed(bytes),
-            ));
+            )));
         }
-        let (descriptor, ranges) = host.device(name)?;
+        let Some((descriptor, ranges)) = host.device(name) else {
+            return Ok(None);
+        };
+        if hy4 && !self.manifest.device_tensors.contains(descriptor) {
+            return Err(HostTensorError::Package(PackageError::InvalidShape(
+                name.to_owned(),
+            )));
+        }
         let mut bytes = Vec::with_capacity(
             ranges.iter().map(|range| range.byte_length).sum::<usize>()
                 + descriptor.zero_tail_bytes as usize,
         );
-        for range in ranges {
+        for (range, expected) in ranges.into_iter().zip(&descriptor.ranges) {
             let start = bytes.len();
             bytes.resize(start + range.byte_length, 0);
             range
                 .file
                 .read_exact_at(&mut bytes[start..], range.offset)
-                .ok()?;
+                .map_err(|source| HostTensorError::Io {
+                    path: range.path.to_owned(),
+                    source,
+                })?;
+            if hy4 && sha256(&bytes[start..]) != expected.sha256 {
+                return Err(HostTensorError::Package(PackageError::HashMismatch(
+                    name.to_owned(),
+                )));
+            }
         }
         bytes.resize(bytes.len() + descriptor.zero_tail_bytes as usize, 0);
-        Some((
+        Ok(Some((
             descriptor.dtype,
             descriptor.shape.as_slice(),
             descriptor.layout,
             Cow::Owned(bytes),
-        ))
+        )))
     }
 }
 
