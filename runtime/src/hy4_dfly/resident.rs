@@ -59,10 +59,13 @@ fn upload<'c, T: Element>(
 }
 
 const KV_ROWS: usize = MAX_SELECTED + BLOCK;
-const TOP_ROWS: usize = VOCAB.div_ceil(512) * TOP_K_MAX;
-// Draw/argmax arrays followed by five (count, [id,q_bits] * 64) records.
+// Narrow records retain the physically qualified (count, [id,q_bits] * 64)
+// format. Wide records contain five draws, five argmax IDs, five cumulative
+// support sizes, then only the actual (id,q_bits) pairs in proposal order.
 const DIST_WORDS: usize = 1 + 2 * TOP_K_MAX;
-const PROPOSAL_WORDS: usize = SLOTS * (2 + DIST_WORDS);
+const NARROW_WORDS: usize = SLOTS * (2 + DIST_WORDS);
+const WIDE_HEADER: usize = 3 * SLOTS;
+const PROPOSAL_WORDS: usize = WIDE_HEADER + 2 * SLOTS * VOCAB;
 pub const EMBEDDING_BYTES: u64 = (VOCAB * HIDDEN * size_of::<u16>()) as u64;
 
 macro_rules! scratch_buffers {
@@ -72,11 +75,11 @@ macro_rules! scratch_buffers {
             shortlist: [DeviceBuffer<'c,u64>; 2],
         }
         impl<'c> Scratch<'c> {
-            const BYTES: u64 = (2 * TOP_ROWS * size_of::<u64>() $( + $count * size_of::<$ty>() )+) as u64;
+            const BYTES: u64 = (2 * VOCAB * size_of::<u64>() $( + $count * size_of::<$ty>() )+) as u64;
             fn new(ctx: &'c Context) -> Result<Self,String> {
                 Ok(Self {
                     $( $field: ctx.allocate::<$ty>($count).map_err(err)?, )+
-                    shortlist: [ctx.allocate(TOP_ROWS).map_err(err)?,ctx.allocate(TOP_ROWS).map_err(err)?],
+                    shortlist: [ctx.allocate(VOCAB).map_err(err)?,ctx.allocate(VOCAB).map_err(err)?],
                 })
             }
         }
@@ -91,7 +94,7 @@ scratch_buffers! {
     gate:u16=BLOCK*INNER, up:u16=BLOCK*INNER, dequant:u16=INNER*HIDDEN,
     cosine:f32=BLOCK*ROPE/2, sine:f32=BLOCK*ROPE/2, pages:u32=MAX_POSITIONS/PAGE,
     selected:i32=MAX_SELECTED, selected_count:i32=1, confidence:f32=SLOTS,
-    head_input:f32=HIDDEN, logits:f32=VOCAB, proposal:u64=PROPOSAL_WORDS,
+    head_input:f32=HIDDEN, logits:f32=VOCAB, proposal:u64=PROPOSAL_WORDS, weights:f64=VOCAB+1,
 }
 
 /// Exact rank-1 DFly allocations at load, excluding the target-owned head/cache,
@@ -225,6 +228,7 @@ struct DeviceSampler<'a, 'c> {
     logits: &'a DeviceBuffer<'c, f32>,
     shortlist: &'a [DeviceBuffer<'c, u64>; 2],
     proposal: &'a DeviceBuffer<'c, u64>,
+    weights: &'a DeviceBuffer<'c, f64>,
 }
 
 impl<'c> DeviceSampler<'_, 'c> {
@@ -259,7 +263,80 @@ impl<'c> DeviceSampler<'_, 'c> {
         Ok(&self.shortlist[index])
     }
 
+    fn choose_wide(&self, slot: usize, position: u64, sampling: &Sampling) -> Result<(), String> {
+        let n = VOCAB as i32;
+        let k = sampling.top_k as i32;
+        let launch = |name, blocks: usize, args: &[KernelArg<'c, '_>]| {
+            self.kernels
+                .launch(self.stream, name, [blocks as u32, 1, 1], args)
+        };
+        launch(
+            "dfly_sort_tiles",
+            VOCAB.div_ceil(512),
+            &[self.logits.as_arg(), self.shortlist[0].as_arg(), n.into()],
+        )?;
+        let mut source = 0;
+        let mut run = 512;
+        while run < VOCAB {
+            launch(
+                "dfly_merge_runs",
+                VOCAB.div_ceil(128),
+                &[
+                    self.shortlist[source].as_arg(),
+                    self.shortlist[1 - source].as_arg(),
+                    (run as i32).into(),
+                    n.into(),
+                ],
+            )?;
+            source = 1 - source;
+            run *= 2;
+        }
+        let sorted = &self.shortlist[source];
+        let blocks = (k as usize).div_ceil(128);
+        launch(
+            "dfly_wide_weights",
+            blocks,
+            &[
+                sorted.as_arg(),
+                self.logits.as_arg(),
+                self.weights.as_arg(),
+                sampling.temperature.into(),
+                k.into(),
+            ],
+        )?;
+        launch(
+            "dfly_wide_choose",
+            1,
+            &[
+                sorted.as_arg(),
+                self.logits.as_arg(),
+                self.weights.as_arg(),
+                self.proposal.as_arg(),
+                (slot as i32).into(),
+                n.into(),
+                k.into(),
+                sampling.top_p.into(),
+                sampling.seed.into(),
+                position.into(),
+            ],
+        )?;
+        launch(
+            "dfly_wide_pack",
+            blocks,
+            &[
+                sorted.as_arg(),
+                self.weights.as_arg(),
+                self.proposal.as_arg(),
+                (slot as i32).into(),
+                n.into(),
+            ],
+        )
+    }
+
     fn choose(&self, i: usize, position: u64, sampling: &Sampling) -> Result<(), String> {
+        if !sampling.is_greedy() && sampling.top_k as usize > TOP_K_MAX {
+            return self.choose_wide(i, position, sampling);
+        }
         let top = self.shortlist()?;
         self.kernels.launch(
             self.stream,
@@ -856,7 +933,7 @@ impl<'c> DeviceRun<'_, 'c> {
             HIDDEN,
             HEADS * QK,
         )?;
-        if let Some(tr) = trace.as_deref_mut() {
+        if let Some(tr) = trace {
             self.trace_projection(tr, layer, "o_proj", (&s.up, HEADS * QK), (&s.delta, HIDDEN))?;
         }
         self.norm(
@@ -1076,6 +1153,7 @@ impl<'c> DeviceRun<'_, 'c> {
                 logits: &s.logits,
                 shortlist: &s.shortlist,
                 proposal: &s.proposal,
+                weights: &s.weights,
             }
             .choose(i, (at + i + 1) as u64, &sampling)?;
             if trace.is_some() {
@@ -1100,17 +1178,8 @@ impl<'c> DeviceRun<'_, 'c> {
                 logits.extend_from_slice(l.as_slice().map_err(err)?);
             }
         }
-        let words = if sampling.is_greedy() {
-            SLOTS
-        } else {
-            PROPOSAL_WORDS
-        };
-        let host = self.model.ctx.allocate_pinned::<u64>(words).map_err(err)?;
-        self.stream
-            .copy_to_host_range(&s.proposal, 0, &host)
-            .map_err(err)?;
-        let packed = host.as_slice().map_err(err)?;
-        let proposals = unpack(packed, at, &sampling)?;
+        let packed = read_record(self.model.ctx, self.stream, &s.proposal, &sampling)?;
+        let proposals = unpack(&packed, at, &sampling)?;
         if let Some(tr) = trace {
             let greedy_ids = (0..SLOTS)
                 .map(|i| {
@@ -1163,6 +1232,52 @@ impl<'c> DeviceRun<'_, 'c> {
     }
 }
 
+fn wide_ends(header: &[u64], k: usize) -> Result<[usize; SLOTS], String> {
+    let mut ends = [0usize; SLOTS];
+    let mut prev = 0;
+    for (i, end) in ends.iter_mut().enumerate() {
+        *end = header
+            .get(2 * SLOTS + i)
+            .and_then(|v| usize::try_from(*v).ok())
+            .ok_or("invalid DFly support offset")?;
+        if end.checked_sub(prev).is_none_or(|n| n == 0 || n > k) {
+            return Err("invalid DFly proposal support extent".into());
+        }
+        prev = *end;
+    }
+    Ok(ends)
+}
+
+fn read_record<'c>(
+    ctx: &'c Context,
+    stream: &Stream<'c>,
+    source: &DeviceBuffer<'c, u64>,
+    s: &Sampling,
+) -> Result<Vec<u64>, String> {
+    let wide = !s.is_greedy() && s.top_k as usize > TOP_K_MAX;
+    let n = if s.is_greedy() {
+        SLOTS
+    } else if wide {
+        WIDE_HEADER
+    } else {
+        NARROW_WORDS
+    };
+    let header = ctx.allocate_pinned::<u64>(n).map_err(err)?;
+    stream.copy_to_host_range(source, 0, &header).map_err(err)?;
+    let mut words = header.as_slice().map_err(err)?.to_vec();
+    if wide {
+        let ends = wide_ends(&words, s.top_k as usize)?;
+        let payload = ctx
+            .allocate_pinned::<u64>(2 * ends[SLOTS - 1])
+            .map_err(err)?;
+        stream
+            .copy_to_host_range(source, WIDE_HEADER, &payload)
+            .map_err(err)?;
+        words.extend_from_slice(payload.as_slice().map_err(err)?);
+    }
+    Ok(words)
+}
+
 fn unpack(
     words: &[u64],
     at: usize,
@@ -1175,32 +1290,54 @@ fn unpack(
             .filter(|&id| id < VOCAB as i32)
             .ok_or("invalid device DFly draw or missing captured embedding")
     };
-    if words.len() != if s.is_greedy() { SLOTS } else { PROPOSAL_WORDS } {
+    let wide = !s.is_greedy() && s.top_k as usize > TOP_K_MAX;
+    let ends = if wide {
+        wide_ends(words, s.top_k as usize)?
+    } else {
+        [0; SLOTS]
+    };
+    let expected = if s.is_greedy() {
+        SLOTS
+    } else if wide {
+        WIDE_HEADER + 2 * ends[SLOTS - 1]
+    } else {
+        NARROW_WORDS
+    };
+    if words.len() != expected {
         return Err("invalid device DFly proposal record length".into());
     }
     let mut proposals = Vec::with_capacity(SLOTS);
+    let mut seen = vec![0u8; if s.is_greedy() { 0 } else { VOCAB }];
     for i in 0..SLOTS {
         let token = id(words[i])?;
         let q = if s.is_greedy() {
             vec![(token, 1.)]
         } else {
             id(words[SLOTS + i])?;
-            let row = &words[2 * SLOTS + i * DIST_WORDS..][..DIST_WORDS];
-            let n = usize::try_from(row[0])
-                .ok()
-                .filter(|n| (1..=TOP_K_MAX.min(s.top_k as usize)).contains(n))
-                .ok_or("invalid device DFly nucleus size")?;
-            let mut result = Vec::with_capacity(n);
-            for pair in row[1..1 + 2 * n].chunks_exact(2) {
+            let pairs = if wide {
+                let start = if i == 0 { 0 } else { ends[i - 1] };
+                &words[WIDE_HEADER + 2 * start..WIDE_HEADER + 2 * ends[i]]
+            } else {
+                let row = &words[2 * SLOTS + i * DIST_WORDS..][..DIST_WORDS];
+                let n = usize::try_from(row[0])
+                    .ok()
+                    .filter(|n| (1..=TOP_K_MAX.min(s.top_k as usize)).contains(n))
+                    .ok_or("invalid device DFly nucleus size")?;
+                &row[1..1 + 2 * n]
+            };
+            let mut result = Vec::with_capacity(pairs.len() / 2);
+            for pair in pairs.as_chunks::<2>().0 {
                 let t = id(pair[0])?;
                 let p = f64::from_bits(pair[1]);
-                if !(0.0..=1.0).contains(&p) || result.iter().any(|&(seen, _)| seen == t) {
+                if !(0.0..=1.0).contains(&p) || seen[t as usize] == i as u8 + 1 {
                     return Err("invalid device DFly probability".into());
                 }
+                seen[t as usize] = i as u8 + 1;
                 result.push((t, p));
             }
             if !result.iter().any(|&(t, p)| t == token && p > 0.)
-                || (result.iter().map(|&(_, p)| p).sum::<f64>() - 1.).abs() > 1e-12
+                || (result.iter().map(|&(_, p)| p).sum::<f64>() - 1.).abs()
+                    > (2. * result.len() as f64 * f64::EPSILON).max(1e-12)
             {
                 return Err("device DFly draw outside reported distribution".into());
             }
@@ -1250,8 +1387,8 @@ mod memory_tests {
     fn preflight_sizes_full_replica_compact_rows_and_fixture_allocations() {
         let full = DflyMemoryPlan::for_embeddings(719_545_666, None).unwrap();
         assert_eq!(full.embedding_bytes, 742_391_808);
-        assert_eq!(full.workspace_bytes, 119_174_160);
-        assert_eq!(full.device_bytes, 1_581_111_634);
+        assert_eq!(full.workspace_bytes, 131_493_912);
+        assert_eq!(full.device_bytes, 1_593_431_386);
         let compact = DflyMemoryPlan::for_embeddings(full.native_weights_bytes, Some(3)).unwrap();
         assert_eq!(compact.embedding_bytes, (3 * HIDDEN * 2 + VOCAB * 4) as u64);
         let extra = EMBEDDING_BYTES + 1_000_000;

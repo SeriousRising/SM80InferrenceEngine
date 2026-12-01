@@ -1,8 +1,11 @@
 use super::*;
 use crate::hy4_cache::{HIDDEN_BYTES, Span};
 use crate::serve::engine::{BatchEvent, BatchedEngine, GroupMember};
+use crate::serve::openai::{HY4_MODEL_CARD, SamplingPolicy};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+#[path = "nvtx_tests.rs"]
+mod nvtx_tests;
 
 fn opts(args: &[&str]) -> Result<Options, String> {
     Options::parse(args.iter().map(|s| s.to_string()).collect())
@@ -21,12 +24,16 @@ fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
             (ctx, slots, batch)
         );
         assert!(!o.execute);
+        assert!(!o.nvtx);
         assert!(!o.tiled_prefill);
         assert_eq!(o.arithmetic(), "native");
         assert!(o.serve.thinking);
         assert_eq!(
             o.serve.sampling_policy(),
-            super::super::SamplingPolicy::flags(Sampling::GREEDY)
+            SamplingPolicy::flags(Sampling {
+                temperature: 0.,
+                ..HY4_MODEL_CARD
+            })
         );
         assert!(
             CacheLayout::new(ctx, slots, 0, o.prefill_chunk)
@@ -44,6 +51,7 @@ fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
         "B"
     );
     assert!(opts(&["--hy4-tiled-prefill"]).unwrap().tiled_prefill);
+    assert!(opts(&["--hy4-nvtx"]).unwrap().nvtx);
     assert_eq!(
         opts(&["--hy4-fidelity"]).unwrap().arithmetic(),
         "ordered-fidelity"
@@ -93,6 +101,79 @@ fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
     }
 }
 
+#[test]
+fn cli_resolves_full_vocabulary_and_hy4_card_for_all_profiles() {
+    for profile in ["A", "1M", "B"] {
+        for thinking in ["high", "no_think"] {
+            let config = opts(&[
+                "--profile",
+                profile,
+                "--thinking",
+                thinking,
+                "--model-card-sampling",
+            ])
+            .unwrap()
+            .serve;
+            assert_eq!(
+                config.sampling_policy(),
+                SamplingPolicy::flags(HY4_MODEL_CARD)
+            );
+        }
+    }
+    for (raw, width) in [
+        ("-1", 120832),
+        ("0", 120832),
+        ("1", 1),
+        ("64", 64),
+        ("65", 65),
+        ("120832", 120832),
+    ] {
+        let config = opts(&["--temperature", "0.7", "--top-p", "0.8", "--top-k", raw])
+            .unwrap()
+            .serve;
+        assert_eq!(
+            config.sampling,
+            Sampling {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: width,
+                ..Sampling::GREEDY
+            }
+        );
+    }
+    for invalid in [
+        &["--temperature", "nan"][..],
+        &["--temperature", "-1"],
+        &["--temperature", "1e-80"],
+        &["--temperature", "1e-999"],
+        &["--temperature", "100.01"],
+        &["--top-p", "1e-60"],
+        &["--top-p", "1.1"],
+        &["--top-k", "-2"],
+        &["--top-k", "120833"],
+        &["--model-card-sampling", "--top-k", "64"],
+        &["--temperature", "0", "--model-card-sampling"],
+    ] {
+        assert!(opts(invalid).is_err(), "{invalid:?}");
+    }
+    assert_eq!(
+        opts(&["--temperature", "-0.0e-999"])
+            .unwrap()
+            .serve
+            .sampling
+            .temperature,
+        0.
+    );
+}
+
+#[derive(Clone, Copy, Default)]
+enum TestHead {
+    #[default]
+    Consecutive,
+    Wide,
+    RewardSeen,
+}
+
 #[derive(Default)]
 struct Audit {
     runs: Vec<(usize, usize, Vec<u32>)>,
@@ -104,6 +185,7 @@ struct Audit {
     copies_until_failure: Option<usize>,
     completed_after_arm: usize,
     cancel_during_pair: Option<Arc<std::sync::atomic::AtomicBool>>,
+    head: TestHead,
 }
 
 // The test target stores one word in each simulated hidden row. Committed positions, prefix
@@ -147,19 +229,48 @@ impl CacheIo for TestTarget {
     }
 }
 
-fn logits(token: i32) -> Vec<f32> {
-    let mut scores = vec![-100.; crate::executor::hy4::VOCAB];
-    scores[token as usize] = 2.;
-    scores[(token + 1) as usize] = 1.9;
+fn logits(head: TestHead, token: i32) -> Vec<f32> {
+    let vocab = crate::executor::hy4::VOCAB;
+    let mut scores = vec![f32::NEG_INFINITY; vocab];
+    match head {
+        TestHead::Consecutive => {
+            scores.fill(-100.);
+            scores[token as usize] = 2.;
+            scores[(token + 1) as usize] = 1.9;
+        }
+        TestHead::Wide => {
+            scores[..64].fill(0.);
+            scores[vocab - 64..].fill(0.);
+        }
+        TestHead::RewardSeen if token == 42 => scores[5000] = 0.,
+        TestHead::RewardSeen => {
+            scores[..64].fill(1.);
+            scores[5000] = 0.;
+        }
+    }
     scores
 }
 
 impl Target for TestTarget {
-    fn forward_pair(
+    fn copy_scoped<G>(
+        &mut self,
+        ops: &[CopyOp],
+        mut enter: impl FnMut(usize) -> G,
+    ) -> Result<(), String> {
+        for run in ops.chunk_by(|a, b| a.src.rank == b.src.rank) {
+            let rank = run[0].src.rank;
+            let _range = enter(rank);
+            nvtx_tests::submission("cache", rank, None);
+            self.copy(run)?;
+        }
+        Ok(())
+    }
+    fn forward_pair<G>(
         &mut self,
         a: &TargetPlan<'_>,
         b: &TargetPlan<'_>,
         head: HeadRows,
+        mut enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<[Vec<f32>; 2], String> {
         assert_ne!(a.slot_index(), b.slot_index());
         let mut audit = self.audit.lock().unwrap();
@@ -172,9 +283,70 @@ impl Target for TestTarget {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         drop(audit);
-        Ok([self.forward(a, head)?, self.forward(b, head)?])
+        for (plan, rank) in [(a, 0), (a, 1), (b, 0)] {
+            let _range = enter(plan.ticket(), rank);
+            nvtx_tests::submission("layers", rank, Some(plan.slot_index()));
+        }
+        let left = {
+            let _range = enter(a.ticket(), 1);
+            nvtx_tests::submission("head", 1, Some(a.slot_index()));
+            self.rows(a, head)?
+        };
+        let _range = enter(b.ticket(), 1);
+        nvtx_tests::submission("layers", 1, Some(b.slot_index()));
+        Ok([left, self.rows(b, head)?])
     }
-    fn forward(&mut self, plan: &TargetPlan<'_>, head: HeadRows) -> Result<Vec<f32>, String> {
+    fn forward<G>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        head: HeadRows,
+        mut enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<Vec<f32>, String> {
+        {
+            let _range = enter(plan.ticket(), 0);
+            nvtx_tests::submission("layers", 0, Some(plan.slot_index()));
+        }
+        let _range = enter(plan.ticket(), 1);
+        nvtx_tests::submission("layers", 1, Some(plan.slot_index()));
+        self.rows(plan, head)
+    }
+    fn restored_head(&mut self, past: &Committed<'_>) -> Result<Vec<f32>, String> {
+        nvtx_tests::submission("restored_head", 1, Some(past.slot_index()));
+        let mut audit = self.audit.lock().unwrap();
+        audit.restored.push(past.len());
+        let span = past.hidden().ok_or("missing committed hidden")?;
+        self.words
+            .get(&(span.rank, span.offset))
+            .copied()
+            .map(|token| logits(audit.head, token))
+            .ok_or("missing copied hidden".into())
+    }
+    fn set_routing_trace(&mut self, _: bool) {}
+    fn take_routing_trace(&mut self, _: crate::hy4_cache::Ticket) -> Option<Vec<Vec<u16>>> {
+        None
+    }
+    fn has_drafter(&self) -> bool {
+        self.draft
+    }
+    fn propose(
+        &mut self,
+        past: &Committed<'_>,
+        anchor: i32,
+        sampling: Sampling,
+    ) -> Result<DraftBlock, String> {
+        nvtx_tests::submission("proposal", 1, Some(past.slot_index()));
+        self.audit.lock().unwrap().drafts.push((past.len(), anchor));
+        Ok(DraftBlock::test_point_mass(
+            past.len(),
+            anchor,
+            [anchor + 1, anchor + 2, 3, 4, 5],
+            sampling,
+        ))
+    }
+}
+
+impl TestTarget {
+    fn rows(&mut self, plan: &TargetPlan<'_>, head: HeadRows) -> Result<Vec<f32>, String> {
         let ids: Vec<_> = plan.rows().iter().map(|r| r.token).collect();
         let mut audit = self.audit.lock().unwrap();
         audit
@@ -191,40 +363,10 @@ impl Target for TestTarget {
                 .insert((rank, offset + (i * HIDDEN_BYTES) as u64), token);
             if matches!(head, HeadRows::All) || matches!(head, HeadRows::Last) && i + 1 == ids.len()
             {
-                out.extend(logits(token));
+                out.extend(logits(audit.head, token));
             }
         }
         Ok(out)
-    }
-    fn restored_head(&mut self, past: &Committed<'_>) -> Result<Vec<f32>, String> {
-        self.audit.lock().unwrap().restored.push(past.len());
-        let span = past.hidden().ok_or("missing committed hidden")?;
-        self.words
-            .get(&(span.rank, span.offset))
-            .copied()
-            .map(logits)
-            .ok_or("missing copied hidden".into())
-    }
-    fn set_routing_trace(&mut self, _: bool) {}
-    fn take_routing_trace(&mut self, _: crate::hy4_cache::Ticket) -> Option<Vec<Vec<u16>>> {
-        None
-    }
-    fn has_drafter(&self) -> bool {
-        self.draft
-    }
-    fn propose(
-        &mut self,
-        past: &Committed<'_>,
-        anchor: i32,
-        sampling: Sampling,
-    ) -> Result<DraftBlock, String> {
-        self.audit.lock().unwrap().drafts.push((past.len(), anchor));
-        Ok(DraftBlock::test_point_mass(
-            past.len(),
-            anchor,
-            [anchor + 1, anchor + 2, 3, 4, 5],
-            sampling,
-        ))
     }
 }
 
@@ -249,6 +391,16 @@ fn profile_scheduler(
     dfly: bool,
     trace: Option<trace::Trace>,
 ) -> (BatchedScheduler<Backend<TestTarget>>, Arc<Mutex<Audit>>) {
+    profiled_scheduler(name, prefixes, dfly, trace, ())
+}
+
+fn profiled_scheduler<P: nvtx::Profiling>(
+    name: &str,
+    prefixes: usize,
+    dfly: bool,
+    trace: Option<trace::Trace>,
+    profiling: P,
+) -> (BatchedScheduler<Backend<TestTarget, P>>, Arc<Mutex<Audit>>) {
     let profile = opts(&["--profile", name]).unwrap().profile;
     let layout = CacheLayout::new(profile.context, profile.slots, prefixes, 32).unwrap();
     let bytes = layout.device_bytes();
@@ -264,6 +416,7 @@ fn profile_scheduler(
         prefixes,
         true,
         trace,
+        profiling,
     );
     (
         BatchedScheduler::new(backend, profile.batch, 32, profile.context, vec![EOS])
@@ -402,6 +555,96 @@ fn warm_exact_and_partial_hits_restore_their_own_sampling_state() {
     assert_eq!(s.submit(3, suffix, 1).unwrap(), 64);
     assert_eq!(tokens(&finish(&mut s), 3), [71]);
     assert_eq!(audit.lock().unwrap().runs.last().unwrap().2, [62, 70]);
+}
+
+#[test]
+fn full_width_draws_reach_the_last_vocabulary_block_on_prefill_hit_and_verify() {
+    let sampling = Sampling {
+        seed: 29,
+        ..HY4_MODEL_CARD
+    };
+    let prompt = vec![41; 64];
+    // With 128 equiprobable IDs, the fixed seed picks index 87 on prefill,
+    // 91 on a plain target draw, and 102 after rejecting the point-mass draft.
+    // Each index above 63 maps into the final 64 vocabulary entries.
+    for (dfly, expected) in [(false, [120791, 120795]), (true, [120791, 120806])] {
+        let (path, trace) = trace_file("wide-head", dfly);
+        let (mut engine, audit) = scheduler_with_trace(2, dfly, Some(trace));
+        audit.lock().unwrap().head = TestHead::Wide;
+        for (id, restored) in [(1, 0), (2, 64)] {
+            assert_eq!(
+                engine
+                    .submit_sampled(id, prompt.clone(), 2, sampling)
+                    .unwrap(),
+                restored
+            );
+            assert_eq!(tokens(&finish(&mut engine), id), expected);
+        }
+        assert_eq!(audit.lock().unwrap().restored, [64]);
+        // A one-token request skips the draft even on a k=5 worker.
+        engine
+            .submit_sampled(3, prompt.clone(), 1, sampling)
+            .unwrap();
+        assert_eq!(tokens(&finish(&mut engine), 3), expected[..1]);
+        let records = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        for (index, line) in records.lines().enumerate() {
+            let record: Value = serde_json::from_str(line).unwrap();
+            let policy = &record["sampling"];
+            assert_eq!(policy["top_k_resolved"], 120832);
+            assert_eq!(policy["target_top_k_effective"], 120832);
+            assert_eq!(
+                policy["draft_top_k_effective"],
+                if dfly && index < 2 {
+                    json!(120832)
+                } else {
+                    Value::Null
+                }
+            );
+            assert_eq!(policy["seed"], 29);
+        }
+    }
+}
+
+#[test]
+fn reply_penalties_can_promote_raw_rank_65_in_plain_and_speculative_rounds() {
+    let prompt = vec![41; 64];
+    for dfly in [false, true] {
+        for temperature in [0., 0.9] {
+            let (mut engine, audit) = scheduler(2, dfly);
+            audit.lock().unwrap().head = TestHead::RewardSeen;
+            // The first token is 5000. On the next row, 64 other tokens have
+            // logit 1 and token 5000 has logit 0. Its reply count adds 2.
+            let sampling = Sampling {
+                temperature,
+                top_k: 1,
+                presence_penalty: -2.,
+                seed: 29,
+                ..Sampling::GREEDY
+            };
+            for (id, restored) in [(1, 0), (2, 64)] {
+                assert_eq!(
+                    engine
+                        .submit_sampled(id, prompt.clone(), 3, sampling)
+                        .unwrap(),
+                    restored
+                );
+                assert_eq!(tokens(&finish(&mut engine), id), [5000, 5000, 5000]);
+            }
+            // The same cached prompt with a new request's neutral history.
+            let neutral = Sampling {
+                presence_penalty: 0.,
+                ..sampling
+            };
+            assert_eq!(
+                engine
+                    .submit_sampled(3, prompt.clone(), 2, neutral)
+                    .unwrap(),
+                64
+            );
+            assert_eq!(tokens(&finish(&mut engine), 3), [5000, 0]);
+        }
+    }
 }
 
 #[test]
@@ -718,16 +961,16 @@ async fn http_token_ids_and_paired_round_trace_join_for_stream_and_completion() 
     options.serve.thinking = false;
     let server = Server::start("127.0.0.1:0".parse().unwrap(), options.serve, &worker).unwrap();
     let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
-    let chat = async |lane: usize, stream: bool, sampled: bool| {
-        let budget = if sampled { 9 } else { 3 };
+    let chat = async |lane: usize, stream: bool, temperature: Option<f64>| {
+        let budget = if temperature.is_some() { 9 } else { 3 };
         let mut body = json!({
             "messages":[{"role":"user","content":"test"}], "stream":stream, "return_token_ids":true,
             "stream_options":{"include_usage":true}, "seed":401+lane, "max_tokens":budget,
             "start_group":{"id":"paired", "index":lane, "count":2}
         });
-        if sampled {
-            body["temperature"] = 0.8.into();
-            body["top_k"] = 2.into();
+        if let Some(t) = temperature {
+            body["temperature"] = t.into();
+            body["top_k"] = (-1).into();
             body["presence_penalty"] = 0.5.into();
             body["seed"] = 1047.into();
         }
@@ -741,7 +984,7 @@ async fn http_token_ids_and_paired_round_trace_join_for_stream_and_completion() 
         if !stream {
             let completion: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(completion["usage"]["completion_tokens"], budget);
-            if !sampled {
+            if temperature.is_none() {
                 assert_eq!(completion["choices"][0]["message"]["content"], "ABC");
             }
             return completion;
@@ -759,26 +1002,40 @@ async fn http_token_ids_and_paired_round_trace_join_for_stream_and_completion() 
             .find(|e| e["choices"][0]["finish_reason"] == "length")
             .unwrap()
     };
-    let (stream, completion) = tokio::join!(chat(0, true, false), chat(1, false, false));
-    let (sampled_stream, sampled_completion) =
-        tokio::join!(chat(0, true, true), chat(1, false, true));
+    let (stream, completion) = tokio::join!(chat(0, true, None), chat(1, false, None));
+    let mut sampled = Vec::new();
+    for temperature in [0.9, 0.6] {
+        let (stream, completion) = tokio::join!(
+            chat(0, true, Some(temperature)),
+            chat(1, false, Some(temperature))
+        );
+        assert_eq!(
+            stream["choices"][0]["token_ids"],
+            completion["choices"][0]["token_ids"]
+        );
+        sampled.extend([(stream, temperature), (completion, temperature)]);
+    }
     let contents = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     let records: Vec<Value> = contents
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
-    assert_eq!(records.len(), 4);
-    assert_eq!(
-        sampled_stream["choices"][0]["token_ids"],
-        sampled_completion["choices"][0]["token_ids"]
-    );
-    for reply in [sampled_stream, sampled_completion] {
+    assert_eq!(records.len(), 6);
+    for (reply, temperature) in sampled {
         let record = records
             .iter()
             .find(|r| r["response_id"] == reply["id"])
             .unwrap();
         assert_eq!(record["seed"], 1047);
+        let policy = &record["sampling"];
+        assert!((policy["temperature"].as_f64().unwrap() - temperature).abs() < 1e-6);
+        assert_eq!(policy["seed"], 1047);
+        assert_eq!(policy["top_k_resolved"], 120832);
+        assert_eq!(policy["target_top_k_effective"], 120832);
+        assert_eq!(policy["draft_top_k_effective"], 120832);
+        assert_eq!(policy["presence_penalty"], 0.5);
+        assert_eq!(policy["draft_uses_reply_penalties"], false);
         assert_eq!(record["output_ids"], reply["choices"][0]["token_ids"]);
         let rounds = record["rounds"].as_array().unwrap();
         assert!(rounds.len() > 1);
@@ -805,6 +1062,10 @@ async fn http_token_ids_and_paired_round_trace_join_for_stream_and_completion() 
         assert_eq!(response["choices"][0]["token_ids"], json!([65, 66, 67]));
         assert_eq!(record["output_ids"], response["choices"][0]["token_ids"]);
         assert_eq!(record["seed"], seed);
+        assert_eq!(record["sampling"]["seed"], seed);
+        assert_eq!(record["sampling"]["top_k_resolved"], 120832);
+        assert_eq!(record["sampling"]["target_top_k_effective"], 1);
+        assert_eq!(record["sampling"]["draft_top_k_effective"], 1);
         assert_eq!(record["prefill_output_ids"], json!([65]));
         assert_eq!(record["rounds"].as_array().unwrap().len(), 1);
         let round = &record["rounds"][0];

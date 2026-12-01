@@ -9,6 +9,8 @@ use crate::executor::sample::{Sampling, SlotSampler};
 use std::path::Path;
 
 mod backbone;
+#[cfg(test)]
+mod full_support_test;
 mod pack;
 mod resident;
 #[cfg(test)]
@@ -17,7 +19,7 @@ mod verify;
 mod weights;
 pub use pack::DflyKernelPack;
 pub use resident::{DflyMemoryPlan, EMBEDDING_BYTES, ResidentCapture, ResidentDfly};
-pub use verify::{DraftBlock, HeadCandidates, Verified};
+pub use verify::{DraftBlock, HeadCandidates, Verified, sampling_widths};
 
 pub const SLOTS: usize = 5;
 const BLOCK: usize = SLOTS + 1;
@@ -224,8 +226,10 @@ impl ReplaySession {
             return Ok(None);
         };
         let rows = logits(&trial)?[at * VOCAB..]
-            .chunks_exact(VOCAB)
-            .map(HeadCandidates::from_dense)
+            .as_chunks::<VOCAB>()
+            .0
+            .iter()
+            .map(|row| HeadCandidates::from_dense(row))
             .collect::<Result<Vec<_>, _>>()?;
         let result = block.verify(&rows, &self.sampler, |id| i64::from(id) == EOS)?;
         if result.committed_inputs.len() != n {

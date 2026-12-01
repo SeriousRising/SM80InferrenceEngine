@@ -39,9 +39,9 @@ use super::engine::{
     BatchEvent, BatchedEngine, Engine, EngineContexts, GenerateOutcome, GroupMember,
 };
 use super::openai::{
-    ApiError, ChatRequest, SamplingPolicy, Usage, chunk_json, completion_json, models_json,
-    parse_chat_request_with_format, sse_done, sse_event, tokenize_json, tool_call_json,
-    usage_chunk_json, with_reasoning,
+    ApiError, ChatRequest, HY4_MODEL_CARD, SamplingPolicy, Usage, chunk_json, completion_json,
+    models_json, parse_chat_request_with_format, sse_done, sse_event, tokenize_json,
+    tool_call_json, usage_chunk_json, with_reasoning,
 };
 use super::thinking::{self, Part, ReplyFormat, ReplyStream};
 use super::tokenizer::{MAX_BATCH_IDS, MAX_DECODE_ROWS, Tokenizer, TokenizerError, unmark};
@@ -64,8 +64,8 @@ pub struct ServeConfig {
     /// Engine context cap; `max_tokens` above it is clamped to it at parse time.
     pub max_context: usize,
     pub allow_nongreedy_as_greedy: bool,
-    /// `--temperature`, `--top-p`, `--top-k`: what a request that omits
-    /// the field takes (batched path only). Greedy unless a flag is given.
+    /// Defaults for omitted request fields on workers that support sampling.
+    /// The Hy4 CLI starts at temperature 0, top_p 1 and full vocabulary.
     pub sampling: Sampling,
     /// The worker uses the sampled batch interface even with a single available slot.
     pub single_slot_sampling: bool,
@@ -73,7 +73,8 @@ pub struct ServeConfig {
     pub hy4_instance_id: Option<String>,
     /// Separate live KV banks from decode batch width on resident workers.
     pub resident_slots: Option<usize>,
-    /// `--model-card-sampling`: defaults by reply mode, in place of `sampling`.
+    /// `--model-card-sampling` uses checkpoint defaults for omitted fields.
+    /// Hy4 uses the same settings in both modes. Qwen has separate settings.
     pub model_card_sampling: bool,
     /// Requests waiting behind the running one; beyond this, 429.
     pub max_queued: usize,
@@ -101,7 +102,10 @@ impl ServeConfig {
             SamplingPolicy::Ignore
         } else if self.max_batch > 1 || self.single_slot_sampling {
             if self.model_card_sampling {
-                SamplingPolicy::MODEL_CARD
+                match self.reply_format {
+                    ReplyFormat::Hy4 => SamplingPolicy::flags(HY4_MODEL_CARD),
+                    ReplyFormat::Qwen => SamplingPolicy::MODEL_CARD,
+                }
             } else {
                 SamplingPolicy::flags(self.sampling)
             }

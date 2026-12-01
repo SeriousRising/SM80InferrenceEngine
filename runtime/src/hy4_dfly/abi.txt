@@ -18,3 +18,8 @@ dfly_gather page0:*u8 pages:*u32 tokens:*i32 size:*i32 block:*bf16 latent:*bf16 
 dfly_attention query:*bf16 kv:*bf16 rotary:*bf16 sinks:*bf16 gate:*bf16 size:*i32 output:*bf16 upper:i32 ordered:i32
 dfly_top_first logits:*fp32 out:*u64 n:i32
 dfly_top_merge keys:*u64 out:*u64 n:i32
+dfly_sort_tiles logits:*fp32 out:*u64 n:i32
+dfly_merge_runs input:*u64 out:*u64 run:i32 n:i32
+dfly_wide_weights sorted:*u64 logits:*fp32 weights:*fp64 temperature:fp32 k:i32
+dfly_wide_choose sorted:*u64 logits:*fp32 weights:*fp64 record:*u64 slot:i32 n:i32 k:i32 top_p:fp32 seed:u64 position:u64
+dfly_wide_pack sorted:*u64 weights:*fp64 record:*u64 slot:i32 n:i32

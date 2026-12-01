@@ -17,6 +17,8 @@ mod ffi;
 #[cfg(test)]
 pub(crate) mod ffi;
 
+pub(crate) use ffi::DynamicLibrary;
+
 pub use blas::{
     AutotuneRecord, Blas, CUBLASLT_COMPUTE_MODE, CUBLASLT_TUNING_FORMAT, CublasLtAlgoEntry,
     CublasLtLoadReport, CublasLtTuning,

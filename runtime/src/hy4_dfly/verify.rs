@@ -1,12 +1,10 @@
-//! One target draw per row. Both native and captured heads use the serving
-//! sampler's raw top-64 candidates, penalty history, and absolute RNG streams.
+//! Dense target distributions and position-keyed speculative verification.
 use super::{SLOTS, VOCAB};
 use crate::executor::sample::{self, Proposal, Sampling, SlotSampler, TOP_K_MAX};
-use std::cmp::Ordering;
 
 pub struct HeadCandidates {
     logits: Vec<f32>,
-    ids: Vec<i32>,
+    argmax: i32,
 }
 
 impl HeadCandidates {
@@ -17,89 +15,118 @@ impl HeadCandidates {
         {
             return Err("invalid dense Hy4 head row".into());
         }
+        let mut argmax = 0;
+        for i in 1..row.len() {
+            if row[i] > row[argmax] {
+                argmax = i;
+            }
+        }
+        if !row[argmax].is_finite() {
+            return Err("all Hy4 vocabulary entries are masked".into());
+        }
+        Ok(Self {
+            logits: row.to_vec(),
+            argmax: argmax as i32,
+        })
+    }
+
+    /// Construct an explicitly masked distribution from a sorted device shortlist.
+    /// Serving target rows use `from_dense` so penalties and unrestricted draws
+    /// can also select tokens outside a raw shortlist.
+    pub fn from_top64(logits: [f32; TOP_K_MAX], ids: [i32; TOP_K_MAX]) -> Result<Self, String> {
+        let mut row = vec![f32::NEG_INFINITY; VOCAB];
+        if !logits[0].is_finite() {
+            return Err("invalid device head logits".into());
+        }
+        for (i, (&id, &value)) in ids.iter().zip(&logits).enumerate() {
+            if !(0..VOCAB as i32).contains(&id)
+                || value.is_nan()
+                || ids[..i].contains(&id)
+                || (i > 0 && (value > logits[i - 1] || (value == logits[i - 1] && id < ids[i - 1])))
+            {
+                return Err("invalid device top-64 order or token ID".into());
+            }
+            row[id as usize] = value;
+        }
+        Ok(Self {
+            logits: row,
+            argmax: ids[0],
+        })
+    }
+
+    pub fn argmax(&self) -> i32 {
+        self.argmax
+    }
+
+    pub(super) fn propose(&self, sampling: &Sampling, position: u64) -> Proposal {
+        if sampling.is_greedy() {
+            return Proposal {
+                position,
+                token: self.argmax,
+                q: vec![(self.argmax, 1.)],
+            };
+        }
+        if sampling.top_k as usize > TOP_K_MAX {
+            return sample::draft_dense(&self.logits, sampling, position);
+        }
+        // The existing device shortlist canonicalizes signed zeros before its
+        // 64-token cutoff. Its nucleus then ranks the retained signed logits.
+        let row = &self.logits;
         let mut ids: Vec<_> = (0..row.len() as i32).collect();
-        let order = |&a: &i32, &b: &i32| {
-            row[b as usize]
-                .partial_cmp(&row[a as usize])
+        let order = |a: &i32, b: &i32| {
+            row[*b as usize]
+                .partial_cmp(&row[*a as usize])
                 .unwrap()
-                .then(a.cmp(&b))
+                .then(a.cmp(b))
         };
         if ids.len() > TOP_K_MAX {
             ids.select_nth_unstable_by(TOP_K_MAX, order);
             ids.truncate(TOP_K_MAX);
         }
         ids.sort_unstable_by(order);
-        if !row[ids[0] as usize].is_finite() {
-            return Err("all Hy4 vocabulary entries are masked".into());
-        }
-        let logits = ids.iter().map(|&id| row[id as usize]).collect();
-        Ok(Self { logits, ids })
+        let logits: Vec<_> = ids.iter().map(|&id| row[id as usize]).collect();
+        sample::draft(&logits, &ids, sampling, position).expect("valid finite draft head")
     }
 
-    /// A device top-k must supply the same descending-logit, ascending-ID
-    /// ordering as the native target. In particular, exact ties use the lower ID.
-    pub fn from_top64(logits: [f32; TOP_K_MAX], ids: [i32; TOP_K_MAX]) -> Result<Self, String> {
-        if !logits[0].is_finite() || logits.iter().any(|v| v.is_nan()) {
-            return Err("invalid device head logits".into());
-        }
-        for (i, &id) in ids.iter().enumerate() {
-            if !(0..VOCAB as i32).contains(&id)
-                || ids[..i].contains(&id)
-                || (i > 0
-                    && logits[i]
-                        .partial_cmp(&logits[i - 1])
-                        .unwrap()
-                        .then(ids[i - 1].cmp(&id))
-                        == Ordering::Greater)
-            {
-                return Err("invalid device top-64 order or token ID".into());
-            }
-        }
-        Ok(Self {
-            logits: logits.into(),
-            ids: ids.into(),
-        })
-    }
-
-    pub fn argmax(&self) -> i32 {
-        self.ids[0]
-    }
-
-    pub(super) fn propose(&self, sampling: &Sampling, position: u64) -> Proposal {
-        sample::draft(&self.logits, &self.ids, sampling, position).unwrap_or_else(|| Proposal {
-            position,
-            token: self.argmax(),
-            q: vec![(self.argmax(), 1.)],
-        })
-    }
-
-    /// `inputs` are the uncommitted ancestors immediately before this output.
     pub fn sample(&self, sampler: &SlotSampler, position: u64, inputs: &[i32]) -> i32 {
         let start = position
             .checked_sub(inputs.len() as u64)
             .expect("ancestors precede sampled position");
-        sample::sample(
+        sample::verify_dense(
             &self.logits,
-            &self.ids,
-            self.argmax(),
+            self.argmax,
             sampler.sampling(),
             position,
             |id| sampler.count_with_ancestor_prefix(id, start, inputs),
+            None,
         )
     }
 }
 
+/// Effective pre-nucleus widths of the target and DFly proposal. The target
+/// ranks after reply penalties. The draft samples without history penalties.
+pub fn sampling_widths(s: &Sampling) -> (usize, usize) {
+    let width = if s.is_greedy() {
+        1
+    } else {
+        (s.top_k as usize).clamp(1, VOCAB)
+    };
+    (width, width)
+}
+
 pub(super) fn check_sampling(s: &Sampling) -> Result<(), String> {
+    if !s.repetition_penalty.is_finite()
+        || s.repetition_penalty <= 0.
+        || !s.presence_penalty.is_finite()
+        || !s.frequency_penalty.is_finite()
+    {
+        return Err("invalid Hy4 reply penalties".into());
+    }
     if !s.is_greedy()
         && (!s.temperature.is_finite()
             || s.temperature < 0.
-            || !(1..=TOP_K_MAX as u32).contains(&s.top_k)
-            || !s.top_p.is_finite()
-            || !(0. < s.top_p && s.top_p <= 1.)
-            || !s.repetition_penalty.is_finite()
-            || s.repetition_penalty <= 0.
-            || !s.presence_penalty.is_finite()
-            || !s.frequency_penalty.is_finite())
+            || !(1..=VOCAB as u32).contains(&s.top_k)
+            || !(0. < s.top_p && s.top_p <= 1.))
     {
         return Err("invalid sampled Hy4 decoding parameters".into());
     }
@@ -178,9 +205,8 @@ impl DraftBlock {
         let at = self.anchor_position as u64;
         for (i, row) in rows.iter().enumerate() {
             let draft = self.proposals.get(i);
-            let token = sample::verify(
+            let token = sample::verify_dense(
                 &row.logits,
-                &row.ids,
                 row.argmax(),
                 &self.sampling,
                 at + i as u64 + 1,

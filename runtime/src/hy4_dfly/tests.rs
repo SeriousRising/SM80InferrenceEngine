@@ -104,7 +104,7 @@ fn greedy_uses_exact_f32_near_ties_and_first_id_for_signed_zero() {
 fn sampled_partial_overlap_draws_residual_and_preserves_target_mass() {
     let p = HeadCandidates::from_dense(&[0.2f32.ln(), 0.3f32.ln(), 0.5f32.ln()]).unwrap();
     let q = HeadCandidates::from_dense(&[0.8f32.ln(), 0.2f32.ln(), f32::NEG_INFINITY]).unwrap();
-    let mut counts = [0; 3];
+    let mut counts = [0i32; 3];
     let mut rejected = 0;
     for seed in 0..16000 {
         let params = Sampling {
@@ -133,7 +133,7 @@ fn sampled_partial_overlap_draws_residual_and_preserves_target_mass() {
     }
     assert!(rejected > 9000);
     for (count, expected) in counts.into_iter().zip([3200, 4800, 8000]) {
-        assert!((count as i32 - expected).abs() < 200, "{counts:?}");
+        assert!((count - expected).abs() < 200, "{counts:?}");
     }
 }
 
@@ -215,7 +215,11 @@ fn checkpoint_capture() {
         |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
     let sampling = Sampling {
         temperature: env("HY4_DFLY_TEMPERATURE", "0").parse().unwrap(),
-        top_k: env("HY4_DFLY_TOP_K", "64").parse().unwrap(),
+        top_k: match env("HY4_DFLY_TOP_K", "64").parse::<i32>().unwrap() {
+            -1 | 0 => VOCAB as u32,
+            k if k > 0 && k <= VOCAB as i32 => k as u32,
+            k => panic!("invalid Hy4 sampling width {k}"),
+        },
         top_p: env("HY4_DFLY_TOP_P", "1").parse().unwrap(),
         seed: env("HY4_DFLY_SEED", "0").parse().unwrap(),
         ..Sampling::GREEDY
@@ -280,7 +284,9 @@ fn checkpoint_capture() {
         .output_f32("dfly.logits")
         .unwrap()
         .1
-        .chunks_exact(VOCAB)
+        .as_chunks::<VOCAB>()
+        .0
+        .iter()
         .zip(block.proposals())
     {
         let host = HeadCandidates::from_dense(scores)

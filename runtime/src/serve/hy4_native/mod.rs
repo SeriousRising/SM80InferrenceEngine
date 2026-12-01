@@ -1,12 +1,13 @@
 //! Checked admission and OpenAI serving for the pinned two-rank Hy4 resident target.
 mod backend;
 mod config;
+mod nvtx;
 mod trace;
 pub(super) use trace::response_id;
 #[cfg(test)]
 mod tests;
 
-use super::engine::{BatchedScheduler, check_context, mtp_context_reserve};
+use super::engine::{BatchedEngine, BatchedScheduler, check_context, mtp_context_reserve};
 use super::http::{MAX_BODY_BYTES, fit_max_tokens, spawn_worker_batched_with_contexts};
 use super::openai::parse_chat_request_with_format;
 use super::{Hy4Tokenizer, Server, Tokenizer};
@@ -15,7 +16,7 @@ use crate::executor::hy4::{DEFAULT_SPLIT, EOS};
 use crate::executor::hy4_resident::{HeadRows, ResidentTarget};
 use crate::executor::sample::Sampling;
 use crate::host_tensors::MappedFile;
-use crate::hy4_cache::{CacheIo, CacheLayout, CacheStore, Committed, CopyOp, TargetPlan};
+use crate::hy4_cache::{CacheIo, CacheLayout, CacheStore, Committed, CopyOp, TargetPlan, Ticket};
 use crate::hy4_dfly::{DflyKernelPack, DflyModel, DraftBlock, ResidentDfly, SLOTS};
 use backend::{Backend, Target, validate_ids};
 use config::Options;
@@ -35,16 +36,29 @@ impl CacheIo for Device<'_> {
 }
 
 impl Target for Device<'_> {
-    fn forward(&mut self, plan: &TargetPlan<'_>, head: HeadRows) -> Result<Vec<f32>, String> {
-        self.target.forward(plan, head)
+    fn forward<G>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        head: HeadRows,
+        enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<Vec<f32>, String> {
+        self.target.forward_scoped(plan, head, enter)
     }
-    fn forward_pair(
+    fn forward_pair<G>(
         &mut self,
         a: &TargetPlan<'_>,
         b: &TargetPlan<'_>,
         head: HeadRows,
+        enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<[Vec<f32>; 2], String> {
-        self.target.forward_pair(a, b, head)
+        self.target.forward_pair_scoped(a, b, head, enter)
+    }
+    fn copy_scoped<G>(
+        &mut self,
+        ops: &[CopyOp],
+        enter: impl FnMut(usize) -> G,
+    ) -> Result<(), String> {
+        self.target.copy_scoped(ops, enter)
     }
     fn restored_head(&mut self, past: &Committed<'_>) -> Result<Vec<f32>, String> {
         self.target.head_from_committed(past)
@@ -71,6 +85,17 @@ impl Target for Device<'_> {
             sampling,
         )
     }
+}
+
+fn scheduler<'ctx, P: nvtx::Profiling + 'ctx>(
+    backend: Backend<Device<'ctx>, P>,
+    profile: config::Profile,
+    chunk: usize,
+) -> Box<dyn BatchedEngine + 'ctx> {
+    Box::new(
+        BatchedScheduler::new(backend, profile.batch, chunk, profile.context, vec![EOS])
+            .with_resident_slots(profile.slots),
+    )
 }
 
 fn validate_request(
@@ -123,6 +148,7 @@ fn validate_request(
     Ok(
         json!({"prompt_tokens":ids.len(),"max_tokens":budget,"stream":req.stream,
         "reasoning":req.thinking,"sampling":if req.sampling.is_greedy() {"greedy"} else {"sampled"},
+        "sampling_parameters":trace::sampling_parameters(&req.sampling, drafts > 0 && budget > 1),
         "declared_tools":req.tools.len(),"generation_executed":false}),
     )
 }
@@ -133,6 +159,7 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     let mut options = Options::parse(args)?;
+    let nvtx = options.nvtx.then(nvtx::Nvtx::load).transpose()?;
     let arithmetic = options.arithmetic();
     let draft_arithmetic = options.draft.as_ref().map(config::DraftConfig::arithmetic);
     let p = options.profile;
@@ -200,6 +227,7 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         "dfly2_cubin_sha256":draft_pack.as_ref().map(DflyKernelPack::sha256),
         "dfly2_cubin_entries":draft_pack.as_ref().map(DflyKernelPack::entry_count),
         "round_trace_requested":options.trace.is_some(),"expert_capture_requested":options.experts,
+        "nvtx_requested":options.nvtx, "nvtx_library_checked":nvtx.is_some(),
         "paired_decode_dispatch":options.pipeline,"fused_multi_request_batch":false,"hardware_qualification":"unverified"
     });
     if let Some(request) = request {
@@ -244,7 +272,7 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
             .map(|p| {
                 trace::Trace::open(
                     p,
-                    instance,
+                    instance.clone(),
                     options.experts,
                     options.tiled_prefill,
                     arithmetic,
@@ -252,26 +280,24 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
                 )
             })
             .transpose()?;
-        let backend = Backend::new(
-            Device { target, draft },
-            cache,
-            options.prefixes,
-            options.pipeline,
-            trace,
-        );
-        let scheduler = BatchedScheduler::new(
-            backend,
-            p.batch,
-            options.prefill_chunk,
-            p.context,
-            vec![EOS],
-        )
-        .with_resident_slots(p.slots);
-        Ok((
-            Box::new(scheduler),
-            Box::new(tokenizer.clone()),
-            Box::new(tokenizer),
-        ))
+        let device = Device { target, draft };
+        let engine = if let Some(api) = nvtx {
+            let ranges = nvtx::RequestRanges::new(api, instance, options.devices, p.slots);
+            let backend = Backend::new(
+                device,
+                cache,
+                options.prefixes,
+                options.pipeline,
+                trace,
+                ranges,
+            );
+            scheduler(backend, p, options.prefill_chunk)
+        } else {
+            let backend =
+                Backend::new(device, cache, options.prefixes, options.pipeline, trace, ());
+            scheduler(backend, p, options.prefill_chunk)
+        };
+        Ok((engine, Box::new(tokenizer.clone()), Box::new(tokenizer)))
     })?;
     let server =
         Server::start(options.listen, options.serve, &worker).map_err(|e| e.to_string())?;

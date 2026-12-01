@@ -1,5 +1,4 @@
-//! Host sampler for the batched serving path (docs/sampling.md): one
-//! token from the `lm_topk` candidates of a head row.
+//! Host sampling for shortlists and full-vocabulary Hy4 heads (docs/sampling.md).
 
 use std::collections::HashMap;
 
@@ -10,9 +9,9 @@ pub const TOP_K_MAX: usize = 64;
 /// One request's sampling parameters, fixed for its whole reply.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampling {
-    /// 0 decodes greedily: the device argmax, with no other field read.
+    /// Zero selects greedy decoding. Dense Hy4 targets apply active reply penalties first.
     pub temperature: f32,
-    /// Candidates kept after the penalties, `1..=TOP_K_MAX`.
+    /// Candidates kept after penalties. Dense heads may use the entire vocabulary.
     pub top_k: u32,
     pub top_p: f32,
     /// 1 is off.
@@ -143,35 +142,48 @@ fn nucleus(
     if sampling.is_greedy() || !logits.first().is_some_and(|top| top.is_finite()) {
         return None;
     }
-    let uses_history = sampling.uses_history();
-    let mut scored: Vec<(f64, i32)> = logits
+    let scored = logits
         .iter()
         .zip(ids)
-        .map(|(&logit, &id)| {
-            let mut logit = f64::from(logit);
-            let seen = count(id);
-            if seen > 0 && uses_history {
-                let repetition = f64::from(sampling.repetition_penalty);
-                logit = if logit > 0.0 {
-                    logit / repetition
-                } else {
-                    logit * repetition
-                };
-                logit -= f64::from(sampling.presence_penalty)
-                    + f64::from(sampling.frequency_penalty) * f64::from(seen);
-            }
-            (logit, id)
-        })
+        .map(|(&logit, &id)| (penalized(logit, id, sampling, &count), id))
         .collect();
-    // Skip re-sorting when candidates are already in exact `total_cmp`
-    // descending-logit, ascending-id order (the common case from lm_topk).
-    let already_ordered = scored
-        .windows(2)
-        .all(|w| w[1].0.total_cmp(&w[0].0).then(w[0].1.cmp(&w[1].1)).is_le());
-    if !already_ordered {
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    Some(ranked_nucleus(scored, sampling, false))
+}
+
+fn penalized(logit: f32, id: i32, sampling: &Sampling, count: &impl Fn(i32) -> u32) -> f64 {
+    let value = f64::from(logit);
+    if !sampling.uses_history() {
+        return value;
     }
+    let seen = count(id);
+    if seen == 0 {
+        return value;
+    }
+    let repetition = f64::from(sampling.repetition_penalty);
+    let adjusted = if value > 0.0 {
+        value / repetition
+    } else {
+        value * repetition
+    };
+    adjusted
+        - (f64::from(sampling.presence_penalty)
+            + f64::from(sampling.frequency_penalty) * f64::from(seen))
+}
+
+fn ranked_nucleus(
+    mut scored: Vec<(f64, i32)>,
+    sampling: &Sampling,
+    dense: bool,
+) -> (Vec<(i32, f64)>, f64) {
+    let order = |a: &(f64, i32), b: &(f64, i32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
     let kept = (sampling.top_k as usize).clamp(1, scored.len());
+    if !scored.windows(2).all(|w| order(&w[0], &w[1]).is_le()) {
+        if kept < scored.len() {
+            scored.select_nth_unstable_by(kept, order);
+            scored.truncate(kept);
+        }
+        scored.sort_unstable_by(order);
+    }
     let top = scored[0].0;
     let temperature = f64::from(sampling.temperature);
     let weights: Vec<f64> = scored[..kept]
@@ -181,9 +193,12 @@ fn nucleus(
     let total: f64 = weights.iter().sum();
     let (mut nucleus, mut mass) = (0, 0.0);
     for weight in &weights {
+        if dense && *weight == 0. {
+            break;
+        }
         mass += weight;
         nucleus += 1;
-        if mass >= f64::from(sampling.top_p) * total {
+        if (!dense || sampling.top_p < 1.) && mass >= f64::from(sampling.top_p) * total {
             break;
         }
     }
@@ -192,7 +207,7 @@ fn nucleus(
         .zip(&weights)
         .map(|((_, id), weight)| (*id, *weight))
         .collect();
-    Some((kept, mass))
+    (kept, mass)
 }
 
 /// Inverse-CDF draw over `weights`, which sum to `mass`.
@@ -369,6 +384,105 @@ pub fn verify(
         total,
         uniform(sampling.seed, position, Stream::Residual),
     )
+}
+
+/// Dense Hy4 heads are authenticated in vocabulary-ID order. Negative infinity
+/// masks a token. Rank the complete penalized vocabulary before top-k, and keep
+/// all finite candidates for top-p=1 even if the cumulative sum rounds early.
+fn dense_weights(
+    row: &[f32],
+    sampling: &Sampling,
+    count: impl Fn(i32) -> u32,
+) -> (Vec<(i32, f64)>, f64) {
+    let scored = row
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.is_finite())
+        .map(|(i, &x)| (penalized(x, i as i32, sampling, &count), i as i32))
+        .collect();
+    ranked_nucleus(scored, sampling, true)
+}
+
+/// Greedy target, plain draw, speculative acceptance/replacement and bonus
+/// use the same per-position penalty history and full vocabulary.
+pub(crate) fn verify_dense(
+    row: &[f32],
+    raw_argmax: i32,
+    sampling: &Sampling,
+    position: u64,
+    count: impl Fn(i32) -> u32,
+    proposal: Option<&Proposal>,
+) -> i32 {
+    if sampling.is_greedy() {
+        if !sampling.uses_history() {
+            return raw_argmax;
+        }
+        let mut best = (f64::NEG_INFINITY, raw_argmax);
+        for (i, &x) in row.iter().enumerate().filter(|(_, x)| x.is_finite()) {
+            let score = penalized(x, i as i32, sampling, &count);
+            if score > best.0 {
+                best = (score, i as i32);
+            }
+        }
+        return best.1;
+    }
+    let (mut weights, mass) = dense_weights(row, sampling, count);
+    let Some(q) = proposal else {
+        return pick(
+            &weights,
+            mass,
+            uniform(sampling.seed, position, Stream::Plain),
+        );
+    };
+    let pd = weights
+        .iter()
+        .find(|w| w.0 == q.token)
+        .map_or(0., |w| w.1 / mass);
+    let qd =
+        q.q.iter()
+            .find(|w| w.0 == q.token)
+            .expect("draft token in q")
+            .1;
+    if pd >= qd || uniform(sampling.seed, position, Stream::Accept) * qd < pd {
+        return q.token;
+    }
+    // A full-support q makes repeated linear lookups here quadratic. Proposals
+    // may also have support outside a smaller or masked target distribution.
+    let mut by_id = vec![0.; row.len()];
+    for &(id, prob) in &q.q {
+        if let Some(value) = by_id.get_mut(id as usize) {
+            *value = prob;
+        }
+    }
+    weights.retain_mut(|(id, weight)| {
+        *weight = *weight / mass - by_id[*id as usize];
+        *weight > 0. && *id != q.token
+    });
+    if weights.is_empty() {
+        // The represented laws have zero positive residual after rounding.
+        return q.token;
+    }
+    let residual_mass = weights.iter().map(|w| w.1).sum();
+    pick(
+        &weights,
+        residual_mass,
+        uniform(sampling.seed, position, Stream::Residual),
+    )
+}
+
+/// Full-width drafter, with no reply penalties. The returned q is exactly the
+/// distribution used to choose the on-device predecessor and for verification.
+pub(crate) fn draft_dense(row: &[f32], sampling: &Sampling, position: u64) -> Proposal {
+    let (weights, mass) = dense_weights(row, sampling, |_| 0);
+    Proposal {
+        position,
+        token: pick(
+            &weights,
+            mass,
+            uniform(sampling.seed, position, Stream::Draft),
+        ),
+        q: weights.into_iter().map(|(id, w)| (id, w / mass)).collect(),
+    }
 }
 
 /// Top-1 probability of a draft head row under `sampling` (temperature-scaled nucleus if sampled,

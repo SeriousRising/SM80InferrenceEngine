@@ -52,12 +52,14 @@ pub struct RankSource {
 pub struct ResidentConfig {
     pub ranks: [RankSource; 2],
     pub checkpoint: PathBuf,
-    /// Contains the fp8, engram_ihc, mla and moe native SM80 pack directories.
+    /// Native SM80 packs live under fp8, engram_ihc, mla and moe. The tiled mode
+    /// also loads prefill. Ordered mode loads engram_fidelity and mla_fidelity
+    /// and checks the additional ordered entries in moe.
     pub packs: PathBuf,
     pub cublaslt: Option<PathBuf>,
     /// Explicitly enable the optional tiled attention and IndexPool prefill pack.
     pub experimental_prefill: bool,
-    /// Ordered device arithmetic matching the pinned production CPU reference.
+    /// Select ordered CUDA arithmetic for comparison against the pinned production reference.
     pub fidelity: bool,
 }
 
@@ -781,14 +783,24 @@ impl<'c> ResidentTarget<'c> {
 
     /// Runs rank 0 and delivers its four BF16 streams into rank 1's activation buffer.
     pub fn run_rank0(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
+        self.rank0_scoped(plan, |_, _| ())
+    }
+
+    fn rank0_scoped<G>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        mut enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<(), String> {
         self.validate(plan)?;
         if self.pending.is_some() {
             return Err("Hy4 rank 1 has an unconsumed handoff".into());
         }
         self.start_trace(&[plan.ticket()]);
-        let result = self
-            .rank_layers(0, plan, |_, _, _| Ok(()))
-            .and_then(|()| self.transfer(plan.rows().len()));
+        let layers = {
+            let _scope = enter(plan.ticket(), 0);
+            self.rank_layers(0, plan, |_, _, _| Ok(()))
+        };
+        let result = layers.and_then(|()| self.transfer(plan.rows().len()));
         self.drained(result)?;
         self.pending = Some(plan.ticket());
         Ok(())
@@ -799,22 +811,25 @@ impl<'c> ResidentTarget<'c> {
         plan: &TargetPlan<'_>,
         which: HeadRows,
     ) -> Result<Vec<f32>, String> {
-        self.rank1::<true>(plan, which)
+        self.rank1::<true, _>(plan, which, |_, _| ())
     }
 
-    fn rank1<const CHECK_FINITE: bool>(
+    fn rank1<const CHECK_FINITE: bool, G>(
         &mut self,
         plan: &TargetPlan<'_>,
         which: HeadRows,
+        mut enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<Vec<f32>, String> {
         self.validate(plan)?;
         if self.pending != Some(plan.ticket()) {
             return Err("rank 1 handoff does not belong to this target ticket".into());
         }
         self.pending = None;
-        let result = self
-            .rank_layers(1, plan, |_, _, _| Ok(()))
-            .and_then(|()| self.logits::<CHECK_FINITE>(plan, which));
+        let result = {
+            let _scope = enter(plan.ticket(), 1);
+            self.rank_layers(1, plan, |_, _, _| Ok(()))
+                .and_then(|()| self.logits::<CHECK_FINITE>(plan, which))
+        };
         self.drained(result)
     }
 
@@ -829,8 +844,18 @@ impl<'c> ResidentTarget<'c> {
     }
 
     pub fn forward(&mut self, plan: &TargetPlan<'_>, which: HeadRows) -> Result<Vec<f32>, String> {
-        self.run_rank0(plan)?;
-        self.run_rank1(plan, which)
+        self.forward_scoped(plan, which, |_, _| ())
+    }
+
+    /// Enter a caller-owned range while the current thread submits each ticket's rank work.
+    pub fn forward_scoped<G>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        which: HeadRows,
+        mut enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<Vec<f32>, String> {
+        self.rank0_scoped(plan, &mut enter)?;
+        self.rank1::<true, _>(plan, which, enter)
     }
 
     /// Run independent causal blocks A/B. While B's rank 0 computes, A's rank 1
@@ -841,14 +866,26 @@ impl<'c> ResidentTarget<'c> {
         b: &TargetPlan<'_>,
         which: HeadRows,
     ) -> Result<[Vec<f32>; 2], String> {
-        self.forward_pair_observed::<true>(a, b, which, |_, _, _, _| Ok(()))
+        self.forward_pair_scoped(a, b, which, |_, _| ())
     }
 
-    fn forward_pair_observed<const CHECK_FINITE: bool>(
+    /// Label each lane's submissions independently, including A's head after B's first rank.
+    pub fn forward_pair_scoped<G>(
         &mut self,
         a: &TargetPlan<'_>,
         b: &TargetPlan<'_>,
         which: HeadRows,
+        enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<[Vec<f32>; 2], String> {
+        self.forward_pair_observed::<true, _>(a, b, which, enter, |_, _, _, _| Ok(()))
+    }
+
+    fn forward_pair_observed<const CHECK_FINITE: bool, G>(
+        &mut self,
+        a: &TargetPlan<'_>,
+        b: &TargetPlan<'_>,
+        which: HeadRows,
+        mut enter: impl FnMut(Ticket, usize) -> G,
         mut observe: impl FnMut(
             &TargetPlan<'_>,
             &RankDevice<'c>,
@@ -866,12 +903,27 @@ impl<'c> ResidentTarget<'c> {
         }
         self.start_trace(&[a.ticket(), b.ticket()]);
         let result = (|| {
-            self.rank_layers(0, a, |d, i, v| observe(a, d, i, v))?;
+            {
+                let _scope = enter(a.ticket(), 0);
+                self.rank_layers(0, a, |d, i, v| observe(a, d, i, v))?;
+            }
             self.transfer(a.rows().len())?;
-            self.rank_layers(1, a, |d, i, v| observe(a, d, i, v))?;
-            self.rank_layers(0, b, |d, i, v| observe(b, d, i, v))?;
-            let out_a = self.logits::<CHECK_FINITE>(a, which)?;
+            {
+                let _scope = enter(a.ticket(), 1);
+                self.rank_layers(1, a, |d, i, v| observe(a, d, i, v))?;
+            }
+            {
+                let _scope = enter(b.ticket(), 0);
+                self.rank_layers(0, b, |d, i, v| observe(b, d, i, v))?;
+            }
+            let out_a = if which == HeadRows::None {
+                Vec::new()
+            } else {
+                let _scope = enter(a.ticket(), 1);
+                self.logits::<CHECK_FINITE>(a, which)?
+            };
             self.transfer(b.rows().len())?;
+            let _scope = enter(b.ticket(), 1);
             self.rank_layers(1, b, |d, i, v| observe(b, d, i, v))?;
             Ok([out_a, self.logits::<CHECK_FINITE>(b, which)?])
         })();
@@ -902,29 +954,49 @@ impl<'c> ResidentTarget<'c> {
             .read::<CHECK_FINITE, _>(&r.dev, &r.dev.cache, range.start, 1);
         self.drained(result)
     }
+    /// Group consecutive physical cache copies by their rank on the submitting thread.
+    pub fn copy_scoped<G>(
+        &mut self,
+        ops: &[CopyOp],
+        mut enter: impl FnMut(usize) -> G,
+    ) -> Result<(), String> {
+        self.usable()?;
+        let result = (|| {
+            for group in ops.chunk_by(|a, b| a.src.rank == b.src.rank) {
+                let rank = group[0].src.rank;
+                let r = self.ranks.get(rank).ok_or("invalid Hy4 cache rank")?;
+                let _scope = enter(rank);
+                for op in group {
+                    submit_cache_copy(&r.dev, op)?;
+                }
+            }
+            Ok(())
+        })();
+        self.drained(result)
+    }
+}
+
+fn submit_cache_copy(dev: &RankDevice<'_>, op: &CopyOp) -> Result<(), String> {
+    let src = dev.cache_range(op.src)?;
+    let dst = dev.cache_range(op.dst)?;
+    if src.len() != dst.len() {
+        return Err("cache copy extents differ".into());
+    }
+    dev.stream
+        .copy_device_bytes(&dev.cache, src.start, &dev.cache, dst.start, src.len())
+        .map_err(err)
 }
 
 impl CacheIo for ResidentTarget<'_> {
     fn copy(&mut self, ops: &[CopyOp]) -> Result<(), String> {
         self.usable()?;
-        let result = (|| {
-            for op in ops {
-                let r = self
-                    .ranks
-                    .get(op.src.rank)
-                    .ok_or("invalid Hy4 cache rank")?;
-                let src = r.dev.cache_range(op.src)?;
-                let dst = r.dev.cache_range(op.dst)?;
-                if src.len() != dst.len() {
-                    return Err("cache copy extents differ".into());
-                }
-                r.dev
-                    .stream
-                    .copy_device_bytes(&r.dev.cache, src.start, &r.dev.cache, dst.start, src.len())
-                    .map_err(err)?;
-            }
-            Ok(())
-        })();
+        let result = ops.iter().try_for_each(|op| {
+            let r = self
+                .ranks
+                .get(op.src.rank)
+                .ok_or("invalid Hy4 cache rank")?;
+            submit_cache_copy(&r.dev, op)
+        });
         self.drained(result)
     }
 }

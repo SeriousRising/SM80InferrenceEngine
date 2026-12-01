@@ -279,7 +279,7 @@ impl Expected<'_> {
             DEFAULT_SPLIT - 1,
             &rank.graph.scratch.streams,
         )?;
-        let logits = target.rank1::<false>(plan, which)?;
+        let logits = target.rank1::<false, _>(plan, which, |_, _| ())?;
         let rank = &target.ranks[1];
         self.boundary(plan, &rank.dev, LAYERS - 1, &rank.graph.scratch.streams)?;
         Ok(logits)
@@ -397,9 +397,13 @@ fn resident_target_matches_production_capture() -> Result<(), String> {
         let right = store.begin_prefill(&mut target, other, &ids).map_err(err)?;
         let a = store.target(left).map_err(err)?;
         let b = store.target(right).map_err(err)?;
-        let pair = target.forward_pair_observed::<false>(&a, &b, HeadRows::All, |p, d, i, v| {
-            expected.boundary(p, d, i, v)
-        })?;
+        let pair = target.forward_pair_observed::<false, _>(
+            &a,
+            &b,
+            HeadRows::All,
+            |_, _| (),
+            |p, d, i, v| expected.boundary(p, d, i, v),
+        )?;
         expected.rows(&target, &a, &pair[0], 0, 1)?;
         expected.rows(&target, &b, &pair[1], 0, 1)?;
         store
@@ -459,10 +463,13 @@ fn resident_target_matches_production_capture() -> Result<(), String> {
     let [out, peer] = {
         let left = store.target(step).map_err(err)?;
         let right = store.target(independent).map_err(err)?;
-        let pair =
-            target.forward_pair_observed::<false>(&left, &right, HeadRows::All, |p, d, i, v| {
-                expected.boundary(p, d, i, v)
-            })?;
+        let pair = target.forward_pair_observed::<false, _>(
+            &left,
+            &right,
+            HeadRows::All,
+            |_, _| (),
+            |p, d, i, v| expected.boundary(p, d, i, v),
+        )?;
         expected.rows(&target, &left, &pair[0], end, known)?;
         expected.rows(&target, &right, &pair[1], 0, other_rows)?;
         pair

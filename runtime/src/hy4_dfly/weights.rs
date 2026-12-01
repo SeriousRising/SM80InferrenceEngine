@@ -176,7 +176,9 @@ impl DraftWeights {
 
 fn bf16_row(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| decode_bf16(u16::from_le_bytes([b[0], b[1]])))
         .collect()
 }

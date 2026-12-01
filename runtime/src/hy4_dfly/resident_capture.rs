@@ -44,7 +44,7 @@ fn selection(tokens: &[i64], length: usize) -> (Vec<i32>, Option<usize>) {
 }
 
 fn put_bf16(dst: &mut [u8], values: &[f32]) {
-    for (out, &value) in dst.chunks_exact_mut(2).zip(values) {
+    for (out, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(values) {
         out.copy_from_slice(&f32_to_bf16(value).to_le_bytes());
     }
 }

@@ -392,3 +392,5 @@ extern "C" __global__ void dfly_choose(const uint64_t* top, const float* logits,
         }
     }
 }
+
+#include "sampler_wide.cuh"

@@ -1,0 +1,242 @@
+use super::*;
+use std::cell::RefCell;
+use std::ffi::{CStr, c_char, c_int};
+
+#[derive(Default)]
+struct Capture {
+    stack: Vec<String>,
+    submissions: Vec<(&'static str, usize, Option<usize>, Option<String>)>,
+    pushes: usize,
+    pops: usize,
+    max_depth: usize,
+}
+
+thread_local! { static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) }; }
+
+unsafe extern "C" fn push(label: *const c_char) -> c_int {
+    // SAFETY: the real writer passes its live NUL-terminated CString to this NVTX ABI mock.
+    let label = unsafe { CStr::from_ptr(label) }
+        .to_string_lossy()
+        .into_owned();
+    CAPTURE.with_borrow_mut(|state| {
+        let state = state.as_mut().unwrap();
+        state.stack.push(label);
+        state.max_depth = state.max_depth.max(state.stack.len());
+        state.pushes += 1;
+    });
+    0
+}
+
+unsafe extern "C" fn pop() -> c_int {
+    CAPTURE.with_borrow_mut(|state| {
+        let state = state.as_mut().unwrap();
+        state.stack.pop();
+        state.pops += 1;
+    });
+    0
+}
+
+pub(super) fn submission(kind: &'static str, rank: usize, slot: Option<usize>) {
+    CAPTURE.with_borrow_mut(|state| {
+        if let Some(rec) = state {
+            rec.submissions
+                .push((kind, rank, slot, rec.stack.last().cloned()));
+        }
+    });
+}
+
+fn capture<T>(f: impl FnOnce() -> T) -> (T, Capture) {
+    CAPTURE.set(Some(Capture::default()));
+    let output = f();
+    let rec = CAPTURE.take().unwrap();
+    assert_eq!(rec.pushes, rec.pops);
+    assert!(rec.stack.is_empty());
+    (output, rec)
+}
+
+fn ranges(instance: &str, slots: usize) -> nvtx::RequestRanges {
+    nvtx::RequestRanges::new(
+        nvtx::Nvtx::recording(push, pop),
+        instance.to_owned(),
+        [5, 3],
+        slots,
+    )
+}
+
+fn label(raw: &str) -> Value {
+    assert!(raw.is_ascii());
+    serde_json::from_str(raw.strip_prefix("hy4.work.v1 ").unwrap()).unwrap()
+}
+
+#[test]
+fn single_and_paired_ranges_join_the_issuing_slot_rank_phase_and_http_round() {
+    let instance = "request-🧪-\"";
+    for (lanes, draft) in [(1, false), (1, true), (2, false), (2, true)] {
+        let (path, trace) = trace_file(instance, draft);
+        let (mut scheduler, _) =
+            profiled_scheduler("B", 0, draft, Some(trace), ranges(instance, 16));
+        let members: Vec<_> = (0..lanes)
+            .map(|i| GroupMember {
+                id: 40 + i as u64,
+                prompt_ids: vec![20 + i as i64],
+                max_tokens: 8,
+                sampling: Sampling::GREEDY,
+                thinking: false,
+            })
+            .collect();
+        scheduler.submit_group(members, &[]).unwrap();
+        let (events, rec) = capture(|| finish(&mut scheduler));
+        assert_eq!(rec.max_depth, 1);
+        let jsonl = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let rows: Vec<Value> = jsonl
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), lanes);
+        let mut layers = vec![];
+        let mut initial = 0;
+        let mut next = 0;
+        let mut copies = 0;
+        for (kind, rank, slot, raw) in &rec.submissions {
+            let v = label(raw.as_ref().expect("submission is scoped"));
+            assert_eq!(v["instance_id"], instance);
+            assert_eq!(v["rank"], *rank);
+            assert_eq!(v["device"], [5, 3][*rank]);
+            assert_eq!(v["work"].as_array().unwrap().len(), 1);
+            let work = &v["work"][0];
+            let row = rows.iter().find(|r| r["response_id"] == work[0]).unwrap();
+            assert_eq!(row["nvtx_enabled"], true);
+            assert_eq!(row["nvtx_clock"], "profiler_capture");
+            let owner = row["residency"]["slot"].as_u64().unwrap() as usize;
+            if let Some(actual) = slot {
+                assert_eq!(owner, *actual);
+            }
+            if let Some(index) = work[1].as_u64() {
+                let round = &row["rounds"][index as usize];
+                assert_eq!(
+                    round["round_id"],
+                    format!("{}/{}", work[0].as_str().unwrap(), index)
+                );
+                assert_eq!(round["group_timing"]["group_id"], v["group_id"]);
+                assert_eq!(v["group_id"].is_string(), lanes == 2);
+                match *kind {
+                    "proposal" => {
+                        assert_eq!(work[2], "next_proposal");
+                        assert_eq!(*rank, 1);
+                        assert_eq!(round["next_proposal_count"], 5);
+                        next += 1;
+                    }
+                    "cache" => {
+                        assert_eq!(work[2], "verify");
+                        copies += 1;
+                    }
+                    "layers" | "head" => {
+                        assert_eq!(work[2], "verify");
+                        if index == 0 {
+                            layers.push((owner, *rank, *kind));
+                        }
+                    }
+                    _ => panic!("unexpected {kind}"),
+                }
+            } else {
+                assert!(v["group_id"].is_null());
+                if *kind == "proposal" {
+                    assert_eq!(work[2], "next_proposal");
+                    assert_eq!(*rank, 1);
+                    initial += 1;
+                } else {
+                    assert_eq!(work[2], "prefill");
+                }
+            }
+        }
+        if lanes == 2 {
+            assert_eq!(
+                layers,
+                [
+                    (0, 0, "layers"),
+                    (0, 1, "layers"),
+                    (1, 0, "layers"),
+                    (0, 1, "head"),
+                    (1, 1, "layers")
+                ]
+            );
+        } else {
+            assert_eq!(layers, [(0, 0, "layers"), (0, 1, "layers")]);
+        }
+        assert_eq!(initial, if draft { lanes } else { 0 });
+        assert_eq!(next > 0, draft);
+        assert!(copies > 0);
+        for lane in 0..lanes {
+            let id = 40 + lane as u64;
+            let row = rows
+                .iter()
+                .find(|row| row["response_id"] == trace::response_id(instance, id))
+                .unwrap();
+            assert_eq!(row["output_ids"], json!(tokens(&events, id)));
+        }
+    }
+}
+
+#[test]
+fn exact_prefix_hit_without_jsonl_labels_only_the_restored_rank1_head() {
+    let (mut engine, _) = profiled_scheduler("B", 1, false, None, ranges("cache", 16));
+    let prompt = vec![24; 64];
+    let (_, cold) = capture(|| {
+        engine.submit(1, prompt.clone(), 1).unwrap();
+        finish(&mut engine)
+    });
+    assert!(cold.pushes > 0);
+    let (events, warm) = capture(|| {
+        assert_eq!(engine.submit(2, prompt, 1).unwrap(), 64);
+        finish(&mut engine)
+    });
+    assert_eq!(tokens(&events, 2), [25]);
+    assert_eq!(warm.submissions.len(), 1);
+    let (kind, rank, slot, raw) = &warm.submissions[0];
+    assert_eq!((*kind, *rank, *slot), ("restored_head", 1, Some(0)));
+    assert_eq!(
+        label(raw.as_ref().unwrap())["work"],
+        json!([[trace::response_id("cache", 2), null, "prefill"]])
+    );
+}
+
+#[test]
+fn disabled_dispatch_and_unrelated_threads_have_no_range_and_errors_pop() {
+    let (mut baseline, _) = scheduler(0, true);
+    let (_, off) = capture(|| {
+        baseline.submit(1, vec![12], 4).unwrap();
+        finish(&mut baseline)
+    });
+    assert_eq!(off.pushes, 0);
+    assert!(off.submissions.iter().all(|s| s.3.is_none()));
+    let (mut profiled, audit) = profiled_scheduler("B", 0, true, None, ranges("failure", 16));
+    profiled.submit(2, vec![10], 4).unwrap();
+    audit.lock().unwrap().fail_next = true;
+    let (_, error) = capture(|| profiled.step(&mut vec![]).unwrap_err());
+    assert!(error.pushes > 0);
+    profiled.cancel(2).unwrap();
+    let (_, parent) = capture(|| {
+        use crate::serve::hy4_native::nvtx::{Phase, Profiling, RankRanges};
+        let layout = CacheLayout::new(16_384, 16, 0, 8).unwrap();
+        let bytes = layout.device_bytes();
+        let mut store = CacheStore::new(layout, bytes).unwrap();
+        let mut target = TestTarget {
+            audit,
+            words: HashMap::new(),
+            draft: false,
+        };
+        let (slot, _) = store.open(&mut target, 0, &[]).unwrap();
+        let mut trace = ranges("threads", 16);
+        trace.attach(slot, 70);
+        let work = trace.work(slot, Phase::Verify, None).unwrap();
+        let _range = work.enter(0);
+        let (_, foreign) = std::thread::spawn(|| capture(|| submission("unrelated", 0, None)))
+            .join()
+            .unwrap();
+        assert!(foreign.submissions[0].3.is_none());
+        submission("owner", 0, Some(slot.index()));
+    });
+    assert_eq!(parent.max_depth, 1);
+    assert!(parent.submissions[0].3.is_some());
+}

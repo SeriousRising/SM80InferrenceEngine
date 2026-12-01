@@ -873,12 +873,12 @@ impl Driver {
     }
 }
 
-pub(super) struct DynamicLibrary {
+pub(crate) struct DynamicLibrary {
     handle: *mut c_void,
 }
 
 impl DynamicLibrary {
-    pub(super) fn open(library: &str) -> Result<Self> {
+    pub(crate) fn open(library: &str) -> Result<Self> {
         let library_c = CString::new(library).map_err(|_| CudaError::LibraryLoad {
             library: library.to_owned(),
             message: "library name contains an interior NUL".to_owned(),
@@ -894,14 +894,17 @@ impl DynamicLibrary {
         Ok(Self { handle })
     }
 
+    pub(crate) fn address(&self, name: &CStr) -> Option<ptr::NonNull<c_void>> {
+        // SAFETY: the process-lifetime handle is live and name is NUL terminated.
+        ptr::NonNull::new(unsafe { dlsym(self.handle, name.as_ptr()) })
+    }
+
     pub(super) fn symbol<F: Copy>(&self, versioned: &'static str, base: &'static str) -> Result<F> {
         for name in [versioned, base] {
             let name_c = CString::new(name).expect("static symbol names contain no NUL");
-            // SAFETY: handle is live and name_c is NUL terminated.
-            let pointer = unsafe { dlsym(self.handle, name_c.as_ptr()) };
-            if !pointer.is_null() {
+            if let Some(pointer) = self.address(&name_c) {
                 // SAFETY: each requested F is the exact CUDA C signature for this symbol.
-                return Ok(unsafe { std::mem::transmute_copy(&pointer) });
+                return Ok(unsafe { std::mem::transmute_copy(&pointer.as_ptr()) });
             }
         }
         Err(CudaError::MissingSymbol(base))

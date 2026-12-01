@@ -1,6 +1,8 @@
 use super::super::{ReplyFormat, ServeConfig};
 use crate::executor::hy4::DEFAULT_SPLIT;
 use crate::executor::hy4_resident::{RankSource, ResidentConfig};
+use crate::executor::sample::Sampling;
+use crate::serve::openai::{HY4_MODEL_CARD, hy4_top_k};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -33,11 +35,14 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --tokenizer-dir DIR           pinned tokenizer.json, tokenizer_config.json and chat_template.jinja
 --dfly-k 0|5                  target-only or five draft tokens (defaults from the supplied artifacts)
 --round-trace FILE            create a request-linked JSONL trace at a new path
+--hy4-nvtx                    emit per-request CUDA launch ranges for Nsight (requires libnvToolsExt.so.1)
 --trace-experts               record actual MoE routing during verification (requires --round-trace)
 --instance-id ID              override the Linux boot ID/PID/start-time instance key
 --validate-request FILE       parse and tokenize a chat-completions JSON body during a dry run
 --listen ADDR                 bind on execution (default 127.0.0.1:18431)
 --thinking high|no_think      default reasoning mode (default high)
+--model-card-sampling         Hy4 defaults for either reply mode: temperature 0.9, top_p 1, full vocabulary
+--temperature F --top-p F --top-k N   set request defaults (0, 1, 120832); -1 or 0 selects all tokens
 --default-max-tokens N        completion budget when absent from the request (default 256)
 --max-queued N                queue depth above the profile's live slots (default 16)
 --model ID                    model name in API responses (default Hy4-flash-NVFP4)
@@ -83,6 +88,18 @@ fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+fn temperature(raw: &str) -> Result<f32, String> {
+    let number: f64 = raw.parse().map_err(|_| "invalid --temperature")?;
+    // An underflowed positive literal must not switch a request to greedy.
+    let mantissa = raw.split(['e', 'E']).next().unwrap_or(raw);
+    let actual_zero = number == 0. && !mantissa.bytes().any(|c| matches!(c, b'1'..=b'9'));
+    if actual_zero || (1e-6..=100.).contains(&number) {
+        Ok(number as f32)
+    } else {
+        Err("--temperature must be 0 or between 1e-6 and 100".into())
+    }
+}
+
 impl Package {
     fn source(self, rank: usize) -> Result<Option<RankSource>, String> {
         match (self.path, self.digest) {
@@ -116,6 +133,7 @@ pub(super) struct Options {
     pub serve: ServeConfig,
     pub execute: bool,
     pub trace: Option<PathBuf>,
+    pub nvtx: bool,
     pub experts: bool,
 }
 
@@ -155,6 +173,7 @@ impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
         let mut profile = None;
         let mut trace = None;
+        let mut nvtx = false;
         let mut experts = false;
         let (mut context, mut slots, mut batch) = (None, None, None);
         let mut split = DEFAULT_SPLIT;
@@ -176,8 +195,13 @@ impl Options {
             thinking: true,
             reply_format: ReplyFormat::Hy4,
             single_slot_sampling: true,
+            sampling: Sampling {
+                temperature: 0.0,
+                ..HY4_MODEL_CARD
+            },
             ..ServeConfig::default()
         };
+        let mut sampling_flag = None;
         let (mut execute, mut dry_run) = (false, false);
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
@@ -230,6 +254,7 @@ impl Options {
                     });
                 }
                 "--round-trace" => trace = Some(PathBuf::from(value()?)),
+                "--hy4-nvtx" => nvtx = true,
                 "--trace-experts" => experts = true,
                 "--instance-id" => {
                     let id = value()?;
@@ -246,6 +271,25 @@ impl Options {
                 "--validate-request" => request = Some(PathBuf::from(value()?)),
                 "--listen" => listen = value()?.parse().map_err(|_| "invalid --listen IP:port")?,
                 "--model" => serve.model = value()?,
+                "--model-card-sampling" => serve.model_card_sampling = true,
+                "--temperature" | "--top-p" | "--top-k" => {
+                    let raw = value()?;
+                    match flag.as_str() {
+                        "--temperature" => serve.sampling.temperature = temperature(&raw)?,
+                        "--top-p" => {
+                            let p: f64 = raw.parse().map_err(|_| "invalid --top-p")?;
+                            if !(0. < p as f32 && p <= 1.) {
+                                return Err("--top-p must be above 0 and at most 1".into());
+                            }
+                            serve.sampling.top_p = p as f32;
+                        }
+                        _ => {
+                            serve.sampling.top_k =
+                                hy4_top_k(raw.parse().map_err(|_| "invalid --top-k")?)?
+                        }
+                    }
+                    sampling_flag = Some(flag);
+                }
                 "--default-max-tokens" => serve.default_max_tokens = number(value()?)?,
                 "--max-queued" => serve.max_queued = number(value()?)?,
                 "--thinking" => {
@@ -263,6 +307,11 @@ impl Options {
                 "--no-pp-pipeline" => pipeline = Some(false),
                 _ => return Err(format!("unknown Hy4 option {flag}; use --help")),
             }
+        }
+        if serve.model_card_sampling
+            && let Some(flag) = sampling_flag
+        {
+            return Err(format!("--model-card-sampling conflicts with {flag}"));
         }
         let profile = PROFILES.iter().copied().find(|p| {
             profile.is_none_or(|given| given == *p)
@@ -354,6 +403,7 @@ impl Options {
             serve,
             execute,
             trace,
+            nvtx,
             experts,
         })
     }

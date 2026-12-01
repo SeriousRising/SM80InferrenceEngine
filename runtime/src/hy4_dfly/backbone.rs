@@ -208,14 +208,19 @@ impl Run<'_, '_> {
             rotary.extend_from_slice(&history.rotary[i * ROPE..(i + 1) * ROPE]);
         }
         for (t, (row, freq)) in raw
-            .chunks_exact(KV_RANK + ROPE)
+            .as_chunks::<{ KV_RANK + ROPE }>()
+            .0
+            .iter()
             .zip(frequencies)
             .enumerate()
         {
             latent.extend_from_slice(&row[..KV_RANK]);
             rotary.extend_from_slice(&row[KV_RANK..]);
             rotate(&mut rotary[(past + t) * ROPE..], freq, a);
-            for head in q[t * HEADS * QK..(t + 1) * HEADS * QK].chunks_exact_mut(QK) {
+            for head in q[t * HEADS * QK..(t + 1) * HEADS * QK]
+                .as_chunks_mut::<QK>()
+                .0
+            {
                 rotate(&mut head[NOPE..], freq, a);
             }
         }
@@ -352,7 +357,7 @@ impl Run<'_, '_> {
         let mut corrected = Vec::new();
         let mut logits = Vec::new();
         let mut confidence = Vec::new();
-        for (i, row) in hidden.chunks_exact(HIDDEN).skip(1).enumerate() {
+        for (i, row) in hidden.as_chunks::<HIDDEN>().0.iter().skip(1).enumerate() {
             let mut feature = row.to_vec();
             self.norm("hidden_correction.hidden_norm", &mut feature, HIDDEN)?;
             feature.extend(self.weights.embed(previous)?);
@@ -493,7 +498,7 @@ fn fp32_score(q: &[f32], body: &[f32], pe: &[f32], column: usize, columns: usize
 }
 
 fn rotate(row: &mut [f32], frequencies: &[(f32, f32); ROPE / 2], a: Arithmetic) {
-    for (pair, &(s, c)) in row.chunks_exact_mut(2).zip(frequencies) {
+    for (pair, &(s, c)) in row.as_chunks_mut::<2>().0.iter_mut().zip(frequencies) {
         let (x, y) = (pair[0], pair[1]);
         pair[0] = a.cast(x * c - y * s);
         pair[1] = a.cast(y * c + x * s);

@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::thinking::ReplyFormat;
 use super::tool_calls::ToolCall;
+use crate::executor::hy4::VOCAB as HY4_VOCAB;
 use crate::executor::sample::{Sampling, TOP_K_MAX};
 
 /// What the server does with a request's sampling fields.
@@ -16,20 +17,19 @@ use crate::executor::sample::{Sampling, TOP_K_MAX};
 pub enum SamplingPolicy {
     /// `--allow-nongreedy-as-greedy`: accept them unchecked and decode greedily.
     Ignore,
-    /// `--max-batch 1`: the one-at-a-time path cannot sample, so a request
-    /// that would is a 400.
+    /// The worker only supports greedy decoding. A sampled request is a 400.
     GreedyOnly,
     /// The batched path samples. A request that omits a field takes it
     /// from the set of its reply mode. `--temperature`, `--top-p` and
     /// `--top-k` give both modes one set ([`SamplingPolicy::flags`]);
-    /// `--model-card-sampling` gives [`SamplingPolicy::MODEL_CARD`].
+    /// `--model-card-sampling` selects the checkpoint's defaults.
     Sample {
         thinking: Sampling,
         non_thinking: Sampling,
     },
 }
 
-/// The model card's recommended sampling for a reply that thinks.
+/// Qwen model-card sampling for a reply that thinks.
 pub const MODEL_CARD_THINKING: Sampling = Sampling {
     temperature: 1.0,
     top_k: 20,
@@ -37,7 +37,7 @@ pub const MODEL_CARD_THINKING: Sampling = Sampling {
     ..Sampling::GREEDY
 };
 
-/// The model card's recommended sampling for a reply that does not think.
+/// Qwen model-card sampling for a reply that does not think.
 pub const MODEL_CARD_NON_THINKING: Sampling = Sampling {
     temperature: 0.7,
     top_k: 20,
@@ -46,8 +46,28 @@ pub const MODEL_CARD_NON_THINKING: Sampling = Sampling {
     ..Sampling::GREEDY
 };
 
+/// Tencent Hy4-flash `generation_config.json` at d88c9df. Both reply modes
+/// use temperature 0.9, top_p 1 and disabled top-k over all 120832 logits.
+pub const HY4_MODEL_CARD: Sampling = Sampling {
+    temperature: 0.9,
+    top_k: HY4_VOCAB as u32,
+    top_p: 1.0,
+    ..Sampling::GREEDY
+};
+
+/// Resolve the Hy4 OpenAI or CLI top-k to the number of vocabulary entries.
+pub fn hy4_top_k(raw: i64) -> Result<u32, String> {
+    match raw {
+        -1 | 0 => Ok(HY4_VOCAB as u32),
+        1.. if raw <= HY4_VOCAB as i64 => Ok(raw as u32),
+        _ => Err(format!(
+            "Hy4 top_k must be -1, 0, or an integer in 1..={HY4_VOCAB}, got {raw}"
+        )),
+    }
+}
+
 impl SamplingPolicy {
-    /// `--model-card-sampling`.
+    /// Qwen `--model-card-sampling`.
     pub const MODEL_CARD: Self = Self::Sample {
         thinking: MODEL_CARD_THINKING,
         non_thinking: MODEL_CARD_NON_THINKING,
@@ -718,13 +738,12 @@ fn random_seed() -> u64 {
 /// its reply mode (`thinking`): `--temperature`, `--top-p`, `--top-k`
 /// (greedy when not given), or the model card's with
 /// `--model-card-sampling`.
-/// `top_k` above [`TOP_K_MAX`], or off (-1, 0, absent), means
-/// `TOP_K_MAX`: the sampler only ever sees that many candidates.
+/// An omitted `top_k` inherits that default. For Hy4, -1 or 0 selects the
+/// entire vocabulary. Qwen caps positive values and off at [`TOP_K_MAX`].
 ///
-/// Never silently greedy: a request that ends at temperature 0 but
-/// itself sets a sampling value (`top_p` below 1, `top_k` of 1 or more,
-/// any penalty) is a 400, and so is a sampled request on a server that
-/// cannot sample. `min_p` other than 0 is not supported.
+/// The resident Hy4 target applies reply penalties before greedy argmax.
+/// Qwen and serial greedy-only workers reject explicit sampling fields they
+/// would ignore. Positive temperature requires a worker that supports sampling.
 fn request_sampling(
     obj: &serde_json::Map<String, Value>,
     policy: SamplingPolicy,
@@ -759,6 +778,15 @@ fn request_sampling(
         |p| p > 0.0 && p <= 100.0,
         "above 0 and at most 100",
     )?;
+    if reply_format == ReplyFormat::Hy4 {
+        for (name, value) in [("top_p", top_p), ("repetition_penalty", repetition)] {
+            if value.is_some_and(|p| p as f32 == 0.0) {
+                return Err(ApiError::bad_request(format!(
+                    "{name} is too small to represent as a positive sampler value"
+                )));
+            }
+        }
+    }
     // vLLM/OpenAI conventions: -1 or 0 turns top-k off.
     let top_k = match obj.get("top_k").filter(|value| !value.is_null()) {
         None => None,
@@ -787,10 +815,11 @@ fn request_sampling(
     }
     let sampling = Sampling {
         temperature: temperature.map_or(defaults.temperature, |t| t as f32),
-        top_k: match top_k {
-            None => defaults.top_k,
-            Some(k) if k >= 1 => k.min(TOP_K_MAX as i64) as u32,
-            Some(_) => TOP_K_MAX as u32,
+        top_k: match (reply_format, top_k) {
+            (_, None) => defaults.top_k,
+            (ReplyFormat::Hy4, Some(k)) => hy4_top_k(k).map_err(ApiError::bad_request)?,
+            (ReplyFormat::Qwen, Some(-1 | 0)) => TOP_K_MAX as u32,
+            (ReplyFormat::Qwen, Some(k)) => k.min(TOP_K_MAX as i64) as u32,
         },
         top_p: top_p.map_or(defaults.top_p, |p| p as f32),
         repetition_penalty: repetition.map_or(defaults.repetition_penalty, |p| p as f32),
@@ -806,19 +835,23 @@ fn request_sampling(
             ("frequency_penalty", frequency.is_some_and(|p| p != 0.0)),
             ("repetition_penalty", repetition.is_some_and(|p| p != 1.0)),
         ];
-        if let Some((key, _)) = asks.iter().find(|(_, set)| *set) {
+        // On the resident Hy4 path penalties can change the greedy winner.
+        // Valid top-k/top-p filters keep that winner at every cutoff.
+        let resident_hy4 =
+            reply_format == ReplyFormat::Hy4 && matches!(policy, SamplingPolicy::Sample { .. });
+        if !resident_hy4 && let Some((key, _)) = asks.iter().find(|(_, set)| *set) {
             return Err(ApiError::bad_request(format!(
                 "{key} asks for sampling, but the request's temperature is 0, which decodes \
                  greedily and ignores it: send a temperature above 0, or leave {key} out (or \
                  {IGNORE})"
             )));
         }
-        // The greedy decision has no random draw. Keep the supplied seed for request provenance.
-        return Ok(Sampling {
-            seed: seed
-                .filter(|_| reply_format == ReplyFormat::Hy4)
-                .unwrap_or(Sampling::GREEDY.seed),
-            ..Sampling::GREEDY
+        return Ok(match reply_format {
+            ReplyFormat::Hy4 => Sampling {
+                seed: seed.unwrap_or(Sampling::GREEDY.seed),
+                ..sampling
+            },
+            ReplyFormat::Qwen => Sampling::GREEDY,
         });
     }
     if policy == SamplingPolicy::GreedyOnly {

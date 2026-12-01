@@ -163,9 +163,11 @@ impl<'a> Elf<'a> {
         }
         let names = data(shstr)?;
         let mut symtabs = headers
-            .chunks_exact(64)
+            .as_chunks::<64>()
+            .0
+            .iter()
             .enumerate()
-            .filter(|(_, s)| word(s, 4) == 2);
+            .filter(|(_, s)| word(*s, 4) == 2);
         let (symtab_index, symtab) = symtabs.next().ok_or("missing CUDA symbol table")?;
         if symtabs.next().is_some()
             || wide(symtab, 56) != 24
@@ -189,8 +191,10 @@ impl<'a> Elf<'a> {
 
     fn section(&self, name: &str) -> Check<(usize, &'a [u8])> {
         let mut found = None;
-        for (index, s) in self.headers.chunks_exact(64).enumerate() {
-            if name_at(self.names, word(s, 0))? == name && found.replace((index, s)).is_some() {
+        for (index, s) in self.headers.as_chunks::<64>().0.iter().enumerate() {
+            if name_at(self.names, word(s, 0))? == name
+                && found.replace((index, s.as_slice())).is_some()
+            {
                 return Err("duplicate ELF section");
             }
         }
@@ -204,7 +208,7 @@ impl<'a> Elf<'a> {
         }
         let code = extent(self.bytes, usize_at(code, 24)?, usize_at(code, 32)?)?;
         let mut found = false;
-        for s in self.symbols.chunks_exact(24) {
+        for s in self.symbols.as_chunks::<24>().0.iter() {
             if name_at(self.symbol_names, word(s, 0))? != name {
                 continue;
             }
@@ -241,7 +245,7 @@ fn check_params(mut data: &[u8], fields: &str) -> Check<()> {
     let mut params = Vec::new();
     for (_, ty) in arguments(fields) {
         let width = match ty {
-            "u64" | "*bf16" | "*fp32" | "*i32" | "*u32" | "*u64" | "*u8" => 8,
+            "u64" | "*bf16" | "*fp64" | "*fp32" | "*i32" | "*u32" | "*u64" | "*u8" => 8,
             "i32" | "fp32" => 4,
             _ => return Err("unsupported DFly ABI type"),
         };
@@ -358,7 +362,7 @@ mod tests {
         let image = Path::new(&image);
         let trusted = std::env::var("HY4_DFLY_CUBIN_SHA256").expect("set HY4_DFLY_CUBIN_SHA256");
         let pack = DflyKernelPack::open(image, &trusted).unwrap();
-        assert_eq!(pack.entry_count(), 20);
+        assert_eq!(pack.entry_count(), 25);
         assert_eq!(pack.sha256(), trusted);
         let digest = *sha256(&pack.image).as_bytes();
         let filename = image.file_name().unwrap().to_str().unwrap();

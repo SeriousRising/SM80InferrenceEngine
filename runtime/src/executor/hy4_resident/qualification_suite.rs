@@ -315,9 +315,13 @@ fn pair(
             "compared_rows":count,"input_tokens":plan.rows().iter().map(|r|r.token).collect::<Vec<_>>()})
         );
     }
-    let out = target.forward_pair_observed::<false>(&a, &b, HeadRows::All, |p, d, i, v| {
-        phase.layer(p, d, i, v)
-    })?;
+    let out = target.forward_pair_observed::<false, _>(
+        &a,
+        &b,
+        HeadRows::All,
+        |_, _| (),
+        |p, d, i, v| phase.layer(p, d, i, v),
+    )?;
     phase.outputs(target, &a, &out[0])?;
     phase.outputs(target, &b, &out[1])?;
     println!(

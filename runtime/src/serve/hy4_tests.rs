@@ -1,15 +1,161 @@
 use std::{path::PathBuf, sync::OnceLock};
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, StatusCode};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::TokioExecutor,
+};
 use serde_json::{Value, json};
 
+use crate::executor::sample::Sampling;
+
 use super::{
-    Hy4Tokenizer, ReplyFormat, Tokenizer,
+    Hy4Tokenizer, ReplyFormat, ServeConfig, Server, Tokenizer,
     hy4::{CALL, CALL_END, CALLS, CALLS_END, KEY, KEY_END, THINK, THINK_END, VALUE, VALUE_END},
     openai::{ChatRequest, SamplingPolicy, parse_chat_request_with_format},
     thinking::{Part, ReplyStream},
     tokenizer::unmark,
     tool_calls::ToolCall,
 };
+
+fn request_sampling(
+    config: &ServeConfig,
+    mut fields: Value,
+) -> Result<Sampling, super::openai::ApiError> {
+    fields["messages"] = json!([{"role":"user","content":"hi"}]);
+    parse_chat_request_with_format(
+        &serde_json::to_vec(&fields).unwrap(),
+        &config.model,
+        config.default_max_tokens,
+        config.max_context,
+        config.sampling_policy(),
+        config.thinking,
+        config.reply_format,
+    )
+    .map(|request| request.sampling)
+}
+
+#[test]
+fn hy4_sampling_inherits_flags_or_tencent_generation_config_in_both_modes() {
+    let settings = Sampling {
+        temperature: 0.6,
+        top_p: 0.8,
+        top_k: 64,
+        ..Sampling::GREEDY
+    };
+    let mut cfg = ServeConfig {
+        reply_format: ReplyFormat::Hy4,
+        single_slot_sampling: true,
+        sampling: settings,
+        ..ServeConfig::default()
+    };
+    for card in [false, true] {
+        cfg.model_card_sampling = card;
+        for effort in ["high", "no_think"] {
+            let mut fields = json!({"reasoning_effort":effort, "seed":37});
+            // d88c9df generation_config.json: do_sample=true, temperature=0.9, top_p=1, top_k=-1.
+            let expected = if card {
+                Sampling {
+                    temperature: 0.9,
+                    top_p: 1.0,
+                    top_k: 120832,
+                    seed: 37,
+                    ..Sampling::GREEDY
+                }
+            } else {
+                Sampling {
+                    seed: 37,
+                    ..settings
+                }
+            };
+            assert_eq!(request_sampling(&cfg, fields.clone()).unwrap(), expected);
+            fields["temperature"] = json!(0.75);
+            fields["top_k"] = Value::Null;
+            assert_eq!(
+                request_sampling(&cfg, fields).unwrap(),
+                Sampling {
+                    temperature: 0.75,
+                    ..expected
+                }
+            );
+        }
+    }
+    cfg.model_card_sampling = false;
+    cfg.sampling = Sampling {
+        temperature: 0.0,
+        top_k: 120832,
+        ..Sampling::GREEDY
+    };
+    let greedy = request_sampling(&cfg, json!({})).unwrap();
+    assert!(greedy.is_greedy());
+    assert_eq!(greedy.top_k, 120832);
+    assert_eq!(
+        request_sampling(&cfg, json!({"temperature":0.9}))
+            .unwrap()
+            .top_k,
+        120832
+    );
+    let seeded = request_sampling(&cfg, json!({"top_k":-1,"temperature":0,"seed":7})).unwrap();
+    assert_eq!((seeded.top_k, seeded.seed), (120832, 7));
+    cfg.sampling.presence_penalty = 1.5;
+    assert_eq!(request_sampling(&cfg, json!({})).unwrap(), cfg.sampling);
+    // The original serial worker has no per-request sampler.
+    cfg.single_slot_sampling = false;
+    assert_eq!(
+        request_sampling(&cfg, json!({"presence_penalty":1.5}))
+            .unwrap_err()
+            .status,
+        400
+    );
+}
+
+#[test]
+fn qwen_sampling_keeps_its_candidate_limit_and_reply_mode_defaults() {
+    let mut cfg = ServeConfig {
+        max_batch: 2,
+        ..ServeConfig::default()
+    };
+    assert_eq!(request_sampling(&cfg, json!({})).unwrap(), Sampling::GREEDY);
+    for fields in [
+        json!({"temperature":0,"top_k":20}),
+        json!({"temperature":0,"presence_penalty":1.5}),
+    ] {
+        assert_eq!(request_sampling(&cfg, fields).unwrap_err().status, 400);
+    }
+    for (raw, width) in [
+        (-1, 64),
+        (0, 64),
+        (20, 20),
+        (64, 64),
+        (65, 64),
+        (128, 64),
+        (120833, 64),
+    ] {
+        assert_eq!(
+            request_sampling(&cfg, json!({"temperature":0.9,"top_k":raw}))
+                .unwrap()
+                .top_k,
+            width
+        );
+    }
+    cfg.model_card_sampling = true;
+    for (effort, temp, p, penalty) in [("high", 1.0, 0.95, 0.0), ("none", 0.7, 0.8, 1.5)] {
+        let s = request_sampling(&cfg, json!({"reasoning_effort":effort})).unwrap();
+        assert_eq!(
+            (s.temperature, s.top_k, s.top_p, s.presence_penalty),
+            (temp, 20, p, penalty)
+        );
+    }
+    cfg.max_batch = 1;
+    assert_eq!(
+        request_sampling(&cfg, json!({"temperature":0.9}))
+            .unwrap_err()
+            .status,
+        400
+    );
+}
 
 fn prepared(
     body: &Value,
@@ -502,17 +648,141 @@ for history in [h, h[:-1], h[:3], h[1:], h[:-1]+[dict(role='assistant',content='
     assert_eq!((raw_count, chat_count, decode_count), (1252, 126, 128));
 }
 
+async fn http_post(
+    client: &Client<HttpConnector, Full<Bytes>>,
+    server: &Server,
+    path: &str,
+    body: &Value,
+) -> (StatusCode, String) {
+    let request = Request::post(format!("http://{}{path}", server.address))
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn hy4_sampling_reaches_the_worker_from_chat_completions() {
+    use super::http::{Event, WorkerHandle};
+
+    let cases = [
+        (0.9_f64, -1, 120832),
+        (0.6, -1, 120832),
+        (0.6, 0, 120832),
+        (0.6, 1, 1),
+        (0.6, 20, 20),
+        (0.6, 64, 64),
+        (0.6, 65, 65),
+        (0.6, 128, 128),
+        (0.6, 120832, 120832),
+    ];
+    let config = ServeConfig {
+        reply_format: ReplyFormat::Hy4,
+        single_slot_sampling: true,
+        ..ServeConfig::default()
+    };
+    let (worker, mut jobs) = WorkerHandle::test_channel();
+    let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
+    let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let chat = async |mut fields: Value| {
+        fields["messages"] = json!([{"role":"user","content":"hi"}]);
+        http_post(&client, &server, "/v1/chat/completions", &fields).await
+    };
+    // Observe the actual job dispatched by the HTTP handler and complete it on CPU.
+    let received = tokio::spawn(async move {
+        let mut received = Vec::new();
+        for id in 0..=cases.len() {
+            let job = jobs.recv().await.unwrap();
+            received.push(job.request.sampling);
+            job.events
+                .send(Event::Started {
+                    prompt_tokens: 1,
+                    worker_id: id as u64,
+                })
+                .unwrap();
+            job.events
+                .send(Event::Finished {
+                    token_ids: vec![],
+                    finish_reason: "stop",
+                    prompt_tokens: 1,
+                    completion_tokens: 0,
+                    cached_tokens: 0,
+                    reasoning_tokens: None,
+                    text: String::new(),
+                    reasoning: None,
+                    tool_calls: vec![],
+                })
+                .unwrap();
+        }
+        received
+    });
+    let mut expected = Vec::new();
+    for (temp, raw, width) in cases {
+        let stream = raw == -1;
+        let (status, body) =
+            chat(json!({"temperature":temp,"top_p":1,"top_k":raw,"seed":37,"stream":stream})).await;
+        assert_eq!(status, StatusCode::OK, "top_k={raw}");
+        if stream {
+            assert!(body.ends_with("data: [DONE]\n\n"));
+        } else {
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["choices"][0]["finish_reason"],
+                "stop"
+            );
+        }
+        expected.push(Sampling {
+            temperature: temp as f32,
+            top_p: 1.0,
+            top_k: width,
+            seed: 37,
+            ..Sampling::GREEDY
+        });
+    }
+    let (status, _) = chat(json!({"temperature":0,"top_p":0.8,"top_k":65,"seed":19,
+        "presence_penalty":1.5,"frequency_penalty":-0.5,"repetition_penalty":1.25}))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    expected.push(Sampling {
+        temperature: 0.0,
+        top_p: 0.8,
+        top_k: 65,
+        seed: 19,
+        presence_penalty: 1.5,
+        frequency_penalty: -0.5,
+        repetition_penalty: 1.25,
+    });
+    assert_eq!(received.await.unwrap(), expected);
+    for (key, bad) in [
+        ("top_k", json!(-2)),
+        ("top_k", json!(120833)),
+        ("top_k", json!(1.5)),
+        ("top_k", json!(1.0)),
+        ("top_k", json!("64")),
+        ("top_k", json!(true)),
+        ("top_k", json!([])),
+        ("top_k", json!(u64::MAX)),
+        ("top_p", json!(1e-100)),
+        ("repetition_penalty", json!(1e-100)),
+    ] {
+        let (status, body) = chat(json!({"temperature":0.9,(key):bad})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}={bad}");
+        assert!(
+            serde_json::from_str::<Value>(&body).unwrap()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(key),
+            "{key}={bad}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the pinned checkpoint"]
 async fn hy4_http_tokenize_completion_and_sse() {
-    use super::{MockEngine, ServeConfig, Server, spawn_worker};
-    use bytes::Bytes;
-    use http_body_util::{BodyExt, Full};
-    use hyper::Request;
-    use hyper_util::{
-        client::legacy::{Client, connect::HttpConnector},
-        rt::TokioExecutor,
-    };
+    use super::{MockEngine, spawn_worker};
 
     let tokenizer = checkpoint();
     let call = unmark(
@@ -561,14 +831,7 @@ async fn hy4_http_tokenize_completion_and_sse() {
     let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
     let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
     let post = async |path: &str, body: &Value| {
-        let req = Request::post(format!("http://{}{path}", server.address))
-            .header("Content-Type", "application/json")
-            .body(Full::new(Bytes::from(body.to_string())))
-            .unwrap();
-        let res = client.request(req).await.unwrap();
-        let status = res.status();
-        let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
-            .unwrap();
+        let (status, body) = http_post(&client, &server, path, body).await;
         assert!(status.is_success(), "{status} {body}");
         body
     };
