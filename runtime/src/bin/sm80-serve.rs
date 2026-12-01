@@ -3584,6 +3584,50 @@ mod tests {
     }
 
     #[test]
+    fn wave_w4b_gdn_chunk_v6_cli_is_opt_in_and_requires_fused_chunk_prefill() {
+        let parse = |extra: &[&str]| {
+            arguments_from(
+                [
+                    "--rank0-package",
+                    "r0.qep",
+                    "--rank1-package",
+                    "r1.qep",
+                    "--kernels",
+                    "kernels_root",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned),
+            )
+        };
+        assert!(
+            !parse(&[])
+                .unwrap()
+                .unwrap()
+                .engine
+                .options
+                .gdn_prefill_chunk_v6
+        );
+        for incomplete in [
+            vec!["--gdn-prefill-chunk-v6"],
+            vec!["--gdn-prefill-chunk-v6", "--gdn-kernels", "cuda-chunk"],
+        ] {
+            let error = parse(&incomplete).err().unwrap().to_string();
+            assert!(error.contains("--gdn-prefill-chunk-v6 requires"), "{error}");
+        }
+        let enabled = parse(&[
+            "--gdn-prefill-chunk-v6",
+            "--gdn-kernels",
+            "cuda-chunk",
+            "--gdn-prefill-conv-fused",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(enabled.engine.options.gdn_prefill_chunk_v6);
+        assert!(!enabled.engine.options.gdn_prefill_chunk_v5);
+    }
+
+    #[test]
     fn wave_v3_cli_flags_default_off_and_validate() {
         let parse = |args: &[&str]| arguments_from(args.iter().map(|s| (*s).to_owned()));
         let base = parse(&[

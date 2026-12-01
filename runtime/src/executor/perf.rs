@@ -128,12 +128,15 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::gdn_cuda::FLUSH_DELTA_REPLAY_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_V5_KERNEL
+        | super::gdn_chunk_cuda::WY_PREP_V6_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_V4_KERNEL
         | super::gdn_chunk_cuda::STATE_SCAN_V5_KERNEL
+        | super::gdn_chunk_cuda::STATE_SCAN_V6_KERNEL
         | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL
         | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V4_KERNEL
         | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL
+        | super::gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V6_KERNEL
         | "gdn_gated_rms_norm" => "gdn_conv_recurrent",
         "w8a16_gemm" | "split_ba_bf16" | super::small_gemm_cuda::TC_M8_SMALL_N_SK_KERNEL => {
             "gdn_projection"

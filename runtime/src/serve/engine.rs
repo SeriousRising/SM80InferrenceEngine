@@ -510,6 +510,7 @@ pub const ENGINE_USAGE: &str = "\
  --gdn-batch-fused-norm      fuse GDN delta replay and gated RMSNorm at batch >= 4 (requires --gdn-delta-replay, default off)\n\
  --gdn-prefill-conv-fused     Wave P5a opt-in fused SM80 CUDA prefill conv1d+SiLU+final_state+q/k/v+ba (gdn_conv_prepare_ba_prefill_cuda; requires --gdn-kernels cuda-chunk; 0 B extra VRAM; default off)\n\
  --gdn-prefill-chunk-v5       Wave V3 opt-in direct-g + hoisted-P + 100%-warp-inv + coalesced w_out/u_out GDN chunk prefill v5 (requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused; flat*6144 B when on, 0 B when off; default off)\n\
+ --gdn-prefill-chunk-v6       Wave W4b opt-in grouped WY and pipelined GDN state scan with BF16 K (requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused; takes priority over v4/v5; shared flat*6144 B P scratch when on; default off)\n\
  --gdn-prefill-norm-cuda      Wave P5c opt-in SM80 CUDA gdn_gated_rms_norm_cuda during prefill (requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --qsa-cuda-select            Unit P4b opt-in raw SM80 CUDA 12-bit smem-histogram QSA selector (--qsa-cuda-kernels DIR)\n\
  --qsa-cuda-select-split      Wave Q31 opt-in 4-kernel multi-CTA split-block QSA decode selector for M<=40 in deep score buckets (requires --qsa-cuda-select; ~1.80 MiB scratch when on, 0 B when off)\n\
@@ -729,6 +730,7 @@ impl EngineConfig {
             "--qsa-merge-one-head-cta" => self.options.qsa_merge_one_head_cta = true,
             "--gdn-prefill-chunk-v4" => self.options.gdn_prefill_chunk_v4 = true,
             "--gdn-prefill-chunk-v5" => self.options.gdn_prefill_chunk_v5 = true,
+            "--gdn-prefill-chunk-v6" => self.options.gdn_prefill_chunk_v6 = true,
             "--qwen-hc-up-bf16-fused-large-m" => self.options.qwen_hc_up_bf16_fused_large_m = true,
             "--qwen-moe-dp-v2" => self.options.qwen_moe_dp_v2 = true,
             "--qwen-hc-up-repacked" => self.options.qwen_hc_up_repacked = true,
@@ -1924,6 +1926,15 @@ impl EngineConfig {
         {
             return Err(
                 "--gdn-prefill-chunk-v5 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
+                    .to_owned(),
+            );
+        }
+        if self.options.gdn_prefill_chunk_v6
+            && (self.options.gdn_kernels != GdnKernels::CudaChunk
+                || !self.options.gdn_prefill_conv_fused)
+        {
+            return Err(
+                "--gdn-prefill-chunk-v6 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
                     .to_owned(),
             );
         }

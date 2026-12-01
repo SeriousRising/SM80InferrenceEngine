@@ -28,12 +28,15 @@ use super::manifest::{KernelManifest, KernelSpec};
 
 pub(crate) const WY_PREP_KERNEL: &str = "gdn_chunk64_wy_prep_cuda";
 pub(crate) const WY_PREP_V5_KERNEL: &str = "gdn_chunk64_wy_prep_v5_cuda";
+pub(crate) const WY_PREP_V6_KERNEL: &str = "gdn_chunk64_wy_prep_v6_cuda";
 pub(crate) const STATE_SCAN_KERNEL: &str = "gdn_chunk64_state_scan_cuda";
 pub(crate) const STATE_SCAN_V4_KERNEL: &str = "gdn_chunk64_state_scan_v4_cuda";
 pub(crate) const STATE_SCAN_V5_KERNEL: &str = "gdn_chunk64_state_scan_v5_cuda";
+pub(crate) const STATE_SCAN_V6_KERNEL: &str = "gdn_chunk64_state_scan_v6_cuda";
 pub(crate) const CONV_PREPARE_BA_PREFILL_KERNEL: &str = "gdn_conv_prepare_ba_prefill_cuda";
 pub(crate) const CONV_PREPARE_BA_PREFILL_V4_KERNEL: &str = "gdn_conv_prepare_ba_prefill_v4_cuda";
 pub(crate) const CONV_PREPARE_BA_PREFILL_V5_KERNEL: &str = "gdn_conv_prepare_ba_prefill_v5_cuda";
+pub(crate) const CONV_PREPARE_BA_PREFILL_V6_KERNEL: &str = "gdn_conv_prepare_ba_prefill_v6_cuda";
 
 pub(crate) const GDN_H: u32 = 16;
 pub(crate) const GDN_HV: u32 = 48;
@@ -49,6 +52,48 @@ pub(crate) const GDN_BV: u32 = 32;
 pub(crate) const GDN_V_TILES: u32 = 4;
 pub(crate) const GDN_NUM_WARPS: u32 = 4;
 pub(crate) const GDN_INDICES_SEQ_STRIDE: u32 = 5;
+
+const WY_PREP_V6_SHARED_BYTES: u32 = 58_384;
+const STATE_SCAN_V6_SHARED_BYTES: u32 = 57_872;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoistedChunk {
+    V5,
+    V6,
+}
+
+impl HoistedChunk {
+    pub(crate) const fn kernels(self) -> [&'static str; 3] {
+        match self {
+            Self::V5 => [
+                CONV_PREPARE_BA_PREFILL_V5_KERNEL,
+                WY_PREP_V5_KERNEL,
+                STATE_SCAN_V5_KERNEL,
+            ],
+            Self::V6 => [
+                CONV_PREPARE_BA_PREFILL_V6_KERNEL,
+                WY_PREP_V6_KERNEL,
+                STATE_SCAN_V6_KERNEL,
+            ],
+        }
+    }
+}
+
+fn v6_shared(name: &str) -> u32 {
+    match name {
+        WY_PREP_V6_KERNEL => WY_PREP_V6_SHARED_BYTES,
+        STATE_SCAN_V6_KERNEL => STATE_SCAN_V6_SHARED_BYTES,
+        _ => 0,
+    }
+}
+
+fn v6_abi(name: &str, kind: &'static str, kernel: &str) -> &'static str {
+    if HoistedChunk::V6.kernels().contains(&kernel) && matches!(name, "k" | "k_ptr") {
+        "*bf16"
+    } else {
+        kind
+    }
+}
 
 const CORE_KERNEL_NAMES: [&str; 2] = [WY_PREP_KERNEL, STATE_SCAN_KERNEL];
 
@@ -197,15 +242,15 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
     }
 
     /// Additional BF16 hoisted-`P` scratch bytes (`[flat_rows, 48, 64]` = `flat_rows * 6,144 B`)
-    /// allocated ONLY when `--gdn-prefill-chunk-v5` is enabled (`0 B` when off).
-    pub(crate) const fn v5_p_workspace_bytes(flat_rows: usize) -> usize {
+    /// shared by the opt-in v5 and v6 paths (`0 B` when both are off).
+    pub(crate) const fn p_workspace_bytes(flat_rows: usize) -> usize {
         flat_rows * GDN_HV as usize * GDN_CHUNK_SIZE as usize * size_of::<u16>()
     }
 
-    pub(crate) const fn workspace_bytes_with_v5(flat_rows: usize, v5: bool) -> usize {
+    pub(crate) const fn workspace_bytes_with_p(flat_rows: usize, hoisted_p: bool) -> usize {
         Self::workspace_bytes(flat_rows)
-            + if v5 {
-                Self::v5_p_workspace_bytes(flat_rows)
+            + if hoisted_p {
+                Self::p_workspace_bytes(flat_rows)
             } else {
                 0
             }
@@ -215,6 +260,7 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         ctx: &'ctx Context,
         directory: &Path,
         require_conv_prepare_prefill: bool,
+        enable_v6: bool,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -254,10 +300,16 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         let images = super::manifest::verify_cubins(directory, specs.values())?;
         let mut modules = HashMap::new();
         for spec in specs.values() {
+            if !enable_v6 && HoistedChunk::V6.kernels().contains(&spec.name.as_str()) {
+                continue;
+            }
             if !modules.contains_key(&spec.cubin) {
                 modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
             }
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
+            if spec.shared_memory_bytes > 48 * 1024 {
+                function.set_max_dynamic_shared_memory(spec.shared_memory_bytes)?;
+            }
             functions.insert(spec.name.clone(), function);
         }
         Ok(Self { specs, functions })
@@ -274,12 +326,11 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
                 .contains_key(CONV_PREPARE_BA_PREFILL_V4_KERNEL)
     }
 
-    pub fn has_v5(&self) -> bool {
-        self.functions.contains_key(WY_PREP_V5_KERNEL)
-            && self.functions.contains_key(STATE_SCAN_V5_KERNEL)
-            && self
-                .functions
-                .contains_key(CONV_PREPARE_BA_PREFILL_V5_KERNEL)
+    pub fn has_hoisted(&self, chunk: HoistedChunk) -> bool {
+        chunk
+            .kernels()
+            .iter()
+            .all(|name| self.functions.contains_key(*name))
     }
 
     pub fn launch_conv_prepare_ba_prefill(
@@ -308,20 +359,15 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         )
     }
 
-    pub fn launch_conv_prepare_ba_prefill_v5(
+    pub fn launch_conv_prepare_hoisted(
         &self,
+        chunk: HoistedChunk,
         stream: &Stream<'ctx>,
         batch: u32,
         tokens: u32,
         args: &[KernelArg<'ctx, '_>],
     ) -> Result<(), ExecutorError> {
-        self.launch_conv_prepare_named(
-            CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-            stream,
-            batch,
-            tokens,
-            args,
-        )
+        self.launch_conv_prepare_named(chunk.kernels()[0], stream, batch, tokens, args)
     }
 
     fn launch_conv_prepare_named(
@@ -405,8 +451,9 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_wy_prep_v5(
+    pub fn launch_wy_prep_hoisted(
         &self,
+        chunk: HoistedChunk,
         stream: &Stream<'ctx>,
         decay: KernelArg<'ctx, '_>,
         beta: KernelArg<'ctx, '_>,
@@ -423,24 +470,26 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         batch: u32,
         tokens: u32,
     ) -> Result<(), ExecutorError> {
+        let name = chunk.kernels()[1];
         if batch == 0 || tokens == 0 {
             return Err(ExecutorError::InvalidBatch(format!(
-                "{WY_PREP_V5_KERNEL} requires batch > 0 and tokens > 0, got batch={batch} tokens={tokens}"
+                "{name} requires batch > 0 and tokens > 0, got batch={batch} tokens={tokens}"
             )));
         }
-        let spec = self.specs.get(WY_PREP_V5_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "gdn_chunk_cuda kernel set is missing {WY_PREP_V5_KERNEL}"
-            ))
+        let spec = self.specs.get(name).ok_or_else(|| {
+            ExecutorError::Manifest(format!("gdn_chunk_cuda kernel set is missing {name}"))
         })?;
-        let function = self.functions.get(WY_PREP_V5_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "gdn_chunk_cuda kernel set is missing {WY_PREP_V5_KERNEL}"
-            ))
+        let function = self.functions.get(name).ok_or_else(|| {
+            ExecutorError::Manifest(format!("gdn_chunk_cuda kernel set is missing {name}"))
         })?;
         let max_chunks = tokens.div_ceil(GDN_CHUNK_SIZE);
+        let heads = if chunk == HoistedChunk::V6 {
+            GDN_H
+        } else {
+            GDN_HV
+        };
         let config = LaunchConfig::new(
-            [max_chunks, batch * GDN_HV, 1],
+            [max_chunks, batch * heads, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -599,8 +648,9 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_state_scan_v5(
+    pub fn launch_state_scan_hoisted(
         &self,
+        chunk: HoistedChunk,
         stream: &Stream<'ctx>,
         q: KernelArg<'ctx, '_>,
         k: KernelArg<'ctx, '_>,
@@ -617,20 +667,17 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         batch: u32,
         tokens: u32,
     ) -> Result<(), ExecutorError> {
+        let name = chunk.kernels()[2];
         if batch == 0 || tokens == 0 {
             return Err(ExecutorError::InvalidBatch(format!(
-                "{STATE_SCAN_V5_KERNEL} requires batch > 0 and tokens > 0, got batch={batch} tokens={tokens}"
+                "{name} requires batch > 0 and tokens > 0, got batch={batch} tokens={tokens}"
             )));
         }
-        let spec = self.specs.get(STATE_SCAN_V5_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "gdn_chunk_cuda kernel set is missing {STATE_SCAN_V5_KERNEL}"
-            ))
+        let spec = self.specs.get(name).ok_or_else(|| {
+            ExecutorError::Manifest(format!("gdn_chunk_cuda kernel set is missing {name}"))
         })?;
-        let function = self.functions.get(STATE_SCAN_V5_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "gdn_chunk_cuda kernel set is missing {STATE_SCAN_V5_KERNEL}"
-            ))
+        let function = self.functions.get(name).ok_or_else(|| {
+            ExecutorError::Manifest(format!("gdn_chunk_cuda kernel set is missing {name}"))
         })?;
         let config = LaunchConfig::new(
             [GDN_V_TILES, batch * GDN_HV, 1],
@@ -665,13 +712,16 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     let (expected_args, expected_grid): (&[(&str, &str)], &str) = match spec.name.as_str() {
         WY_PREP_KERNEL => (WY_PREP_ARGS, "(cdiv(M, 64), B * 48, 1)"),
         WY_PREP_V5_KERNEL => (WY_PREP_V5_ARGS, "(cdiv(M, 64), B * 48, 1)"),
+        WY_PREP_V6_KERNEL => (WY_PREP_V5_ARGS, "(cdiv(M, 64), B * 16, 1)"),
         STATE_SCAN_KERNEL => (STATE_SCAN_ARGS, "(4, B * 48, 1)"),
         STATE_SCAN_V4_KERNEL => (STATE_SCAN_V4_ARGS, "(4, B * 48, 1)"),
-        STATE_SCAN_V5_KERNEL => (STATE_SCAN_V5_ARGS, "(4, B * 48, 1)"),
+        STATE_SCAN_V5_KERNEL | STATE_SCAN_V6_KERNEL => (STATE_SCAN_V5_ARGS, "(4, B * 48, 1)"),
         CONV_PREPARE_BA_PREFILL_KERNEL => {
             (CONV_PREPARE_BA_PREFILL_ARGS, "(cdiv(M, 64), B * 80, 1)")
         }
-        CONV_PREPARE_BA_PREFILL_V4_KERNEL | CONV_PREPARE_BA_PREFILL_V5_KERNEL => {
+        CONV_PREPARE_BA_PREFILL_V4_KERNEL
+        | CONV_PREPARE_BA_PREFILL_V5_KERNEL
+        | CONV_PREPARE_BA_PREFILL_V6_KERNEL => {
             (CONV_PREPARE_BA_PREFILL_V4_ARGS, "(cdiv(M, 64), B * 80, 1)")
         }
         other => {
@@ -686,9 +736,10 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             spec.name
         )));
     }
-    if spec.num_warps != GDN_NUM_WARPS || spec.shared_memory_bytes != 0 {
+    let shared = v6_shared(&spec.name);
+    if spec.num_warps != GDN_NUM_WARPS || spec.shared_memory_bytes != shared {
         return Err(ExecutorError::Manifest(format!(
-            "{}: wrong gdn_chunk_cuda launch config (expected num_warps={GDN_NUM_WARPS}, smem=0)",
+            "{}: wrong gdn_chunk_cuda launch config (expected num_warps={GDN_NUM_WARPS}, smem={shared})",
             spec.name
         )));
     }
@@ -703,7 +754,10 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         .iter()
         .map(|arg| (arg.name.as_str(), arg.argument_type.as_str()))
         .collect();
-    if actual != expected_args {
+    let expected = expected_args
+        .iter()
+        .map(|&(name, kind)| (name, v6_abi(name, kind, &spec.name)));
+    if actual.into_iter().ne(expected) {
         return Err(ExecutorError::Manifest(format!(
             "{}: wrong gdn_chunk_cuda ABI",
             spec.name
@@ -721,6 +775,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     if spec.name == CONV_PREPARE_BA_PREFILL_KERNEL
         || spec.name == CONV_PREPARE_BA_PREFILL_V4_KERNEL
         || spec.name == CONV_PREPARE_BA_PREFILL_V5_KERNEL
+        || spec.name == CONV_PREPARE_BA_PREFILL_V6_KERNEL
     {
         let conv_dim = get("CONV_DIM")?;
         let state_len = get("STATE_LEN")?;
@@ -765,6 +820,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     if spec.name == STATE_SCAN_KERNEL
         || spec.name == STATE_SCAN_V4_KERNEL
         || spec.name == STATE_SCAN_V5_KERNEL
+        || spec.name == STATE_SCAN_V6_KERNEL
     {
         let bv = get("BV")?;
         let v_tiles = get("V_TILES")?;
@@ -850,6 +906,22 @@ fn write_mock_pack_entries(directory: &Path, include_conv_prepare_prefill: bool)
         ));
     }
 
+    if include_conv_prepare_prefill {
+        for (v5, v6) in HoistedChunk::V5
+            .kernels()
+            .into_iter()
+            .zip(HoistedChunk::V6.kernels())
+        {
+            let &(_, args, grid, constexprs) = entries.iter().find(|entry| entry.0 == v5).unwrap();
+            let grid = if v6 == WY_PREP_V6_KERNEL {
+                "(cdiv(M, 64), B * 16, 1)"
+            } else {
+                grid
+            };
+            entries.push((v6, args, grid, constexprs));
+        }
+    }
+
     let mut json = String::from(
         "{\n  \"format\": \"sm80-cuda-kernels/v1\",\n  \"target\": {\"backend\": \"cuda\", \"architecture\": 80, \"warp_size\": 32},\n  \"kernels\": [\n",
     );
@@ -862,14 +934,16 @@ fn write_mock_pack_entries(directory: &Path, include_conv_prepare_prefill: bool)
             if a_idx > 0 {
                 args_json.push_str(", ");
             }
+            let a_ty = v6_abi(a_name, a_ty, name);
             let _ = write!(
                 args_json,
                 "{{\"name\": \"{a_name}\", \"type\": \"{a_ty}\"}}"
             );
         }
+        let shared = v6_shared(name);
         let _ = write!(
             json,
-            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {constexprs}, \"num_warps\": {GDN_NUM_WARPS}, \"num_stages\": 1, \"shared_memory_bytes\": 0, \"grid\": \"{grid}\", \"cubin\": \"gdn_chunk_prefill.cubin\", \"sha256\": \"{digest}\"}}"
+            "    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [{args_json}], \"hidden_arguments\": [], \"constexprs\": {constexprs}, \"num_warps\": {GDN_NUM_WARPS}, \"num_stages\": 1, \"shared_memory_bytes\": {shared}, \"grid\": \"{grid}\", \"cubin\": \"gdn_chunk_prefill.cubin\", \"sha256\": \"{digest}\"}}"
         );
     }
     json.push_str("\n  ]\n}\n");
@@ -917,7 +991,7 @@ mod tests {
         let corrupt = TempDir::new("corrupt");
         write_mock_pack(&corrupt.0);
         std::fs::write(corrupt.0.join("gdn_chunk_prefill.cubin"), b"corrupt").unwrap();
-        let err = GdnChunkCudaBackend::load(&ctx, &corrupt.0, false)
+        let err = GdnChunkCudaBackend::load(&ctx, &corrupt.0, false, false)
             .err()
             .unwrap();
         assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
@@ -931,7 +1005,7 @@ mod tests {
             manifest.replace("\"N\", \"type\": \"i64\"", "\"N\", \"type\": \"i32\""),
         )
         .unwrap();
-        let err = GdnChunkCudaBackend::load(&ctx, &bad_abi.0, false)
+        let err = GdnChunkCudaBackend::load(&ctx, &bad_abi.0, false, false)
             .err()
             .unwrap();
         assert!(
@@ -948,7 +1022,7 @@ mod tests {
             manifest.replacen("\"num_warps\": 4", "\"num_warps\": 8", 1),
         )
         .unwrap();
-        let err = GdnChunkCudaBackend::load(&ctx, &bad_warps.0, false)
+        let err = GdnChunkCudaBackend::load(&ctx, &bad_warps.0, false, false)
             .err()
             .unwrap();
         assert!(
@@ -965,7 +1039,7 @@ mod tests {
             manifest.replace("(4, B * 48, 1)", "(8, B * 48, 1)"),
         )
         .unwrap();
-        let err = GdnChunkCudaBackend::load(&ctx, &bad_grid.0, false)
+        let err = GdnChunkCudaBackend::load(&ctx, &bad_grid.0, false, false)
             .err()
             .unwrap();
         assert!(
@@ -985,7 +1059,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let err = GdnChunkCudaBackend::load(&ctx, &legacy_fp32.0, false)
+        let err = GdnChunkCudaBackend::load(&ctx, &legacy_fp32.0, false, false)
             .err()
             .unwrap();
         assert!(
@@ -1002,9 +1076,9 @@ mod tests {
         // and rejects when require_conv_prepare_prefill=true.
         let v2_pack = TempDir::new("v2compat");
         write_mock_pack_v2(&v2_pack.0);
-        let legacy = GdnChunkCudaBackend::load(&ctx, &v2_pack.0, false).unwrap();
+        let legacy = GdnChunkCudaBackend::load(&ctx, &v2_pack.0, false, false).unwrap();
         assert!(!legacy.has_conv_prepare_ba_prefill());
-        let err = GdnChunkCudaBackend::load(&ctx, &v2_pack.0, true)
+        let err = GdnChunkCudaBackend::load(&ctx, &v2_pack.0, true, false)
             .err()
             .unwrap();
         assert!(
@@ -1012,8 +1086,11 @@ mod tests {
             "{err}"
         );
 
-        // Valid v3 load & launch all 3 kernels.
-        let backend = GdnChunkCudaBackend::load(&ctx, &valid.0, true).unwrap();
+        // The legacy pipeline never configures the optional v6 functions.
+        mock::clear_calls();
+        let backend = GdnChunkCudaBackend::load(&ctx, &valid.0, true, false).unwrap();
+        assert!(!backend.has_hoisted(HoistedChunk::V6));
+        assert!(!mock::calls().contains(&mock::Operation::FunctionSetAttribute));
         assert!(backend.has_conv_prepare_ba_prefill());
         let stream = ctx.stream().unwrap();
         let f32_buf = ctx.allocate::<f32>(128 * 48 * 128).unwrap();
@@ -1166,69 +1243,89 @@ mod tests {
 
         // Wave V3: verify v5 workspace accounting (0 B when off, flat * 6144 B when on) and launches.
         assert_eq!(
-            GdnChunkCudaBackend::workspace_bytes_with_v5(3072, false),
+            GdnChunkCudaBackend::workspace_bytes_with_p(3072, false),
             GdnChunkCudaBackend::workspace_bytes(3072)
         );
         assert_eq!(
-            GdnChunkCudaBackend::workspace_bytes_with_v5(3072, true)
+            GdnChunkCudaBackend::workspace_bytes_with_p(3072, true)
                 - GdnChunkCudaBackend::workspace_bytes(3072),
             3072 * 6_144
         );
-        assert!(backend.has_v5());
-        assert!(!legacy.has_v5());
-        mock::clear_launches();
-        backend
-            .launch_conv_prepare_ba_prefill_v5(&stream, 2, 130, &conv_args)
-            .unwrap();
-        backend
-            .launch_wy_prep_v5(
-                &stream,
-                f32_buf.as_arg(),
-                f32_buf.as_arg(),
-                bf16_buf.as_arg(),
-                f32_buf.as_arg(),
-                bf16_buf.as_arg(),
-                bf16_buf.as_arg(),
-                bf16_buf.as_arg(),
-                f32_buf.as_arg(),
-                bf16_buf.as_arg(),
-                i32_buf.as_arg(),
-                i32_buf.as_arg(),
-                i32_buf.as_arg(),
-                2,
-                130,
-            )
-            .unwrap();
-        backend
-            .launch_state_scan_v5(
-                &stream,
-                bf16_buf.as_arg(),
-                f32_buf.as_arg(),
-                bf16_buf.as_arg(),
-                bf16_buf.as_arg(),
-                f32_buf.as_arg(),
-                bf16_buf.as_arg(),
-                bf16_buf.as_arg(),
-                f32_buf.as_arg(),
-                f32_buf.as_arg(),
-                i32_buf.as_arg(),
-                i32_buf.as_arg(),
-                i32_buf.as_arg(),
-                2,
-                130,
-            )
-            .unwrap();
-        let v5_launches = mock::launches();
-        assert_eq!(v5_launches.len(), 3);
-        assert_eq!(v5_launches[0].name, CONV_PREPARE_BA_PREFILL_V5_KERNEL);
-        assert_eq!(v5_launches[0].grid, [3, 160, 1]);
-        assert_eq!(v5_launches[1].name, WY_PREP_V5_KERNEL);
-        assert_eq!(v5_launches[1].grid, [3, 96, 1]);
-        assert_eq!(v5_launches[1].arguments.len(), 14);
-        assert_eq!(&v5_launches[1].arguments[12..], &[2, 130]);
-        assert_eq!(v5_launches[2].name, STATE_SCAN_V5_KERNEL);
-        assert_eq!(v5_launches[2].grid, [4, 96, 1]);
-        assert_eq!(v5_launches[2].arguments.len(), 14);
-        assert_eq!(&v5_launches[2].arguments[12..], &[2, 130]);
+        assert!(backend.has_hoisted(HoistedChunk::V5));
+        assert!(!legacy.has_hoisted(HoistedChunk::V5));
+        mock::clear_calls();
+        let v6 = GdnChunkCudaBackend::load(&ctx, &valid.0, true, true).unwrap();
+        assert!(v6.has_hoisted(HoistedChunk::V6));
+        assert_eq!(
+            mock::calls()
+                .iter()
+                .filter(|&&op| op == mock::Operation::FunctionSetAttribute)
+                .count(),
+            2
+        );
+        for (chunk, backend, wy_heads) in [
+            (HoistedChunk::V5, &backend, 96),
+            (HoistedChunk::V6, &v6, 32),
+        ] {
+            mock::clear_launches();
+            backend
+                .launch_conv_prepare_hoisted(chunk, &stream, 2, 130, &conv_args)
+                .unwrap();
+            backend
+                .launch_wy_prep_hoisted(
+                    chunk,
+                    &stream,
+                    f32_buf.as_arg(),
+                    f32_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    f32_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    f32_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    i32_buf.as_arg(),
+                    i32_buf.as_arg(),
+                    i32_buf.as_arg(),
+                    2,
+                    130,
+                )
+                .unwrap();
+            backend
+                .launch_state_scan_hoisted(
+                    chunk,
+                    &stream,
+                    bf16_buf.as_arg(),
+                    f32_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    f32_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    bf16_buf.as_arg(),
+                    f32_buf.as_arg(),
+                    f32_buf.as_arg(),
+                    i32_buf.as_arg(),
+                    i32_buf.as_arg(),
+                    i32_buf.as_arg(),
+                    2,
+                    130,
+                )
+                .unwrap();
+            let launches = mock::launches();
+            assert_eq!(launches.len(), 3);
+            assert_eq!(launches[0].name, chunk.kernels()[0]);
+            assert_eq!(launches[0].grid, [3, 160, 1]);
+            assert_eq!(launches[1].name, chunk.kernels()[1]);
+            assert_eq!(launches[1].grid, [3, wy_heads, 1]);
+            assert_eq!(launches[1].arguments.len(), 14);
+            assert_eq!(&launches[1].arguments[12..], &[2, 130]);
+            assert_eq!(launches[2].name, chunk.kernels()[2]);
+            assert_eq!(launches[2].grid, [4, 96, 1]);
+            for launch in &launches {
+                assert_eq!(launch.shared_memory_bytes, v6_shared(&launch.name));
+            }
+            assert_eq!(launches[2].arguments.len(), 14);
+            assert_eq!(&launches[2].arguments[12..], &[2, 130]);
+        }
     }
 }

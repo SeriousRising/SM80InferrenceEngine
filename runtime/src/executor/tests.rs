@@ -18862,7 +18862,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
-        gdn_chunk_v5: false,
+        gdn_chunk_hoisted_p: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: 256,
@@ -18884,7 +18884,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
-        gdn_chunk_v5: false,
+        gdn_chunk_hoisted_p: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: 80,
@@ -22625,7 +22625,7 @@ fn qwen_wave_q15_chunk4096_vram_compat_and_mock_prefill() {
                 diagnostics: false,
                 fused_gdn: true,
                 gdn_chunk_cuda: true,
-                gdn_chunk_v5: false,
+                gdn_chunk_hoisted_p: false,
                 gdn_fused_norm: false,
                 small_gemm_fused: false,
                 flat: rows,
@@ -24945,7 +24945,7 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         diagnostics: false,
         fused_gdn: true,
         gdn_chunk_cuda: false,
-        gdn_chunk_v5: false,
+        gdn_chunk_hoisted_p: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: MAX_LARGE_STEP_TOKENS,
@@ -24968,7 +24968,7 @@ fn qwen_hillclimb_wave_q11_mtp_skip_head_compact_logits_and_overlapped_staging()
         diagnostics: false,
         fused_gdn: false,
         gdn_chunk_cuda: false,
-        gdn_chunk_v5: false,
+        gdn_chunk_hoisted_p: false,
         gdn_fused_norm: false,
         small_gemm_fused: false,
         flat: MAX_LARGE_STEP_TOKENS,
@@ -35086,7 +35086,7 @@ fn wave_v2a_gdn_linear_conv_window_commit_lifecycle() {
 }
 
 #[test]
-fn wave_v3_gdn_chunk_v5_and_ple_prefill_cuda_vram_and_dispatch() {
+fn gdn_chunk_v5_v6_and_ple_prefill_cuda_vram_and_dispatch() {
     mock::reset();
     let package = range_package(2, true);
     let directory = kernels();
@@ -35101,10 +35101,10 @@ fn wave_v3_gdn_chunk_v5_and_ple_prefill_cuda_vram_and_dispatch() {
         let path = gdn_chunk_v4_dir.0.join("manifest.json");
         let mut manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        manifest["kernels"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|k| !k["name"].as_str().unwrap_or("").contains("_v5_"));
+        manifest["kernels"].as_array_mut().unwrap().retain(|k| {
+            let name = k["name"].as_str().unwrap_or("");
+            !name.contains("_v5_") && !name.contains("_v6_")
+        });
         std::fs::write(&path, manifest.to_string()).unwrap();
     }
     let router_v17_dir = Directory::new();
@@ -35199,6 +35199,61 @@ fn wave_v3_gdn_chunk_v5_and_ple_prefill_cuda_vram_and_dispatch() {
         "--ple-prefill-cuda must have 0 B VRAM delta"
     );
 
+    let ctx_v6 = Context::with_driver(mock::driver(), 0).unwrap();
+    let mut v6_exec = load_range(
+        &ctx_v6,
+        &package,
+        &directory,
+        &ExecutorOptions {
+            gdn_prefill_chunk_v5: true,
+            gdn_prefill_chunk_v6: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        v6_exec.footprint.allocated() - base_total,
+        gdn_chunk_cuda::GdnChunkCudaBackend::p_workspace_bytes(flat)
+    );
+    let request = v6_exec.acquire().unwrap();
+    v6_exec.initialize_fresh(request).unwrap();
+    mock::clear_launches();
+    v6_exec
+        .step_generation_prefill_timed(&[decode(request, 65)])
+        .unwrap();
+    let launches = mock::launches();
+    let [conv, wy, scan] = gdn_chunk_cuda::HoistedChunk::V6
+        .kernels()
+        .map(|name| launches.iter().find(|launch| launch.name == name).unwrap());
+    assert_eq!(wy.grid, [2, 16, 1]);
+    assert_eq!(conv.arguments[8], wy.arguments[3]);
+    assert_eq!(conv.arguments[8], scan.arguments[1]);
+    assert!(
+        gdn_chunk_cuda::HoistedChunk::V5
+            .kernels()
+            .iter()
+            .all(|name| launches.iter().all(|launch| launch.name != *name))
+    );
+    v6_exec.commit(request, 64).unwrap();
+
+    mock::clear_launches();
+    v6_exec
+        .step_generation_prefill_timed(&[decode(request, 32)])
+        .unwrap();
+    let launches = mock::launches();
+    assert!(
+        launches
+            .iter()
+            .any(|launch| launch.name == gdn_cuda::PREFILL_KERNEL)
+    );
+    assert!(
+        gdn_chunk_cuda::HoistedChunk::V6
+            .kernels()
+            .iter()
+            .all(|name| launches.iter().all(|launch| launch.name != *name))
+    );
+    v6_exec.commit(request, 31).unwrap();
+
     let ctx_v5 = Context::with_driver(mock::driver(), 0).unwrap();
     let mut v5_exec = load_range(
         &ctx_v5,
@@ -35213,7 +35268,7 @@ fn wave_v3_gdn_chunk_v5_and_ple_prefill_cuda_vram_and_dispatch() {
     .unwrap();
     assert_eq!(
         v5_exec.footprint.allocated() - base_total,
-        gdn_chunk_cuda::GdnChunkCudaBackend::v5_p_workspace_bytes(flat),
+        gdn_chunk_cuda::GdnChunkCudaBackend::p_workspace_bytes(flat),
         "--gdn-prefill-chunk-v5 VRAM delta must equal exact flat * 6,144 B"
     );
 
@@ -35309,6 +35364,12 @@ fn wave_v3_gdn_chunk_v5_and_ple_prefill_cuda_vram_and_dispatch() {
         v5_decode_names, base_decode_names,
         "Wave V3 prefill flags must cause zero changes on decode"
     );
+    mock::clear_launches();
+    v6_exec
+        .bench_step_generation(&[decode(request, 5)])
+        .unwrap();
+    let v6_decode_names: Vec<String> = mock::launches().into_iter().map(|l| l.name).collect();
+    assert_eq!(v6_decode_names, base_decode_names);
 }
 
 #[test]

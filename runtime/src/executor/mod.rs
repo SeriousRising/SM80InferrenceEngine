@@ -1710,6 +1710,8 @@ pub struct ExecutorOptions {
     /// Requires `--gdn-kernels cuda-chunk` + `--gdn-prefill-conv-fused`; allocates `flat * 6,144 B`
     /// BF16 `P` scratch ONLY when on (`0 B` when off); default off.
     pub gdn_prefill_chunk_v5: bool,
+    /// Wave W4b grouped WY prefill with BF16 K and pipelined state scan. Default off.
+    pub gdn_prefill_chunk_v6: bool,
     /// Wave v16 (Neon A4 / Astra A14): fuse BF16 `hc_up` GEMM + `hc_gated_mix_chunks` into
     /// `hc_up_gated_mix_bf16_large_m_cuda` for `M > qwen_hc_cuda_max_m`, eliminating
     /// `scratch.gates` HBM traffic (`-12.08 GB/chunk` at `M=3072`). Requires `--qwen-hc-cuda`;
@@ -2017,6 +2019,7 @@ impl Default for ExecutorOptions {
             qsa_prefill_attn_tc_v2: false,
             gdn_prefill_chunk_v4: false,
             gdn_prefill_chunk_v5: false,
+            gdn_prefill_chunk_v6: false,
             qwen_hc_up_bf16_fused_large_m: false,
             qwen_moe_dp_v2: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
@@ -4681,6 +4684,7 @@ pub struct Layer0Executor<'ctx> {
     qsa_prefill_attn_tc_v2: bool,
     gdn_prefill_chunk_v4: bool,
     gdn_prefill_chunk_v5: bool,
+    gdn_prefill_chunk_v6: bool,
     qwen_hc_up_bf16_fused_large_m: bool,
     qwen_prefill_last_logits: bool,
     qwen_skip_prefill_final_hc: bool,
@@ -5576,6 +5580,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .to_owned(),
             ));
         }
+        if options.gdn_prefill_chunk_v6
+            && (options.gdn_kernels != GdnKernels::CudaChunk || !options.gdn_prefill_conv_fused)
+        {
+            return Err(ExecutorError::Manifest(
+                "--gdn-prefill-chunk-v6 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
+                    .to_owned(),
+            ));
+        }
         if options.qwen_hc_up_bf16_fused_large_m && !options.qwen_hc_cuda.is_enabled() {
             return Err(ExecutorError::Manifest(
                 "--qwen-hc-up-bf16-fused-large-m requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
@@ -6272,9 +6284,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                         | GdnKernels::CudaChunk
                 ),
             gdn_chunk_cuda: has_gdn && options.gdn_kernels == GdnKernels::CudaChunk,
-            gdn_chunk_v5: has_gdn
+            gdn_chunk_hoisted_p: has_gdn
                 && options.gdn_kernels == GdnKernels::CudaChunk
-                && options.gdn_prefill_chunk_v5,
+                && (options.gdn_prefill_chunk_v5 || options.gdn_prefill_chunk_v6),
             gdn_fused_norm: has_gdn && options.gdn_fused_norm,
             small_gemm_fused,
             flat,
@@ -7356,6 +7368,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ctx,
                 &directory,
                 options.gdn_prefill_conv_fused,
+                options.gdn_prefill_chunk_v6,
             )?;
             if options.gdn_prefill_chunk_v4 && !loaded.has_v4() {
                 return Err(ExecutorError::Manifest(format!(
@@ -7364,12 +7377,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                     gdn_chunk_cuda::STATE_SCAN_V4_KERNEL
                 )));
             }
-            if options.gdn_prefill_chunk_v5 && !loaded.has_v5() {
+            if options.gdn_prefill_chunk_v5 && !loaded.has_hoisted(gdn_chunk_cuda::HoistedChunk::V5)
+            {
                 return Err(ExecutorError::Manifest(format!(
                     "--gdn-prefill-chunk-v5 requires `{}`, `{}`, and `{}` in gdn_chunk_cuda (rebuild gdn_chunk_cuda)",
                     gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL,
                     gdn_chunk_cuda::WY_PREP_V5_KERNEL,
                     gdn_chunk_cuda::STATE_SCAN_V5_KERNEL
+                )));
+            }
+            if options.gdn_prefill_chunk_v6 && !loaded.has_hoisted(gdn_chunk_cuda::HoistedChunk::V6)
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "--gdn-prefill-chunk-v6 requires {} in gdn_chunk_cuda (rebuild gdn_chunk_cuda)",
+                    gdn_chunk_cuda::HoistedChunk::V6.kernels().join(", ")
                 )));
             }
             Some(loaded)
@@ -8841,6 +8862,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa_prefill_attn_tc_v2: options.qsa_prefill_attn_tc_v2,
                 gdn_prefill_chunk_v4: options.gdn_prefill_chunk_v4,
                 gdn_prefill_chunk_v5: options.gdn_prefill_chunk_v5,
+                gdn_prefill_chunk_v6: options.gdn_prefill_chunk_v6,
                 qwen_hc_up_bf16_fused_large_m: options.qwen_hc_up_bf16_fused_large_m,
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
                 qwen_skip_prefill_final_hc: options.qwen_skip_prefill_final_hc,
@@ -18570,15 +18592,28 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.gdn_kernels,
                     GdnKernels::CudaWarp | GdnKernels::CudaChunk
                 );
-            let use_gdn_chunk_v5 = use_gdn_prefill_conv_fused
-                && self.gdn_prefill_chunk_v5
+            use gdn_chunk_cuda::HoistedChunk;
+            let hoisted_chunk = if use_gdn_prefill_conv_fused
                 && self.gdn_kernels == GdnKernels::CudaChunk
                 && tokens >= gdn_chunk_cuda::GDN_CHUNK_SIZE
-                && self
-                    .gdn_chunk_cuda
-                    .as_ref()
-                    .is_some_and(gdn_chunk_cuda::GdnChunkCudaBackend::has_v5);
-            let use_gdn_chunk_v4 = !use_gdn_chunk_v5
+            {
+                if self.gdn_prefill_chunk_v6 {
+                    Some(HoistedChunk::V6)
+                } else {
+                    self.gdn_prefill_chunk_v5.then_some(HoistedChunk::V5)
+                }
+            } else {
+                None
+            };
+            // The unpacked BF16 K buffer is available during fused conv/prepare.
+            let chunk_k = || {
+                if hoisted_chunk == Some(HoistedChunk::V6) {
+                    self.scratch.k.as_arg()
+                } else {
+                    self.scratch.prepared_k.as_arg()
+                }
+            };
+            let use_gdn_chunk_v4 = hoisted_chunk.is_none()
                 && use_gdn_prefill_conv_fused
                 && self.gdn_prefill_chunk_v4
                 && self.gdn_kernels == GdnKernels::CudaChunk
@@ -18606,7 +18641,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.query_starts.as_arg(),
                     conv_out_arg,
                     self.scratch.prepared_q.as_arg(),
-                    self.scratch.prepared_k.as_arg(),
+                    chunk_k(),
                     self.scratch.v.as_arg(),
                     self.tensor(&name("A_log"))?.as_arg(),
                     self.scratch.ba.as_arg(),
@@ -18621,11 +18656,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (QKVZ_WIDTH as i64).into(),
                     (CONV_DIM as i64).into(),
                 ];
-                if use_gdn_chunk_v5 {
+                if let Some(chunk) = hoisted_chunk {
                     self.timed(
-                        || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL.to_owned(),
+                        || chunk.kernels()[0].to_owned(),
                         || {
-                            chunk_cuda.launch_conv_prepare_ba_prefill_v5(
+                            chunk_cuda.launch_conv_prepare_hoisted(
+                                chunk,
                                 &self.stream,
                                 batch,
                                 tokens,
@@ -18757,21 +18793,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .gdn_chunk_g_cum
                         .as_ref()
                         .expect("gdn_chunk_g_cum allocated");
-                    if use_gdn_chunk_v5 {
+                    if let Some(chunk) = hoisted_chunk {
                         let p_buf = self
                             .scratch
                             .gdn_chunk_p
                             .as_ref()
                             .expect("gdn_chunk_p allocated");
                         self.timed(
-                            || gdn_chunk_cuda::WY_PREP_V5_KERNEL.to_owned(),
+                            || chunk.kernels()[1].to_owned(),
                             || {
-                                chunk_cuda.launch_wy_prep_v5(
+                                chunk_cuda.launch_wy_prep_hoisted(
+                                    chunk,
                                     &self.stream,
                                     self.scratch.decay.as_arg(),
                                     self.scratch.beta.as_arg(),
                                     self.scratch.prepared_q.as_arg(),
-                                    self.scratch.prepared_k.as_arg(),
+                                    chunk_k(),
                                     self.scratch.v.as_arg(),
                                     w_buf.as_arg(),
                                     u_buf.as_arg(),
@@ -18786,12 +18823,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                             },
                         )?;
                         self.timed(
-                            || gdn_chunk_cuda::STATE_SCAN_V5_KERNEL.to_owned(),
+                            || chunk.kernels()[2].to_owned(),
                             || {
-                                chunk_cuda.launch_state_scan_v5(
+                                chunk_cuda.launch_state_scan_hoisted(
+                                    chunk,
                                     &self.stream,
                                     self.scratch.prepared_q.as_arg(),
-                                    self.scratch.prepared_k.as_arg(),
+                                    chunk_k(),
                                     w_buf.as_arg(),
                                     u_buf.as_arg(),
                                     g_cum_buf.as_arg(),
@@ -25103,7 +25141,7 @@ struct ScratchConfig {
     diagnostics: bool,
     fused_gdn: bool,
     gdn_chunk_cuda: bool,
-    gdn_chunk_v5: bool,
+    gdn_chunk_hoisted_p: bool,
     gdn_fused_norm: bool,
     small_gemm_fused: bool,
     flat: usize,
@@ -25222,7 +25260,10 @@ impl<'ctx> Scratch<'ctx> {
             4
         };
         let gdn_chunk_bytes = if cfg.gdn_chunk_cuda {
-            gdn_chunk_cuda::GdnChunkCudaBackend::workspace_bytes_with_v5(flat, cfg.gdn_chunk_v5)
+            gdn_chunk_cuda::GdnChunkCudaBackend::workspace_bytes_with_p(
+                flat,
+                cfg.gdn_chunk_hoisted_p,
+            )
         } else {
             0
         };
@@ -25319,7 +25360,7 @@ impl<'ctx> Scratch<'ctx> {
                 .then(|| ctx.allocate(flat * 48))
                 .transpose()?,
             gdn_chunk_p: cfg
-                .gdn_chunk_v5
+                .gdn_chunk_hoisted_p
                 .then(|| ctx.allocate(flat * 48 * 64))
                 .transpose()?,
             core: ctx.allocate(flat * 6144)?,

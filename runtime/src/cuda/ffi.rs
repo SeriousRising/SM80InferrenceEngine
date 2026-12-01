@@ -2333,12 +2333,15 @@ pub(crate) mod mock {
                     "gdn_gated_rms_norm_cuda" => (7, &[4, 5, 6]),
                     "gdn_batch_commit_restore_cuda" => (15, &[10, 11, 12, 13, 14]),
                     "gdn_chunk64_wy_prep_cuda" => (12, &[]),
-                    "gdn_chunk64_wy_prep_v5_cuda" => (14, &[]),
+                    "gdn_chunk64_wy_prep_v5_cuda" | "gdn_chunk64_wy_prep_v6_cuda" => (14, &[]),
                     "gdn_chunk64_state_scan_cuda" | "gdn_chunk64_state_scan_v4_cuda" => (13, &[]),
-                    "gdn_chunk64_state_scan_v5_cuda" => (14, &[]),
+                    "gdn_chunk64_state_scan_v5_cuda" | "gdn_chunk64_state_scan_v6_cuda" => {
+                        (14, &[])
+                    }
                     "gdn_conv_prepare_ba_prefill_cuda"
                     | "gdn_conv_prepare_ba_prefill_v4_cuda"
-                    | "gdn_conv_prepare_ba_prefill_v5_cuda" => (22, &[15, 16, 17, 18, 19]),
+                    | "gdn_conv_prepare_ba_prefill_v5_cuda"
+                    | "gdn_conv_prepare_ba_prefill_v6_cuda" => (22, &[15, 16, 17, 18, 19]),
                     "gdn_restore_conv_kernel" => (4, &[]),
                     "qsa_ring_snapshot_kernel" => (5, &[]),
                     "mtp_hidden_norm_kernel" => (8, &[7]),
