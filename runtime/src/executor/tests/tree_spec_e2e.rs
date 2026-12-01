@@ -16,7 +16,6 @@ fn tree_pack_dirs() -> (Directory, Directory, Directory) {
 
 #[test]
 fn mtp_tree_off_has_zero_vram_delta_and_on_stays_under_one_mib() {
-    mock::reset();
     let ctx = context();
     let k8_layer0 = kernels_with_k8();
     let (gdn_dir, qsa_cuda_dir, _topk_dir) = tree_pack_dirs();
@@ -38,7 +37,7 @@ fn mtp_tree_off_has_zero_vram_delta_and_on_stays_under_one_mib() {
         c1_shared_recurrent_k8: true,
         ..ple_options(&hybrid_pkg, &embed_dir)
     };
-    let off_exec = load_range(&ctx, &hybrid_pkg, &k8_layer0, &base_opts).unwrap();
+    let off_exec = load_with(&ctx, &hybrid_pkg, &k8_layer0, &base_opts).unwrap();
     let off_bytes = off_exec.footprint().total();
 
     let mut on_opts = base_opts.clone();
@@ -48,13 +47,13 @@ fn mtp_tree_off_has_zero_vram_delta_and_on_stays_under_one_mib() {
         branch_threshold: 0.80,
         ..MtpTreeConfig::default()
     };
-    let on_exec = load_range(&ctx, &hybrid_pkg, &k8_layer0, &on_opts).unwrap();
+    let on_exec = load_with(&ctx, &hybrid_pkg, &k8_layer0, &on_opts).unwrap();
     let on_bytes = on_exec.footprint().total();
 
     // Default OFF adds literally 0 bytes (verified against explicit disabled config).
     let mut explicit_off = base_opts;
     explicit_off.mtp_tree.enabled = false;
-    let explicit_off_exec = load_range(&ctx, &hybrid_pkg, &k8_layer0, &explicit_off).unwrap();
+    let explicit_off_exec = load_with(&ctx, &hybrid_pkg, &k8_layer0, &explicit_off).unwrap();
     assert_eq!(explicit_off_exec.footprint().total(), off_bytes);
 
     // Enabling --mtp-tree adds only QSA tree_compressed + metadata (< 1 MiB).
@@ -68,12 +67,10 @@ fn mtp_tree_off_has_zero_vram_delta_and_on_stays_under_one_mib() {
 
 #[test]
 fn mtp_tree_rejects_legacy_packs_without_tree_kernels() {
-    mock::reset();
     let ctx = context();
     let k8_layer0 = kernels_with_k8();
     let (gdn_tree, qsa_tree, _) = tree_pack_dirs();
-    let gdn_legacy = Directory::new();
-    gdn_cuda::write_mock_pack_with_fused_norm(&gdn_legacy.0, true);
+    let gdn_legacy = gdn_cuda_decode_pack();
     let qsa_legacy = Directory::new();
     qsa_cuda::write_mock_pack(&qsa_legacy.0);
     let qsa_triton = qsa_kernels();
@@ -102,7 +99,7 @@ fn mtp_tree_rejects_legacy_packs_without_tree_kernels() {
         mtp_tree: tree_cfg,
         ..ple_options(&hybrid_pkg, &embed_dir)
     };
-    let err = load_range(&ctx, &hybrid_pkg, &k8_layer0, &opts_bad_gdn)
+    let err = load_with(&ctx, &hybrid_pkg, &k8_layer0, &opts_bad_gdn)
         .err()
         .expect("legacy gdn_cuda pack must fail under --mtp-tree");
     assert!(
@@ -125,7 +122,7 @@ fn mtp_tree_rejects_legacy_packs_without_tree_kernels() {
         mtp_tree: tree_cfg,
         ..ple_options(&hybrid_pkg, &embed_dir)
     };
-    let err = load_range(&ctx, &hybrid_pkg, &k8_layer0, &opts_bad_qsa)
+    let err = load_with(&ctx, &hybrid_pkg, &k8_layer0, &opts_bad_qsa)
         .err()
         .expect("legacy qsa_cuda pack must fail under --mtp-tree");
     assert!(
@@ -136,7 +133,6 @@ fn mtp_tree_rejects_legacy_packs_without_tree_kernels() {
 
 #[test]
 fn mtp_tree_rank0_verify_and_commit_tree_launches_tree_kernels_and_tracks_branch_state() {
-    mock::reset();
     let ctx = context();
     let k8_layer0 = kernels_with_k8();
     let (gdn_dir, qsa_cuda_dir, _) = tree_pack_dirs();
@@ -166,7 +162,7 @@ fn mtp_tree_rank0_verify_and_commit_tree_launches_tree_kernels_and_tracks_branch
         },
         ..ple_options(&hybrid_pkg, &embed_dir)
     };
-    let mut exec = load_range(&ctx, &hybrid_pkg, &k8_layer0, &opts).unwrap();
+    let mut exec = load_with(&ctx, &hybrid_pkg, &k8_layer0, &opts).unwrap();
     let req = exec.acquire().unwrap();
     exec.initialize_fresh(req).unwrap();
 
@@ -279,7 +275,6 @@ fn mtp_tree_rank0_verify_and_commit_tree_launches_tree_kernels_and_tracks_branch
 
 #[test]
 fn mtp_tree_rank1_presence_penalized_verify_launches_tree_topk_and_compacts_streams() {
-    mock::reset();
     let ctx = context();
     let k8_layer0 = kernels_with_k8();
     let (gdn_dir, qsa_cuda_dir, topk_dir) = tree_pack_dirs();
@@ -311,7 +306,7 @@ fn mtp_tree_rank1_presence_penalized_verify_launches_tree_topk_and_compacts_stre
         },
         ..ExecutorOptions::default()
     };
-    let mut exec = load_range(&ctx, &pkg, &k8_layer0, &opts).unwrap();
+    let mut exec = load_with(&ctx, &pkg, &k8_layer0, &opts).unwrap();
     let req = exec.acquire().unwrap();
     exec.initialize_fresh(req).unwrap();
     let sampling = Sampling {
@@ -371,10 +366,9 @@ fn mtp_tree_rank1_presence_penalized_verify_launches_tree_topk_and_compacts_stre
 }
 
 #[test]
-fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit() {
+fn fork5_pp2_verify_commits_on_both_ranks_and_feeds_the_drafter() {
     mock::reset();
-    let ctx0 = context();
-    let ctx1 = context();
+    let (ctx0, ctx1) = contexts();
     let k8_layer0 = kernels_with_k8();
     let (gdn_dir, qsa_cuda_dir, topk_dir) = tree_pack_dirs();
     let qsa_triton = qsa_kernels();
@@ -385,7 +379,7 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
 
     let tree_cfg = MtpTreeConfig {
         enabled: true,
-        topology: MtpTreeTopology::Bush,
+        topology: MtpTreeTopology::Fork5,
         branch_threshold: 0.80,
         ..MtpTreeConfig::default()
     };
@@ -425,45 +419,16 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
         mtp_tree: tree_cfg,
         ..ExecutorOptions::default()
     };
-    let rank0 = load_range(&ctx0, &pkg0, &k8_layer0, &opts0).unwrap();
-    let rank1 = load_range(&ctx1, &pkg1, &k8_layer0, &opts1).unwrap();
+    let rank0 = load_with(&ctx0, &pkg0, &k8_layer0, &opts0).unwrap();
+    let rank1 = load_with(&ctx1, &pkg1, &k8_layer0, &opts1).unwrap();
     let shared_lm_head = rank1.shared_lm_head().expect("rank1 shared lm_head");
     let mut generator = BatchedGenerator::new(rank0, rank1).unwrap();
     assert!(generator.mtp_tree_enabled());
 
     // Build Layer-48 MTP drafter on ctx1 with --mtp-tree enabled.
-    let glue_dir = Directory::new();
-    let embed_bytes = embedding_table();
-    let norm_embed_bytes = vec![0u8; HIDDEN_SIZE * 2];
-    let norm_hidden_bytes = vec![0u8; HC_WIDTH * 2];
-    std::fs::write(glue_dir.0.join(EMBEDDING_FILE), &embed_bytes).unwrap();
-    std::fs::write(glue_dir.0.join("norm_embed.bin"), &norm_embed_bytes).unwrap();
-    std::fs::write(glue_dir.0.join("norm_hidden.bin"), &norm_hidden_bytes).unwrap();
-    let glue_records = vec![
-        format!(
-            "host_tensor {EMBEDDING} bf16 {TEST_VOCAB},{HIDDEN_SIZE} row-major {EMBEDDING_FILE} 0 {} {}",
-            embed_bytes.len(),
-            digest_hex(sha256(&embed_bytes).as_bytes())
-        ),
-        format!("provenance {EMBEDDING} host-copy synthetic"),
-        format!(
-            "host_tensor mtp.pre_fc_norm_embedding.weight bf16 {HIDDEN_SIZE} row-major norm_embed.bin 0 {} {}",
-            norm_embed_bytes.len(),
-            digest_hex(sha256(&norm_embed_bytes).as_bytes())
-        ),
-        "provenance mtp.pre_fc_norm_embedding.weight host-copy synthetic".to_owned(),
-        format!(
-            "host_tensor {MTP_NORM_HIDDEN} bf16 {HC_WIDTH} row-major norm_hidden.bin 0 {} {}",
-            norm_hidden_bytes.len(),
-            digest_hex(sha256(&norm_hidden_bytes).as_bytes())
-        ),
-        format!("provenance {MTP_NORM_HIDDEN} host-copy synthetic"),
-    ];
-    let mtp_pkg = mtp_package(&glue_records);
-    let mtp_parsed = ExecutionPackage::parse(&mtp_pkg).unwrap();
-    let mtp_validated = mtp_parsed.validate().unwrap();
-    let mtp_host =
-        Arc::new(HostTensors::open(&mtp_validated.manifest().host_tensors, &glue_dir.0).unwrap());
+    let (glue_dir, records) = mtp_glue_directory();
+    let mtp_pkg = mtp_package(&records);
+    let mtp_host = ple_options(&mtp_pkg, &glue_dir).host_tensors.unwrap();
     let mtp_opts = ExecutorOptions {
         mtp_head: true,
         external_lm_head: true,
@@ -479,7 +444,7 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
         host_tensors: Some(mtp_host.clone()),
         ..ExecutorOptions::default()
     };
-    let mut mtp_exec = load_range(&ctx1, &mtp_pkg, &k8_layer0, &mtp_opts).unwrap();
+    let mut mtp_exec = load_with(&ctx1, &mtp_pkg, &k8_layer0, &mtp_opts).unwrap();
     mtp_exec.install_shared_lm_head(shared_lm_head).unwrap();
     let mut drafter = BatchedMtpDrafter::new(mtp_exec, mtp_host).unwrap();
     assert!(drafter.mtp_tree_config().enabled);
@@ -488,8 +453,8 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
     let d_req = drafter.admit().unwrap();
 
     // Run 1 tree verify step on PP=2 with deferred Rank-0 tree commit (`fast_commit`).
-    let tree = TreeSpec::preset(MtpTreeTopology::Bush);
-    let drafts = [0i32, 1, 2, 3, 4, 5, 6];
+    let tree = TreeSpec::preset(MtpTreeTopology::Fork5);
+    let drafts = [0i32, 1, 2, 3];
     let (outcome, multi, _timing) = generator
         .verify_tree_step_timed(req, 0, &drafts, tree, None, true)
         .unwrap();
@@ -535,16 +500,20 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
         pre_flush_pos
     );
     assert_eq!(generator.rank0_ngram_context(req).unwrap(), pre_flush_ctx);
+    assert_eq!(
+        generator.committed_positions(req).unwrap(),
+        (pre_flush_pos, pre_flush_pos)
+    );
 
     // Multi-accepted-token absorb (`accepted_tokens.len() == 3`) must read top-k row 2 cleanly,
     // and Layer-48 frontier staging at `base_len = 2054` (straddling block 513) must mark
     // `closed_nodes = -2, closed_blocks = 513` so `qsa_select*` never reads uninitialized scores.
     {
         let exec = drafter.executor_mut();
-        let bush = TreeSpec::preset(MtpTreeTopology::Bush);
-        let frontier_d2 = bush.frontier_levels()[1].clone(); // depth 2 -> d_off = 1 -> rope_pos = 2055
+        let fork5 = TreeSpec::preset(MtpTreeTopology::Fork5);
+        let frontier_d2 = fork5.frontier_levels()[1].clone(); // depth 2 -> d_off = 1 -> rope_pos = 2055
         let ts = exec.tree_scratch.as_mut().expect("tree scratch");
-        ts.upload_for_drafter_frontier(&exec.stream, &bush, &frontier_d2, 2054)
+        ts.upload_for_drafter_frontier(&exec.stream, &fork5, &frontier_d2, 2054)
             .unwrap();
         exec.stream.synchronize().unwrap();
         assert_eq!(ts.closed_nodes_slice().unwrap()[0], -2);
@@ -569,13 +538,23 @@ fn mtp_tree_pp2_generator_and_drafter_frontier_round_with_deferred_rank0_commit(
         .unwrap();
     assert!(!drafts3.is_empty());
 
+    queue_verify_argmax(&generator, &[3, 0, 0, 0, 6]);
+    let (secondary, _, _) = generator
+        .verify_tree_step_timed(req, 0, &drafts, tree, None, false)
+        .unwrap();
+    assert_eq!(secondary.accepted_path, [0, 4]);
+    assert_eq!(secondary.emitted_tokens, [3, 6]);
+    assert_eq!(
+        generator.committed_positions(req).unwrap(),
+        (pre_flush_pos + 2, pre_flush_pos + 2)
+    );
+
     generator.release(req).unwrap();
     drafter.release(d_req).unwrap();
 }
 
 #[test]
 fn mtp_prefill_cache_only_stops_after_qsa_index_ring_write() {
-    mock::reset();
     let ctx = context();
     let k8_layer0 = kernels_with_k8();
     let qsa_triton = qsa_kernels();
@@ -587,7 +566,7 @@ fn mtp_prefill_cache_only_stops_after_qsa_index_ring_write() {
         slots: Some(2),
         ..ExecutorOptions::default()
     };
-    let rank1 = load_range(&ctx, &r1_pkg, &k8_layer0, &r1_opts).unwrap();
+    let rank1 = load_with(&ctx, &r1_pkg, &k8_layer0, &r1_opts).unwrap();
     let shared_lm_head = rank1.shared_lm_head().expect("rank1 shared lm_head");
 
     let pkg = mtp_package(&[]);
@@ -600,7 +579,7 @@ fn mtp_prefill_cache_only_stops_after_qsa_index_ring_write() {
         slots: Some(2),
         ..ExecutorOptions::default()
     };
-    let mut exec = load_range(&ctx, &pkg, &k8_layer0, &opts).unwrap();
+    let mut exec = load_with(&ctx, &pkg, &k8_layer0, &opts).unwrap();
     exec.install_shared_lm_head(shared_lm_head).unwrap();
     let req = exec.acquire().unwrap();
     exec.initialize_fresh(req).unwrap();
@@ -666,7 +645,6 @@ fn mtp_prefill_cache_only_stops_after_qsa_index_ring_write() {
 
 #[test]
 fn commit_tree_records_sync_event_for_streams_compaction() {
-    mock::reset();
     let ctx = context();
     let k8_layer0 = kernels_with_k8();
     let (gdn_dir, qsa_cuda_dir, topk_dir) = tree_pack_dirs();
@@ -700,7 +678,7 @@ fn commit_tree_records_sync_event_for_streams_compaction() {
         },
         ..ExecutorOptions::default()
     };
-    let mut exec = load_range(&ctx, &pkg, &k8_layer0, &opts).unwrap();
+    let mut exec = load_with(&ctx, &pkg, &k8_layer0, &opts).unwrap();
     let req = exec.acquire().unwrap();
     exec.initialize_fresh(req).unwrap();
 
