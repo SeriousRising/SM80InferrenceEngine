@@ -89,18 +89,33 @@ def extension_cases(dry, physical, preflight_sha):
             "packed-cuts requires every timed extension case on both ordinals")
 
 
-def replay(archive, incumbent, *, extension_payload=None):
+def replay(archive, incumbent, *, extension_payload=None, wide_series=None):
     run = archive / "run"
     raw = read_rows(run / "packed-consumer.log")
     if extension_payload is not None:
         dry = run / "packed-consumer-preflight.log"
-        extension_cases(read_rows(dry), raw, digest(dry))
-        _, _, rig, *_ = guard_window(archive, extension_payload, "packed-cuts")
+        series = wide_series or "packed-cuts"
+        if wide_series is None:
+            extension_cases(read_rows(dry), raw, digest(dry))
+        else:
+            component = extension_payload / "packed-consumer"
+            plan = read(component / "wide-plan.json")
+            points = plan["selections"][series]["points"]
+            preflight = read_rows(dry)
+            require(preflight[0]["inventory_sha256"] == digest(component / "inventory.json")
+                    and raw[0] == (preflight[0] | {"mode": "cuda"})
+                    and len(preflight[1:-1]) == len(points)
+                    and all(all(row[k] == point[k] for k in ("case", "past", "rows", "heads"))
+                            and row["archived_w22_stage_medians_ms"] is None
+                            for row, point in zip(preflight[1:-1], points, strict=True))
+                    and all(row["map_through_consume_events"] is not None for row in raw if row.get("checked") is True),
+                    "wide component preflight or physical point differs from the selection")
+        _, _, rig, *_ = guard_window(archive, extension_payload, series)
         require([r["rig"] for r in raw if "rig" in r] == [rig], "component rig differs from the window guard")
         peaks = telemetry_peaks(run, CUT_MIB)
     else:
         require(raw[0]["inventory_sha256"] == HISTORICAL_SEAL, "expected the historical W22 component inventory")
-    proof = verify(run)
+    proof = verify(run, allow_case_failures=wide_series is not None)
     if extension_payload is None:
         require(proof["raw_files"] == 444, "historical W22 raw file count differs")
     devices = [row for row in raw if "device" in row]
@@ -153,11 +168,18 @@ def replay(archive, incumbent, *, extension_payload=None):
         cases.append(case)
     extension = {}
     if extension_payload is not None:
-        extension = dict(evidence_scope="guarded physical cut extension", extension_cases_per_ordinal=len(CUTS),
-                         window_peak_gpu_mib=peaks)
+        count = len(points) if wide_series else len(CUTS)
+        extension = dict(evidence_scope="guarded physical wide component" if wide_series
+                         else "guarded physical cut extension", window_peak_gpu_mib=peaks)
+        if wide_series:
+            extension.update(planned_cases_per_ordinal=count, verified_cases_by_ordinal=[
+                sum(row["ordinal"] == card for row in cases) for card in (0, 1)],
+                failed_cases=proof["failed_cases"])
+        else:
+            extension["extension_cases_per_ordinal"] = count
         if (archive / "SYNTHETIC-CPU-FIXTURE").is_file():
             extension.update(evidence_scope="synthetic CPU cut replay", extension_cases_per_ordinal=0,
-                             synthetic_extension_cases_per_ordinal=len(CUTS))
+                             synthetic_extension_cases_per_ordinal=count)
     return dict(schema="hy4-packed-consumer-orders/v1", inventory_sha256=proof["inventory_sha256"],
                 raw_files=proof["raw_files"], raw_log_sha256=proof["raw_log_sha256"],
                 handback_sha256=digest(archive / "handoff.json"),
@@ -169,12 +191,13 @@ if __name__ == "__main__":
     parser.add_argument("archive", type=Path)
     parser.add_argument("incumbent", type=Path)
     parser.add_argument("--extension", action="store_true")
+    parser.add_argument("--wide-series")
     args = parser.parse_args()
     try:
-        payload = Path(__file__).resolve().parents[1] if args.extension else None
-        report = replay(args.archive, read(args.incumbent), extension_payload=payload)
+        payload = Path(__file__).resolve().parents[1] if args.extension or args.wide_series else None
+        report = replay(args.archive, read(args.incumbent), extension_payload=payload, wide_series=args.wide_series)
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
-        if not args.extension:
+        if not args.extension and not args.wide_series:
             raise
         print(json.dumps(dict(evidence_scope="incomplete cut extension", extension_cases_per_ordinal=0,
                               archive=str(args.archive), error=str(exc)), indent=2))

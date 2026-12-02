@@ -39,7 +39,7 @@ def timing(times):
     return raw
 
 
-def verify(run):
+def verify(run, *, allow_case_failures=False):
     dry = read_rows(run / (LABEL+"-preflight.log"))
     physical = read_rows(run / (LABEL+".log"))
     require(dry[0]["mode"] == "dry" and dry[-1]["complete"] and not dry[-1]["device_executed"]
@@ -52,9 +52,15 @@ def verify(run):
     devices = [r["ordinal"] for r in physical if "device" in r]
     expected = {(card, case) for card in (0, 1) for case in planned}
     cases = [r for r in physical if r.get("checked") is True]
-    require(devices == [0, 1] and len(cases) == len(expected)
-            and {(r["ordinal"], r["case"]) for r in cases} == expected, "missing or extra device case")
-    stripes = [r for r in physical if "stripe" in r]
+    failed = [r for r in physical if "failure" in r]
+    require(not failed or allow_case_failures, "component case failed")
+    require(devices == [0, 1] and len(cases) + len(failed) == len(expected)
+            and {(r["ordinal"], r["case"]) for r in cases + failed} == expected, "missing or extra device case")
+    require(all(isinstance(r["failure"], str) and r["failure"]
+                and all(r[k] == v for k, v in planned[r["case"]].items()) for r in failed),
+            "unbound failed component case")
+    rejected = {(r["ordinal"], r["case"]) for r in failed}
+    stripes = [r for r in physical if "stripe" in r and (r["ordinal"], r["case"]) not in rejected]
     require(len(stripes) == sum(r["checked_stripes"] for r in cases), "stripe totals differ")
     output = []
     verified_paths = set()
@@ -99,8 +105,9 @@ def verify(run):
         output.append(row)
     require({p for p in (run / (LABEL+"-raw")).rglob("*") if p.is_file()} == verified_paths,
             "unexpected raw output files")
-    return dict(passed=True, inventory_sha256=dry[0]["inventory_sha256"], raw_files=len(verified_paths),
-                raw_log_sha256=digest(run / (LABEL+".log")), cases=output)
+    return dict(passed=not failed, inventory_sha256=dry[0]["inventory_sha256"], raw_files=len(verified_paths),
+                raw_log_sha256=digest(run / (LABEL+".log")), cases=output,
+                **({"failed_cases": failed} if allow_case_failures else {}))
 
 
 def main():

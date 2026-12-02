@@ -40,7 +40,7 @@ def witness(trace, tokens, identity):
     counts = bench.checked_packed_consumer_dispatches(
         trace, {FIELD: identity, "pp_split": 22}, {"input_tokens": tokens, "cached_tokens": 0})
     check(all(t.get("cyclic32_launches_by_rank") == [0, 0] for t in trace["prefill_forwards"])
-          and counts == ([228, 180] if identity and tokens == 14_000 else [0, 0]),
+          and (all(counts) if identity and tokens == 14_000 else counts == [0, 0]),
           "selected packed tickets or W12 projection dispatch differs")
     tail = trace["prefill_forwards"][-1]
     fields = ("past", "rows", "head", "elapsed_ns", CALLS)
@@ -53,7 +53,7 @@ def arm_acquisition(plan, run, work, arm, boot, cards, bounds, offset, operator_
     process, stopped, rig = (read(folder / name) for name in ("process.json", "stopped.json", "rig.json"))
     argv, instance, pid = (process[k] for k in ("argv", "instance", "pid"))
     bundle, remote_arm = work / "payload/trained", work / "run/trained" / arm
-    flags = [FLAG, "@BUNDLE@/candidate"] if arm == "on" else []
+    flags = TRIAL.selection_flags(plan["selection"] if arm == "on" else None)
     expected = [str(bundle / "sm80-serve"), *w21.expand([*plan["argv"], *flags],
                 bundle, bundle, remote_arm, remote_arm), "--startup-trace", str(remote_arm / "startup-trace.jsonl"),
                 "--execute"]
@@ -167,7 +167,8 @@ def replay_guard(archive):
 
 
 TRIAL = Trial("hy4-packed-consumer-http/v1", FLAG, FIELD, "packed_consumer_load",
-              witness, replay_guard, verify_process, ("81K-50",), require_guard, check_prefill_time)
+              witness, replay_guard, verify_process, ("81K-50",), require_guard,
+              check_request_time=check_prefill_time, qualification_flag=bench.PACKED_QUALIFICATION_FLAG)
 
 
 if __name__ == "__main__":

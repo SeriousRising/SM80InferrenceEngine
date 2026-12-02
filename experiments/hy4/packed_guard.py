@@ -5,6 +5,7 @@ from hashlib import file_digest
 import json
 import os
 from pathlib import Path
+import re
 from uuid import UUID
 
 BASE = Path("/mnt/cmpmodel/hy4-flash-data")
@@ -21,6 +22,8 @@ CUT_CAP = 600
 CUT_MIB = 2048
 CUT_SEAL = "15973170c3648fceb344700a3fdcf54bf47a0d0b05322ac1bd777c18a4adb193"
 CUT_PREFLIGHT = "3847de21aa1f414a87b9e8908e54f063f123e4d73462c06db601e642002c81ff"
+WIDE_CAP = 600
+WIDE_SERIES = re.compile(r"packed-wide-[0-9]{2}")
 
 
 def require(condition, message):
@@ -69,7 +72,13 @@ def digest(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def job_for(series, campaign_pin=None):
+def job_for(series, campaign_pin=None, *, wide_seal=None):
+    if WIDE_SERIES.fullmatch(series):
+        require(wide_seal is not None, "wide component job requires a sealed replay")
+        return dict(kind="operator", label="packed-consumer", binary="run_packed_wide.py",
+                    arguments=["--bundle", "@BUNDLE@/packed-consumer", "--seal", wide_seal,
+                               "--raw", "@RUN@/packed-consumer-raw", "--series", series],
+                    timeout_seconds=WIDE_CAP, max_mib=CUT_MIB)
     if series == "packed-cuts":
         return dict(kind="operator", label="packed-consumer", binary="run_packed_consumer.py",
                     arguments=["--bundle", "@BUNDLE@/packed-consumer", "--seal", CUT_SEAL,
@@ -88,7 +97,8 @@ def operator_argv(work, job):
 
 def selected_job(run, payload, series):
     pin = digest(payload / "trained/campaign.json") if series == "14K-50" else None
-    job = job_for(series, pin)
+    wide_seal = digest(payload / "packed-consumer/inventory.json") if WIDE_SERIES.fullmatch(series) else None
+    job = job_for(series, pin, wide_seal=wide_seal)
     inventory = read(payload / "inventory.json")
     require(digest(payload / "jobs.json") == inventory["jobs.json"]["sha256"], "sealed job table differs")
     table = read(payload / "jobs.json")["series"][series]

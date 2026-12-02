@@ -38,6 +38,15 @@ class Trial:
     extra_dry_cases: tuple = ()
     guard_execution: object = None
     check_request_time: object = None
+    qualification_flag: str | None = None
+
+    def selection_flags(self, identity):
+        if identity is None:
+            return []
+        flags = [self.flag, "@BUNDLE@/candidate"]
+        if self.qualification_flag and "qualification_sha256" in identity:
+            flags.extend((self.qualification_flag, identity["qualification_sha256"]))
+        return flags
 
 
 def load_plan(pin, trial):
@@ -71,6 +80,9 @@ def normalized(argv, on, trial):
         i = args.index(trial.flag)
         check(Path(args[i + 1]).name == "candidate", "unrecognized trial release directory")
         del args[i:i + 2]
+        if trial.qualification_flag and trial.qualification_flag in args:
+            i = args.index(trial.qualification_flag)
+            del args[i:i + 2]
     return args
 
 
@@ -80,7 +92,7 @@ def preflight(plan, base, name, desktop_root, trial):
         folder = base / arm
         folder.mkdir(mode=0o700)
         identity = plan["selection"] if arm == "on" else None
-        flags = [trial.flag, "@BUNDLE@/candidate"] if identity else []
+        flags = trial.selection_flags(identity)
         argv = w21.launch(plan | {"argv": [*plan["argv"], *flags]}, folder,
                           SimpleNamespace(policy=POLICY, desktop_repo=desktop_root))
         commands[arm] = argv
@@ -371,7 +383,7 @@ def main(trial=CYCLIC32):
         for arm in ARMS:
             folder = root / arm
             folder.mkdir(mode=0o700)
-            flags = [trial.flag, "@BUNDLE@/candidate"] if arm == "on" else []
+            flags = trial.selection_flags(plan["selection"] if arm == "on" else None)
             argv = w21.launch(plan | {"argv": [*plan["argv"], *flags]}, folder,
                              SimpleNamespace(policy=POLICY, desktop_repo=None))
             dry = root.with_name("trained-preflight") / arm

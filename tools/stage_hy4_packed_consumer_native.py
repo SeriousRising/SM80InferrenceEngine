@@ -90,7 +90,7 @@ def stage_stream_clocks(campaign):
     copy(ROOT / "experiments/hy4/phase3_clock.py", campaign / "phase3_clock.py")
 
 
-def stage(controller, elf, repeat_elf, source, out):
+def stage(controller, elf, repeat_elf, source, out, qualification=None):
     elf_sha = digest(elf)
     if elf.samefile(repeat_elf) or elf_sha != digest(repeat_elf) or elf.read_bytes()[:4] != b"\x7fELF":
         raise ValueError("independent native release builds differ")
@@ -179,7 +179,11 @@ def stage(controller, elf, repeat_elf, source, out):
     copy(source, campaign / "provenance/native-source.tar")
     copy(elf, campaign / "sm80-serve", elf_sha)
     (campaign / "sm80-serve").chmod(0o700)
-    selection = {**release, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+    qualification_pin = None
+    if qualification is not None:
+        qualification_pin = digest(qualification)
+        copy(qualification, campaign / "candidate" / bench.PACKED_QUALIFICATION_FILE, qualification_pin)
+    selection = bench.selected_packed_consumer(campaign / "candidate", qualification_pin, {})
     write(campaign / "campaign.json", dict(
         schema="hy4-packed-consumer-http/v1", argv=original["argv"], elf_sha256=elf_sha,
         requests={k: original["requests"][k] for k in ("14K-50", "81K-50")}, selection=selection,

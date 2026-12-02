@@ -214,7 +214,7 @@ pub(super) struct RankDevice<'ctx> {
     pub(super) q1_expand: Option<Q1Expand<'ctx>>,
     pub(super) cyclic32: Option<Function<'ctx>>,
     pub(super) reuse_dispatches: Cell<super::ReuseDispatches>,
-    pub(super) packed_consumer: Option<Function<'ctx>>,
+    pub(super) packed_consumer: Option<super::reuse_prefill::PackedConsumer<'ctx>>,
     pub(super) index_scores: Option<IndexScores<'ctx>>,
     pub(super) score_dispatches: Cell<ScoreDispatches>,
     // Set by the checked single-ticket verification scope on this CUDA thread.

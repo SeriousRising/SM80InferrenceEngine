@@ -184,11 +184,15 @@ fn env_string(key: &str) -> Result<String, String> {
 fn packed_consumer_preserves_full_rank_launches_and_verification() -> Result<(), String> {
     use crate::executor::sample::Sampling;
     use crate::hy4_dfly::{DflyKernelPack, DflyModel, ResidentDfly};
-    use mock::Operation::{CopyDeviceToHost, EventSynchronize, StreamSynchronize};
+    use mock::Operation::{CopyDeviceToDevice, CopyDeviceToHost, CopyHostToDevice, CopyPeer,
+                          EventSynchronize, StreamSynchronize};
 
     const PACKED: &str = "hy4_reuse_consume_packed";
     const CYCLIC: &str = "hy4_reuse_project_cyclic32";
-    let packed = PackedConsumerSource::open(Path::new(&env_string("PACKED_CONSUMER")?))?;
+    let qualification = env_string("PACKED_QUALIFICATION_SHA256").ok();
+    let packed = PackedConsumerSource::open(Path::new(&env_string("PACKED_CONSUMER")?), qualification.as_deref())?;
+    let identity = packed.identity();
+    let geometry = identity["geometry"].as_array().unwrap();
     let cyclic = Cyclic32Source::open(Path::new(&env_string("CYCLIC32")?))?;
     let checkpoint = env_string("CHECKPOINT")?;
     let packs = env_string("PACKS")?;
@@ -229,9 +233,20 @@ fn packed_consumer_preserves_full_rank_launches_and_verification() -> Result<(),
     let mut store = CacheStore::new(layout, target.cache_bytes()).map_err(err)?;
     let mut packed = [Some(packed.load(&a)?), Some(packed.load(&b)?)];
     let mut cyclic = [Some(cyclic.load(&a)?), Some(cyclic.load(&b)?)];
-    let waits = || mock::calls().into_iter()
-        .filter(|op| matches!(op, CopyDeviceToHost | EventSynchronize | StreamSynchronize))
-        .collect::<Vec<_>>();
+    let clear_dispatch = || {
+        mock::clear_launches();
+        mock::clear_calls();
+        mock::clear_uploads();
+        mock::clear_device_copies();
+        mock::clear_peer_copies();
+    };
+    let copies = || {
+        let calls = mock::calls().into_iter()
+            .filter(|op| matches!(op, CopyDeviceToDevice | CopyDeviceToHost | CopyHostToDevice | CopyPeer
+                                       | EventSynchronize | StreamSynchronize))
+            .collect::<Vec<_>>();
+        (calls, mock::uploads(), mock::downloads(), mock::device_copies(), mock::peer_copies())
+    };
     for (input, depth) in [("PREFILL_14K_IDS", 14_000), ("PREFILL_81K_IDS", 81_000)] {
         let raw = fs::read(env_string(input)?).map_err(err)?;
         assert_eq!(raw.len(), 4 * depth);
@@ -241,42 +256,52 @@ fn packed_consumer_preserves_full_rank_launches_and_verification() -> Result<(),
         for (i, rows) in prompt.chunks(64).enumerate() {
             let past = i * 64;
             let ticket = store.begin_prefill(&mut target, slot, rows).map_err(err)?;
-            if matches!(past, 0 | 960 | 4032 | 8064 | 8128 | 8192 | 13888 | 13952 | 14016 | 80960) {
+            if (qualification.is_some() && depth == 14_000)
+                || matches!(past, 0 | 960 | 4032 | 8064 | 8128 | 8192 | 13888 | 13952 | 14016 | 80960)
+            {
                 let plan = store.target(ticket).map_err(err)?;
                 let head = if past + rows.len() == depth { HeadRows::Last } else { HeadRows::None };
-                mock::clear_launches();
-                mock::clear_calls();
+                // Each arm starts before the same incremental page-ID upload.
+                let slot_index = plan.slot_index();
+                let page_tables = target.ranks.each_mut()
+                    .map(|rank| rank.graph.attention.page_table_for_test()[slot_index]);
+                clear_dispatch();
                 target.forward_prefill_scoped(&plan, head, |_, _| ())?;
                 let control = mock::launches();
-                let original_waits = waits();
-                let expected_packed = match (past, rows.len()) {
-                    (8128, 64) => [86, 70],
-                    (13952, 48) => [142, 110],
-                    _ => [0, 0],
+                let original_copies = copies();
+                let heads = geometry.iter().find(|g| g["past"] == past && g["rows"] == rows.len())
+                    .map(|g| g["heads"].as_array().unwrap());
+                let trials: &[(bool, bool)] = if qualification.is_some() && !matches!(past, 8128 | 13952) {
+                    &[(true, false)]
+                } else {
+                    &[(true, false), (false, true), (true, true)]
                 };
-                for (p, c) in [(true, false), (false, true), (true, true)] {
-                    for (rank, dev) in target.ranks.iter_mut().map(|rank| &mut rank.dev).enumerate() {
-                        if p { dev.packed_consumer = packed[rank].take(); }
-                        if c { dev.cyclic32 = cyclic[rank].take(); }
+                for &(p, c) in trials {
+                    for (rank, resident) in target.ranks.iter_mut().enumerate() {
+                        resident.graph.attention.page_table_for_test()[slot_index] = page_tables[rank];
+                        if p { resident.dev.packed_consumer = packed[rank].take(); }
+                        if c { resident.dev.cyclic32 = cyclic[rank].take(); }
                     }
-                    mock::clear_launches();
-                    mock::clear_calls();
+                    clear_dispatch();
                     let before = mock::allocated_bytes();
                     let mut ranks = vec![];
                     target.forward_prefill_scoped(&plan, head, |_, rank| {
                         ranks.push((rank, mock::launches().len()));
                     })?;
                     assert_eq!(mock::allocated_bytes(), before);
-                    assert_eq!(waits(), original_waits);
+                    assert_eq!(copies(), original_copies, "copy or fence differs at {past}+{}", rows.len());
                     let counts = target.last_reuse_dispatches();
                     let expected_proj = if c && past == 13952 { [112, 80] } else { [0, 0] };
-                    let expected = if p { expected_packed } else { [0, 0] };
-                    assert_eq!(counts.map(|x| x.packed_consumer), expected);
                     assert_eq!(counts.map(|x| x.cyclic32), expected_proj);
                     let mut submitted = mock::launches();
                     let mut observed = [0; 2];
+                    assert_eq!(submitted.len(), control.len());
                     for (index, launch) in submitted.iter_mut().enumerate() {
                         let baseline = &control[index];
+                        if baseline.name == "hy4_reuse_consume" {
+                            let should_pack = p && heads.is_some_and(|set| set.iter().any(|h| h == baseline.arguments[16]));
+                            assert_eq!(launch.name == PACKED, should_pack);
+                        }
                         if launch.name == PACKED {
                             let (rank, _) = ranks.iter().rfind(|&&(_, offset)| offset <= index).unwrap();
                             observed[*rank] += 1;
@@ -291,12 +316,13 @@ fn packed_consumer_preserves_full_rank_launches_and_verification() -> Result<(),
                             let count = (rows.len() as u64 - first).min(32);
                             let context = (past + rows.len()) as u64;
                             let heads = if indexed { 32 } else { 64 };
-                            let capacity = if indexed { past as u64 + first + count } else { 511 + count };
+                            let end = past as u64 + first + count;
+                            let capacity = end.min(if indexed { count * 2048 } else { 511 + count });
                             let stripe = heads.min(65536 / capacity);
                             assert_eq!(args[9..11], [past as u64, context]);
-                            assert_eq!(args[12..14], [capacity, if indexed { 2048 } else { 512 }]);
+                            assert_eq!(args[12..14], [capacity, end.min(if indexed { 2048 } else { 512 })]);
                             assert_eq!(args[16], heads);
-                            assert_eq!(launch.grid, [count as u32, stripe as u32, 1]);
+                            assert_eq!(launch.grid, [count as u32, stripe.min(heads - args[15]) as u32, 1]);
                             launch.name = baseline.name.clone();
                         } else if launch.name == CYCLIC {
                             assert_eq!(baseline.name, "hy4_reuse_project");
@@ -305,7 +331,15 @@ fn packed_consumer_preserves_full_rank_launches_and_verification() -> Result<(),
                             launch.grid = baseline.grid;
                         }
                     }
-                    assert_eq!(observed, expected);
+                    assert_eq!(observed, counts.map(|x| x.packed_consumer));
+                    if qualification.is_none() && p {
+                        let expected = match (past, rows.len()) {
+                            (8128, 64) => [86, 70],
+                            (13952, 48) => [142, 110],
+                            _ => [0, 0],
+                        };
+                        assert_eq!(observed, expected);
+                    }
                     assert_eq!(submitted, control);
                     for (rank, dev) in target.ranks.iter_mut().map(|rank| &mut rank.dev).enumerate() {
                         if p { packed[rank] = dev.packed_consumer.take(); }
@@ -314,8 +348,7 @@ fn packed_consumer_preserves_full_rank_launches_and_verification() -> Result<(),
                 }
             }
             store.finish(&mut target, ticket, Decision::Prefill).map_err(err)?;
-            mock::clear_calls();
-            mock::clear_launches();
+            clear_dispatch();
         }
         if depth == 14_000 {
             for (rank, dev) in target.ranks.iter_mut().map(|rank| &mut rank.dev).enumerate() {

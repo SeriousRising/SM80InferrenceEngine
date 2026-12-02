@@ -183,6 +183,10 @@ INDEX_SCORE_CONTROLS = {
     "prefill_faithful/prefill-d315dbef2bc46385.cubin": INDEX_SCORES["baseline_score_cubin_sha256"],
 }
 PACKED_CONSUMER_FLAG = "--hy4-reuse-consume-packed"
+PACKED_QUALIFICATION_FLAG = "--hy4-reuse-consume-packed-qualification-sha256"
+PACKED_QUALIFICATION_FILE = "qualification.json"
+PACKED_QUALIFICATION_SCHEMA = "hy4-packed-consumer-14k-qualification/v1"
+PACKED_QUALIFICATION_CARDS = ["a8100439634227fcdd1af8dddf7e07c2", "f03b4a7910cd4acf47debe6a4d056cd8"]
 PACKED_CONSUMER_FIELD = "reuse_consume_packed"
 PACKED_CONSUMER_CALLS = "packed_consumer_launches_by_rank"
 PACKED_CONSUMER_COVERAGE = "packed_consumer_coverage"
@@ -242,7 +246,7 @@ NATIVE_VALUE_FLAGS = frozenset("""
     --tokenizer-dir --validate-request --listen --model --temperature --top-p --top-k
     --default-max-tokens --max-queued --thinking --hy4-rope-cache --hy4-rope-cache-sha256 --backend
 """.split()).union(ORDERED_EXPERT_FLAGS, (flag for flags in TARGET_PACK_FLAGS.values() for flag in flags),
-                   (PROPOSAL_HEAD_FLAG, PROPOSAL_PROOF_FLAG, DFLY_KV_FLAG))
+                   (PROPOSAL_HEAD_FLAG, PROPOSAL_PROOF_FLAG, DFLY_KV_FLAG, PACKED_QUALIFICATION_FLAG))
 TOKENIZER_PINS = {
     "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
     "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
@@ -582,6 +586,39 @@ def check_proposal_head(service):
             "invalid frozen DFly2 proposal head identity, qualification, or draft configuration")
 
 
+def check_packed_qualification_geometry(geometry):
+    require(isinstance(geometry, list) and geometry and all(
+        isinstance(g, dict) and g.keys() == {"past", "rows", "heads"}
+        and type(g["past"]) is int and 0 <= g["past"] < 13952 and g["past"] % 64 == 0
+        and type(g["rows"]) is int and g["rows"] == 64 and (g["past"], g["rows"]) not in PACKED_CONSUMER_TICKETS
+        and g["heads"] in ([32], [64], [32, 64]) and all(type(h) is int for h in g["heads"]) for g in geometry
+    ) and all(a["past"] < b["past"] for a, b in zip(geometry, geometry[1:])),
+            "invalid packed consumer qualification geometry")
+
+
+def selected_packed_consumer(directory, pin, artifacts):
+    field = PACKED_CONSUMER_FIELD
+    identity = selected_target_pack(field, directory, None, artifacts)
+    if pin is None:
+        return identity
+    raw = (directory / PACKED_QUALIFICATION_FILE).read_bytes()
+    require(sha(raw) == pin, "packed consumer qualification differs from the native launch digest")
+    proof = json.loads(raw)
+    required = dict(schema=PACKED_QUALIFICATION_SCHEMA, physical_component_passed=True,
+                    card_uuids=PACKED_QUALIFICATION_CARDS, control_cubin_sha256=identity["control_cubin_sha256"],
+                    candidate_cubin_sha256=identity["cubin_sha256"])
+    require(isinstance(proof, dict) and proof.keys() == required.keys() | {"archive_log_sha256s", "geometry"}
+            and proof["physical_component_passed"] is True
+            and all(proof[key] == val for key, val in required.items()), "invalid packed consumer qualification")
+    logs = proof["archive_log_sha256s"]
+    require(isinstance(logs, list) and logs and all(isinstance(x, str) and re.fullmatch("[0-9a-f]{64}", x) for x in logs)
+            and logs == sorted(set(logs)), "invalid packed consumer acquisition hashes")
+    check_packed_qualification_geometry(proof["geometry"])
+    artifacts[f"{field}/{PACKED_QUALIFICATION_FILE}"] = pin
+    return {**identity, "qualification_sha256": pin,
+            "geometry": sorted(identity["geometry"] + proof["geometry"], key=lambda g: g["past"])}
+
+
 def check_target_variant(service):
     check_proposal_head(service)
     artifacts = service.get("artifacts", {})
@@ -615,6 +652,22 @@ def check_target_variant(service):
         if field == "ordered_projection_q1":
             require(digest(variant) == digest(ordered_q1_projection_identity()),
                     "invalid frozen ordered_projection_q1 shape table or release identity")
+        if field == PACKED_CONSUMER_FIELD and isinstance(variant, dict):
+            pin = variant.get("qualification_sha256")
+            member = f"{field}/{PACKED_QUALIFICATION_FILE}"
+            if pin is None:
+                require(member not in artifacts, "unexpected packed consumer qualification")
+            else:
+                require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin) and artifacts.get(member) == pin
+                        and service.get("pp_split", 22) == 22,
+                        "invalid packed consumer qualification identity")
+                geometry = variant.get("geometry")
+                require(isinstance(geometry, list) and all(g in geometry for g in pins["geometry"]),
+                        "missing packed consumer control geometry")
+                check_packed_qualification_geometry([g for g in geometry if g not in pins["geometry"]])
+                require(all(a["past"] < b["past"] for a, b in zip(geometry, geometry[1:])),
+                        "ambiguous packed consumer qualification geometry")
+                pins = {**pins, "qualification_sha256": pin, "geometry": geometry}
         if field == ORDERED_EXPERT_FIELD and isinstance(variant, dict) and variant.get("abi") == ORDERED_EXPERT_W22["abi"]:
             pins = ORDERED_EXPERT_W22
             chunk = service.get("ordered_expert_prefill_chunk")
@@ -744,6 +797,9 @@ def check_launch_target(options, service):
             require((flag in options) == selected, f"frozen {field} selection disagrees with launch flag {flag}")
     if PACKED_CONSUMER_FLAG in options:
         require(int(options.get("--prefill-chunk", 64)) == 64, "packed consumer requires a 64-row prefill chunk")
+    require(options.get(PACKED_QUALIFICATION_FLAG) ==
+            (service.get(PACKED_CONSUMER_FIELD) or {}).get("qualification_sha256"),
+            "packed consumer qualification digest disagrees with the native launch")
     expert = launch_ordered_expert(options)
     selected = service.get(ORDERED_EXPERT_FIELD)
     require((expert is None and selected is None)
@@ -901,11 +957,11 @@ def process_info(pid, url, procfs=Path("/proc")):
         require(argv[1] == "hy4" and fidelity and not math_mode["tiled_prefill"],
                 "Pack32 requires an ordered native target")
         selected[PACK32_FIELD] = selected_target_pack(PACK32_FIELD, path(PACK32_FLAG), None, artifacts)
-    if PACKED_CONSUMER_FLAG in options:
-        require(argv[1] == "hy4" and reuse and int(flag("--prefill-chunk", 64)) == 64,
+    if PACKED_CONSUMER_FLAG in options or PACKED_QUALIFICATION_FLAG in options:
+        require(PACKED_CONSUMER_FLAG in options and argv[1] == "hy4" and reuse and int(flag("--prefill-chunk", 64)) == 64,
                 "packed consumer requires native W12 prefill and a 64-row chunk")
-        selected[PACKED_CONSUMER_FIELD] = selected_target_pack(
-            PACKED_CONSUMER_FIELD, path(PACKED_CONSUMER_FLAG), None, artifacts)
+        selected[PACKED_CONSUMER_FIELD] = selected_packed_consumer(
+            path(PACKED_CONSUMER_FLAG), flag(PACKED_QUALIFICATION_FLAG), artifacts)
     if ORDERED_IHC_FLAG in options:
         require(argv[1] == "hy4" and fidelity and "--hy4-tiled-prefill" not in options,
                 "ordered iHC requires an ordered native target")
@@ -2184,12 +2240,23 @@ def checked_pack32_dispatches(row, service):
     return totals
 
 
-def packed_consumer_counts(past, rows, split):
-    dsa = PACKED_CONSUMER_TICKETS.get((past, rows), 0)
-    if not dsa:
-        return [0, 0]
+def packed_consume_stripes(past, rows, heads):
+    for first in range(0, rows, 32):
+        count = min(rows - first, 32)
+        end = past + first + count
+        cap = min(end, count * 2048 if heads == 32 else 511 + count)
+        stride = min(end, 2048 if heads == 32 else 512)
+        stripe = min(heads, 65536 // cap)
+        for start in range(0, heads, stripe):
+            yield first, count, cap, stride, start, min(stripe, heads - start)
+
+
+def packed_consumer_counts(past, rows, split, selection=PACKED_CONSUMER):
+    heads = next((g["heads"] for g in selection["geometry"] if (g["past"], g["rows"]) == (past, rows)), [])
+    dsa = sum(1 for _ in packed_consume_stripes(past, rows, 32)) if 32 in heads else 0
+    swa = sum(1 for _ in packed_consume_stripes(past, rows, 64)) if 64 in heads else 0
     left = sum(layer < split for layer in INDEX_SCORE_LAYERS)
-    return [2 * (layers - indexed) + dsa * indexed
+    return [swa * (layers - indexed) + dsa * indexed
             for layers, indexed in ((split, left), (42 - split, len(INDEX_SCORE_LAYERS) - left))]
 
 
@@ -2215,7 +2282,7 @@ def checked_packed_consumer_dispatches(row, service, sample):
                 and type(rows) is int and 0 < rows <= (64 if selected else 1048576)
                 and type(ticket) is int and ticket > previous, "invalid packed consumer ticket geometry")
         previous, end = ticket, past + rows
-        expected = packed_consumer_counts(past, rows, split) if selected else [0, 0]
+        expected = packed_consumer_counts(past, rows, split, selected) if selected else [0, 0]
         require(digest(step.get(PACKED_CONSUMER_CALLS)) == digest(expected),
                 f"wrong packed consumer launch counts at {past}+{rows}")
         total = [a + b for a, b in zip(total, expected)]

@@ -3,6 +3,7 @@ use super::{RankDevice, prefill};
 use super::device::read_pinned;
 use crate::cuda::{Context, DeviceBuffer, Function, LaunchConfig};
 use crate::hy4_cache::{KV_BYTES, PAGE, Span, TargetPlan};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -29,6 +30,32 @@ const PACKED_CUBIN: &str = "c642a4f1add3e76af71ac5b907f2b2198abd0d1e1b00e5853ebd
 const PACKED_COMPONENT_LOG: &str = "729e9277a54e3a455034e32b3e0d0ec5f3a32ad7c35eacb2a0cac0216d13ee10";
 const PACKED_HANDBACK: &str = "b1a2b50747e7bc8abfc87f9f99c9d2ef148f07a27428fef9600909418d1d2f97";
 const PACKED_TICKETS: [(usize, usize); 2] = [(8128, 64), (13952, 48)];
+const PACKED_CARDS: [&str; 2] = ["a8100439634227fcdd1af8dddf7e07c2", "f03b4a7910cd4acf47debe6a4d056cd8"];
+const PACKED_QUALIFICATION: &str = "hy4-packed-consumer-14k-qualification/v1";
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PackedGeometry {
+    past: usize,
+    rows: usize,
+    heads: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackedQualification {
+    schema: String,
+    physical_component_passed: bool,
+    card_uuids: [String; 2],
+    control_cubin_sha256: String,
+    candidate_cubin_sha256: String,
+    archive_log_sha256s: Vec<String>,
+    geometry: Vec<PackedGeometry>,
+}
+
+fn sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x))
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ReuseDispatches {
@@ -36,39 +63,78 @@ pub(crate) struct ReuseDispatches {
     pub packed_consumer: usize,
 }
 
-pub(crate) struct PackedConsumerSource(Vec<u8>);
+pub(crate) struct PackedConsumerSource {
+    image: Vec<u8>,
+    geometry: Vec<PackedGeometry>,
+    qualification: Option<String>,
+}
+
+pub(super) struct PackedConsumer<'c> {
+    function: Function<'c>,
+    geometry: Vec<PackedGeometry>,
+}
 
 impl PackedConsumerSource {
-    pub(crate) fn open(dir: &Path) -> Result<Self, String> {
+    pub(crate) fn open(dir: &Path, qualification: Option<&str>) -> Result<Self, String> {
         read_pinned(dir, "manifest.json", PACKED_MANIFEST, "Hy4 packed consumer")?;
-        Ok(Self(read_pinned(dir, "packed.cubin", PACKED_CUBIN, "Hy4 packed consumer")?))
+        let image = read_pinned(dir, "packed.cubin", PACKED_CUBIN, "Hy4 packed consumer")?;
+        let mut geometry: Vec<_> = PACKED_TICKETS.into_iter()
+            .map(|(past, rows)| PackedGeometry { past, rows, heads: vec![32, 64] }).collect();
+        if let Some(pin) = qualification {
+            if !sha256_hex(pin) {
+                return Err("Hy4 packed consumer qualification requires a lowercase SHA-256".into());
+            }
+            let bytes = read_pinned(dir, "qualification.json", pin, "Hy4 packed consumer")?;
+            let receipt: PackedQualification = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Hy4 packed consumer qualification: {e}"))?;
+            if receipt.schema != PACKED_QUALIFICATION || !receipt.physical_component_passed
+                || receipt.card_uuids != PACKED_CARDS || receipt.control_cubin_sha256 != REUSE_PREFILL_CUBIN_SHA256
+                || receipt.candidate_cubin_sha256 != PACKED_CUBIN || receipt.archive_log_sha256s.is_empty()
+                || !receipt.archive_log_sha256s.iter().all(|sha| sha256_hex(sha))
+                || !receipt.archive_log_sha256s.windows(2).all(|p| p[0] < p[1])
+                || receipt.geometry.is_empty()
+                || !receipt.geometry.windows(2).all(|p| p[0].past < p[1].past)
+                || !receipt.geometry.iter().all(|g| g.rows == 64 && g.past < 13952 && g.past % 64 == 0
+                    && !PACKED_TICKETS.contains(&(g.past, g.rows))
+                    && matches!(&g.heads[..], [32] | [64] | [32, 64]))
+            {
+                return Err("invalid Hy4 packed consumer two-card qualification".into());
+            }
+            geometry.extend(receipt.geometry);
+            geometry.sort_unstable_by_key(|g| (g.past, g.rows));
+        }
+        Ok(Self { image, geometry, qualification: qualification.map(str::to_owned) })
     }
 
     pub(crate) fn identity(&self) -> Value {
-        json!({
+        let mut identity = json!({
             "abi": "hy4-reuse-consume-packed/v1", "architecture": "sm_80", "entry": PACKED,
             "scope": "ordinary_w12_prefill",
             "manifest_sha256": PACKED_MANIFEST, "cubin_sha256": PACKED_CUBIN,
             "component_log_sha256": PACKED_COMPONENT_LOG, "handback_sha256": PACKED_HANDBACK,
             "control_manifest_sha256": REUSE_PREFILL_MANIFEST_SHA256,
             "control_cubin_sha256": REUSE_PREFILL_CUBIN_SHA256,
-            "geometry": PACKED_TICKETS.map(|(past, rows)| json!({"past":past, "rows":rows, "heads":[32, 64]})),
+            "geometry": self.geometry,
             "extra_tensor_workspace_bytes_per_rank": [0, 0],
-        })
+        });
+        if let Some(pin) = &self.qualification {
+            identity["qualification_sha256"] = json!(pin);
+        }
+        identity
     }
 
-    pub(super) fn load<'c>(&self, ctx: &'c Context) -> Result<Function<'c>, String> {
+    pub(super) fn load<'c>(&self, ctx: &'c Context) -> Result<PackedConsumer<'c>, String> {
         let info = ctx.device_info();
         if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
             return Err(format!("Hy4 packed consumer requires SM80 on device {}", info.ordinal));
         }
         let err = |e| format!("Hy4 packed consumer on device {}: {e}", info.ordinal);
-        let function = ctx.load_module(&self.0).map_err(err)?.get_function(PACKED).map_err(err)?;
+        let function = ctx.load_module(&self.image).map_err(err)?.get_function(PACKED).map_err(err)?;
         let (sm, threads, shared, local, regs) = function.launch_attributes().map_err(err)?;
         if threads < 128 || (sm, shared, local, regs) != (80, 29784, 0, 30) {
             return Err(format!("Hy4 packed consumer attributes differ on device {}", info.ordinal));
         }
-        Ok(function)
+        Ok(PackedConsumer { function, geometry: self.geometry.clone() })
     }
 }
 
@@ -135,7 +201,13 @@ pub(super) fn attention<'c>(
     let staged = dev.cache_arg(plan.write_kv(layer).ok_or("missing staged Hy4 MLA rows")?)?;
     // The map's live union length is device-owned. Gate on the complete ticket geometry.
     let cyclic32 = dev.cyclic32.as_ref().filter(|_| CYCLIC32_GEOMETRY.contains(&(past, rows, heads)));
-    let packed = dev.packed_consumer.as_ref().filter(|_| PACKED_TICKETS.contains(&(past, rows)));
+    let packed = dev.packed_consumer.as_ref().and_then(|candidate| {
+        let i = candidate.geometry.binary_search_by_key(&(past, rows), |g| (g.past, g.rows)).ok()?;
+        let observed_pitch = heads == 64 || page_stride == [7, 5][dev.rank] * PAGE as i32;
+        (candidate.geometry[i].heads.contains(&heads)
+            && (PACKED_TICKETS.contains(&(past, rows)) || (dev.layout.split().layer() == 22 && observed_pitch)))
+            .then_some(&candidate.function)
+    });
     for first in (0..rows).step_by(32) {
         let count = (rows - first).min(32);
         let end = past + first + count;

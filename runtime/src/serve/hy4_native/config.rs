@@ -40,6 +40,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-ordered-expert-prefill-w22 DIR  use the W20 image with the additional W22-qualified widths (32 and 48)
 --hy4-ordered-expert-pack32-v1 DIR     use the qualified SM80 Pack32 image for ordered singleton target decode (default off)
 --hy4-reuse-consume-packed DIR       trial the SM80 packed consumer on witnessed W12 prefill shapes (default off)
+--hy4-reuse-consume-packed-qualification-sha256 SHA256  authenticate DIR/qualification.json for additional 14K shapes
 --hy4-reuse-project-cyclic32 DIR      trial the SM80 cyclic32 projection on the bounded 14K indexed prefill geometry (default off)
 --hy4-reuse-kv-prefill        use experimental KV reuse for multirow ordered prefill (default off)
                               requires both pinned prefill packs under --packs, including for dry runs
@@ -338,6 +339,7 @@ impl Options {
         let mut reuse_kv_prefill = false;
         let mut cyclic32 = None;
         let mut packed_consumer = None;
+        let mut packed_qualification = None;
         let mut strict_q1 = false;
         let mut q1_expand = None;
         let mut ordered_expert_prefill = None;
@@ -452,6 +454,11 @@ impl Options {
                 "--hy4-reuse-consume-packed" => {
                     if packed_consumer.replace(PathBuf::from(value()?)).is_some() {
                         return Err("supply --hy4-reuse-consume-packed at most once".into());
+                    }
+                }
+                "--hy4-reuse-consume-packed-qualification-sha256" => {
+                    if packed_qualification.replace(value()?).is_some() {
+                        return Err("supply the packed consumer qualification SHA-256 at most once".into());
                     }
                 }
                 "--hy4-reuse-project-cyclic32" => {
@@ -679,9 +686,13 @@ impl Options {
             Some(_) => return Err("--hy4-q1-expand-kv requires --hy4-strict-q1".into()),
         };
         let packed_consumer = match packed_consumer {
-            None => None,
+            None if packed_qualification.is_none() => None,
+            None => return Err("packed consumer qualification requires --hy4-reuse-consume-packed".into()),
+            Some(_) if packed_qualification.is_some() && split.layer() != 22 => {
+                return Err("packed consumer qualification requires the observed rank split 22".into());
+            }
             Some(dir) if reuse_kv_prefill && prefill_chunk == 64 => {
-                Some(crate::executor::hy4_resident::PackedConsumerSource::open(&dir)?)
+                Some(crate::executor::hy4_resident::PackedConsumerSource::open(&dir, packed_qualification.as_deref())?)
             }
             Some(_) => return Err("--hy4-reuse-consume-packed requires --hy4-reuse-kv-prefill and a 64-row prefill chunk".into()),
         };

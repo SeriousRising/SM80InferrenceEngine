@@ -147,6 +147,11 @@ pub(super) struct Attention<'ctx> {
 }
 
 impl<'ctx> Attention<'ctx> {
+    #[cfg(test)]
+    pub(super) fn page_table_for_test(&mut self) -> &mut [Option<(Slot, usize)>] {
+        &mut self.page_table
+    }
+
     /// Scalar attention retains these operands for short fresh queries that skip DSA scoring.
     /// The expansion belongs to the final query, which can see the whole short input.
     #[cfg(test)]

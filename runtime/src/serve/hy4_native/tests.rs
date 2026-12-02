@@ -104,6 +104,8 @@ fn reuse_kv_prefill_selects_ordered_resident_dispatch_and_preserves_strict_q1() 
 fn reuse_trials_are_opt_in_and_require_the_normal_reuse_prefill_chunk() {
     assert!(opts(&["--hy4-reuse-kv-prefill"]).unwrap().cyclic32.is_none());
     assert!(opts(&["--hy4-reuse-kv-prefill"]).unwrap().packed_consumer.is_none());
+    assert!(opts(&["--hy4-reuse-consume-packed-qualification-sha256", "bad"])
+        .err().unwrap().contains("requires --hy4-reuse-consume-packed"));
     for flag in ["--hy4-reuse-project-cyclic32", "--hy4-reuse-consume-packed"] {
         for args in [
             vec![flag, "missing"],
