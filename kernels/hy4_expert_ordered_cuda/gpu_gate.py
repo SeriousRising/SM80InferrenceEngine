@@ -87,28 +87,36 @@ def measure(dev, events, jobs, warmup, repeat, outputs):
         pair = dict(order=turn, ms={}, readbacks={})
         (warmups if i < warmup else pairs).append(pair)
         for name in turn:
-            for _, buffer, _, poison in prepared:
-                buffer.write(poison)
-            dev.driver.check(dev.lib.cuEventRecord(begin, None))
-            for run in jobs[name]:
-                run()
-            dev.driver.check(dev.lib.cuEventRecord(end, None))
-            dev.driver.check(dev.lib.cuEventSynchronize(end))
-            elapsed = C.c_float()
-            dev.driver.check(dev.lib.cuEventElapsedTime(C.byref(elapsed), begin, end))
-            if elapsed.value <= 0 or not math.isfinite(elapsed.value):
-                raise ValueError("invalid CUDA event interval")
-            pair["ms"][name] = elapsed.value
-            checks = pair["readbacks"][name] = {}
-            for stage, buffer, expected, _ in prepared:
-                try:
-                    actual = buffer.read(stage)
-                except (ValueError, AssertionError) as exc:
-                    checks[stage] = {"error": str(exc)}
-                    return dict(passed=False, warmups=warmups, samples=pairs)
-                checks[stage] = word_diff(actual, expected)
-                if checks[stage]["different"]:
-                    return dict(passed=False, warmups=warmups, samples=pairs)
+            stage = "initialize output"
+            try:
+                for _, buffer, _, poison in prepared:
+                    buffer.write(poison)
+                stage = "record start"
+                dev.driver.check(dev.lib.cuEventRecord(begin, None))
+                stage = "submit kernels"
+                for run in jobs[name]:
+                    run()
+                stage = "record end"
+                dev.driver.check(dev.lib.cuEventRecord(end, None))
+                stage = "synchronize"
+                dev.driver.check(dev.lib.cuEventSynchronize(end))
+                stage = "elapsed time"
+                elapsed = C.c_float()
+                dev.driver.check(dev.lib.cuEventElapsedTime(C.byref(elapsed), begin, end))
+                if elapsed.value <= 0 or not math.isfinite(elapsed.value):
+                    raise ValueError("invalid CUDA event interval")
+                pair["ms"][name] = elapsed.value
+                checks = pair["readbacks"][name] = {}
+                for stage, buffer, expected, _ in prepared:
+                    checks[stage] = word_diff(buffer.read(stage), expected)
+                    if checks[stage]["different"]:
+                        return dict(passed=False, warmups=warmups, samples=pairs)
+            except (AssertionError, ValueError, OSError, RuntimeError) as exc:
+                message = f"{type(exc).__name__}: {exc}"
+                pair["error"] = dict(arm=name, operation=stage, message=message)
+                if stage in {key for key, *_ in prepared}:
+                    pair["readbacks"][name][stage] = {"error": message}
+                return dict(passed=False, warmups=warmups, samples=pairs)
     summary = {}
     for name in order:
         scores = [p["ms"][name] for p in pairs]
@@ -221,8 +229,7 @@ def run_case(dev, events, spec, planes, a, warmup, repeat, residual_weights=None
             times[scope] = measure(dev, events, {k: v[scope] for k, v in jobs.items()},
                                    warmup, repeat, outputs[scope])
             if not times[scope]["passed"]:
-                passed = False
-                break
+                return dict(spec, checks=checks, events=times, passed=False)
         exact(fixed_act.read("frozen down input"), a["act"], "frozen down input unchanged")
     for name in inputs:
         exact(active[name].read(name), a[name], name + " unchanged")
@@ -279,7 +286,7 @@ def run_gpu(args, specs, control_names, control_manifest_sha256):
                             exact(a["ids"], np.asarray([spec["selected_ids"]], "i4"), "selected expert IDs")
                             repeat = args.repeat
                         result = run_case(dev, events, spec, weight, a, args.warmup, repeat, residual_weights)
-                    print(json.dumps(result), flush=True)
+                        print(json.dumps(result), flush=True)
                     if not result["passed"]:
                         failed.append(spec["name"])
         if failed:
