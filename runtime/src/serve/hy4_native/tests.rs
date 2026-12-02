@@ -101,17 +101,19 @@ fn reuse_kv_prefill_selects_ordered_resident_dispatch_and_preserves_strict_q1() 
 }
 
 #[test]
-fn cyclic32_is_opt_in_and_requires_the_normal_reuse_prefill_chunk() {
-    let flag = "--hy4-reuse-project-cyclic32";
+fn reuse_trials_are_opt_in_and_require_the_normal_reuse_prefill_chunk() {
     assert!(opts(&["--hy4-reuse-kv-prefill"]).unwrap().cyclic32.is_none());
-    for args in [
-        vec![flag, "missing"],
-        vec!["--hy4-reuse-kv-prefill", "--prefill-chunk", "48", flag, "missing"],
-    ] {
-        assert!(opts(&args).err().unwrap().contains("64-row prefill chunk"));
+    assert!(opts(&["--hy4-reuse-kv-prefill"]).unwrap().packed_consumer.is_none());
+    for flag in ["--hy4-reuse-project-cyclic32", "--hy4-reuse-consume-packed"] {
+        for args in [
+            vec![flag, "missing"],
+            vec!["--hy4-reuse-kv-prefill", "--prefill-chunk", "48", flag, "missing"],
+        ] {
+            assert!(opts(&args).err().unwrap().contains("64-row prefill chunk"));
+        }
+        let err = opts(&["--hy4-reuse-kv-prefill", flag, "missing"]).err().unwrap();
+        assert!(err.contains("missing/manifest.json"), "{err}");
     }
-    let err = opts(&["--hy4-reuse-kv-prefill", flag, "missing"]).err().unwrap();
-    assert!(err.contains("missing/manifest.json"), "{err}");
 }
 
 #[test]
@@ -427,7 +429,7 @@ impl Target for TestTarget {
             ordered_expert_dispatches: [[0; 2]; 2],
             pack32_expert_dispatches: [[0; 2]; 2],
             score_dispatches: Default::default(),
-            cyclic32_dispatches: [[0; 2]; 2],
+            reuse_dispatches: Default::default(),
             handoffs: [None; 2],
         })
     }

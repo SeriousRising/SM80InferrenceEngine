@@ -54,7 +54,7 @@ pub(crate) use ordered_expert_prefill::{OrderedExpertPrefillSource, OrderedExper
 pub(crate) use ordered_projection_prefill::{ProjectionPrefillSource, ProjectionQ1Source};
 pub(crate) use ordered_head_singleton::OrderedHeadSingletonSource;
 pub(crate) use q1_expand::Q1ExpandSource;
-pub(crate) use reuse_prefill::Cyclic32Source;
+pub(crate) use reuse_prefill::{Cyclic32Source, PackedConsumerSource, ReuseDispatches};
 pub(crate) use pp_prefill::{Handoff as PrefillHandoff, PpPrefillSource};
 use pp_prefill::{Allocation as PpAllocation, PrefillCodec};
 pub use prefill::{ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256};
@@ -183,7 +183,7 @@ pub(crate) struct PairedForward {
     pub ordered_expert_dispatches: [[usize; 2]; 2],
     pub pack32_expert_dispatches: [[usize; 2]; 2],
     pub score_dispatches: [[ScoreDispatches; 2]; 2],
-    pub cyclic32_dispatches: [[usize; 2]; 2],
+    pub reuse_dispatches: [[ReuseDispatches; 2]; 2],
     pub handoffs: [Option<PrefillHandoff>; 2],
 }
 
@@ -833,6 +833,7 @@ impl<'c> ResidentTarget<'c> {
         pp_prefill: Option<&PpPrefillSource>,
         pack32_expert: Option<&Pack32ExpertSource>,
         cyclic32: Option<&Cyclic32Source>,
+        packed_consumer: Option<&PackedConsumerSource>,
     ) -> Result<Self, String> {
         if projection.is_none()
             && projection_q1.is_none()
@@ -844,6 +845,7 @@ impl<'c> ResidentTarget<'c> {
             && pp_prefill.is_none()
             && pack32_expert.is_none()
             && cyclic32.is_none()
+            && packed_consumer.is_none()
         {
             return Self::load_with_draft(ctx, config, layout, rank1_draft_bytes);
         }
@@ -856,6 +858,9 @@ impl<'c> ResidentTarget<'c> {
         }
         if cyclic32.is_some() && !mode.reuse_kv_prefill() {
             return Err("Hy4 cyclic32 requires ordered KV-reuse prefill".into());
+        }
+        if packed_consumer.is_some() && !mode.reuse_kv_prefill() {
+            return Err("Hy4 packed consumer requires ordered KV-reuse prefill".into());
         }
         if ordered_expert.is_some() && !mode.ordered() {
             return Err("Hy4 ordered expert prefill requires ordered target arithmetic".into());
@@ -945,6 +950,12 @@ impl<'c> ResidentTarget<'c> {
                 rank.dev.cyclic32 = Some(kernel);
             }
         }
+        if let Some(source) = packed_consumer {
+            for (rank, scope) in target.ranks.iter_mut().zip(["rank0", "rank1"]) {
+                let _scope = startup::scope(scope);
+                rank.dev.packed_consumer = Some(startup::timed("packed_consumer_load", || source.load(rank.dev.ctx))?);
+            }
+        }
         if let Some(kernels) = experts {
             for (rank, kernel) in target.ranks.iter_mut().zip(kernels) {
                 rank.graph.ordered_expert_prefill = Some(kernel);
@@ -965,8 +976,8 @@ impl<'c> ResidentTarget<'c> {
         self.ranks.each_ref().map(|rank| rank.dev.score_dispatches.get())
     }
 
-    pub(crate) fn last_cyclic32_dispatches(&self) -> [usize; 2] {
-        self.ranks.each_ref().map(|rank| rank.dev.cyclic32_dispatches.get())
+    pub(crate) fn last_reuse_dispatches(&self) -> [ReuseDispatches; 2] {
+        self.ranks.each_ref().map(|rank| rank.dev.reuse_dispatches.get())
     }
 
     pub(crate) fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
@@ -1495,7 +1506,7 @@ impl<'c> ResidentTarget<'c> {
             let counts_a = self.last_ordered_expert_dispatches();
             let pack32_a = self.last_pack32_expert_dispatches();
             let scores_a = self.last_score_dispatches();
-            let cyclic32_a = self.last_cyclic32_dispatches();
+            let reuse_a = self.last_reuse_dispatches();
             {
                 let _scope = enter(b.ticket(), 0);
                 self.rank_layers(0, b, |d, i, v| observe(b, d, i, v))?;
@@ -1515,7 +1526,7 @@ impl<'c> ResidentTarget<'c> {
                 ordered_expert_dispatches: [counts_a, self.last_ordered_expert_dispatches()],
                 pack32_expert_dispatches: [pack32_a, self.last_pack32_expert_dispatches()],
                 score_dispatches: [scores_a, self.last_score_dispatches()],
-                cyclic32_dispatches: [cyclic32_a, self.last_cyclic32_dispatches()],
+                reuse_dispatches: [reuse_a, self.last_reuse_dispatches()],
                 handoffs: [handoff_a, handoff_b],
             })
         })();

@@ -23,6 +23,55 @@ const CYCLIC32_CUBIN: &str = "593c9f64761717fd3e4c2b3c0bf03bb2f28b38dbc234cf9b97
 const CYCLIC32_COMPONENT_LOG: &str = "071e608e1b79fe153752d26f25c26c663370d65c7a8e0a457cdc91b62c8230bc";
 const CYCLIC32_GEOMETRY: [(usize, usize, usize); 2] = [(13952, 48, 32), (13952, 64, 32)];
 
+const PACKED: &str = "hy4_reuse_consume_packed";
+const PACKED_MANIFEST: &str = "16e960b4c1e363599087a804a7e6d9be34721a643453b41c11117891349b087f";
+const PACKED_CUBIN: &str = "c642a4f1add3e76af71ac5b907f2b2198abd0d1e1b00e5853ebd62c33be9572f";
+const PACKED_COMPONENT_LOG: &str = "729e9277a54e3a455034e32b3e0d0ec5f3a32ad7c35eacb2a0cac0216d13ee10";
+const PACKED_HANDBACK: &str = "b1a2b50747e7bc8abfc87f9f99c9d2ef148f07a27428fef9600909418d1d2f97";
+const PACKED_TICKETS: [(usize, usize); 2] = [(8128, 64), (13952, 48)];
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReuseDispatches {
+    pub cyclic32: usize,
+    pub packed_consumer: usize,
+}
+
+pub(crate) struct PackedConsumerSource(Vec<u8>);
+
+impl PackedConsumerSource {
+    pub(crate) fn open(dir: &Path) -> Result<Self, String> {
+        read_pinned(dir, "manifest.json", PACKED_MANIFEST, "Hy4 packed consumer")?;
+        Ok(Self(read_pinned(dir, "packed.cubin", PACKED_CUBIN, "Hy4 packed consumer")?))
+    }
+
+    pub(crate) fn identity(&self) -> Value {
+        json!({
+            "abi": "hy4-reuse-consume-packed/v1", "architecture": "sm_80", "entry": PACKED,
+            "scope": "ordinary_w12_prefill",
+            "manifest_sha256": PACKED_MANIFEST, "cubin_sha256": PACKED_CUBIN,
+            "component_log_sha256": PACKED_COMPONENT_LOG, "handback_sha256": PACKED_HANDBACK,
+            "control_manifest_sha256": REUSE_PREFILL_MANIFEST_SHA256,
+            "control_cubin_sha256": REUSE_PREFILL_CUBIN_SHA256,
+            "geometry": PACKED_TICKETS.map(|(past, rows)| json!({"past":past, "rows":rows, "heads":[32, 64]})),
+            "extra_tensor_workspace_bytes_per_rank": [0, 0],
+        })
+    }
+
+    pub(super) fn load<'c>(&self, ctx: &'c Context) -> Result<Function<'c>, String> {
+        let info = ctx.device_info();
+        if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
+            return Err(format!("Hy4 packed consumer requires SM80 on device {}", info.ordinal));
+        }
+        let err = |e| format!("Hy4 packed consumer on device {}: {e}", info.ordinal);
+        let function = ctx.load_module(&self.0).map_err(err)?.get_function(PACKED).map_err(err)?;
+        let (sm, threads, shared, local, regs) = function.launch_attributes().map_err(err)?;
+        if threads < 128 || (sm, shared, local, regs) != (80, 29784, 0, 30) {
+            return Err(format!("Hy4 packed consumer attributes differ on device {}", info.ordinal));
+        }
+        Ok(function)
+    }
+}
+
 pub(crate) struct Cyclic32Source(Vec<u8>);
 
 impl Cyclic32Source {
@@ -86,6 +135,7 @@ pub(super) fn attention<'c>(
     let staged = dev.cache_arg(plan.write_kv(layer).ok_or("missing staged Hy4 MLA rows")?)?;
     // The map's live union length is device-owned. Gate on the complete ticket geometry.
     let cyclic32 = dev.cyclic32.as_ref().filter(|_| CYCLIC32_GEOMETRY.contains(&(past, rows, heads)));
+    let packed = dev.packed_consumer.as_ref().filter(|_| PACKED_TICKETS.contains(&(past, rows)));
     for first in (0..rows).step_by(32) {
         let count = (rows - first).min(32);
         let end = past + first + count;
@@ -112,16 +162,28 @@ pub(super) fn attention<'c>(
                 let grid = [capacity.div_ceil(32).min(192) as u32, stripe, 7];
                 dev.stream.launch(function, LaunchConfig::new(grid, [128, 1, 1], 0), &args)
                     .map_err(|e| format!("{CYCLIC32}: {e}"))?;
-                dev.cyclic32_dispatches.set(dev.cyclic32_dispatches.get() + 1);
+                let mut calls = dev.reuse_dispatches.get();
+                calls.cyclic32 += 1;
+                dev.reuse_dispatches.set(calls);
             } else {
                 dev.launch("hy4_reuse_project", [capacity.div_ceil(16) as u32, stripe, 7], &args)?;
             }
-            dev.launch("hy4_reuse_consume", [count as u32, stripe, 1], &[
+            let grid = [count as u32, stripe, 1];
+            let args = [
                 q.as_arg(), old.clone(), pages.clone(), staged.clone(), map.as_arg(), expanded.as_arg(),
                 sinks.as_arg(), gate.as_arg(), q.as_arg(), (past as i32).into(), (context as i32).into(),
                 page_stride.into(), (capacity as i32).into(), (stride as i32).into(),
                 (first as i32).into(), (h0 as i32).into(), (heads as i32).into(),
-            ])?;
+            ];
+            if let Some(function) = packed {
+                dev.stream.launch(function, LaunchConfig::new(grid, [128, 1, 1], 0), &args)
+                    .map_err(|e| format!("{PACKED}: {e}"))?;
+                let mut calls = dev.reuse_dispatches.get();
+                calls.packed_consumer += 1;
+                dev.reuse_dispatches.set(calls);
+            } else {
+                dev.launch("hy4_reuse_consume", grid, &args)?;
+            }
         }
     }
     Ok(())

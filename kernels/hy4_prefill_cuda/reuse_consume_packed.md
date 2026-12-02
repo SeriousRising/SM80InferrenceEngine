@@ -1,6 +1,6 @@
 # Packed chronological consumer on SM80
 
-The standalone candidate replaces only `hy4_reuse_consume` in a component replay. Normal prefill still selects the sealed W12 pack. A device comparison on both cards is pending.
+The standalone candidate replaced only `hy4_reuse_consume` in the completed two-card W22 replay. Normal prefill uses the sealed W12 pack by default. The [native trial](../../experiments/hy4/packed-consumer-serving.md) enables the released packed consumer for two exact ticket geometries.
 
 ## Measured target
 

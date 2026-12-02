@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import runpy
 from statistics import median
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -148,6 +150,19 @@ def long_cases(root):
         yield tagged_case("synthetic-8128-p64-"+pattern, 8128, 64, selected, probe)
 
 
+def cut_cases(root):
+    probe = SimpleNamespace(**runpy.run_path(str(root / "w22/component_probe.py")))
+    for past, patterns in (
+        (0, ("common", "swa")),
+        (960, ("common", "swa")),
+        (4032, ("common", "spread", "swa")),
+        (8192, ("common", "spread")),
+    ):
+        for pattern in patterns:
+            ids = None if pattern == "swa" else probe.score_inputs(past, 64, pattern)[-1]
+            yield tagged_case(f"cut-{past}-p64-{pattern}", past, 64, ids, probe)
+
+
 def edge_cases():
     rng = np.random.default_rng(318502)
     geometries = (("sink-before-fold", 9, 4, False), ("ring-pair-and-kblock", 1021, 3, False),
@@ -226,7 +241,7 @@ class Replay:
         self.sinks = self.upload(case.sinks)
         ids = None if case.selected is None else pages_for(case.past)
         old, self.pitch = physical(case.kv, case.past, 64, ids)
-        if ids is not None and (case.archived or case.label.startswith("synthetic-8128")):
+        if ids is not None and ids.size and (case.archived or case.label.startswith(("synthetic-8128", "cut-"))):
             self.pitch = (7, 5)[ordinal] * 64
             old = np.full(((len(ids)-1)*self.pitch+64, 576), 0x7fc1, "u2")
             old[(ids[:, None]*self.pitch+np.arange(64)).ravel()] = case.kv[:case.past]
@@ -405,6 +420,7 @@ def main():
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--seal", required=True, help="SHA-256 of the sealed inventory")
     parser.add_argument("--raw", type=Path)
+    parser.add_argument("--cut-extension", action="store_true", help="time the additional native P64 cut geometries")
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
     root = args.bundle.resolve()
@@ -415,6 +431,10 @@ def main():
         parser.error("--execute requires a fresh --raw directory outside the sealed replay")
     if args.execute and (not __debug__ or os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID"):
         parser.error("execution requires enabled assertions and CUDA_DEVICE_ORDER=PCI_BUS_ID")
+    if args.execute and (args.cut_extension or (root.parent / "packed_guard.py").is_file()):
+        sys.path.insert(0, str(root.parent))
+        from packed_guard import require_guard
+        require_guard(root.parent, raw.parent, "packed-cuts")
     pin = verify(root, args.seal)
     assembly = json.loads((root / "assembly.json").read_text())
     host = json.loads((root / "host-oracle.json").read_text())
@@ -425,7 +445,7 @@ def main():
     emit(mode="cuda" if args.execute else "dry", inventory_sha256=pin,
          binaries=assembly, rounds=6, warmup_pairs=2)
     # Control exceptional paths before any timing.
-    cases = [*edge_cases(), *trained_and_short(root), *long_cases(root)]
+    cases = list(cut_cases(root)) if args.cut_extension else [*edge_cases(), *trained_and_short(root), *long_cases(root)]
     if not args.execute:
         for case in cases:
             emit(**case.geometry())

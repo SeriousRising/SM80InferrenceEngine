@@ -380,7 +380,7 @@ impl<'c> Graph<'c> {
         self.ordered_expert_dispatches = 0;
         self.pack32_expert_dispatches = 0;
         dev.score_dispatches.set(Default::default());
-        dev.cyclic32_dispatches.set(0);
+        dev.reuse_dispatches.set(Default::default());
         self.moe_workspace.set_routing_trace(routing.is_some());
         let grams: Vec<_> = plan.rows().iter().map(|row| row.ngram).collect();
         let rows = grams.len();

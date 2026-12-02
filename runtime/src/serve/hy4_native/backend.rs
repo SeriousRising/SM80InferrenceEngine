@@ -1,4 +1,4 @@
-use crate::executor::hy4_resident::ScoreDispatches;
+use crate::executor::hy4_resident::{ReuseDispatches, ScoreDispatches};
 use super::super::engine::{BatchBackend, BatchPrefillInput, BatchPrefillOutcome, MtpRoundOutcome};
 use super::super::openai::ApiError;
 use super::config::VerificationPolicy;
@@ -61,8 +61,8 @@ pub(super) trait Target: CacheIo {
     fn last_score_dispatches(&self) -> [ScoreDispatches; 2] {
         [ScoreDispatches::default(); 2]
     }
-    fn last_cyclic32_dispatches(&self) -> [usize; 2] {
-        [0; 2]
+    fn last_reuse_dispatches(&self) -> [ReuseDispatches; 2] {
+        [ReuseDispatches::default(); 2]
     }
     fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
         [0, 0]
@@ -361,7 +361,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         token: Result<i32, String>,
         counts: [usize; 2],
         scores: [ScoreDispatches; 2],
-        cyclic32: [usize; 2],
+        reuse: [ReuseDispatches; 2],
         pair: Option<PrefillPair>,
         handoff: Option<PrefillHandoff>,
     ) -> Result<i32, ApiError> {
@@ -382,7 +382,8 @@ impl<T: Target, P: Profiling> Backend<T, P> {
                     elapsed_ns,
                     launches_by_rank: counts,
                     index_scores_by_rank: scores,
-                    cyclic32_launches_by_rank: cyclic32,
+                    cyclic32_launches_by_rank: reuse.map(|calls| calls.cyclic32),
+                    packed_consumer_launches_by_rank: reuse.map(|calls| calls.packed_consumer),
                     pair,
                     handoff,
                 });
@@ -412,8 +413,8 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         };
         let counts = self.target.last_ordered_expert_dispatches();
         let scores = self.target.last_score_dispatches();
-        let cyclic32 = self.target.last_cyclic32_dispatches();
-        self.finish_prefill(step, token, counts, scores, cyclic32, None, handoff)
+        let reuse = self.target.last_reuse_dispatches();
+        self.finish_prefill(step, token, counts, scores, reuse, None, handoff)
     }
 
     fn prefill(&mut self, slot: Slot, ids: &[i64], next: Option<i64>) -> Result<i32, ApiError> {
@@ -561,9 +562,9 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             let l = left.sample(&forward.logits[0], &self.session(a.slot).sampler)?;
             let r = right.sample(&forward.logits[1], &self.session(b.slot).sampler)?;
             Ok(([l, r], forward.ordered_expert_dispatches, forward.score_dispatches,
-                forward.cyclic32_dispatches, forward.handoffs))
+                forward.reuse_dispatches, forward.handoffs))
         });
-        let (tokens, counts, scores, cyclic32, handoffs) = match sample {
+        let (tokens, counts, scores, reuse, handoffs) = match sample {
             Ok(output) => output,
             Err(error) => {
                 let l = self.cache.discard(left.ticket);
@@ -589,7 +590,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             let end = step.past + step.rows;
             let work = step.work;
             self.finish_prefill(step, Ok(tokens[lane]), counts[lane], scores[lane],
-                cyclic32[lane], timing, handoffs[lane])?;
+                reuse[lane], timing, handoffs[lane])?;
             if self.session(input.slot).retain_at.last() == Some(&end) {
                 self.retain_prefill_cut(input.slot, work)?;
             }
