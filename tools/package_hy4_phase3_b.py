@@ -20,8 +20,8 @@ GROUPED = "window/grouped-domains-v4"
 GROUPED_INVENTORY = "f59f08bd6bae82101a76b15d67ec75ed3df4d56e8389ed50ed02444bd4fb7998"
 GROUPED_MATRIX = "4e77a4e6dd70de7d4746f18035e4b8e1171476bfdc4094a168a8e350649c6aea"
 ORIGINAL_MATRIX = "71bdc81a914fb27d95323e60a9546f43d6f9f8dfe2dd5f01077bc93c387357f7"
-B_INVENTORY = "e6674984903c8726e5b8d47ed41cc7cfe902d1494cd33a4f4e82ad331a603a1f"
-B_MATRIX = "c48c3514379b2ed5e27e3eab9bd01015ab25ca0ab79bbd8018107ca2902294b0"
+B_INVENTORY = "cfba34d62267c04e71dc1c5943ace49e78588e116d1f01ed76b13520960af59b"
+B_MATRIX = "dc3828ed7c0315153eb1fbeafa7088eda6d6598318ca9934a899f9d2817f23c6"
 ORIGINAL = "provenance/domains/phase3-original-matrix.json"
 ELF = "7292a227186d07c69d37c88e4549d1eb3530a4094102464dd883bf346a768418"
 LAUNCH = "b8ee5bc8ccf8c1b16f018ba5b9cc638fe9fab9f9b8480c22684e9041b008e096"
@@ -115,7 +115,10 @@ def build(root, codec, dest):
         policy = bench.launch_verification(k, "serial-q1" if k else None)
         stages[selection] = [{"id": f"01-b-{policy}-off", "profile": "B", "policy": policy,
                               "k": k, "mode": "off", "workloads": list(cells)}]
-    matrix = {**base, "derived_from": GROUPED_MATRIX, "files": files, "selections": stages,
+    argv = list(base["argv"])
+    # The guarded leg path includes the acquisition UUID even when a selection is repeated.
+    argv[argv.index("--instance-id") + 1] = "@LEG@"
+    matrix = {**base, "derived_from": GROUPED_MATRIX, "argv": argv, "files": files, "selections": stages,
               "workloads": list(works), "original_phase3_sha256": ORIGINAL_MATRIX, "seed": SEED}
     write(to / "domains/matrix.json", matrix)
     matrix_pin = bench.file_digest(to / "domains/matrix.json")

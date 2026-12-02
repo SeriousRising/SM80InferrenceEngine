@@ -21,6 +21,48 @@ CPU_ATTEMPT = os.environ.get("HY4_PHASE3_TEST_CPU_ATTEMPT")
 
 
 class QualificationTests(unittest.TestCase):
+    def test_owner_journal_binds_both_cards_to_the_worker_through_readiness(self):
+        cards = [["0", "first"], ["1", "second"]]
+        argv = ["/guard/work-A/serve", "--instance-id", "/guard/work-A/leg"]
+        worker = {"pid": 52, "pgid": 52, "start_ticks": "77", "exe": argv[0], "argv": argv}
+        startup = {"monotonic_ns": 10, "launcher_pid": 52, "listener_pid": None, "gpu_owners": []}
+        ready = {**startup, "monotonic_ns": 15, "worker": worker, "listener_pid": 52,
+                 "gpu_owners": [["first", 52], ["second", 52]]}
+        end = {**ready, "monotonic_ns": 28}
+
+        def replay(*rows):
+            raw = b"\n".join(json.dumps(row).encode() for row in rows)
+            return ingestion.check_owners(raw, argv, 52, "77", cards, 8, 20, 30)
+
+        self.assertEqual(replay(startup, ready, end), 28)
+        for rows in ((), (startup, end), (startup, ready),
+                     (ready, {**end, "worker": {**worker, "start_ticks": "78"}}),
+                     (ready, {**end, "gpu_owners": [["second", 52]]})):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                replay(*rows)
+
+    def test_operator_exit_and_command_belong_to_the_guarded_work_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            job = {"label": "profile-b", "binary": "domains/driver.py", "arguments": ["--run", "@RUN@/profile-b"]}
+            for uid in ("1" * 32, "2" * 32):
+                remote = Path("/mnt/experiments") / ("w22-" + uid)
+                leg = remote / "run" / job["label"]
+                run = base / uid / "run"
+                run.mkdir(parents=True)
+                command = ["/mnt/cmpmodel/hy4-flash-data/.local/python/venv/bin/python", "-B",
+                           str(remote / "payload/domains/driver.py"), "--run", str(leg), "--execute"]
+                profile_b.write(run / "profile-b-operator-argv.json", command)
+                evidence = ingestion.Evidence(baseline.Archive(base), None)
+                with self.assertRaises(FileNotFoundError):
+                    ingestion.operator_window(evidence, run.parent, remote, job, (0, 2000), True)
+                profile_b.write(run / "profile-b-exit.json", {"finished_utc": "1970-01-01T00:00:00.000001Z",
+                                                              "returncode": 0})
+                self.assertEqual(ingestion.operator_window(evidence, run.parent, remote, job, (0, 2000), True),
+                                 ((0, 1000), True))
+                with self.assertRaisesRegex(ValueError, "guarded acquisition"):
+                    ingestion.operator_window(evidence, run.parent, leg, job, (0, 2000), True)
+
     def test_missing_or_mismatched_reference_and_incomplete_waves_keep_metrics_null(self):
         row = {"semantic_constraints_passed": True, "independent_greedy": {
             "ids_equal": None, "utf8_equal": None, "finish_equal": None}}

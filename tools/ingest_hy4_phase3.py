@@ -1,7 +1,7 @@
 """Replay retained W17 Phase 3 captures and add independently qualified cells."""
 
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -164,6 +164,10 @@ def utc(value):
     return stamp
 
 
+def unix_ns(stamp):
+    return (stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1) * 1000
+
+
 def verify_rig(rows):
     require([tuple(row[:3]) for row in rows] == list(CARDS)
             and all(len(r) == 10 and (r[3].lower(), r[4], int(r[5]), float(r[6])) ==
@@ -183,7 +187,8 @@ def handback(evidence, run, payload, inventory_pin, jobs):
             all(status[k] is True for k in ("takeover", "run_created", "restored")) and
             status["phase"] == "guarded-window", "capture has no matching physical window")
     remote = Path(location["work"])
-    require(remote.is_absolute() and ".." not in remote.parts and remote.name.startswith("w22-"),
+    work_id = remote.name.removeprefix("w22-")
+    require(remote.is_absolute() and ".." not in remote.parts and remote.name == "w22-" + UUID(work_id).hex,
             "invalid remote window path")
     seal = evidence.load(run / "handoff.json")
     pin = evidence.load(root / "snapshot-pin.json")["sha256"]
@@ -191,9 +196,9 @@ def handback(evidence, run, payload, inventory_pin, jobs):
     takeover = evidence.load(root / "takeover.json")
     after = evidence.load(root / "restored.json", seal["restored_sha256"])
     cleanup = evidence.load(root / "cleanup.json")
-    utc(seal["authenticated_utc"])
     require(takeover["snapshot_sha256"] == pin and not cleanup["errors"]
-            and utc(takeover["started_utc"]) <= utc(after["checked_utc"]) <= utc(cleanup["finished_utc"]),
+            and utc(takeover["started_utc"]) <= utc(after["checked_utc"]) <= utc(cleanup["finished_utc"])
+            and utc(after["checked_utc"]) <= utc(seal["authenticated_utc"]),
             "window takeover and restoration do not agree")
     original_roster = evidence.load(run / "incumbent-roster.json")
     rig = evidence.load(root / "gpu-before.json")
@@ -215,10 +220,63 @@ def handback(evidence, run, payload, inventory_pin, jobs):
                 "authenticated model discovery or chat evidence is missing")
     if status["ok"]:
         require(evidence.load(root / "gpu-after.json") == rig, "rig changed during the campaign")
-    return series, rows, remote, rig, str(UUID(before["boot_id"])), status["ok"]
+    return (series, rows, remote, rig, str(UUID(before["boot_id"])), status["ok"],
+            (unix_ns(utc(takeover["started_utc"])), unix_ns(utc(after["checked_utc"]))))
 
 
-def process_window(evidence, leg, stage, matrix, remote_domains, remote_leg, rig, boot):
+def operator_window(evidence, run, remote, job, bounds, complete):
+    root = run / "run"
+    # Both guarded HTTP campaigns use the same pinned Python and W22 domains driver.
+    base = Path("/mnt/cmpmodel/hy4-flash-data")
+    bundle = remote / "payload"
+    expected = [str(base / ".local/python/venv/bin/python"), "-B", str(bundle / job["binary"])]
+    for word in job["arguments"]:
+        expected.append(word.replace("@BUNDLE@", str(bundle)).replace("@RUN@", str(remote / "run"))
+                        .replace("@BASE@", str(base)))
+    expected.append("--execute")
+    prefix = job["label"]
+    require(evidence.load(root / f"{prefix}-operator-argv.json") == expected,
+            "operator command differs from the selected guarded acquisition")
+    exit_path = root / f"{prefix}-exit.json"
+    if not exit_path.is_file() and not complete:
+        return bounds, False
+    result = evidence.load(exit_path)
+    finished = unix_ns(utc(result["finished_utc"]))
+    require(type(result["returncode"]) is int and (not complete or result["returncode"] == 0)
+            and bounds[0] <= finished <= bounds[1], "operator exit differs from its guarded window")
+    return (bounds[0], finished), True
+
+
+def check_owners(raw, argv, pid, ticks, cards, launch, ready, release):
+    previous = launch
+    first_full = last_full = None
+    expected_cards = {card[1] for card in cards}
+    for line in raw.splitlines():
+        row = json.loads(line)
+        stamp = row["monotonic_ns"]
+        owners = row["gpu_owners"]
+        assigned = {uuid for uuid, _ in owners}
+        require(type(stamp) is int and previous <= stamp < release and row["launcher_pid"] == pid
+                and row["listener_pid"] in (None, pid) and len(assigned) == len(owners)
+                and assigned <= expected_cards and all(owner == pid for _, owner in owners),
+                "foreign owner or clock in the serving ownership journal")
+        previous = stamp
+        if owners or row["listener_pid"] is not None:
+            worker = row["worker"]
+            require(worker["pid"] == worker["pgid"] == pid and worker["start_ticks"] == ticks
+                    and worker["exe"] == argv[0] and worker["argv"] == argv, "worker epoch or command changed")
+        if assigned == expected_cards and row["listener_pid"] == pid:
+            if first_full is None:
+                first_full = stamp
+            last_full = stamp
+        elif first_full is not None:
+            raise ValueError("serving process lost a card or its listener during the capture")
+    require(first_full is not None and first_full <= ready <= last_full,
+            "serving ownership journal does not cover both cards at readiness and during requests")
+    return last_full
+
+
+def process_window(evidence, leg, stage, matrix, remote_domains, remote_leg, rig, boot, bounds):
     process = evidence.load(leg / "process.json")
     stop = evidence.load(leg / "stop.json")
     frozen, instance = process["frozen"], process["instance"]
@@ -263,7 +321,8 @@ def process_window(evidence, leg, stage, matrix, remote_domains, remote_leg, rig
         args.append("--trace-experts")
     argv = [str(remote_domains / "sm80-serve"), *args, "--startup-trace",
             str(remote_leg / "startup-trace.jsonl"), "--execute"]
-    require(process["argv"] == argv and instance["instance_id"] == values["@INSTANCE@"], "frozen W17 argv differs")
+    require(process["argv"] == argv and instance["instance_id"] == argv[argv.index("--instance-id") + 1],
+            "frozen W17 argv or acquisition instance differs")
     options = bench.serving_launch_options(argv)
     files = matrix["files"]
     expected_artifacts = {path.removeprefix("packs/"): pin for path, pin in files.items()
@@ -281,10 +340,18 @@ def process_window(evidence, leg, stage, matrix, remote_domains, remote_leg, rig
     evidence.read(leg / "startup-trace.jsonl")
     report = startup_trace.read_trace(leg / "startup-trace.jsonl", leg / "http/observed-startup.json")
     public.route_matrix.process_contract(process, report["start"]["identity"])
+    start = report["start"]["unix_ns"]
+    elapsed = report["finish"]["elapsed_ns"]
+    require(0 < elapsed <= ready - launch and bounds[0] <= start
+            and start + elapsed + (release - ready) <= bounds[1] + 999,
+            "native startup or ownership release falls outside the guarded operator window")
+    last_owned = check_owners(evidence.read(leg / "owned-process-samples.jsonl"), argv, int(epoch_pid), ticks,
+                              rig, launch, ready, release)
     info = process_record(process)
     return process, {**info, "source": evidence.name(leg / "process.json"), "boot_id": boot,
                      "launch_monotonic_ns": launch, "first_health_monotonic_ns": ready,
-                     "owners_released_monotonic_ns": release}
+                     "owners_released_monotonic_ns": release, "last_owned_sample_monotonic_ns": last_owned,
+                     "native_start_unix_ns": start, "native_listener_ready_unix_ns": start + elapsed}
 
 
 def verify_leg(evidence, leg, stage, required, complete):
@@ -300,13 +367,14 @@ def verify_leg(evidence, leg, stage, required, complete):
     return receipt["sha256"]
 
 
-def wave_boundary(evidence, path):
+def wave_boundary(evidence, path, bounds):
     row = evidence.load(path)
     health = row["health"]
     cards = row["gpu_rows"]
     require(health["status"] == "ok" and health["busy"] is False and health["inflight"] == 0
             and [gpu[0] for gpu in cards] == ["0", "1"] and all(float(gpu[4]) == 175 for gpu in cards)
-            and type(row["monotonic_ns"]) is int,
+            and type(row["monotonic_ns"]) is int
+            and bounds[0] <= unix_ns(utc(row["utc"])) <= bounds[1],
             "wave boundary has a busy listener or wrong GPU ordinals or power")
     return row["monotonic_ns"] / 1e9
 
@@ -452,19 +520,21 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
     from grouped import check_native_sampling
 
     payload, domains, matrix, jobs, inventory_pin, matrix_pin, works = campaign
-    series, jobs_rows, remote, rig, boot, complete = handback(evidence, run, payload, inventory_pin, jobs)
+    series, jobs_rows, remote, rig, boot, complete, bounds = handback(evidence, run, payload, inventory_pin, jobs)
     grouped = matrix_pin == GROUPED_MATRIX
     require(series.startswith("grouped-") if grouped else series in B_SELECTIONS, "unexpected Phase 3 series")
     job, = jobs_rows
     root = run / "run" / job["label"]
     remote_root = remote / "run" / job["label"]
-    capture = {"source": evidence.name(run / "handoff.json"), "series": series,
+    capture = {"source": evidence.name(run / "handoff.json"), "series": series, "work_id": remote.name,
+               "takeover_unix_ns": bounds[0], "restored_unix_ns": bounds[1],
                "controller_completed": complete, "completed_arms": [], "incomplete_arms": []}
     selection_path = root / "selection.json"
     if not selection_path.is_file():
         require(not complete, "successful capture lacks its HTTP selection")
         return capture, []
     selection = evidence.load(selection_path)
+    bounds, observed_exit = operator_window(evidence, run, remote, job, bounds, complete)
     stages = matrix["selections"][series]
     names = dict.fromkeys(name for stage in stages for name in stage["workloads"])
     require(selection["select"] == series and selection["plan_sha256"] == matrix_pin
@@ -477,7 +547,8 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
         stage_id = stage["id"]
         leg = root / stage_id
         routes = stage["mode"] == "routes"
-        required = {"process.json", "rig.json", "http/observed-startup.json", "startup-trace.jsonl"}
+        required = {"process.json", "rig.json", "http/observed-startup.json", "startup-trace.jsonl",
+                    "owned-process-samples.jsonl"}
         if grouped:
             required |= {"progress.jsonl", "stop.json"}
         if routes:
@@ -489,13 +560,13 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
             continue
 
         process, record = process_window(evidence, leg, stage, matrix, remote / "payload/domains",
-                                         remote_root / stage_id, rig, boot)
+                                         remote_root / stage_id, rig, boot, bounds)
         process_id = f"W17-phase3-{handoff_id}/{stage_id}"
         require(process_id not in report["processes"], "same physical evidence supplied twice")
         report["processes"][process_id] = record
         arm = {"stage": stage, "record": record, "epoch": process["instance"]["process_epoch"],
                "hardware_id": process["frozen"]["hardware_id"], "leg": leg, "observations": {},
-               "ready": sealed is not None}
+               "ready": sealed is not None and observed_exit}
         arms.append(arm)
         capture["completed_arms" if sealed else "incomplete_arms"].append(stage_id)
 
@@ -540,14 +611,16 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
                 relative = path.relative_to(leg).as_posix()
                 observed_waves.add(relative)
                 require(sealed is None or relative in sealed, "unsealed completed wave")
-                before = wave_boundary(evidence, wave / "before.json")
+                wave_bounds = record["native_listener_ready_unix_ns"], bounds[1]
+                before = wave_boundary(evidence, wave / "before.json", wave_bounds)
                 after_path = wave / "after.json"
                 bounded = after_path.is_file()
-                after = wave_boundary(evidence, after_path) if bounded else release
+                after = wave_boundary(evidence, after_path, wave_bounds) if bounded else release
                 require(last <= before < after <= release and (bounded or sealed is None),
                         "wave idle boundaries overlap, fall outside the process or are incomplete")
-                rows, metrics = replay_wave(evidence, wave, name, calls, work, process, before, after,
-                                            routes=routes, codec=codec)
+                last_owned = record["last_owned_sample_monotonic_ns"] / 1e9
+                rows, metrics = replay_wave(evidence, wave, name, calls, work, process, before,
+                                            min(after, last_owned) if bounded else after, routes=routes, codec=codec)
                 metrics["idle_boundary_complete"] = bounded
                 last = after
                 sources.append(evidence.name(path))
@@ -579,7 +652,7 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
                             if grouped else "The retained ordinary capture lacks six semantically valid, complete waves.")
         require(observed_waves == {path.relative_to(leg).as_posix() for path in leg.glob("*/*/wave.json")},
                 "unknown completed wave in the physical capture")
-        if not grouped:
+        if not grouped and observed_exit:
             for name, oid in arm["observations"].items():
                 install_metrics(report, "B", name, stage["k"], [oid])
     return capture, arms
@@ -652,6 +725,15 @@ def ingest(report, archive, args):
                 "original_matrix_sha256": ORIGINAL_MATRIX, "physical_captures": profile_b_captures}
         epochs = [arm["epoch"] for arm in grouped_arms + b_arms]
         require(len(epochs) == len(set(epochs)), "same process epoch appears in multiple physical captures")
+        windows = sorted(grouped_captures + profile_b_captures, key=lambda capture: capture["takeover_unix_ns"])
+        require(len({c["work_id"] for c in windows}) == len(windows)
+                and all(a["restored_unix_ns"] <= b["takeover_unix_ns"] for a, b in zip(windows, windows[1:])),
+                "duplicate or overlapping exclusive GPU acquisitions")
+        samples = [sample for arm in grouped_arms + b_arms for oid in arm["observations"].values()
+                   for sample in report["observations"][oid]["samples"]]
+        for key in ("response_id", "sse_sha256"):
+            require(len({row[key] for row in samples}) == len(samples),
+                    f"one physical response appears in multiple acquisitions ({key})")
     finally:
         sys.path.remove(str(domains))
         sys.dont_write_bytecode = previous_bytecode_policy

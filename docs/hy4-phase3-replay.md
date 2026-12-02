@@ -37,6 +37,8 @@ LAUNCHER=$(jq -r .launcher "$P/profile-b/payload/provenance/w20-incumbent.json")
   --output "$P/profile-b-captures"
 ```
 
-Replay with `--profile-b-bundle "$P/profile-b"` and one `--profile-b-run` for each retained desktop acquisition. These options can be used together with grouped v4 evidence. Already completed waves survive a later abort. A Profile B cell can contribute metrics once all six waves have complete idle boundaries, valid replies, and authenticated handback. A partial cell retains its completed observations. Client stream overlap and the leader's first-content boundary are measured from the saved clocks. Full native slot residency, effective sampler counters and device timings remain null for ordinary HTTP.
+Replay with `--profile-b-bundle "$P/profile-b"` and one `--profile-b-run` for each retained desktop acquisition. These options can be used together with grouped v4 evidence. Each Profile B process uses its guarded acquisition and leg path as its native instance ID. Replay checks the operator command and exit, native startup, and the journal that observed the listener and both GPUs under the recorded process epoch. The native startup and the HTTP wave clocks must fall within that guest's takeover and operator exit. A response ID or raw stream can count only once across acquisitions.
+
+Already completed waves survive a later abort. A Profile B cell can contribute metrics once all six waves have complete idle boundaries, valid replies, a recorded operator exit, and authenticated handback. A partial cell retains its completed observations. Client stream overlap and the leader's first-content boundary are measured from the saved clocks. Full native slot residency, effective sampler counters and device timings remain null for ordinary HTTP.
 
 Loopback and dry runs remain test evidence. Neither supplies a physical handback or fills a baseline cell.
