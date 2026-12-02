@@ -102,7 +102,7 @@ pub(crate) fn mock_rank_pair<'c>(
             retired: None,
         };
         if let Some(path) = env::var_os("HY4_RESIDENT_MOCK_ORDERED_EXPERT") {
-            let source = OrderedExpertPrefillSource::open(Path::new(&path))?;
+            let source = OrderedExpertPrefillSource::open(Path::new(&path), OrderedExpertWidths::W20)?;
             for rank in &mut target.ranks {
                 rank.graph.ordered_expert_prefill = Some(source.load(rank.dev.ctx)?);
             }

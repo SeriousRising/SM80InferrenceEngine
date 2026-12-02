@@ -1,7 +1,7 @@
 use super::device::{alloc, err};
 use super::ordered_ihc::OrderedIhc;
 use super::{Attention, HIDDEN, LAYERS, MoeKernels, MoeLayer, MoeWorkspace, RankDevice, STREAMS};
-use crate::cuda::{Context, DeviceBuffer, Function, PinnedBuffer};
+use crate::cuda::{Context, DeviceBuffer, PinnedBuffer};
 use crate::host_tensors::HostTensors;
 use crate::hy4_cache::{Buffer, TargetPlan};
 use crate::hy4_engram::{EngramHost, HEAD_DIM, HEADS, Ngram, WIDTH};
@@ -313,7 +313,7 @@ pub(super) struct Graph<'c> {
     routed: BTreeMap<usize, MoeLayer<'c>>,
     moe: MoeKernels<'c>,
     moe_workspace: MoeWorkspace<'c>,
-    pub(super) ordered_expert_prefill: Option<Function<'c>>,
+    pub(super) ordered_expert_prefill: Option<super::ordered_expert_prefill::OrderedExpertPrefill<'c>>,
     pub(super) ordered_expert_dispatches: usize,
     pub(super) scratch: LayerScratch<'c>,
 }
@@ -380,8 +380,8 @@ impl<'c> Graph<'c> {
         let independent_q1 = dev.independent_q1();
         let ordered_ihc = dev.ordered_ihc(plan);
         // Select from the logical ticket before the MoE code can split it into microchunks.
-        let ordered_expert = self.ordered_expert_prefill.as_ref().filter(|_| {
-            super::ordered_expert_prefill::eligible(rows, plan.is_verification(), independent_q1)
+        let ordered_expert = self.ordered_expert_prefill.as_ref().and_then(|selector| {
+            selector.for_ticket(rows, plan.is_verification(), independent_q1)
         });
         let s = &self.scratch;
         for i in self.span.clone() {

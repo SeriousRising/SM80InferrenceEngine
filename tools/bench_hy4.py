@@ -83,6 +83,20 @@ Q1_EXPANSION = {
     "cubin_sha256": "fe1f37cf6f40bdce529933f1e3b2ab480133a5768d2995e7dc7404e9a19afd05",
     "source_sha256": "3611fd1a25490448bde6abb9ff13cb30ff87e1f7bb9f573b3200b959525f03de",
 }
+Q1_EXPANSION_RANGE_ABI = "hy4-q1-expand-kv-range/v3"
+Q1_EXPANSION_RANGE_ADDITIONS = [[32, 65, 147], [32, 197, 209], [64, 65, 147], [64, 197, 209]]
+Q1_EXPANSION_RANGE_INHERITED = [[32, 32, 64], [32, 2045, 2048], [64, 32, 64], [64, 511, 512]]
+Q1_EXPANSION_FIXTURE = "1db012e1956928fb5651948e058c9643708f8450b2a549bdd8f4173227d46536"
+Q1_EXPANSION_COMPONENT_PACKS = {
+    "direct_q1": DIRECT_Q1["manifest_sha256"],
+    "mla_fidelity": "a03c65ac3a07b09ed49fedde339af8afc7eecc34906a7cc16907483cc730199a",
+    "mla": "50d33d0f8ec2473e409812723c2b56de83c7be2ed5508f424200ba170dd97648",
+}
+Q1_EXPANSION_COMPONENT_IMAGES = {
+    "mla_fidelity/fidelity.cubin": "ece36336ef8e9aa64d251ac3408a02bf6a1665f917b2f47c2cfec36cdd4dc03f",
+    "mla/mla.cubin": "1ae44b30665192f4c2d6fc9f4f7e9f5c5253f6ea15f2b26dec22c4d4c223a468",
+}
+Q1_EXPANSION_TIMED = (64, 65, 69, 76, 80, 81, 96, 97, 107, 128, 129, 138, 144, 145, 147, 197, 208, 209)
 ORDERED_Q1_PROJECTION = {
     **ORDERED_PROJECTION, "abi": "hy4-ordered-projection-q1/v1", "scope": "singleton_target_verify",
     "symbol": "hy4_ordered_bf16_m1_v1",
@@ -96,6 +110,10 @@ ORDERED_EXPERT = {
     "cubin_sha256": "8088834fdfe5233a461653810816edea274a58f1613c802fccf416f1c6e9bfa6",
     "source_sha256": "c849e4331af7649c8406d6f8c150f264552d4f3c00d734c90e1536320095ac34",
 }
+ORDERED_EXPERT_W22 = {**ORDERED_EXPERT, "abi": "hy4-ordered-expert-prefill/v2",
+                      "qualified_rows": [32, 36, 45, 48, 64]}
+ORDERED_EXPERT_FLAGS = {"--hy4-ordered-expert-prefill": ORDERED_EXPERT,
+                        "--hy4-ordered-expert-prefill-w22": ORDERED_EXPERT_W22}
 ORDERED_EXPERT_FIELD = "ordered_expert_prefill"
 ORDERED_EXPERT_DISPATCHES = "ordered_expert_prefill_dispatches"
 ORDERED_HEAD_FLAG = "--hy4-ordered-head-singleton-v1"
@@ -134,7 +152,6 @@ TRACE_SELECTIONS = (*TARGET_SELECTIONS, PROPOSAL_HEAD_FIELD)
 TARGET_PACK_FLAGS = {
     ORDERED_HEAD_FIELD: (ORDERED_HEAD_FLAG,),
     ORDERED_IHC_FIELD: (ORDERED_IHC_FLAG,),
-    ORDERED_EXPERT_FIELD: ("--hy4-ordered-expert-prefill",),
     "ordered_projection_prefill": ("--hy4-ordered-projection-prefill", "--hy4-ordered-projection-allowlist"),
     "q1_expand_kv": ("--hy4-q1-expand-kv",),
     "ordered_projection_q1": ("--hy4-ordered-projection-q1-v1",),
@@ -153,8 +170,8 @@ NATIVE_VALUE_FLAGS = frozenset("""
     --instance-id --dfly-k --mtp --hy4-verify --checkpoint-dir --packs --kernels --cublaslt
     --tokenizer-dir --validate-request --listen --model --temperature --top-p --top-k
     --default-max-tokens --max-queued --thinking --hy4-rope-cache --hy4-rope-cache-sha256 --backend
-""".split()).union(flag for flags in TARGET_PACK_FLAGS.values() for flag in flags).union(
-    (PROPOSAL_HEAD_FLAG, PROPOSAL_PROOF_FLAG))
+""".split()).union(ORDERED_EXPERT_FLAGS, (flag for flags in TARGET_PACK_FLAGS.values() for flag in flags),
+                   (PROPOSAL_HEAD_FLAG, PROPOSAL_PROOF_FLAG))
 TOKENIZER_PINS = {
     "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
     "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
@@ -326,6 +343,69 @@ def ordered_q1_projection_identity():
             "extra_tensor_workspace_bytes_per_rank": [0, 0]}
 
 
+def check_legacy_q1_ranges(ranges):
+    require(isinstance(ranges, list) and ranges, "missing Q1 expansion ranges")
+    previous = (0, 0)
+    for row in ranges:
+        require(isinstance(row, list) and len(row) == 3 and all(type(n) is int for n in row),
+                "invalid Q1 expansion range")
+        heads, lo, hi = row
+        require((heads, lo) > previous and any(h == heads and a <= lo <= hi <= b
+                                               for h, a, b in Q1_EXPANSION_RANGE_INHERITED),
+                "invalid inherited Q1 expansion range")
+        previous = heads, hi
+
+
+def check_q1_range_receipt(report, pins):
+    """Screen the sealed measurement at freeze time. The operator verifies fixture words before sealing."""
+    devices = report["devices"]
+    require(report["format"] == Q1_EXPANSION_RANGE_ABI and report["fixture_sha256"] == Q1_EXPANSION_FIXTURE
+            and all(report[key] is True for key in ("device_executed", "complete", "passed"))
+            and report["artifacts_sha256"] == {**Q1_EXPANSION_COMPONENT_PACKS,
+                                               "candidate": pins["manifest_sha256"], "candidate_cubin": pins["cubin_sha256"]}
+            and devices.keys() == {"0", "1"}, "invalid measured Q1 component receipt")
+    uuids = [device["uuid"] for device in devices.values()]
+    require(len(set(uuids)) == 2 and all(re.fullmatch(
+        r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uuid) for uuid in uuids),
+            "Q1 component receipt requires distinct GPU UUIDs")
+    measured = {f"H{h}-{n}": (h, n) for h, lo, hi in Q1_EXPANSION_RANGE_ADDITIONS
+                for n in range(lo, hi + 1)}
+    measured.update({"H32-64": (32, 64), "H64-64": (64, 64)})
+    scopes = {"expansion", "gather_expand_strict_q1"}
+    for ordinal, device in devices.items():
+        require(digest(device["resources"]) == digest(dict(static_shared=24832, local=0, registers=61, binary_version=80))
+                and device["cases"].keys() == measured.keys(), f"wrong Q1 measurement coverage or resources on {ordinal}")
+        for name, row in device["cases"].items():
+            heads, visible = measured[name]
+            shape = dict(heads=heads, visible=visible, context=visible, offset_in_ticket=0,
+                         scalar_grid=[visible, heads, 1], candidate_grid=[(visible + 15) // 16, heads, 7])
+            label = f"{ordinal}/{name}"
+            require(all(digest(row[key]) == digest(value) for key, value in shape.items())
+                    and row["passed"] is True and row["result_sha256"].keys() == {"scalar", "candidate"}
+                    and re.fullmatch("[0-9a-f]{64}", row["result_sha256"]["scalar"])
+                    and row["result_sha256"]["candidate"] == row["result_sha256"]["scalar"],
+                    f"invalid Q1 measurement geometry or parity at {label}")
+            if visible not in Q1_EXPANSION_TIMED:
+                require("events" not in row, f"unexpected Q1 timing at {label}")
+                continue
+            require(row["events"].keys() == scopes, f"wrong Q1 timing scopes at {label}")
+            for event in row["events"].values():
+                pairs = event["pairs"]
+                require(len(pairs) == 8, f"wrong Q1 timing sample count at {label}")
+                arms = ("scalar", "candidate")
+                for i, pair in enumerate(pairs):
+                    order = ["candidate", "scalar"] if i % 2 else ["scalar", "candidate"]
+                    require(pair["order"] == order and pair["ms"].keys() == set(arms)
+                            and all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in pair["ms"].values()),
+                            f"invalid Q1 timing sample at {label}")
+                for arm in arms:
+                    values = [pair["ms"][arm] for pair in pairs]
+                    require(event[arm] == dict(min_ms=min(values), max_ms=max(values), median_ms=statistics.median(values)),
+                            f"invalid Q1 timing summary at {label}")
+                require(event["candidate"]["median_ms"] < event["scalar"]["median_ms"],
+                        f"Q1 timing shows no candidate gain at {label}")
+
+
 def selected_target_pack(field, directory, selection_path, artifacts):
     pins, image, selector = TARGET_SELECTIONS[field]
     for name, expected in (("manifest.json", pins["manifest_sha256"]), (image, pins["cubin_sha256"])):
@@ -343,11 +423,27 @@ def selected_target_pack(field, directory, selection_path, artifacts):
     selection = json.loads(raw)
     pin = artifacts[f"{field}/{selector}"] = sha(raw)
     identity[selector] = pin
+    if field == "q1_expand_kv" and selection["schema"] == Q1_EXPANSION_RANGE_ABI:
+        receipt = (directory / "component.json").read_bytes()
+        receipt_pin = sha(receipt)
+        require(digest(selection) == digest(dict(schema=Q1_EXPANSION_RANGE_ABI, manifest_sha256=pins["manifest_sha256"],
+                                                 ranges=Q1_EXPANSION_RANGE_ADDITIONS, component_receipt_sha256=receipt_pin)),
+                "Q1 range selection pins differ")
+        try:
+            check_q1_range_receipt(json.loads(receipt), pins)
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise ValueError("invalid measured Q1 component receipt schema") from exc
+        artifacts[f"{field}/component.json"] = receipt_pin
+        identity["component_receipt_sha256"] = receipt_pin
+        identity["visible_ranges_by_heads"] = sorted(Q1_EXPANSION_RANGE_INHERITED + Q1_EXPANSION_RANGE_ADDITIONS)
+        return identity
     require(selection["schema"] == pins["abi"] and selection["manifest_sha256"] == pins["manifest_sha256"],
             f"{field} selection requires the pinned release")
     if field == "ordered_projection_prefill":
         identity["shapes"] = [dict(zip(("m", "n", "k", "fp8"), row, strict=True)) for row in sorted(selection["shapes"])]
     else:
+        require(selection.keys() == {"schema", "manifest_sha256", "ranges"}, "invalid inherited Q1 expansion selector")
+        check_legacy_q1_ranges(selection["ranges"])
         identity["visible_ranges_by_heads"] = selection["ranges"]
     return identity
 
@@ -423,6 +519,27 @@ def check_target_variant(service):
         if field == "ordered_projection_q1":
             require(digest(variant) == digest(ordered_q1_projection_identity()),
                     "invalid frozen ordered_projection_q1 shape table or release identity")
+        if field == ORDERED_EXPERT_FIELD and isinstance(variant, dict) and variant.get("abi") == ORDERED_EXPERT_W22["abi"]:
+            pins = ORDERED_EXPERT_W22
+            chunk = service.get("ordered_expert_prefill_chunk")
+            require(service.get("tiled_prefill") is False and type(chunk) is int and 1 < chunk <= service["max_context"],
+                    "W22 ordered expert prefill requires ordered multirow serving")
+        if field == "q1_expand_kv" and isinstance(variant, dict):
+            component = variant.get("component_receipt_sha256")
+            receipt_key = f"{field}/component.json"
+            ranges = variant.get("visible_ranges_by_heads")
+            if "component_receipt_sha256" in variant:
+                require(isinstance(component, str) and re.fullmatch("[0-9a-f]{64}", component)
+                        and artifacts.get(receipt_key) == component
+                        and digest(ranges) == digest(sorted(Q1_EXPANSION_RANGE_INHERITED + Q1_EXPANSION_RANGE_ADDITIONS))
+                        and digest(variant.get("extra_tensor_workspace_bytes_per_rank")) == digest([0, 0])
+                        and all(artifacts.get(f"{name}/manifest.json") == pin
+                                for name, pin in Q1_EXPANSION_COMPONENT_PACKS.items())
+                        and all(artifacts.get(name) == pin for name, pin in Q1_EXPANSION_COMPONENT_IMAGES.items()),
+                        "invalid frozen Q1 expansion component receipt or serving packs")
+            else:
+                require(receipt_key not in artifacts, "unexpected frozen Q1 expansion component receipt")
+                check_legacy_q1_ranges(ranges)
         require(isinstance(variant, dict) and all(variant.get(key) == val for key, val in pins.items())
                 and artifacts.get(f"{field}/manifest.json") == pins["manifest_sha256"]
                 and artifacts.get(f"{field}/{image}") == pins["cubin_sha256"]
@@ -434,6 +551,8 @@ def check_target_variant(service):
                      or service.get("verification_policy") in ("plain-q1", "serial-q1"))
                 and (field != "q1_expand_kv" or service.get("strict_q1") is True),
                 f"invalid frozen {field} identity")
+    require(("ordered_expert_prefill_chunk" in service) == needs_ordered_expert_forwards(service),
+            "frozen prefill chunk lacks its W22 ordered expert selector")
     phases = service.get("rope_phase_cache")
     if phases is not None:
         require(isinstance(phases, dict) and set(phases) == {"sha256", "version"}
@@ -513,6 +632,14 @@ def check_launch_target(options, service):
         selected = service.get(field) is not None
         for flag in flags:
             require((flag in options) == selected, f"frozen {field} selection disagrees with launch flag {flag}")
+    expert = launch_ordered_expert(options)
+    selected = service.get(ORDERED_EXPERT_FIELD)
+    require((expert is None and selected is None)
+            or (expert is not None and selected is not None and selected["abi"] == ORDERED_EXPERT_FLAGS[expert]["abi"]),
+            "frozen ordered expert prefill selection disagrees with launch selector")
+    if needs_ordered_expert_forwards(service):
+        require(service["ordered_expert_prefill_chunk"] == int(options.get("--prefill-chunk", 64)),
+                "frozen W22 ordered expert prefill chunk disagrees with launch")
     for field, enabled in launch_target_math(options).items():
         require(service.get(field, False) is enabled, f"frozen {field} disagrees with the native launch")
     phase = service.get("rope_phase_cache")
@@ -524,6 +651,12 @@ def check_launch_target(options, service):
     if "dfly2_arithmetic" in service or "--dfly2-arithmetic" in options:
         expected = options.get("--dfly2-arithmetic", "ordered" if service["k"] else None)
         require(service.get("dfly2_arithmetic") == expected, "frozen DFly2 arithmetic disagrees with the native launch")
+
+
+def launch_ordered_expert(options):
+    selected = ORDERED_EXPERT_FLAGS.keys() & options.keys()
+    require(len(selected) <= 1, "choose one Hy4 ordered expert prefill selector")
+    return next(iter(selected), None)
 
 
 def record_singleton_selections(record, service, sample):
@@ -603,12 +736,17 @@ def process_info(pid, url, procfs=Path("/proc")):
         selected["ordered_projection_prefill"] = selected_target_pack(
             "ordered_projection_prefill", path("--hy4-ordered-projection-prefill"),
             path("--hy4-ordered-projection-allowlist"), artifacts)
-    if "--hy4-ordered-expert-prefill" in options:
+    expert_flag = launch_ordered_expert(options)
+    if expert_flag:
         require(argv[1] == "hy4" and fidelity and "--hy4-tiled-prefill" not in options
                 and int(flag("--prefill-chunk", 64)) > 1, "ordered expert prefill requires ordered multirow serving")
-        selected[ORDERED_EXPERT_FIELD] = selected_target_pack(
-            ORDERED_EXPERT_FIELD, path("--hy4-ordered-expert-prefill"), None, artifacts)
+        selected[ORDERED_EXPERT_FIELD] = {
+            **selected_target_pack(ORDERED_EXPERT_FIELD, path(expert_flag), None, artifacts),
+            **ORDERED_EXPERT_FLAGS[expert_flag],
+        }
     if "--hy4-q1-expand-kv" in options:
+        require(argv[1] == "hy4" and math_mode["strict_q1"] and not math_mode["tiled_prefill"],
+                "Q1 expansion requires native strict Q1 serving")
         directory = path("--hy4-q1-expand-kv")
         selected["q1_expand_kv"] = selected_target_pack("q1_expand_kv", directory, directory / "selection.json", artifacts)
     if "--hy4-ordered-projection-q1-v1" in options:
@@ -724,6 +862,8 @@ def process_info(pid, url, procfs=Path("/proc")):
         frozen["pp_split"] = split
     frozen.update(selected)
     check_proposal_head(frozen)
+    if needs_ordered_expert_forwards(frozen):
+        frozen["ordered_expert_prefill_chunk"] = int(flag("--prefill-chunk", 64))
     dequant_cache = int(flag("--prefill-dequant-cache-mib", 0))
     require(dequant_cache >= 0, "negative prefill dequant cache budget")
     if dequant_cache:
@@ -1342,6 +1482,8 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
                     dispatches = checked_ordered_expert_dispatches(record, {**row, "input_tokens": case["input_tokens"]}, service)
                     if dispatches is not None:
                         row[ORDERED_EXPERT_DISPATCHES] = dispatches
+                    if needs_ordered_expert_forwards(service):
+                        row["prefill_forwards"] = record["prefill_forwards"]
                     for step in record["rounds"]:
                         if step.get("group_timing") is not None:
                             join_group(groups, rid, step)
@@ -1838,7 +1980,9 @@ def decode_trace(row, s, run):
         reported_contract.setdefault(key, None)
     for key, value in reported_contract.items():
         if key in row:
-            require(type(row[key]) is type(value) and row[key] == value, f"trace {key} differs from frozen target mode")
+            require(digest(row[key]) == digest(value), f"trace {key} differs from frozen target mode")
+    if (service.get("q1_expand_kv") or {}).get("component_receipt_sha256"):
+        require("q1_expand_kv" in row, "trace is missing the measured Q1 expansion selection")
     source_bound = (re.fullmatch(r"[^/]+/[1-9][0-9]*/[0-9]+", str(run.get("process_epoch", "")))
                     and re.fullmatch("[0-9a-f]{64}", str(run.get("launch_argv_sha256", "")))
                     and service.get("provider") == "sm80-native"
@@ -1968,6 +2112,10 @@ def finish_groups(groups):
         group["E_eff"] = statistics.mean(counts) if counts is not None else None
 
 
+def needs_ordered_expert_forwards(service):
+    return (service.get(ORDERED_EXPERT_FIELD) or {}).get("abi") == ORDERED_EXPERT_W22["abi"]
+
+
 def checked_ordered_expert_dispatches(row, sample, service):
     selected = service.get(ORDERED_EXPERT_FIELD)
     if ORDERED_EXPERT_DISPATCHES not in row:
@@ -1993,6 +2141,32 @@ def checked_ordered_expert_dispatches(row, sample, service):
     if attributed:
         available = sample["input_tokens"] - (sample.get("cached_tokens") or 0)
         require(attributed <= available, "ordered expert dispatches exceed uncached prompt rows")
+    if needs_ordered_expert_forwards(service):
+        forwards = row.get("prefill_forwards")
+        require(isinstance(forwards, list), "missing ordered expert dispatch ticket evidence")
+        past = sample.get("cached_tokens")
+        require(past is None or type(past) is int and 0 <= past <= sample["input_tokens"],
+                "invalid ordered expert dispatch cached prefix")
+        expected = {}
+        for forward in forwards:
+            require(isinstance(forward, dict), "invalid ordered expert dispatch ticket")
+            start, width = forward.get("past"), forward.get("rows")
+            require(type(start) is int and start >= 0 and (past is None or start == past)
+                    and type(width) is int and 0 < width <= service["ordered_expert_prefill_chunk"]
+                    and start + width <= sample["input_tokens"], "invalid ordered expert dispatch ticket span")
+            past = start + width
+            counts = list(rank_launches) if width in selected["qualified_rows"] else [0, 0]
+            observed = forward.get("launches_by_rank")
+            require(observed == counts and all(type(n) is int for n in observed),
+                    "wrong ordered expert dispatch ticket rank count")
+            if counts[0]:
+                expected[width] = [a + b for a, b in zip(expected.get(width, [0, 0]), counts)]
+        if "prefill_step_rows" in row:
+            require(digest(row["prefill_step_rows"]) == digest([forward["rows"] for forward in forwards]),
+                    "ordered expert dispatch tickets differ from request step widths")
+        require(past == sample["input_tokens"], "ordered expert dispatch tickets do not cover the prompt suffix")
+        require(dispatches == [{"rows": w, "launches_by_rank": c} for w, c in sorted(expected.items())],
+                "ordered expert dispatches differ from ticket counts")
     return dispatches
 
 
@@ -2005,7 +2179,8 @@ def enrich(run, trace_path, reference_path):
         for s in samples:
             for field in ("trace", "residency", "traced_decode_tok_s", "mean_round_ms", "mean_E_eff", "mean_accepted_proposals",
                           "execution_sampling", "sampling_trace_sha256", "target_mode_trace_sha256",
-                          "target_mode_complete", "singleton_selector_states", ORDERED_EXPERT_DISPATCHES):
+                          "target_mode_complete", "singleton_selector_states", ORDERED_EXPERT_DISPATCHES,
+                          "prefill_forwards"):
                 s.pop(field, None)
             if s.get("output_ids_source") == "trace":
                 if run.get("reference_sha256") and s.get("greedy_id_parity") is not None:
@@ -2029,6 +2204,8 @@ def enrich(run, trace_path, reference_path):
                 dispatches = checked_ordered_expert_dispatches(row, s, run["service"])
                 if dispatches is not None:
                     s[ORDERED_EXPERT_DISPATCHES] = dispatches
+                if needs_ordered_expert_forwards(run["service"]):
+                    s["prefill_forwards"] = row["prefill_forwards"]
                 if isinstance(row.get("sampling"), dict):
                     s["execution_sampling"] = row["sampling"]
                 for r in row.get("rounds") or ():

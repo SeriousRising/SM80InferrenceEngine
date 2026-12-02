@@ -33,6 +33,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-dfly-proposal-head-v1 DIR          use the qualified SM80 FP32 image for ordered k5 proposals (default off)
 --hy4-dfly-proposal-head-qualification-sha256 HEX
 --hy4-ordered-expert-prefill DIR  use the W20 SM80 image for qualified ordered multirow routed projections
+--hy4-ordered-expert-prefill-w22 DIR  use the W20 image with the additional W22-qualified widths (32 and 48)
 --hy4-reuse-kv-prefill        use experimental KV reuse for multirow ordered prefill (default off)
                               requires both pinned prefill packs under --packs, including for dry runs
 --hy4-fidelity                use ordered target arithmetic (default off, incompatible with tiled prefill)
@@ -334,10 +335,18 @@ impl Options {
             match flag.as_str() {
                 "--hy4-tiled-prefill" => tiled_prefill = true,
                 "--hy4-ordered-prefill" => ordered_prefill = true,
-                "--hy4-ordered-expert-prefill" => {
-                    if ordered_expert_prefill.replace(PathBuf::from(value()?)).is_some() {
-                        return Err("supply --hy4-ordered-expert-prefill at most once".into());
+                "--hy4-ordered-expert-prefill" | "--hy4-ordered-expert-prefill-w22" => {
+                    use crate::executor::hy4_resident::OrderedExpertWidths;
+                    let widths = if flag.ends_with("-w22") { OrderedExpertWidths::W22 } else { OrderedExpertWidths::W20 };
+                    let dir = PathBuf::from(value()?);
+                    if let Some((previous, _, _)) = ordered_expert_prefill {
+                        return Err(if previous == widths {
+                            format!("supply {flag} at most once")
+                        } else {
+                            "choose one Hy4 ordered expert prefill selector".into()
+                        });
                     }
+                    ordered_expert_prefill = Some((widths, dir, flag));
                 }
                 "--hy4-ordered-projection-prefill" => {
                     if projection_prefill.replace(PathBuf::from(value()?)).is_some() {
@@ -582,10 +591,10 @@ impl Options {
         };
         let ordered_expert_prefill = match ordered_expert_prefill {
             None => None,
-            Some(dir) if fidelity && prefill_chunk > 1 => Some(
-                crate::executor::hy4_resident::OrderedExpertPrefillSource::open(&dir)?,
+            Some((widths, dir, _)) if fidelity && prefill_chunk > 1 => Some(
+                crate::executor::hy4_resident::OrderedExpertPrefillSource::open(&dir, widths)?,
             ),
-            Some(_) => return Err("--hy4-ordered-expert-prefill requires ordered target arithmetic and multirow prefill".into()),
+            Some((_, _, flag)) => return Err(format!("{flag} requires ordered target arithmetic and multirow prefill")),
         };
         let q1_expand = match q1_expand {
             None => None,

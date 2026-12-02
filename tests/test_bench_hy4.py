@@ -961,6 +961,17 @@ class RunnerTests(unittest.TestCase):
                     self.assertFalse(b.trace_has_contract(contract, b.target_trace_contract(direct)))
                     altered = {**contract, field: {**contract[field], selector or "cubin_sha256": "a"*64}}
                     self.assertFalse(b.trace_has_contract(altered, contract))
+                    if field == b.ORDERED_EXPERT_FIELD:
+                        with mock.patch.dict(b.ORDERED_EXPERT_W22, manifest_sha256=pins["manifest_sha256"],
+                                             cubin_sha256=pins["cubin_sha256"]):
+                            extended, _ = snapshot("--hy4-strict-q1", "--hy4-ordered-expert-prefill-w22", field)
+                            self.assertEqual(extended["artifacts"], selected["artifacts"])
+                            self.assertEqual(extended[field], {**b.ORDERED_EXPERT_W22,
+                                             "extra_tensor_workspace_bytes_per_rank": [0, 0]})
+                            b.validate_service(extended, 5)
+                            self.assertFalse(b.trace_has_contract(b.target_trace_contract(extended), contract))
+                            with self.assertRaisesRegex(ValueError, "choose one"):
+                                snapshot("--hy4-strict-q1", *options, "--hy4-ordered-expert-prefill-w22", field)
                     (directory / filename).write_bytes(b"different image")
                     with self.assertRaisesRegex(ValueError, "pinned release"):
                         snapshot("--hy4-strict-q1", *options)
@@ -985,6 +996,7 @@ class RunnerTests(unittest.TestCase):
                 wrong = {**direct, "artifacts": {**direct["artifacts"], artifact: "0"*64}}
                 with self.assertRaisesRegex(ValueError, "pack pins"):
                     b.validate_service(wrong, 5)
+            self.check_pid_w22_selectors(cwd, args, snapshot)
             image.write_bytes(b"changed direct image")
             with self.assertRaisesRegex(ValueError, "pack pins"):
                 b.validate_service(snapshot(*flags, "--hy4-strict-q1")[0], 5)
@@ -1094,6 +1106,120 @@ class RunnerTests(unittest.TestCase):
         (pid/"fd/5").unlink()
         with self.assertRaisesRegex(ValueError, "listener"):
             snapshot()
+
+    def check_pid_w22_selectors(self, cwd, args, snapshot):
+        q1_field = "q1_expand_kv"
+        expert_field = b.ORDERED_EXPERT_FIELD
+        receipts = cwd / q1_field
+        component_path = receipts / "component.json"
+        selection_path = receipts / "selection.json"
+        q1_pins = {"manifest_sha256": b.sha(b"manifest"), "cubin_sha256": b.sha(b"different image")}
+        expert_pins = dict(q1_pins)
+        component_packs = {name: b.file_digest(cwd / "packs" / name / "manifest.json")
+                           for name in b.Q1_EXPANSION_COMPONENT_PACKS}
+        component_images = {f"{name}/kernel.cubin": b.file_digest(cwd / "packs" / name / "kernel.cubin")
+                            for name in ("mla", "mla_fidelity")}
+        with (mock.patch.dict(b.Q1_EXPANSION, q1_pins),
+              mock.patch.dict(b.ORDERED_EXPERT, expert_pins),
+              mock.patch.dict(b.ORDERED_EXPERT_W22, expert_pins),
+              mock.patch.dict(b.Q1_EXPANSION_COMPONENT_PACKS, component_packs),
+              mock.patch.dict(b.Q1_EXPANSION_COMPONENT_IMAGES, component_images, clear=True)):
+            event = {arm: dict(min_ms=ms, max_ms=ms, median_ms=ms) for arm, ms in (("scalar", 2), ("candidate", 1))}
+            event["pairs"] = [
+                dict(order=["scalar", "candidate"] if i % 2 == 0 else ["candidate", "scalar"],
+                     ms=dict(scalar=2, candidate=1)) for i in range(8)
+            ]
+            cases = {}
+            for h, lo, hi in [[32, 64, 64], [64, 64, 64], *b.Q1_EXPANSION_RANGE_ADDITIONS]:
+                for n in range(lo, hi + 1):
+                    row = dict(heads=h, visible=n, context=n, offset_in_ticket=0, scalar_grid=[n, h, 1],
+                               candidate_grid=[(n + 15) // 16, h, 7], passed=True,
+                               result_sha256=dict(scalar="a" * 64, candidate="a" * 64))
+                    if n in b.Q1_EXPANSION_TIMED:
+                        row["events"] = dict(expansion=event, gather_expand_strict_q1=event)
+                    cases[f"H{h}-{n}"] = row
+            component = dict(format=b.Q1_EXPANSION_RANGE_ABI, fixture_sha256=b.Q1_EXPANSION_FIXTURE,
+                             device_executed=True, complete=True, passed=True,
+                             artifacts_sha256={**component_packs, "candidate": q1_pins["manifest_sha256"],
+                                               "candidate_cubin": q1_pins["cubin_sha256"]},
+                             devices={str(i): dict(uuid=f"GPU-{i}0000000-0000-0000-0000-000000000000",
+                                                   resources=dict(static_shared=24832, local=0, registers=61,
+                                                                  binary_version=80), cases=cases)
+                                      for i in range(2)})
+            selection = dict(schema=b.Q1_EXPANSION_RANGE_ABI, manifest_sha256=q1_pins["manifest_sha256"],
+                             ranges=b.Q1_EXPANSION_RANGE_ADDITIONS)
+
+            def seal(receipt, **changes):
+                b.write_json(component_path, receipt)
+                b.write_json(selection_path, {**selection, "component_receipt_sha256": b.file_digest(component_path),
+                                              **changes})
+
+            seal(component)
+            expert_flags = ["--hy4-ordered-expert-prefill-w22", expert_field]
+            q1_flags = ["--hy4-q1-expand-kv", q1_field]
+            for expert, q1 in itertools.product((False, True), repeat=2):
+                flags = ["--hy4-strict-q1", "--pp-overlap-prefill", "--hy4-verify", "serial-q1",
+                         *(expert_flags if expert else ()), *(q1_flags if q1 else ())]
+                selected, _ = snapshot(*flags)
+                b.validate_service(selected, 5)
+                b.check_launch_target(b.serving_launch_options([*args, *flags]), selected)
+                self.assertEqual(expert_field in selected, expert)
+                self.assertEqual(q1_field in selected, q1)
+                if expert:
+                    self.assertEqual(selected["ordered_expert_prefill_chunk"], 64)
+                    wrong = b.serving_launch_options([*args, *flags, "--prefill-chunk", "48"])
+                    with self.assertRaisesRegex(ValueError, "chunk disagrees"):
+                        b.check_launch_target(wrong, selected)
+                if q1:
+                    stale = {**selected, "artifacts": {**selected["artifacts"], "mla/kernel.cubin": "f" * 64}}
+                    with self.assertRaisesRegex(ValueError, "serving packs"):
+                        b.validate_service(stale, 5)
+                    sample = dict(response_id="id", prompt_ids_sha256=b.sha(b"prompt"),
+                                  completion_tokens=1, output_ids=[1])
+                    run = dict(instance_id="test", service=selected)
+                    record = dict(schema="hy4-rounds-v1", instance_id="test", k=5, rounds=None,
+                                  **sample, **b.target_trace_contract(selected))
+                    self.assertEqual(b.decode_trace(record, sample, run), ([1], None))
+                    with self.assertRaisesRegex(ValueError, "missing the measured Q1"):
+                        b.decode_trace({k: v for k, v in record.items() if k != q1_field}, sample, run)
+                    with self.assertRaisesRegex(ValueError, "trace q1_expand_kv differs"):
+                        b.decode_trace({**record, q1_field: {**selected[q1_field],
+                                       "component_receipt_sha256": "f" * 64}}, sample, run)
+            literal, _ = snapshot("--hy4-strict-q1", "--model", expert_flags[0])
+            self.assertNotIn(expert_field, literal)
+            with self.assertRaisesRegex(ValueError, "ambiguous repeated launch flag"):
+                snapshot("--hy4-strict-q1", *expert_flags, *expert_flags)
+            with self.assertRaisesRegex(ValueError, "requires ordered multirow"):
+                snapshot("--hy4-strict-q1", *expert_flags, "--prefill-chunk", "1")
+            with self.assertRaisesRegex(ValueError, "requires native strict Q1"):
+                snapshot(*q1_flags)
+            for changes, message in (({"ranges": selection["ranges"][:-1]}, "pins differ"),
+                                     ({"component_receipt_sha256": "0" * 64}, "pins differ")):
+                seal(component, **changes)
+                with self.assertRaisesRegex(ValueError, message):
+                    snapshot("--hy4-strict-q1", *q1_flags)
+            for changes, message in (({"device_executed": False}, "invalid measured"),
+                                     ({"devices": {"0": component["devices"]["0"]}}, "invalid measured"),
+                                     ({"artifacts_sha256": {}}, "invalid measured")):
+                seal({**component, **changes})
+                with self.assertRaisesRegex(ValueError, message):
+                    snapshot("--hy4-strict-q1", *q1_flags)
+            for change, message in (({"candidate_grid": [1, 64, 7]}, "geometry"),
+                                    ({"events": {"expansion": event}}, "timing scopes"),
+                                    ({"events": {scope: {**event, "candidate": {**event["candidate"], "median_ms": 9}}
+                                                 for scope in ("expansion", "gather_expand_strict_q1")}},
+                                     "timing summary")):
+                row = cases["H64-209"]
+                cases["H64-209"] = {**row, **change}
+                seal(component)
+                with self.assertRaisesRegex(ValueError, message):
+                    snapshot("--hy4-strict-q1", *q1_flags)
+                cases["H64-209"] = row
+            seal(component)
+            with component_path.open("ab") as f:
+                f.write(b"\n")
+            with self.assertRaisesRegex(ValueError, "pins differ"):
+                snapshot("--hy4-strict-q1", *q1_flags)
 
     def test_sampled_target_policy_uses_execution_support_independently_of_draft(self):
         raw = self.collect(cell="decode-math-t06")[1]
@@ -1243,6 +1369,62 @@ class RunnerTests(unittest.TestCase):
             self.analyze(run, trace_fields=conditions)
         checked = self.analyze(run, trace_fields={**conditions, b.ORDERED_EXPERT_DISPATCHES: []})
         self.assertTrue(checked["measurement_qualified"])
+
+    def test_collect_and_analyze_w22_dispatches_for_cold32_and_14k_at_each_split(self):
+        field, dispatch = b.ORDERED_EXPERT_FIELD, b.ORDERED_EXPERT_DISPATCHES
+        pins = b.ORDERED_EXPERT_W22
+        service = self.server.frozen
+        service.update(fidelity=True, tiled_prefill=False, ordered_expert_prefill_chunk=64)
+        service[field] = {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+        service["artifacts"] = {f"{field}/manifest.json": pins["manifest_sha256"],
+                                f"{field}/ordered.cubin": pins["cubin_sha256"]}
+        for split in (21, 22, 23):
+            for cell, widths in (("cold-32", [32]), ("needle-14000-50", [64] * 218 + [48])):
+                with self.subTest(split=split, cell=cell):
+                    service["pp_split"] = split
+                    b.write_json(self.frozen, service)
+                    tag = f"w22-{split}-{cell}"
+                    rc, raw = self.collect(cell=cell, tag=tag)
+                    self.assertEqual(rc, 0)
+                    self.assertFalse(raw["measurement_qualified"])
+                    self.assertIn("request-linked ordered expert dispatch counts", raw["summary"][cell]["missing"])
+                    counts = [3 * (split - 1), 3 * (42 - split)]
+                    forwards, past = [], 0
+                    for width in widths:
+                        forwards.append(dict(past=past, rows=width, launches_by_rank=counts.copy()))
+                        past += width
+                    observed = [{"rows": w, "launches_by_rank": [n * widths.count(w) for n in counts]}
+                                for w in sorted(set(widths))]
+                    rows, oracle = [], {"schema": "hy4-greedy-reference-v1", "checkpoint": [b.MODEL, b.REVISION],
+                                        "tokenizer": [b.TOKENIZER, b.TOKENIZER_REV], "target_head": "native-bf16",
+                                        "source": "independent fixture", "cases": {}}
+                    for sample in b.sample_iter(raw):
+                        self.assertEqual((sample["input_tokens"], sample["cached_tokens"]), (past, 0))
+                        rows.append({**trace_row(sample, raw), **b.target_trace_contract(service),
+                                     "prefill_forwards": forwards, "prefill_step_rows": widths, dispatch: observed})
+                        oracle["cases"][sample["reference_key"]] = sample["output_ids"]
+                    trace, ref, result = [self.directory / f"{tag}-{name}" for name in ("trace", "ref", "result")]
+                    b.write_json(ref, oracle)
+                    command = ["--analyze", str(self.directory / f"{tag}.json"), "--trace", str(trace),
+                               "--reference", str(ref), "--output", str(result)]
+
+                    def analyze(changed):
+                        trace.write_text("".join(json.dumps(row) + "\n" for row in changed))
+                        return b.main(command)
+
+                    self.assertEqual(analyze(rows), 0)
+                    checked = b.read_json(result)
+                    self.assertTrue(checked["measurement_qualified"])
+                    for sample in b.sample_iter(checked):
+                        self.assertEqual(sample[dispatch], observed)
+                        self.assertEqual(sample["prefill_forwards"], forwards)
+                    original = rows[0]
+                    for change in ({dispatch: observed[1:]}, {"prefill_forwards": forwards[:-1]},
+                                   {"prefill_step_rows": widths[:-1]},
+                                   {"prefill_forwards": [*forwards[:-1], {**forwards[-1], "launches_by_rank": [0, 0]}]}):
+                        with contextlib.redirect_stderr(io.StringIO()) as errors:
+                            self.assertEqual(analyze([{**original, **change}, *rows[1:]]), 1)
+                        self.assertIn("ordered expert dispatch", errors.getvalue())
 
     def test_enrich_distinguishes_ordered_expert_selection_from_dispatch_by_request(self):
         field, dispatches = b.ORDERED_EXPERT_FIELD, b.ORDERED_EXPERT_DISPATCHES

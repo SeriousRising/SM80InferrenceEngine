@@ -720,7 +720,10 @@ impl<'ctx> Attention<'ctx> {
                     };
                     let buffers = || [self.gathered.as_arg(), kv_b.as_arg(), self.expanded.as_arg()];
                     let replaced = if direct_q1 && let Some(pack) = &dev.q1_expand {
-                        pack.try_launch(&dev.stream, heads as u32, n, context_rows, buffers)?
+                        let ordinary_singleton = rows == 1 && plan.is_verification() && !independent_q1;
+                        pack.try_launch(
+                            &dev.stream, heads as u32, n, context_rows, ordinary_singleton, buffers,
+                        )?
                     } else {
                         false
                     };

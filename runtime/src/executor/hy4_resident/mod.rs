@@ -46,7 +46,7 @@ use std::sync::Arc;
 /// Native BF16 execution with checkpoint FP32 IndexPool normalization gains.
 pub const MATH_VERSION: &str = "hy4-serving-v1";
 pub use direct_q1::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
-pub(crate) use ordered_expert_prefill::OrderedExpertPrefillSource;
+pub(crate) use ordered_expert_prefill::{OrderedExpertPrefillSource, OrderedExpertWidths};
 pub(crate) use ordered_projection_prefill::{ProjectionPrefillSource, ProjectionQ1Source};
 pub(crate) use ordered_head_singleton::OrderedHeadSingletonSource;
 pub(crate) use q1_expand::Q1ExpandSource;

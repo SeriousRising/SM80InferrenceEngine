@@ -609,7 +609,7 @@ fn ordered_expert_prefill_keeps_streamed_planes_and_only_replaces_qualified_proj
 -> Result<(), String> {
     use super::ordered_expert_prefill::ENTRY;
     let root = PathBuf::from(env::var("HY4_W20_EXPERT_PACK").map_err(err)?);
-    let image = OrderedExpertPrefillSource::open(&root)?;
+    let image = OrderedExpertPrefillSource::open(&root, OrderedExpertWidths::W20)?;
     let layout = CacheLayout::new(16_384, 16, 0, 132).map_err(err)?;
     struct MockCopies;
     impl CacheIo for MockCopies {
