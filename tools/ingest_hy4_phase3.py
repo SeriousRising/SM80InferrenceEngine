@@ -6,13 +6,13 @@ import json
 import math
 from pathlib import Path
 import re
-import sys
 from uuid import UUID
 
 from experiments.hy4 import startup_trace
 from experiments.hy4.greedy_reference import ending
 from tools import bench_hy4 as bench, bench_hy4_domains as public
 from tools.assemble_hy4_baseline import Archive, distribution, observation, process_record
+from tools.hy4_phase3_http import check_native_sampling, client_id, compare_legs, replay_stage, request_metrics, sampling
 from tools.hy4_reference_identity import FULL, RELEASE_SHARDS_SHA256
 from tools.package_hy4_phase3_b import (
     B_EXTENDED_MATRIX, B_PINS, CLOCK_PINS, ELF, GROUPED, GROUPED_CLOCK, GROUPED_CLOCK_INVENTORY,
@@ -521,9 +521,6 @@ def wave_boundary(evidence, path, bounds, process, previous_utc, clock):
 
 
 def replay_wave(evidence, wave, name, calls, work, process, last, released, *, routes, codec=None):
-    from grouped import request_metrics
-    from operations import client_id
-
     data = evidence.load(wave / "wave.json")
     packet = evidence.load(wave / "packet.json")
     transition = work.get("transition", False)
@@ -658,8 +655,6 @@ def install_metrics(report, profile, name, k, ids, *, aba=False):
 
 
 def replay_capture(report, evidence, run, campaign, refs, codec):
-    from grouped import check_native_sampling, sampling
-
     payload, domains, matrix, jobs, inventory_pin, matrix_pin, works = campaign
     series, jobs_rows, remote, rig, boot, complete, bounds = handback(evidence, run, payload, inventory_pin, jobs)
     grouped = matrix_pin == GROUPED_MATRIX
@@ -717,14 +712,12 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
 
         grouped_rows = {}
         if grouped and sealed is not None:
-            from grouped_report import replay_stage
-
             assessed = public.assess(domains / "matrix.json", matrix_pin, root, domains / "reference.json",
                                      stage_ids=[stage_id])
             public_rows = {(r["stage"], r["request_sha256"]): r for r in assessed["samples"]}
             require(len(public_rows) == 72, "grouped public checker returned the wrong coverage")
             replayed = replay_stage(domains / "matrix.json", root, stage, public_rows, codec)
-            grouped_rows = {row["request_sha256"]: row for row in replayed["requests"]}
+            grouped_rows = {row["request_sha256"]: row for row in replayed}
 
         observed_waves = set()
         observed_responses = set()
@@ -820,8 +813,6 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
 
 
 def install_grouped(report, arms):
-    from driver import compare_legs
-
     for k in (0, 5):
         ordinary = [arm for arm in arms if arm["stage"]["k"] == k and arm["stage"]["mode"] == "off"]
         if not ordinary:
@@ -847,105 +838,98 @@ def ingest(report, archive, args):
     original = evidence.load(payload / ORIGINAL, ORIGINAL_MATRIX)
     require(original["elf_sha256"] == ELF, "original matrix has the wrong ELF")
     works = original_a_works(evidence, domains, matrix)
-    sys.path.append(str(domains))
-    previous_bytecode_policy = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        references = independent_replies(evidence, domains, matrix, works, args.cpu_attempt, args.cpu_attempt_sha256)
-        codec = bench.Codec(archive.root / "hy4-serve-language") if args.grouped_run or args.profile_b_bundle else None
-        grouped = {GROUPED_INVENTORY: (payload, domains, matrix, jobs, GROUPED_INVENTORY, GROUPED_MATRIX, works)}
-        grouped_captures, grouped_arms = [], []
-        for run in args.grouped_run:
-            pin = evidence.load(run / "locations.json")["manifest_sha256"]
-            if pin == GROUPED_CLOCK_INVENTORY and pin not in grouped:
-                clock_plan = plan(evidence, archive.root / GROUPED_CLOCK, pin, GROUPED_MATRIX)
-                grouped[pin] = (*clock_plan, pin, GROUPED_MATRIX, works)
-            require(pin in grouped, "unknown grouped Phase 3 inventory")
-            capture, arms = replay_capture(report, evidence, run, grouped[pin], references, codec)
-            grouped_captures.append(capture)
-            grouped_arms.extend(arms)
-        if grouped_arms:
-            install_grouped(report, grouped_arms)
-        grouped_report = report["grouped_four_domain_campaign"]
-        grouped_report["independent_cpu_greedy_cases_checked"] = len(references)
-        grouped_report["independent_cpu_case_seals"] = {key: refs[2] for key, refs in sorted(references.items())}
-        if args.cpu_attempt:
-            grouped_report["independent_cpu_continuation"] = evidence.name(args.cpu_attempt)
-        if grouped_arms:
-            grouped_report["physical_observations"] = [oid for arm in grouped_arms for oid in arm["observations"].values()]
-            grouped_report["timing_missing_reason"] = None
-        if grouped_captures:
-            grouped_report["physical_captures"] = grouped_captures
+    references = independent_replies(evidence, domains, matrix, works, args.cpu_attempt, args.cpu_attempt_sha256)
+    codec = bench.Codec(archive.root / "hy4-serve-language") if args.grouped_run or args.profile_b_bundle else None
+    grouped = {GROUPED_INVENTORY: (payload, domains, matrix, jobs, GROUPED_INVENTORY, GROUPED_MATRIX, works)}
+    grouped_captures, grouped_arms = [], []
+    for run in args.grouped_run:
+        pin = evidence.load(run / "locations.json")["manifest_sha256"]
+        if pin == GROUPED_CLOCK_INVENTORY and pin not in grouped:
+            clock_plan = plan(evidence, archive.root / GROUPED_CLOCK, pin, GROUPED_MATRIX)
+            grouped[pin] = (*clock_plan, pin, GROUPED_MATRIX, works)
+        require(pin in grouped, "unknown grouped Phase 3 inventory")
+        capture, arms = replay_capture(report, evidence, run, grouped[pin], references, codec)
+        grouped_captures.append(capture)
+        grouped_arms.extend(arms)
+    if grouped_arms:
+        install_grouped(report, grouped_arms)
+    grouped_report = report["grouped_four_domain_campaign"]
+    grouped_report["independent_cpu_greedy_cases_checked"] = len(references)
+    grouped_report["independent_cpu_case_seals"] = {key: refs[2] for key, refs in sorted(references.items())}
+    if args.cpu_attempt:
+        grouped_report["independent_cpu_continuation"] = evidence.name(args.cpu_attempt)
+    if grouped_arms:
+        grouped_report["physical_observations"] = [oid for arm in grouped_arms for oid in arm["observations"].values()]
+        grouped_report["timing_missing_reason"] = None
+    if grouped_captures:
+        grouped_report["physical_captures"] = grouped_captures
 
-        profile_b_captures, b_arms = [], []
-        b_campaigns = {}
-        b_refs = {}
-        for bundle in args.profile_b_bundle:
-            inventory_pin = bench.sha(evidence.read(bundle / "payload/inventory.json"))
-            require(inventory_pin in B_PINS and inventory_pin not in b_campaigns,
-                    "unknown or duplicate Profile B inventory")
-            matrix_pin = B_PINS[inventory_pin]
-            payload, b_domains, b_matrix, jobs = plan(evidence, bundle, inventory_pin, matrix_pin)
-            b_works = {name: evidence.load(b_domains / f"bodies/{name}.json", b_matrix["files"][f"bodies/{name}.json"])
-                       for name in b_matrix["workloads"]}
-            b_campaigns[inventory_pin] = (payload, b_domains, b_matrix, jobs, inventory_pin, matrix_pin, b_works)
-        extended = next((c for c in b_campaigns.values() if c[5] == B_EXTENDED_MATRIX), None)
+    profile_b_captures, b_arms = [], []
+    b_campaigns = {}
+    b_refs = {}
+    for bundle in args.profile_b_bundle:
+        inventory_pin = bench.sha(evidence.read(bundle / "payload/inventory.json"))
+        require(inventory_pin in B_PINS and inventory_pin not in b_campaigns,
+                "unknown or duplicate Profile B inventory")
+        matrix_pin = B_PINS[inventory_pin]
+        payload, b_domains, b_matrix, jobs = plan(evidence, bundle, inventory_pin, matrix_pin)
+        b_works = {name: evidence.load(b_domains / f"bodies/{name}.json", b_matrix["files"][f"bodies/{name}.json"])
+                   for name in b_matrix["workloads"]}
+        b_campaigns[inventory_pin] = (payload, b_domains, b_matrix, jobs, inventory_pin, matrix_pin, b_works)
+    extended = next((c for c in b_campaigns.values() if c[5] == B_EXTENDED_MATRIX), None)
+    if extended:
+        b_refs = profile_b_replies(evidence, extended[-1], codec, archive.root / HISTORICAL_CPU_ATTEMPT,
+                                   HISTORICAL_CPU_PIN, historical=True)
+        snapshot = evidence.load(extended[1] / "reference.json", extended[2]["files"]["reference.json"])
+        require(snapshot["cases"].keys() == b_refs.keys()
+                and all(ref == (snapshot["cases"][key], snapshot["replies"][key], snapshot["case_receipts"][key])
+                        for key, ref in b_refs.items()), "Profile B snapshot differs from authenticated CPU replies")
+    for attempt, pin in zip(args.profile_b_cpu_attempt, args.profile_b_cpu_attempt_sha256, strict=True):
+        require(extended is not None, "Profile B CPU replies require the pinned extended matrix")
+        more = profile_b_replies(evidence, extended[-1], codec, attempt, pin)
+        for key, ref in more.items():
+            require(b_refs.get(key, ref)[:2] == ref[:2],
+                    f"independent CPU continuation changed a frozen reply: {key}")
+            b_refs.setdefault(key, ref)
+    for run in args.profile_b_run:
+        pin = evidence.load(run / "locations.json")["manifest_sha256"]
+        require(pin in b_campaigns, "Profile B acquisition has no matching pinned bundle")
+        campaign = b_campaigns[pin]
+        capture, arms = replay_capture(report, evidence, run, campaign,
+                                       b_refs if campaign[5] == B_EXTENDED_MATRIX else {}, codec)
+        profile_b_captures.append(capture)
+        b_arms.extend(arms)
+    if b_campaigns:
+        matrices = [evidence.name(c[1] / "matrix.json") for c in b_campaigns.values()]
+        campaign_report = {"matrix": matrices[0]} if len(matrices) == 1 else {"matrices": matrices}
+        campaign_report.update(original_matrix_sha256=ORIGINAL_MATRIX, physical_captures=profile_b_captures)
         if extended:
-            b_refs = profile_b_replies(evidence, extended[-1], codec, archive.root / HISTORICAL_CPU_ATTEMPT,
-                                       HISTORICAL_CPU_PIN, historical=True)
-            snapshot = evidence.load(extended[1] / "reference.json", extended[2]["files"]["reference.json"])
-            require(snapshot["cases"].keys() == b_refs.keys()
-                    and all(ref == (snapshot["cases"][key], snapshot["replies"][key], snapshot["case_receipts"][key])
-                            for key, ref in b_refs.items()), "Profile B snapshot differs from authenticated CPU replies")
-        for attempt, pin in zip(args.profile_b_cpu_attempt, args.profile_b_cpu_attempt_sha256, strict=True):
-            require(extended is not None, "Profile B CPU replies require the pinned extended matrix")
-            more = profile_b_replies(evidence, extended[-1], codec, attempt, pin)
-            for key, ref in more.items():
-                require(b_refs.get(key, ref)[:2] == ref[:2],
-                        f"independent CPU continuation changed a frozen reply: {key}")
-                b_refs.setdefault(key, ref)
-        for run in args.profile_b_run:
-            pin = evidence.load(run / "locations.json")["manifest_sha256"]
-            require(pin in b_campaigns, "Profile B acquisition has no matching pinned bundle")
-            campaign = b_campaigns[pin]
-            capture, arms = replay_capture(report, evidence, run, campaign,
-                                           b_refs if campaign[5] == B_EXTENDED_MATRIX else {}, codec)
-            profile_b_captures.append(capture)
-            b_arms.extend(arms)
-        if b_campaigns:
-            matrices = [evidence.name(c[1] / "matrix.json") for c in b_campaigns.values()]
-            campaign_report = {"matrix": matrices[0]} if len(matrices) == 1 else {"matrices": matrices}
-            campaign_report.update(original_matrix_sha256=ORIGINAL_MATRIX, physical_captures=profile_b_captures)
-            if extended:
-                planned = greedy_cases(extended[-1])
-                campaign_report.update(independent_cpu_greedy_cases_planned=len(planned),
-                                       independent_cpu_greedy_cases_checked=len(b_refs),
-                                       independent_cpu_greedy_cases_missing=len(planned) - len(b_refs),
-                                       independent_cpu_case_seals={key: ref[2] for key, ref in sorted(b_refs.items())})
-                continuations = list(dict.fromkeys(evidence.name(attempt) for attempt in args.profile_b_cpu_attempt))
-                if len(continuations) == 1:
-                    campaign_report["independent_cpu_continuation"] = continuations[0]
-                elif continuations:
-                    campaign_report["independent_cpu_continuations"] = continuations
-            report["profile_b_concurrency_campaign"] = campaign_report
-        epochs = [arm["epoch"] for arm in grouped_arms + b_arms]
-        require(len(epochs) == len(set(epochs)), "same process epoch appears in multiple physical captures")
-        exclusive_lifetimes((r["boot_id"], r["launch_monotonic_ns"], r["owners_released_monotonic_ns"])
-                            for r in (arm["record"] for arm in grouped_arms + b_arms))
-        windows = sorted(grouped_captures + profile_b_captures, key=lambda capture: capture["takeover_unix_ns"])
-        exclusive_lifetimes((c["boot_id"], c["takeover_monotonic_ns"], c["cleanup_monotonic_ns"])
-                            for c in windows if "takeover_monotonic_ns" in c)
-        require(len({c["work_id"] for c in windows}) == len(windows)
-                and all(a["restored_unix_ns"] <= b["takeover_unix_ns"] for a, b in zip(windows, windows[1:])),
-                "duplicate or overlapping exclusive GPU acquisitions")
-        samples = [sample for arm in grouped_arms + b_arms for oid in arm["observations"].values()
-                   for sample in report["observations"][oid]["samples"]]
-        for key in ("response_id", "sse_sha256"):
-            require(len({row[key] for row in samples}) == len(samples),
-                    f"one physical response appears in multiple acquisitions ({key})")
-    finally:
-        sys.path.remove(str(domains))
-        sys.dont_write_bytecode = previous_bytecode_policy
+            planned = greedy_cases(extended[-1])
+            campaign_report.update(independent_cpu_greedy_cases_planned=len(planned),
+                                   independent_cpu_greedy_cases_checked=len(b_refs),
+                                   independent_cpu_greedy_cases_missing=len(planned) - len(b_refs),
+                                   independent_cpu_case_seals={key: ref[2] for key, ref in sorted(b_refs.items())})
+            continuations = list(dict.fromkeys(evidence.name(attempt) for attempt in args.profile_b_cpu_attempt))
+            if len(continuations) == 1:
+                campaign_report["independent_cpu_continuation"] = continuations[0]
+            elif continuations:
+                campaign_report["independent_cpu_continuations"] = continuations
+        report["profile_b_concurrency_campaign"] = campaign_report
+    epochs = [arm["epoch"] for arm in grouped_arms + b_arms]
+    require(len(epochs) == len(set(epochs)), "same process epoch appears in multiple physical captures")
+    exclusive_lifetimes((r["boot_id"], r["launch_monotonic_ns"], r["owners_released_monotonic_ns"])
+                        for r in (arm["record"] for arm in grouped_arms + b_arms))
+    windows = sorted(grouped_captures + profile_b_captures, key=lambda capture: capture["takeover_unix_ns"])
+    exclusive_lifetimes((c["boot_id"], c["takeover_monotonic_ns"], c["cleanup_monotonic_ns"])
+                        for c in windows if "takeover_monotonic_ns" in c)
+    require(len({c["work_id"] for c in windows}) == len(windows)
+            and all(a["restored_unix_ns"] <= b["takeover_unix_ns"] for a, b in zip(windows, windows[1:])),
+            "duplicate or overlapping exclusive GPU acquisitions")
+    samples = [sample for arm in grouped_arms + b_arms for oid in arm["observations"].values()
+               for sample in report["observations"][oid]["samples"]]
+    for key in ("response_id", "sse_sha256"):
+        require(len({row[key] for row in samples}) == len(samples),
+                f"one physical response appears in multiple acquisitions ({key})")
     evidence.merge_sources()
     counts = report["counts"]
     counts["processes"] = len(report["processes"])

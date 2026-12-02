@@ -86,3 +86,28 @@ For a new acquisition, add guest clock readings to the original Profile B or gro
 ```
 
 The guest brackets each guard timestamp with two monotonic readings and records its boot ID. Replay checks worker launch and GPU release directly against those readings and checks exclusive worker lifetimes across acquisitions. For older packages, replay bounds the wall-to-monotonic conversion using native startup, external health and idle observations. If the uncertainty covers a guard edge, the original samples stay available and the affected metrics remain open.
+
+## Replay the original W17 context selections
+
+The context reader uses the immutable Phase 3 seed, the pinned 62-selection catalog, and the two sealed six-repeat short bundles. Its package checks cover the original wire bytes and tokenizer IDs, including the signed needle positions and the cache cut shared by each prime and warm query. The assembler reads the archive as data.
+
+Replay the two historical short retrievals with the normal assembler. Both policies matched the independent CPU output IDs and returned a refusal instead of `OAK`. Their existing observations receive the semantic failure and retain null cell metrics. The 171-request baseline remains the starting point.
+
+```sh
+"$PY" -B tools/assemble_hy4_baseline.py \
+  --archive-root "$C/.local" --w17-context-archived-cold32 \
+  --output "$P/w17-cold32-replayed.json"
+```
+
+Supply one `--w17-context-bundle` for each original selection in use. Pair it with `--w17-context-admission` for an optional desktop `w17-*-preflight` directory, and with `--w17-context-run` for each desktop acquisition directory containing `locations.json` and `run/`. The assembler finds the bundle by its inventory digest, so one bundle can serve multiple acquisitions.
+
+```sh
+"$PY" -B tools/assemble_hy4_baseline.py \
+  --archive-root "$C/.local" --phase3-evidence-root "$P" \
+  --w17-context-bundle "$BUNDLE" --w17-context-admission "$PREFLIGHT" \
+  --w17-context-run "$ACQUISITION" --output "$P/w17-context-replayed.json"
+```
+
+Rerun the same command with `--check` for a byte comparison. If closure evidence arrives later, replay the same acquisition into a fresh output. The replay preserves completed responses and any attributable failed or truncated attempts. It checks the native worker epoch, ELF, startup, clocks and exclusive rig, the SSE and its terminal native trace, and the authenticated restoration of the original Qwen service. A warm query needs a successful, idle-bounded prime in the same process and the reported restored cut.
+
+Each short median requires all six original repetitions for that cell and draft policy within one guarded process. A failed cold32 retrieval leaves its own cell incomplete. Other cells qualify from their own replies. Longer one-request selections report individual observations with null cell medians. `--w17-context-loopback` replays synthetic captures for verification and leaves the physical counts and cell metrics alone. Desktop preflight proves admission only.

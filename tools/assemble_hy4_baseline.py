@@ -942,6 +942,16 @@ def main(argv=None):
                         help="trusted Profile B CPU receipt beside prepared and reference.cases (repeatable)")
     parser.add_argument("--profile-b-cpu-attempt-sha256", action="append", default=[],
                         help="one detached digest per --profile-b-cpu-attempt, in the same order")
+    parser.add_argument("--w17-context-archived-cold32", action="store_true",
+                        help="verify the historical cold32 retrieval under both draft policies")
+    parser.add_argument("--w17-context-bundle", type=Path, action="append", default=[],
+                        help="sealed original W17 context bundle (repeat for each selection)")
+    parser.add_argument("--w17-context-admission", type=Path, action="append", default=[],
+                        help="desktop preflight directory for a supplied context bundle")
+    parser.add_argument("--w17-context-run", type=Path, action="append", default=[],
+                        help="retained desktop acquisition for a supplied W17 context bundle")
+    parser.add_argument("--w17-context-loopback", type=Path, action="append", default=[],
+                        help="synthetic W17 context capture for replay without physical qualification")
     args = parser.parse_args(argv)
     if bool(args.cpu_attempt) != bool(args.cpu_attempt_sha256):
         parser.error("provide both --cpu-attempt and --cpu-attempt-sha256")
@@ -951,8 +961,11 @@ def main(argv=None):
         parser.error("each --profile-b-cpu-attempt-sha256 must be a lowercase SHA-256 digest")
     if (args.profile_b_run or args.profile_b_cpu_attempt) and not args.profile_b_bundle:
         parser.error("provide --profile-b-bundle with any Profile B acquisition or CPU attempt")
+    if (args.w17_context_run or args.w17_context_loopback or args.w17_context_admission) and not args.w17_context_bundle:
+        parser.error("provide --w17-context-bundle for each context capture or admission")
+    context = bool(args.w17_context_bundle or args.w17_context_archived_cold32)
     explicit = bool(args.grouped_run or args.cpu_attempt or args.profile_b_bundle)
-    if explicit and args.seed_only:
+    if (explicit or context) and args.seed_only:
         parser.error("--seed-only cannot include additional acquisitions or CPU attempts")
     published = not args.seed_only and not explicit
     try:
@@ -969,6 +982,10 @@ def main(argv=None):
             for name, (_, pin) in PUBLISHED_PROFILE_B.items():
                 evidence = {path: digest for path, digest in archive.sources.items() if path.startswith(name + "/")}
                 bench.require(bench.digest(evidence) == pin, f"published acquisition evidence differs: {name}")
+        if context:
+            from tools.ingest_hy4_w17_context import ingest
+
+            ingest(report, archive, args)
         encoded = (json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
         if args.check:
             bench.require(args.output.read_bytes() == encoded, "baseline differs from offline assembly")
