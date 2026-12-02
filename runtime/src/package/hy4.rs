@@ -79,6 +79,7 @@ impl Shape {
         groups.extend((self.first_layer..=self.last_layer).map(|i| format!("layer.{i}")));
         groups
     }
+
     pub(crate) fn matches_target_rank(self, rank: usize, span: std::ops::Range<usize>) -> bool {
         Some(&self.part) == [Part::Rank0, Part::Rank1].get(rank)
             && self.first_layer as usize == span.start

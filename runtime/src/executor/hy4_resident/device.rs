@@ -2,6 +2,8 @@
 use super::super::TensorBuffer;
 use super::dequant_cache;
 use super::kernels::Kernels;
+use super::ordered_projection_prefill::ProjectionPrefill;
+use super::q1_expand::Q1Expand;
 use crate::cuda::{Blas, Context, DeviceBuffer, Element, KernelArg, Stream};
 use crate::execution_package::{DType, hy4::ReferencePackage};
 use crate::executor::hy4::OrderedDevice;
@@ -183,6 +185,8 @@ pub(super) struct RankDevice<'ctx> {
     pub(super) stream: Stream<'ctx>,
     pub(super) blas: Blas<'ctx>,
     pub(super) ordered: Option<OrderedDevice<'ctx>>,
+    pub(super) projection_prefill: Option<ProjectionPrefill<'ctx>>,
+    pub(super) q1_expand: Option<Q1Expand<'ctx>>,
     // Set by the checked single-ticket verification scope on this CUDA thread.
     pub(super) independent_q1: bool,
     pub(super) workspace: DeviceBuffer<'ctx, u8>,
@@ -240,6 +244,8 @@ impl<'c> RankDevice<'c> {
             stream,
             blas,
             ordered,
+            projection_prefill: None,
+            q1_expand: None,
             independent_q1: false,
             workspace,
             cache,
@@ -324,6 +330,7 @@ impl<'c> RankDevice<'c> {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn linear(
         &self,
         base: &str,
@@ -333,10 +340,10 @@ impl<'c> RankDevice<'c> {
         n: usize,
         k: usize,
     ) -> Result<(), String> {
-        self.linear_with_cache(base, x, out, rows, n, k, false)
+        self.linear_with_policy(base, x, out, rows, n, k, false)
     }
 
-    pub(super) fn attention_linear(
+    pub(super) fn backbone_linear(
         &self,
         plan: &TargetPlan<'_>,
         base: &str,
@@ -346,8 +353,8 @@ impl<'c> RankDevice<'c> {
         k: usize,
     ) -> Result<(), String> {
         let rows = plan.rows().len();
-        let use_cache = rows > 1 && !plan.is_verification() && !self.independent_q1();
-        self.linear_with_cache(base, x, out, rows, n, k, use_cache)
+        let multirow_prefill = rows > 1 && !plan.is_verification() && !self.independent_q1();
+        self.linear_with_policy(base, x, out, rows, n, k, multirow_prefill)
     }
 
     pub(super) fn install_prefill_dequant_cache(
@@ -413,7 +420,7 @@ impl<'c> RankDevice<'c> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn linear_with_cache(
+    fn linear_with_policy(
         &self,
         base: &str,
         x: &DeviceBuffer<'c, u16>,
@@ -421,7 +428,7 @@ impl<'c> RankDevice<'c> {
         rows: usize,
         n: usize,
         k: usize,
-        use_cache: bool,
+        multirow_prefill: bool,
     ) -> Result<(), String> {
         require_matrix(x, rows, k)?;
         require_matrix(out, rows, n)?;
@@ -430,7 +437,7 @@ impl<'c> RankDevice<'c> {
         let weight = match &resident.data {
             TensorBuffer::Bf16(weight) => weight,
             TensorBuffer::U8(codes) => {
-                match resident.prefill_bf16.as_ref().filter(|_| use_cache) {
+                match resident.prefill_bf16.as_ref().filter(|_| multirow_prefill) {
                     Some(expanded) => expanded,
                     None => {
                         self.dequantize(base, codes, &self.dequant, n, k)?;
@@ -441,6 +448,15 @@ impl<'c> RankDevice<'c> {
             _ => return Err(format!("{base}: unsupported resident projection dtype")),
         };
         if let Some(ordered) = &self.ordered {
+            if multirow_prefill
+                && let Some(projection) = &self.projection_prefill
+                && projection.try_launch(
+                    &self.stream, x, weight, out, rows, n, k,
+                    matches!(resident.data, TensorBuffer::U8(_)),
+                )?
+            {
+                return Ok(());
+            }
             if self.independent_q1() && rows > 1 {
                 // The dequantized weight above is shared by all GEMVs on this stream.
                 for row in 0..rows {

@@ -397,11 +397,11 @@ impl<'ctx> Attention<'ctx> {
         let do_score = past + rows > MAX_VISIBLE;
         let index = |name: &str| format!("{base}.compressed_indexer.{name}");
         let grid = [rows as u32, 1, 1];
-        dev.linear(
+        dev.backbone_linear(
+            plan,
             &index("token_key_projection"),
             x,
             &self.scratch,
-            rows,
             128,
             3072,
         )?;
@@ -420,20 +420,20 @@ impl<'ctx> Attention<'ctx> {
             ],
         )?;
         if do_score {
-            dev.linear(
+            dev.backbone_linear(
+                plan,
                 &index("query_projection"),
                 &self.residual,
                 &self.scratch,
-                rows,
                 16 * 128,
                 Q_RANK,
             )?;
             self.rotate(dev, &self.scratch, rows, 16, 128, query_phases)?;
-            dev.linear(
+            dev.backbone_linear(
+                plan,
                 &index("head_weight_projection"),
                 x,
                 &self.residual,
-                rows,
                 16,
                 3072,
             )?;
@@ -590,11 +590,11 @@ impl<'ctx> Attention<'ctx> {
         }
         let name = format!("model.layers.{layer}.self_attn");
         let grid = [rows as u32, 1, 1];
-        dev.linear(
+        dev.backbone_linear(
+            plan,
             &format!("{name}.q_a_proj"),
             x,
             &self.scratch,
-            rows,
             Q_RANK,
             3072,
         )?;
@@ -605,7 +605,7 @@ impl<'ctx> Attention<'ctx> {
             rows,
             Q_RANK,
         )?;
-        dev.attention_linear(
+        dev.backbone_linear(
             plan,
             &format!("{name}.q_b_proj"),
             &self.residual,
@@ -615,11 +615,11 @@ impl<'ctx> Attention<'ctx> {
         )?;
         let query_phases = self.phases(dev, indexed, plan.rows()[0].position.absolute, 1, rows)?;
         self.rotate(dev, &self.q, rows, heads, WIDTH as i32, &query_phases)?;
-        dev.linear(
+        dev.backbone_linear(
+            plan,
             &format!("{name}.kv_a_proj_with_mqa"),
             x,
             &self.scratch,
-            rows,
             PACKED,
             3072,
         )?;
@@ -652,7 +652,7 @@ impl<'ctx> Attention<'ctx> {
             let ring = plan.past().swa_ring(layer).ok_or("missing SWA ring")?;
             (ring, 0, None, None)
         };
-        dev.attention_linear(
+        dev.backbone_linear(
             plan,
             &format!("{name}.linear_gate"),
             x,
@@ -718,16 +718,20 @@ impl<'ctx> Attention<'ctx> {
                     } else {
                         (rows, past + rows)
                     };
-                    dev.launch(
-                        "hy4_fidelity_expand_kv",
-                        [n as u32, heads as u32, 1],
-                        &[
-                            self.gathered.as_arg(),
-                            kv_b.as_arg(),
-                            self.expanded.as_arg(),
-                            (context_rows as i32).into(),
-                        ],
-                    )?;
+                    let buffers = || [self.gathered.as_arg(), kv_b.as_arg(), self.expanded.as_arg()];
+                    let replaced = if direct_q1 && let Some(pack) = &dev.q1_expand {
+                        pack.try_launch(&dev.stream, heads as u32, n, context_rows, buffers)?
+                    } else {
+                        false
+                    };
+                    if !replaced {
+                        let [gathered, weights, expanded] = buffers();
+                        dev.launch(
+                            "hy4_fidelity_expand_kv",
+                            [n as u32, heads as u32, 1],
+                            &[gathered, weights, expanded, (context_rows as i32).into()],
+                        )?;
+                    }
                     if direct_q1 {
                         let query = self.q.as_arg_at(offset).map_err(cuda)?;
                         super::direct_q1::attention(
@@ -800,7 +804,7 @@ impl<'ctx> Attention<'ctx> {
                 )?;
             }
         }
-        dev.attention_linear(
+        dev.backbone_linear(
             plan,
             &format!("{name}.o_proj"),
             &self.q,

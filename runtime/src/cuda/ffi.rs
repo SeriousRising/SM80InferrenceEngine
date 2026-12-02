@@ -20,7 +20,11 @@ pub(crate) const DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub(crate) const DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub(crate) const DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub(crate) const DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
+pub(crate) const FUNCTION_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 0;
+pub(crate) const FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
+pub(crate) const FUNCTION_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
 pub(crate) const FUNCTION_ATTRIBUTE_NUM_REGS: c_int = 4;
+pub(crate) const FUNCTION_ATTRIBUTE_BINARY_VERSION: c_int = 6;
 pub(crate) const FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 type Init = unsafe extern "C" fn(c_uint) -> DriverResult;
@@ -1906,7 +1910,7 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn function_get_attribute(
         value: *mut c_int,
-        _: c_int,
+        attribute: c_int,
         function: FunctionHandle,
     ) -> DriverResult {
         let result = record(Operation::FunctionGetAttribute);
@@ -1915,17 +1919,30 @@ pub(crate) mod mock {
             if function_result != 0 {
                 return function_result;
             }
-            let registers = STATE.with(|state| {
+            let attribute_value = STATE.with(|state| {
                 let state = state.borrow();
-                state
-                    .functions
-                    .get(&(function as usize))
-                    .and_then(|name| state.function_registers.get(name))
-                    .copied()
-                    .unwrap_or(128)
+                let name = state.functions.get(&(function as usize));
+                let (threads, regs, shared) = match name.map(String::as_str) {
+                    Some("hy4_ordered_bf16_m2_v1") => (128, 64, 18432),
+                    Some("hy4_ordered_bf16_m3_v1") => (128, 64, 19456),
+                    Some("hy4_ordered_bf16_m4_v1") => (128, 72, 20480),
+                    Some("hy4_ordered_bf16_small_v1") => (32, 36, 0),
+                    Some("hy4_q1_expand_kv_v1") => (128, 61, 24832),
+                    _ => (1024, 128, 0),
+                };
+                match attribute {
+                    FUNCTION_ATTRIBUTE_MAX_THREADS_PER_BLOCK => threads,
+                    FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES => shared,
+                    FUNCTION_ATTRIBUTE_BINARY_VERSION => 80,
+                    FUNCTION_ATTRIBUTE_NUM_REGS => name
+                        .and_then(|name| state.function_registers.get(name))
+                        .copied()
+                        .unwrap_or(regs),
+                    _ => 0,
+                }
             });
             // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *value = registers };
+            unsafe { *value = attribute_value };
         }
         result
     }
@@ -2141,10 +2158,14 @@ pub(crate) mod mock {
                     "hy4_fidelity_index_scores" => (10, &[6, 7, 8, 9]),
                     "hy4_index_select" => (5, &[2, 3, 4]),
                     "hy4_fidelity_expand_kv" => (4, &[3]),
+                    "hy4_q1_expand_kv_v1" => (5, &[3, 4]),
                     "hy4_fidelity_eager" => (9, &[6, 7, 8]),
                     "hy4_direct_q1_attention" => (9, &[7, 8]),
                     "hy4_direct_q1_scores" => (10, &[6, 7, 8, 9]),
                     "hy4_ordered_bf16" => (6, &[3, 4, 5]),
+                    "hy4_ordered_bf16_m2_v1" | "hy4_ordered_bf16_m3_v1"
+                    | "hy4_ordered_bf16_m4_v1" | "hy4_ordered_bf16_small_v1" =>
+                        (8, &[3, 4, 5, 6, 7]),
                     "hy4_fp8_dequant_bf16" => (5, &[3, 4]),
                     "hy4_ordered_fp32_head" => (4, &[3]),
                     "hy4_ordered_fp32_batched_head" => (5, &[3, 4]),

@@ -12,11 +12,12 @@ from tools.test_hy4_mla_reference import CHUNKS, EPS, frequencies, index_scores,
 class Device:
     """Own a temporary primary context reference, allocations and cubin modules for one run."""
 
-    def __init__(self, ordinal, pack, extra_packs=()):
+    def __init__(self, ordinal, pack, extra_packs=(), *, manifest_pins=None):
         self.driver = Driver()
         self.lib = self.driver.lib
         self.ordinal, self.pack = ordinal, pack
         self.packs = [(pack, ABI), *extra_packs]
+        self.manifest_pins = manifest_pins or {}
         self.modules, self.allocs = [], []
         self.context = C.c_void_p()
         ptr, deviceptr, size = C.c_void_p, C.c_uint64, C.c_size_t
@@ -45,7 +46,7 @@ class Device:
             try:
                 self.functions = {}
                 for pack, abi in self.packs:
-                    modules, entries = self.driver.load_modules(pack)
+                    modules, entries = self.driver.load_modules(pack, manifest_sha256=self.manifest_pins.get(pack))
                     self.modules.extend(modules)
                     if set(entries) != set(abi) or self.functions.keys() & entries.keys():
                         raise ValueError("the HY4 parity runner and cubin pack differ; rebuild with --build")

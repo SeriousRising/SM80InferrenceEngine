@@ -22,7 +22,10 @@ The default prints a checked allocation plan without opening CUDA or a socket.
                               for multirow prefill (default 0, requires both rank manifests)
 --hy4-tiled-prefill           use the experimental SM80 prefill pack (default off)
 --hy4-strict-q1               use experimental direct-Q1 scoring and attention on the ordered backbone (default off)
+--hy4-q1-expand-kv DIR        use the sealed SM80 expansion for selected strict Q1 visible counts (default off)
 --hy4-ordered-prefill         use the W8-pinned multirow scorer and attention with ordered target arithmetic (default off)
+--hy4-ordered-projection-prefill DIR  use the W18 SM80 BF16 image for allowlisted multirow prefill
+--hy4-ordered-projection-allowlist FILE  exact (M,N,K,FP8) shapes from W18 qualification
 --hy4-reuse-kv-prefill        use experimental KV reuse for multirow ordered prefill (default off)
                               requires both pinned prefill packs under --packs, including for dry runs
 --hy4-fidelity                use ordered target arithmetic (default off, incompatible with tiled prefill)
@@ -191,6 +194,8 @@ pub(super) struct Options {
     pub prefill_chunk: usize,
     pub tiled_prefill: bool,
     pub ordered_prefill: OrderedPrefill,
+    pub projection_prefill: Option<crate::executor::hy4_resident::ProjectionPrefillSource>,
+    pub q1_expand: Option<crate::executor::hy4_resident::Q1ExpandSource>,
     pub strict_q1: bool,
     pub fidelity: bool,
     pub prefixes: usize,
@@ -268,8 +273,11 @@ impl Options {
         let mut prefill_dequant_cache_mib: u64 = 0;
         let mut tiled_prefill = false;
         let mut ordered_prefill = false;
+        let mut projection_prefill = None;
+        let mut projection_allowlist = None;
         let mut reuse_kv_prefill = false;
         let mut strict_q1 = false;
+        let mut q1_expand = None;
         let mut fidelity = false;
         let mut prefixes = 0;
         let mut pipeline = None;
@@ -306,8 +314,23 @@ impl Options {
             match flag.as_str() {
                 "--hy4-tiled-prefill" => tiled_prefill = true,
                 "--hy4-ordered-prefill" => ordered_prefill = true,
+                "--hy4-ordered-projection-prefill" => {
+                    if projection_prefill.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-ordered-projection-prefill at most once".into());
+                    }
+                }
+                "--hy4-ordered-projection-allowlist" => {
+                    if projection_allowlist.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-ordered-projection-allowlist at most once".into());
+                    }
+                }
                 "--hy4-reuse-kv-prefill" => reuse_kv_prefill = true,
                 "--hy4-strict-q1" => strict_q1 = true,
+                "--hy4-q1-expand-kv" => {
+                    if q1_expand.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-q1-expand-kv at most once".into());
+                    }
+                }
                 "--hy4-fidelity" => fidelity = true,
                 "--hy4-rope-cache" => rope_path = Some(value()?.into()),
                 "--hy4-rope-cache-sha256" => rope_digest = Some(value()?),
@@ -497,6 +520,20 @@ impl Options {
         if prefill_dequant_cache_mib != 0 && prefill_chunk < 2 {
             return Err("--prefill-dequant-cache-mib requires multirow --prefill-chunk".into());
         }
+        let projection_prefill = match (projection_prefill, projection_allowlist) {
+            (None, None) => None,
+            (Some(bundle), Some(allowlist)) if fidelity && prefill_chunk > 1 => Some(
+                crate::executor::hy4_resident::ProjectionPrefillSource::open(
+                    &bundle, &allowlist, prefill_chunk,
+                )?,
+            ),
+            _ => return Err("W18 ordered projection requires --hy4-ordered-projection-prefill, --hy4-ordered-projection-allowlist, ordered target arithmetic and multirow prefill".into()),
+        };
+        let q1_expand = match q1_expand {
+            None => None,
+            Some(dir) if strict_q1 => Some(crate::executor::hy4_resident::Q1ExpandSource::open(&dir)?),
+            Some(_) => return Err("--hy4-q1-expand-kv requires --hy4-strict-q1".into()),
+        };
         if (execute || request.is_some()) && tokenizer.is_none() {
             return Err("supply --tokenizer-dir for serving or request validation".into());
         }
@@ -570,6 +607,8 @@ impl Options {
             prefill_chunk,
             tiled_prefill,
             ordered_prefill,
+            projection_prefill,
+            q1_expand,
             strict_q1,
             fidelity,
             prefixes,

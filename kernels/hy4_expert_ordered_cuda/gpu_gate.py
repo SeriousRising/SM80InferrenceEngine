@@ -1,0 +1,231 @@
+"""Run full routed parity and paired CUDA events with the released W9 control."""
+import ctypes as C
+import json
+import math
+import statistics
+
+import numpy as np
+
+from cases import CANARY, E, GOLD, GUARD, PROJECTIONS, SYMBOL, TOP, W, exact, load_layer
+from kernels.hy4_prefill_cuda.w9 import event_pair
+from tools.test_hy4_mla_device import Device
+
+
+def launch(dev, name, x, y, *args):
+    entry = dev.functions[name]
+    spec, _ = entry
+    return dev.driver.prepare_launch(entry, (x, y, 1), (32 * spec["num_warps"], 1, 1),
+                                     spec["shared_memory_bytes"], args, None)
+
+
+class Guarded:
+    def __init__(self, dev, shape, dtype):
+        self.dev, self.shape, self.dtype = dev, shape, np.dtype(dtype)
+        self.nbytes = int(np.prod(shape)) * self.dtype.itemsize
+        self.base = dev.empty((self.nbytes + 2 * GUARD,), "u1", fill=CANARY)
+        self.ptr = self.base + GUARD
+
+    def write(self, a, offset=0):
+        a = np.ascontiguousarray(a, self.dtype)
+        if offset < 0 or offset + a.nbytes > self.nbytes:
+            raise ValueError("guarded upload outside active data")
+        self.dev.driver.check(self.dev.lib.cuMemcpyHtoD_v2(self.ptr + offset, a.ctypes.data, a.nbytes))
+
+    def guards(self, name):
+        fence = np.full(GUARD, CANARY, "u1")
+        exact(self.dev.read(self.base, fence.shape, "u1"), fence, name + " device prefix")
+        exact(self.dev.read(self.ptr + self.nbytes, fence.shape, "u1"), fence, name + " device suffix")
+
+    def poison(self):
+        self.dev.driver.check(self.dev.lib.cuMemsetD8_v2(self.ptr, CANARY, self.nbytes))
+
+    def read(self, name):
+        self.guards(name)
+        return self.dev.read(self.ptr, self.shape, self.dtype)
+
+
+def device_planes(dev, root, layer):
+    ids, planes = load_layer(root, layer)
+    sms = dev.driver.device_attribute(dev.device, 16)
+    resident = {}
+    with np.load(root / f"layer-{layer}" / "repack-witness.npz", allow_pickle=False) as a:
+        for proj, data in planes.items():
+            args = []
+            for label, plane in zip(("codes", "scales", "gains"), data, strict=True):
+                buf = Guarded(dev, (E, *plane.shape[1:]), plane.dtype)
+                for slot, expert in enumerate(ids):
+                    buf.write(plane[slot], int(expert) * plane[slot].nbytes)
+                buf.guards(proj + " " + label)
+                args.append(buf)
+            resident[proj] = args
+            with dev.scope():
+                for slot in (0, len(ids) - 1):
+                    code = a[f"{proj}-{slot}-codes"]
+                    scale = a[f"{proj}-{slot}-scales"]
+                    raw_w = dev.write(code, "u1")
+                    raw_s = dev.write(scale, "u1")
+                    code_words, scale_bytes = data[0].shape[1], data[1].shape[1]
+                    repacked_w = Guarded(dev, (code_words,), "u4")
+                    repacked_s = Guarded(dev, (scale_bytes,), "u1")
+                    launch(dev, "marlin_repack_nvfp4", sms, 1, raw_w, repacked_w.ptr,
+                           W, W, code_words, code_words)()
+                    launch(dev, "hy4_repack_scales", (scale_bytes + 255) // 256, 1,
+                           raw_s, repacked_s.ptr, W, W // 16)()
+                    exact(repacked_w.read(proj + " repacked codes"), data[0][slot], proj + " W9 codes")
+                    exact(repacked_s.read(proj + " repacked scales"), data[1][slot], proj + " W9 scales")
+    return resident
+
+
+def measure(dev, events, jobs, warmup, repeat):
+    begin, end = events
+    order = tuple(jobs)
+    pairs = []
+    for i in range(warmup + repeat):
+        turn = order if (i + dev.ordinal) % 2 == 0 else order[::-1]
+        pair = {}
+        for name in turn:
+            dev.driver.check(dev.lib.cuEventRecord(begin, None))
+            for run in jobs[name]:
+                run()
+            dev.driver.check(dev.lib.cuEventRecord(end, None))
+            dev.driver.check(dev.lib.cuEventSynchronize(end))
+            elapsed = C.c_float()
+            dev.driver.check(dev.lib.cuEventElapsedTime(C.byref(elapsed), begin, end))
+            if elapsed.value <= 0 or not math.isfinite(elapsed.value):
+                raise ValueError("invalid CUDA event interval")
+            pair[name] = elapsed.value
+        if i >= warmup:
+            pairs.append(dict(order=turn, ms=pair))
+    summary = {}
+    for name in order:
+        scores = [p["ms"][name] for p in pairs]
+        summary[name] = dict(median_ms=statistics.median(scores), min_ms=min(scores), max_ms=max(scores))
+    return dict(samples=pairs, **summary)
+
+
+def word_diff(actual, expected):
+    different = np.flatnonzero(actual != expected)
+    first = int(different[0]) if different.size else None
+    return dict(words=actual.size, different=different.size, first=first)
+
+
+def run_case(dev, events, spec, planes, a, warmup, repeat):
+    active = {}
+    inputs = ["pre", "ids", "weights"]
+    prefix = "prefix_ids" in a
+    if prefix:
+        inputs.append("prefix_ids")
+    for name in inputs + ["gate", "up", "act", "down", "reduce"]:
+        # Physical gate and up are overwritten in place by activation and down.
+        if name in ("act", "down"):
+            continue
+        active[name] = Guarded(dev, a[name].shape, a[name].dtype)
+        if name in inputs:
+            active[name].write(a[name])
+    counts = Guarded(dev, (E,), "i4")
+    rows, pairs = a["ids"].shape[0], a["ids"].size
+    ptr = {name: x.ptr for name, x in active.items()}
+    count_jobs = []
+    count_ids = a["ids"].ravel()
+    if prefix:
+        count_jobs.append(launch(dev, "hy4_fidelity_counts", 1, 1, ptr["prefix_ids"], counts.ptr,
+                                 a["prefix_ids"].size, 0))
+        count_ids = np.concatenate((a["prefix_ids"].ravel(), count_ids))
+    count_jobs.append(launch(dev, "hy4_fidelity_counts", 1, 1, ptr["ids"], counts.ptr, pairs, int(prefix)))
+    expected_counts = np.minimum(np.bincount(count_ids, minlength=E), 2).astype("i4")
+    jobs = {}
+    fixed_act = Guarded(dev, a["act"].shape, a["act"].dtype) if repeat else None
+    if fixed_act is not None:
+        fixed_act.write(a["act"])
+    activation = launch(dev, "hy4_swiglu", (pairs * W + 255) // 256, 1, ptr["gate"], ptr["up"],
+                        ptr["gate"], pairs * W, 1)
+    reduce = launch(dev, "hy4_reduce", (rows * W + 255) // 256, 1,
+                    ptr["up"], ptr["weights"], ptr["reduce"], rows)
+    checks, control = {}, {}
+    for kind, symbol, tile in (("control", "hy4_fidelity_expert", 32), ("candidate", SYMBOL, 64)):
+        def project(name, x, dst, top):
+            return launch(dev, symbol, W // tile, pairs, x, *(buf.ptr for buf in planes[name]),
+                          ptr["ids"], counts.ptr, dst, top)
+
+        gate = project("gate", ptr["pre"], ptr["gate"], TOP)
+        up = project("up", ptr["pre"], ptr["up"], TOP)
+        down = project("down", ptr["gate"], ptr["up"], 1)
+        run = [*count_jobs, gate, up, activation, down, reduce]
+        eager, against_control = {}, {}
+        for name in ("gate", "up", "reduce"):
+            active[name].poison()
+        for count in count_jobs:
+            count()
+        exact(counts.read("counts"), expected_counts, spec["name"] + " count saturation")
+        for name, stage, buf in zip(GOLD, run[-5:], ("gate", "up", "gate", "up", "reduce"), strict=True):
+            if name == "down":
+                active[buf].poison()
+            stage()
+            actual = active[buf].read(name)
+            eager[name] = word_diff(actual, a[name])
+            if kind == "control":
+                control[name] = actual
+            else:
+                against_control[name] = word_diff(actual, control[name])
+        checks[kind + "_vs_eager"] = eager
+        if against_control:
+            checks["candidate_vs_control"] = against_control
+        jobs[kind] = {"routed": run, "gate_full_grid": [gate], "up_full_grid": [up]}
+        if fixed_act is not None:
+            jobs[kind]["down_full_grid"] = [project("down", fixed_act.ptr, ptr["up"], 1)]
+
+    times = {}
+    passed = all(r["different"] == 0 for scope in checks.values() for r in scope.values())
+    if repeat and passed:
+        for scope in jobs["control"]:
+            times[scope] = measure(dev, events, {k: v[scope] for k, v in jobs.items()}, warmup, repeat)
+        for kind, schedule in jobs.items():
+            for submit in schedule["routed"]:
+                submit()
+            exact(active["reduce"].read("after timing"), a["reduce"], kind + " after event pass")
+        exact(fixed_act.read("frozen down input"), a["act"], "frozen down input unchanged")
+    for name in inputs:
+        exact(active[name].read(name), a[name], name + " unchanged")
+    for name, buffers in planes.items():
+        for buf in buffers:
+            buf.guards(name + " resident")
+    return dict(spec, checks=checks, events=times, passed=passed)
+
+
+def run_gpu(args, specs, control_names, control_manifest_sha256):
+    pins = {args.control: control_manifest_sha256, args.release / "candidate": args.candidate_sha256}
+    dev = Device(args.device, args.control, manifest_pins=pins)
+    dev.packs = [(args.control, control_names), (args.release / "candidate", (SYMBOL,))]
+    with dev, event_pair(dev) as events:
+        lib = dev.lib
+        lib.cuDeviceGetPCIBusId.argtypes = [C.c_char_p, C.c_int, C.c_int]
+        pci = C.create_string_buffer(32)
+        dev.driver.check(lib.cuDeviceGetPCIBusId(pci, len(pci), dev.device))
+        resources = {}
+        for name in ("hy4_fidelity_expert", SYMBOL):
+            spec, fn = dev.functions[name]
+            observed = dict(registers=dev.driver.num_registers(fn),
+                            smem_bytes=dev.driver.func_attribute(fn, 1),
+                            local_bytes=dev.driver.local_size_bytes(fn))
+            want = spec["ptxas"]
+            if observed != dict(registers=want["registers"], smem_bytes=want["smem_bytes"], local_bytes=0):
+                raise ValueError(f"{name}: loaded SM80 resource usage differs from the release")
+            resources[name] = observed
+        print(json.dumps(dict(ordinal=args.device, device_pci=pci.value.decode(), sm=80,
+                              control_fidelity_sha256=control_names["hy4_fidelity_expert"],
+                              candidate_manifest_sha256=args.candidate_sha256,
+                              fixtures_sha256=args.fixtures_sha256, resources=resources)), flush=True)
+        failed = []
+        for layer in sorted({s["layer"] for s in specs}):
+            with dev.scope():
+                weight = device_planes(dev, args.fixtures, layer)
+                for spec in (s for s in specs if s["layer"] == layer):
+                    with dev.scope(), np.load(args.fixtures / spec["file"], allow_pickle=False) as a:
+                        repeat = args.repeat if spec["rows"] in (3, 36, 45, 64) and spec["name"] in (
+                            "L31-m3", "L19-m36", "L1-m45", "L1-m64") else 0
+                        result = run_case(dev, events, spec, weight, a, args.warmup, repeat)
+                    print(json.dumps(result), flush=True)
+                    if not result["passed"]:
+                        failed.append(spec["name"])
+        if failed:
+            raise ValueError(f"raw BF16 parity failed: {', '.join(failed)}")

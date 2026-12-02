@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Build, qualify and time the isolated ordered Hy4 expert kernel."""
+import argparse
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path[:0] = [str(HERE), str(ROOT)]
+
+from cases import PINS, SYMBOL, load_fixtures, prepare, sha, verify
+from tools._cuda_test_common import parse_ptxas_v, verify_ptxas
+
+MODE_ARGS = ("build", "prepare", "host", "execute")
+CONTROL_MANIFEST = "5b28c9d7a499de2ccb09861f0847c1dc407906d7680046e3ca8ebe36e34c6ac5"
+
+
+def control_manifest(path):
+    manifest = path / "manifest.json"
+    verify(manifest, CONTROL_MANIFEST)
+    specs = json.loads(manifest.read_bytes())["kernels"]
+    for spec in specs:
+        stem = spec["cubin"].split("-")[0]
+        if spec["sha256"] != PINS[stem]:
+            raise ValueError("unexpected W9 cubin digest")
+    for stem, pin in PINS.items():
+        verify(path / f"{stem}-{pin[:16]}.cubin", pin)
+    return specs
+
+
+def build(release, control, nvcc, cxx):
+    specs = control_manifest(control)
+    spec = deepcopy(next(s for s in specs if s["name"] == "hy4_fidelity_expert"))
+    target = release / "candidate"
+    target.mkdir(parents=True, exist_ok=True)
+    image = target / "ordered.cubin"
+    command = [nvcc, "-O3", "-arch=sm_80", "--cubin", "-std=c++17", "-Xptxas=-v",
+               str(HERE / "ordered.cu"), "-o", str(image)]
+    run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (release / "ptxas.log").write_text(run.stdout)
+    run.check_returncode()
+    stats = parse_ptxas_v(run.stdout)
+    verify_ptxas(stats, expected_names=(SYMBOL,))
+    if (set(stats) != {SYMBOL} or "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" not in run.stdout
+            or not stats[SYMBOL]["registers"] or stats[SYMBOL]["smem_bytes"] != 256):
+        raise ValueError("unexpected candidate resource report")
+    spec.update(name=SYMBOL, entry_symbol=SYMBOL, grid="(24,M,1)", cubin=image.name,
+                sha256=sha(image), ptxas=stats[SYMBOL])
+    source = json.loads((control / "manifest.json").read_bytes())
+    (target / "manifest.json").write_text(json.dumps(dict(source, kernels=[spec]), indent=2) + "\n")
+    subprocess.run([cxx, "-O3", "-march=native", "-std=c++17", "-ffp-contract=off", "-fopenmp",
+                    "-shared", "-fPIC", str(HERE / "host.cpp"), "-o", str(release / "host.so")], check=True)
+    identity = dict(nvcc=subprocess.check_output([nvcc, "--version"], text=True).strip().splitlines()[-1],
+                    candidate_sha256=sha(target / "manifest.json"), candidate_cubin_sha256=spec["sha256"],
+                    control_manifest_sha256=CONTROL_MANIFEST, control_cubins=PINS,
+                    sources={p.name: sha(p) for p in (HERE / "ordered.cu", HERE / "ordered.cuh", HERE / "host.cpp")},
+                    architecture="sm_80", ptxas=stats)
+    (release / "build.json").write_text(json.dumps(identity, indent=2) + "\n")
+    print(json.dumps(identity), flush=True)
+
+
+def check_candidate(release, digest, control):
+    path = release / "candidate" / "manifest.json"
+    verify(path, digest)
+    manifest = json.loads(path.read_bytes())
+    target = manifest["target"]
+    if target != {"backend": "cuda", "architecture": 80, "warp_size": 32}:
+        raise ValueError("unexpected candidate target")
+    spec, = manifest["kernels"]
+    base = next(s for s in control if s["name"] == "hy4_fidelity_expert")
+    keys = ("arguments", "hidden_arguments", "shared_memory_bytes", "num_warps")
+    if (spec["name"] != SYMBOL or spec["entry_symbol"] != SYMBOL or spec["grid"] != "(24,M,1)"
+            or spec["cubin"] != "ordered.cubin" or any(spec.get(k) != base.get(k) for k in keys)):
+        raise ValueError("unexpected candidate launch ABI")
+    verify(path.parent / spec["cubin"], spec["sha256"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    for name in MODE_ARGS:
+        mode.add_argument("--" + name, action="store_true")
+    parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--release", type=Path, default=ROOT / ".local/hy4-moe/ordered-sm80-v1")
+    parser.add_argument("--control", type=Path, default=ROOT / ".local/hy4-moe/w9/fixed-pack")
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--fixtures", type=Path)
+    parser.add_argument("--fixtures-sha256")
+    parser.add_argument("--candidate-sha256")
+    parser.add_argument("--nvcc", default=os.environ.get("NVCC", "nvcc"))
+    parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"))
+    parser.add_argument("--device", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--repeat", type=int, default=0)
+    parser.add_argument("--warmup", type=int, default=3)
+    args = parser.parse_args()
+    if args.preflight and (args.build or args.prepare or args.host):
+        parser.error("--preflight accepts the device job arguments")
+    if not args.preflight and not any(getattr(args, name) for name in MODE_ARGS):
+        print("Dry run. Use --build, --prepare, --host, --preflight or --execute.")
+        return
+    if args.build:
+        build(args.release, args.control, args.nvcc, args.cxx)
+        return
+    if args.fixtures is None:
+        parser.error("--fixtures is required")
+    if args.prepare:
+        if not args.checkpoint:
+            parser.error("--prepare requires --checkpoint")
+        prepare(args.fixtures, args.checkpoint)
+        print(json.dumps(dict(fixtures_sha256=sha(args.fixtures / "manifest.json"))))
+        return
+    if not args.fixtures_sha256:
+        parser.error("--fixtures-sha256 is required")
+    specs = load_fixtures(args.fixtures, args.fixtures_sha256)
+    if args.host:
+        from host_gate import run_host
+        run_host(args.release / "host.so", args.fixtures, specs)
+        return
+    if not args.candidate_sha256:
+        parser.error("--candidate-sha256 is required")
+    if (args.repeat not in range(5, 101) and args.repeat != 0) or not 1 <= args.warmup <= 30:
+        parser.error("use --repeat 0 for parity or 5..100 event pairs and --warmup 1..30")
+    control = control_manifest(args.control)
+    check_candidate(args.release, args.candidate_sha256, control)
+    from gpu_gate import run_gpu
+    if args.preflight:
+        print(json.dumps(dict(preflight_passed=True, device_executed=False, device=args.device,
+                              cases=[s["name"] for s in specs], repeat=args.repeat,
+                              control_sha256=CONTROL_MANIFEST, candidate_sha256=args.candidate_sha256,
+                              fixtures_sha256=args.fixtures_sha256)))
+        return
+    run_gpu(args, specs, {s["name"]: s["sha256"] for s in control}, CONTROL_MANIFEST)
+
+
+if __name__ == "__main__":
+    main()

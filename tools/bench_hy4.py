@@ -71,6 +71,22 @@ REUSE_KV_PREFILL = {
     "manifest_sha256": "1ace654eaab63b93b853e44ec9e7e39cb1ac87e709f47fc3958e7b137f530ff6",
     "cubin_sha256": "ec13198315983a671b939939a1d4371bab30db42ffb9627e47956eeddf75db4d",
 }
+ORDERED_PROJECTION = {
+    "abi": "hy4-ordered-projection-prefill/v1", "architecture": "sm_80", "scope": "multirow_prefill",
+    "manifest_sha256": "b8362e1362b62d17bc3387b1e5c751e02493b65e776bcc008bb6fa27305599b4",
+    "cubin_sha256": "8cd86a0f21d96290b4fe8ee91b74c2ac788d61f6c1fc6f99063f5aee7d84f1bf",
+    "source_sha256": "88a663bbd8f171e4b1f25d35061ecabcd3fdbc89c10f62159bec9100df710835",
+}
+Q1_EXPANSION = {
+    "abi": "hy4-q1-expand-kv/v1", "architecture": "sm_80", "scope": "strict_q1", "entry": "hy4_q1_expand_kv_v1",
+    "manifest_sha256": "5a119217b738297d0fa2e64ced15743e2b2b1ae0acd313d7c34ef8da691a00d7",
+    "cubin_sha256": "fe1f37cf6f40bdce529933f1e3b2ab480133a5768d2995e7dc7404e9a19afd05",
+    "source_sha256": "3611fd1a25490448bde6abb9ff13cb30ff87e1f7bb9f573b3200b959525f03de",
+}
+TARGET_SELECTIONS = {
+    "ordered_projection_prefill": (ORDERED_PROJECTION, "projection.cubin", "allowlist_sha256"),
+    "q1_expand_kv": (Q1_EXPANSION, "project.cubin", "selection_sha256"),
+}
 TOKENIZER_PINS = {
     "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
     "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
@@ -208,6 +224,25 @@ def direct_q1_artifacts():
     return pack_artifacts(DIRECT_Q1, "direct-q1")
 
 
+def selected_target_pack(field, directory, selection_path, artifacts):
+    pins, image, selector = TARGET_SELECTIONS[field]
+    for name, expected in (("manifest.json", pins["manifest_sha256"]), (image, pins["cubin_sha256"])):
+        actual = file_digest(directory / name)
+        require(actual == expected, f"{field} {name} differs from the pinned release")
+        artifacts[f"{field}/{name}"] = actual
+    raw = selection_path.read_bytes()
+    selection = json.loads(raw)
+    require(selection["schema"] == pins["abi"] and selection["manifest_sha256"] == pins["manifest_sha256"],
+            f"{field} selection requires the pinned release")
+    pin = artifacts[f"{field}/{selector}"] = sha(raw)
+    identity = {**pins, selector: pin, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+    if field == "ordered_projection_prefill":
+        identity["shapes"] = [dict(zip(("m", "n", "k", "fp8"), row, strict=True)) for row in sorted(selection["shapes"])]
+    else:
+        identity["visible_ranges_by_heads"] = selection["ranges"]
+    return identity
+
+
 def check_prefill_packs(service):
     artifacts = service.get("artifacts", {})
     if service.get("reuse_kv_prefill"):
@@ -223,6 +258,19 @@ def check_prefill_packs(service):
 
 
 def check_target_variant(service):
+    for field, (pins, image, selector) in TARGET_SELECTIONS.items():
+        variant = service.get(field)
+        if variant is None:
+            continue
+        artifacts = service.get("artifacts", {})
+        require(isinstance(variant, dict) and all(variant.get(key) == val for key, val in pins.items())
+                and re.fullmatch("[0-9a-f]{64}", str(variant.get(selector)))
+                and artifacts.get(f"{field}/manifest.json") == pins["manifest_sha256"]
+                and artifacts.get(f"{field}/{image}") == pins["cubin_sha256"]
+                and artifacts.get(f"{field}/{selector}") == variant[selector]
+                and service.get("fidelity") is True
+                and (field != "q1_expand_kv" or service.get("strict_q1") is True),
+                f"invalid frozen {field} identity")
     phases = service.get("rope_phase_cache")
     if phases is not None:
         require(isinstance(phases, dict) and set(phases) == {"sha256", "version"}
@@ -248,7 +296,7 @@ def check_target_variant(service):
 
 def target_trace_contract(service):
     check_target_variant(service)
-    required = {}
+    required = {field: service[field] for field in TARGET_SELECTIONS if service.get(field) is not None}
     if service.get("rope_phase_cache"):
         required["rope_phase_cache"] = service["rope_phase_cache"]
     if service.get("reuse_kv_prefill"):
@@ -267,6 +315,7 @@ def target_trace_contract(service):
 
 def trace_has_contract(record, contract):
     return (record.get("rope_phase_cache") == contract.get("rope_phase_cache")
+            and all(record.get(field) == contract.get(field) for field in TARGET_SELECTIONS)
             and type(record.get("pp_split", 22)) is int
             and record.get("pp_split", 22) == contract.get("pp_split", 22)
             and all(key in record and type(record[key]) is type(v) and record[key] == v for key, v in contract.items()))
@@ -326,6 +375,14 @@ def process_info(pid, url, procfs=Path("/proc")):
     ordered = reuse or "--hy4-ordered-prefill" in argv
     fidelity = ordered or "--hy4-fidelity" in argv or "--hy4-strict-q1" in argv
     artifacts = {}
+    selected = {}
+    if "--hy4-ordered-projection-prefill" in argv or "--hy4-ordered-projection-allowlist" in argv:
+        selected["ordered_projection_prefill"] = selected_target_pack(
+            "ordered_projection_prefill", path("--hy4-ordered-projection-prefill"),
+            path("--hy4-ordered-projection-allowlist"), artifacts)
+    if "--hy4-q1-expand-kv" in argv:
+        directory = path("--hy4-q1-expand-kv")
+        selected["q1_expand_kv"] = selected_target_pack("q1_expand_kv", directory, directory / "selection.json", artifacts)
     phase_cache = None
     if "--hy4-rope-cache" in argv or "--hy4-rope-cache-sha256" in argv:
         require(argv[1] == "hy4" and fidelity and "--hy4-rope-cache" in argv and "--hy4-rope-cache-sha256" in argv,
@@ -423,6 +480,11 @@ def process_info(pid, url, procfs=Path("/proc")):
         frozen["parallel_routed_upload"] = True
     if split != 22:
         frozen["pp_split"] = split
+    frozen.update(selected)
+    dequant_cache = int(flag("--prefill-dequant-cache-mib", 0))
+    require(dequant_cache >= 0, "negative prefill dequant cache budget")
+    if dequant_cache:
+        frozen["prefill_dequant_cache_mib"] = dequant_cache
     return frozen, instance
 
 
@@ -1502,7 +1564,10 @@ def decode_trace(row, s, run):
             "trace pipeline split differs from frozen launch")
     if policy == "independent-q1":
         require(service.get("verification_policy") == policy, "independent-q1 needs a matching frozen verifier")
-    for key, value in target_trace_contract(service).items():
+    reported_contract = target_trace_contract(service)
+    for key in ("rope_phase_cache", *TARGET_SELECTIONS):
+        reported_contract.setdefault(key, None)
+    for key, value in reported_contract.items():
         if key in row:
             require(type(row[key]) is type(value) and row[key] == value, f"trace {key} differs from frozen target mode")
     source_bound = (re.fullmatch(r"[^/]+/[1-9][0-9]*/[0-9]+", str(run.get("process_epoch", "")))
@@ -1684,10 +1749,7 @@ def enrich(run, trace_path, reference_path):
                                                    "arithmetic", "tiled_prefill", "ordered_prefill", "ordered_prefill_pack",
                                                    "reuse_kv_prefill", "reuse_kv_prefill_pack", "strict_q1", "direct_q1_pack",
                                                    "dfly2_arithmetic", "nvtx_enabled", "verification_policy",
-                                                   "rope_phase_cache", "pp_split") if k in row}
-                if "rope_phase_cache" in conditions:
-                    require(conditions["rope_phase_cache"] == run["service"].get("rope_phase_cache"),
-                            "trace rope_phase_cache differs from frozen target mode")
+                                                   "rope_phase_cache", "pp_split", *TARGET_SELECTIONS) if k in row}
                 if "strict_q1" in conditions or "direct_q1_pack" in conditions:
                     strict = run["service"].get("strict_q1", False)
                     require(("strict_q1" not in conditions or conditions["strict_q1"] is strict)

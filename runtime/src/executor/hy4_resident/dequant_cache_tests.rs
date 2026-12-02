@@ -107,7 +107,7 @@ fn prefill_dequant_cache_submits_same_codes_and_scales_and_reuses_rank_local_add
         let expand = "hy4_fp8_dequant_bf16";
         mock::clear_launches();
         for base in [INDEXED, SLIDING, NATIVE] {
-            dev.attention_linear(&prefill, base, &x, &y, N, K).unwrap();
+            dev.backbone_linear(&prefill, base, &x, &y, N, K).unwrap();
         }
         let control = mock::launches();
         assert_eq!(control.iter().filter(|l| l.name == expand).count(), 2);
@@ -148,7 +148,7 @@ fn prefill_dequant_cache_submits_same_codes_and_scales_and_reuses_rank_local_add
         mock::clear_calls();
         for _ in 0..3 {
             for base in [INDEXED, SLIDING, NATIVE] {
-                dev.attention_linear(&prefill, base, &x, &y, N, K).unwrap();
+                dev.backbone_linear(&prefill, base, &x, &y, N, K).unwrap();
             }
         }
         for chunk in mock::launches().chunks_exact(4) {
@@ -167,7 +167,7 @@ fn prefill_dequant_cache_submits_same_codes_and_scales_and_reuses_rank_local_add
 
         for plan in [&verify, &q1] {
             mock::clear_launches();
-            dev.attention_linear(plan, INDEXED, &x, &y, N, K).unwrap();
+            dev.backbone_linear(plan, INDEXED, &x, &y, N, K).unwrap();
             let launches = mock::launches();
             assert_eq!(launches[0], control[0]);
             assert_eq!(launches[1].arguments[1], scratch);
@@ -175,7 +175,7 @@ fn prefill_dequant_cache_submits_same_codes_and_scales_and_reuses_rank_local_add
         }
         dev.independent_q1 = true;
         mock::clear_launches();
-        dev.attention_linear(&verify, INDEXED, &x, &y, N, K)
+        dev.backbone_linear(&verify, INDEXED, &x, &y, N, K)
             .unwrap();
         let independent = mock::launches();
         assert_eq!(independent[0], control[0]);

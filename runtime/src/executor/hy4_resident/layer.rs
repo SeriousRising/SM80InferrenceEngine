@@ -395,29 +395,29 @@ impl<'c> Graph<'c> {
             s.pre(dev, &layer, "mlp", "post_attention_layernorm", rows)?;
             if i == 0 {
                 let [gate, up] = s.dense.as_ref().ok_or("missing layer zero workspace")?;
-                dev.linear(
+                dev.backbone_linear(
+                    plan,
                     "model.layers.0.mlp.gate_proj",
                     &s.hidden,
                     gate,
-                    rows,
                     DENSE_WIDTH,
                     HIDDEN,
                 )?;
-                dev.linear(
+                dev.backbone_linear(
+                    plan,
                     "model.layers.0.mlp.up_proj",
                     &s.hidden,
                     up,
-                    rows,
                     DENSE_WIDTH,
                     HIDDEN,
                 )?;
                 self.moe
                     .swiglu(&dev.stream, gate, up, gate, rows * DENSE_WIDTH, false)?;
-                dev.linear(
+                dev.backbone_linear(
+                    plan,
                     "model.layers.0.mlp.down_proj",
                     gate,
                     &s.block,
-                    rows,
                     HIDDEN,
                     DENSE_WIDTH,
                 )?;

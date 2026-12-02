@@ -587,3 +587,6 @@ fn pp_delivers_exactly_the_live_four_stream_rows_by_peer_or_pinned_host() {
     assert_eq!(mock::uploads()[0].destination, dest.raw_address());
     assert_eq!(mock::peer_copies().len(), 1);
 }
+
+#[path = "ordered_projection_tests.rs"]
+mod ordered_projection_tests;

@@ -8,7 +8,9 @@ mod independent_q1;
 mod kernels;
 mod layer;
 mod moe;
+mod ordered_projection_prefill;
 mod prefill;
+mod q1_expand;
 mod reuse_prefill;
 mod startup_packages;
 #[cfg(test)]
@@ -41,6 +43,8 @@ use std::sync::Arc;
 /// Native BF16 execution with checkpoint FP32 IndexPool normalization gains.
 pub const MATH_VERSION: &str = "hy4-serving-v1";
 pub use direct_q1::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
+pub(crate) use ordered_projection_prefill::ProjectionPrefillSource;
+pub(crate) use q1_expand::Q1ExpandSource;
 pub use prefill::{ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256};
 pub use reuse_prefill::{REUSE_PREFILL_CUBIN_SHA256, REUSE_PREFILL_MANIFEST_SHA256};
 pub use kernels::validate_reuse_prefill_packs;
@@ -701,6 +705,48 @@ impl<'c> ResidentTarget<'c> {
         layout: &CacheLayout,
     ) -> Result<Self, String> {
         Self::load_with_draft(ctx, config, layout, 0)
+    }
+
+    pub(crate) fn load_with_experiments(
+        ctx: [&'c Context; 2],
+        config: &ResidentConfig,
+        layout: &CacheLayout,
+        rank1_draft_bytes: u64,
+        projection: Option<&ProjectionPrefillSource>,
+        q1_expand: Option<&Q1ExpandSource>,
+    ) -> Result<Self, String> {
+        if projection.is_none() && q1_expand.is_none() {
+            return Self::load_with_draft(ctx, config, layout, rank1_draft_bytes);
+        }
+        let mode = config.math_mode()?;
+        if projection.is_some() && !mode.ordered() {
+            return Err("W18 ordered projection requires ordered target arithmetic".into());
+        }
+        if q1_expand.is_some() && !mode.strict_q1() {
+            return Err("Hy4 Q1 expansion requires strict Q1".into());
+        }
+        let projections = projection.map(|source| {
+            startup::timed("ordered_projection_prefill_load", || -> Result<_, String> {
+                Ok([source.load(ctx[0])?, source.load(ctx[1])?])
+            })
+        }).transpose()?;
+        let expansions = q1_expand.map(|source| {
+            startup::timed("q1_expand_kv_load", || -> Result<_, String> {
+                Ok([source.load(ctx[0])?, source.load(ctx[1])?])
+            })
+        }).transpose()?;
+        let mut target = Self::load_with_draft(ctx, config, layout, rank1_draft_bytes)?;
+        if let Some(kernels) = projections {
+            for (rank, kernels) in target.ranks.iter_mut().zip(kernels) {
+                rank.dev.projection_prefill = Some(kernels);
+            }
+        }
+        if let Some(kernels) = expansions {
+            for (rank, kernel) in target.ranks.iter_mut().zip(kernels) {
+                rank.dev.q1_expand = Some(kernel);
+            }
+        }
+        Ok(target)
     }
 
     /// Checks both devices before uploading either rank. The draft's authenticated

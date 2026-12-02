@@ -57,6 +57,8 @@ pub(super) struct Trace {
     pub experts: bool,
     tiled_prefill: bool,
     ordered_prefill: OrderedPrefill,
+    projection_prefill: Option<serde_json::Value>,
+    q1_expand: Option<serde_json::Value>,
     strict_q1: bool,
     arithmetic: &'static str,
     draft_arithmetic: Option<&'static str>,
@@ -110,6 +112,8 @@ impl Trace {
             experts,
             tiled_prefill,
             ordered_prefill,
+            projection_prefill: None,
+            q1_expand: None,
             strict_q1,
             arithmetic,
             draft_arithmetic,
@@ -121,6 +125,16 @@ impl Trace {
 
     pub fn nanos(&self) -> u64 {
         self.start.elapsed().as_nanos() as u64
+    }
+
+    pub fn with_experiment_packs(
+        mut self,
+        projection: Option<serde_json::Value>,
+        expansion: Option<serde_json::Value>,
+    ) -> Self {
+        self.projection_prefill = projection;
+        self.q1_expand = expansion;
+        self
     }
 
     pub fn begin(&self, id: u64, slot: usize, prompt: &[i64], sampling: Sampling) -> RequestTrace {
@@ -170,6 +184,12 @@ impl Trace {
             "nvtx_enabled":nvtx_enabled,"nvtx_clock":nvtx_enabled.then_some("profiler_capture"),
             "residency":{"clock":"monotonic_ns_since_trace_open","slot":request.slot,"prompt_tokens":request.prompt_tokens,"start_ns":start_ns,"end_ns":self.nanos()}});
         self.ordered_prefill.record(&mut record);
+        if let Some(identity) = &self.projection_prefill {
+            record["ordered_projection_prefill"] = identity.clone();
+        }
+        if let Some(identity) = &self.q1_expand {
+            record["q1_expand_kv"] = identity.clone();
+        }
         serde_json::to_writer(&mut self.file, &record).map_err(|e| e.to_string())?;
         self.file
             .write_all(b"\n")

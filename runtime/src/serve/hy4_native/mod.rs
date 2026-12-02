@@ -228,6 +228,12 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
             identity["prefill_dequant_cache_mib"] = config.prefill_dequant_cache_mib.into();
         }
         options.ordered_prefill.record(&mut identity);
+        if let Some(source) = &options.projection_prefill {
+            identity["ordered_projection_prefill"] = source.identity();
+        }
+        if let Some(source) = &options.q1_expand {
+            identity["q1_expand_kv"] = source.identity();
+        }
         if options.ordered_prefill == config::OrderedPrefill::ReuseKv {
             identity["packs"] = json!(options.packs);
         }
@@ -326,13 +332,13 @@ fn start(
         .transpose()?;
     let host_memory = memory.map(|ranks| -> Result<_, String> {
         use crate::executor::hy4_resident::{
-            PARALLEL_ROUTED_EXTRA_HOST_BYTES,
+            PARALLEL_ROUTED_EXTRA_HOST_BYTES, RANK_HOST_OVERLAP_STACK_BYTES,
         };
         let mapped = ranks.map(|r| r.host_weights);
         let pinned = ranks.map(|r| r.host_pinned);
         let staging = crate::host_tensors::DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES
             + usize::from(options.parallel_routed_upload) * PARALLEL_ROUTED_EXTRA_HOST_BYTES
-;
+            + usize::from(options.overlap_rank_host_verify) * RANK_HOST_OVERLAP_STACK_BYTES;
         let planned = mapped.into_iter().sum::<u64>() + pinned.into_iter().sum::<u64>()
             + staging as u64;
         check_host_budget(planned, PROFILE_HOST_BYTES)?;
@@ -432,6 +438,14 @@ fn start(
         });
     }
     options.ordered_prefill.record(&mut plan);
+    let projection_identity = options.projection_prefill.as_ref().map(|s| s.identity());
+    let expansion_identity = options.q1_expand.as_ref().map(|s| s.identity());
+    if let Some(identity) = &projection_identity {
+        plan["ordered_projection_prefill"] = identity.clone();
+    }
+    if let Some(identity) = &expansion_identity {
+        plan["q1_expand_kv"] = identity.clone();
+    }
     if let Some(request) = request {
         plan["request"] = request;
     }
@@ -454,11 +468,17 @@ fn start(
             .cuda_profile
             .as_ref()
             .map(|(path, every)| {
-                crate::cuda::profile::Session::prepare(path, *every, &instance, ctx)
+                crate::cuda::profile::Session::prepare(
+                    path, *every, &instance, ctx,
+                    projection_identity.as_ref(), expansion_identity.as_ref(),
+                )
             })
             .transpose()?;
         let target = startup::timed("resident_target_load", || {
-            ResidentTarget::load_with_draft(ctx, &config, &layout, draft_bytes)
+            ResidentTarget::load_with_experiments(
+                ctx, &config, &layout, draft_bytes, options.projection_prefill.as_ref(),
+                options.q1_expand.as_ref(),
+            )
         })?;
         let draft = if let Some(draft) = options.draft {
             let _scope = startup::scope("dfly2");
@@ -499,7 +519,7 @@ fn start(
                     draft_arithmetic,
                     config.rope_phase_cache.as_ref().map(|source| source.sha256.clone()),
                     options.split,
-                )
+                ).map(|trace| trace.with_experiment_packs(projection_identity, expansion_identity))
             })
             .transpose()?;
         if config.parallel_routed_upload || config.overlap_rank_host_verify {

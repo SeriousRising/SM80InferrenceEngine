@@ -41,8 +41,11 @@ class Driver:
         _, functions = self.load_modules(directory, expected_format=expected_format)
         return functions
 
-    def load_modules(self, directory, *, expected_format="sm80-cuda-kernels/v1"):
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    def load_modules(self, directory, *, expected_format="sm80-cuda-kernels/v1", manifest_sha256=None):
+        raw_manifest = (directory / "manifest.json").read_bytes()
+        if manifest_sha256 is not None and hashlib.sha256(raw_manifest).hexdigest() != manifest_sha256:
+            raise RuntimeError(f"CUDA pack manifest SHA-256 mismatch for {directory}")
+        manifest = json.loads(raw_manifest)
         if expected_format is not None and manifest.get("format") != expected_format:
             raise RuntimeError(f"unexpected manifest format: {manifest.get('format')}")
         images = {}

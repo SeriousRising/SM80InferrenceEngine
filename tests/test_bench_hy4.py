@@ -794,6 +794,37 @@ class RunnerTests(unittest.TestCase):
             direct, _ = snapshot(*flags, "--hy4-strict-q1")
             self.assertTrue(direct["strict_q1"] and direct["fidelity"])
             b.validate_service(direct, 5)
+            for field, (pins, filename, selector) in b.TARGET_SELECTIONS.items():
+                with self.subTest(field=field), mock.patch.dict(
+                    pins, manifest_sha256=b.sha(b"manifest"), cubin_sha256=b.sha(b"image")
+                ):
+                    directory = cwd / field
+                    directory.mkdir()
+                    (directory / "manifest.json").write_bytes(b"manifest")
+                    (directory / filename).write_bytes(b"image")
+                    selection = {"schema": pins["abi"], "manifest_sha256": pins["manifest_sha256"]}
+                    if field == "ordered_projection_prefill":
+                        selection["shapes"] = [[32, 1024, 3072, False]]
+                        table = directory / "allowlist.json"
+                        options = ["--hy4-ordered-projection-prefill", field,
+                                   "--hy4-ordered-projection-allowlist", str(table.relative_to(cwd))]
+                    else:
+                        selection["ranges"] = [[32, 32, 64]]
+                        table = directory / "selection.json"
+                        options = ["--hy4-q1-expand-kv", field]
+                    table.write_text(json.dumps(selection))
+                    selected, _ = snapshot("--hy4-strict-q1", *options)
+                    b.validate_service(selected, 5)
+                    contract = b.target_trace_contract(selected)
+                    self.assertEqual(contract[field][selector], b.file_digest(table))
+                    self.assertTrue(b.trace_has_contract(contract, contract))
+                    self.assertFalse(b.trace_has_contract(b.target_trace_contract(direct), contract))
+                    self.assertFalse(b.trace_has_contract(contract, b.target_trace_contract(direct)))
+                    altered = {**contract, field: {**contract[field], selector: "a"*64}}
+                    self.assertFalse(b.trace_has_contract(altered, contract))
+                    (directory / filename).write_bytes(b"different image")
+                    with self.assertRaisesRegex(ValueError, "pinned release"):
+                        snapshot("--hy4-strict-q1", *options)
             for artifact in b.direct_q1_artifacts():
                 wrong = {**direct, "artifacts": {**direct["artifacts"], artifact: "0"*64}}
                 with self.assertRaisesRegex(ValueError, "pack pins"):
@@ -976,6 +1007,48 @@ class RunnerTests(unittest.TestCase):
             write_modes(**bad)
             with self.assertRaisesRegex(ValueError, "trace ordered"):
                 b.enrich(raw, path, None)
+
+    def test_enrich_binds_both_selected_kernels_to_each_request(self):
+        service = dict(k=0, verification_policy="plain-q1", fidelity=True, strict_q1=True,
+                       tiled_prefill=False, artifacts=b.direct_q1_artifacts())
+        for field, (pins, image, selector) in b.TARGET_SELECTIONS.items():
+            service[field] = {**pins, selector: b.sha(field.encode()), "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+            service["artifacts"].update({f"{field}/manifest.json": pins["manifest_sha256"],
+                                         f"{field}/{image}": pins["cubin_sha256"],
+                                         f"{field}/{selector}": service[field][selector]})
+        service["ordered_projection_prefill"]["shapes"] = [{"m": 32, "n": 1024, "k": 3072, "fp8": False}]
+        service["q1_expand_kv"]["visible_ranges_by_heads"] = [[32, 32, 64]]
+        samples = [dict(response_id=rid, prompt_ids_sha256=b.sha(rid.encode()), completion_tokens=1, output_ids=[40])
+                   for rid in ("one", "two")]
+        run = {"instance_id": "test-worker", "service": service, "cells": [{"waves": [{"samples": samples}]}]}
+        rows = [dict(schema="hy4-rounds-v1", instance_id=run["instance_id"], k=0, rounds=None,
+                     **sample, **b.target_trace_contract(service)) for sample in samples]
+        path = self.directory / "selected-kernels.jsonl"
+
+        def enrich():
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            b.enrich(run, path, None)
+
+        enrich()
+        for sample in samples:
+            self.assertEqual(sample["target_mode_trace_sha256"], run["trace_sha256"])
+        for field, (_, _, selector) in b.TARGET_SELECTIONS.items():
+            with self.subTest(field=field):
+                self.assertEqual(run["trace_conditions"][field], service[field])
+                selected = rows[0].pop(field)
+                enrich()
+                self.assertFalse(samples[0]["target_mode_complete"])
+                self.assertNotIn("target_mode_trace_sha256", samples[0])
+                self.assertTrue(samples[1]["target_mode_complete"])
+                rows[0][field] = {**selected, selector: "0" * 64}
+                with self.assertRaisesRegex(ValueError, field):
+                    enrich()
+                rows[0][field] = selected
+                run["service"] = {key: value for key, value in service.items() if key != field}
+                with self.assertRaisesRegex(ValueError, field):
+                    enrich()
+                run["service"] = service
+                enrich()
 
     def test_capped_verify_can_accept_its_last_prediction_without_a_bonus_row(self):
         raw = self.collect()[1]

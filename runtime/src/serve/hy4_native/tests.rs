@@ -18,6 +18,27 @@ fn opts(args: &[&str]) -> Result<Options, String> {
 }
 
 #[test]
+fn q1_expansion_is_opt_in_and_requires_strict_math() {
+    assert!(opts(&["--hy4-strict-q1"]).unwrap().q1_expand.is_none());
+    assert_eq!(
+        opts(&["--hy4-q1-expand-kv", "missing"]).err().unwrap(),
+        "--hy4-q1-expand-kv requires --hy4-strict-q1",
+    );
+    assert!(
+        opts(&["--hy4-strict-q1", "--hy4-q1-expand-kv", "missing"])
+            .err()
+            .unwrap()
+            .contains("manifest.json")
+    );
+    assert!(
+        opts(&["--hy4-q1-expand-kv", "one", "--hy4-q1-expand-kv", "two"])
+            .err()
+            .unwrap()
+            .contains("at most once")
+    );
+}
+
+#[test]
 fn reuse_kv_prefill_selects_ordered_resident_dispatch_and_preserves_strict_q1() {
     let sha = "12".repeat(32);
     for flags in [

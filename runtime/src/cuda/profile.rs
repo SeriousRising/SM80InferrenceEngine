@@ -70,6 +70,8 @@ impl Session {
         every: NonZeroU32,
         instance: &str,
         contexts: [&Context; 2],
+        projection_prefill: Option<&Value>,
+        q1_expand: Option<&Value>,
     ) -> std::result::Result<Self, String> {
         let devices = contexts.map(|ctx| ctx.device_info().ordinal);
         let file = OpenOptions::new()
@@ -100,13 +102,17 @@ impl Session {
                 return Err(error);
             }
         }
-        session
-            .write(
-                json!({"record":"header","schema":"hy4.cuda_profile.v1","instance_id":instance,
+        let mut header = json!({"record":"header","schema":"hy4.cuda_profile.v1","instance_id":instance,
             "pid":std::process::id(),"devices":devices,"every":every.get(),"setup_probe_ns":setup_probe_ns,
             "max_cells_per_stream":MAX_CELLS,"max_event_pairs_per_stream":MAX_PAIRS,
-            "max_log_bytes":MAX_LOG_BYTES}),
-            )
+            "max_log_bytes":MAX_LOG_BYTES});
+        if let Some(identity) = projection_prefill {
+            header["ordered_projection_prefill"] = identity.clone();
+        }
+        if let Some(identity) = q1_expand {
+            header["q1_expand_kv"] = identity.clone();
+        }
+        session.write(header)
             .map_err(|err| format!("--hy4-cuda-profile {}: {err}", path.display()))?;
         Ok(session)
     }

@@ -1510,13 +1510,9 @@ const RESIDENT_PROMPT_FILL_WAIT: Duration = Duration::from_millis(10);
 // A cheap size hint before we know the actual token count. Only affects coalescing.
 const SHORT_CHAT_BYTES_PER_TOKEN: usize = 4;
 
-/// All tokenizer wakes and replacements in one busy period share the first deadline.
-fn remaining_fill_wait(
-    deadline: &mut Option<Instant>,
-    enqueued: Instant,
-    now: Instant,
-) -> Option<Duration> {
-    let end = *deadline.get_or_insert(enqueued + RESIDENT_PROMPT_FILL_WAIT);
+/// All tokenizer wakes and replacements before a GPU step share one deadline.
+fn remaining_fill_wait(deadline: &mut Option<Instant>, now: Instant) -> Option<Duration> {
+    let end = *deadline.get_or_insert(now + RESIDENT_PROMPT_FILL_WAIT);
     end.checked_duration_since(now)
         .filter(|wait| !wait.is_zero())
 }
@@ -2088,10 +2084,7 @@ fn run_batched_loop(
         if let Err(error) = encode_progress {
             return fail_fatal(actives, &mut queue, rx, error);
         }
-        if actives.is_empty() {
-            fill_deadline = None;
-        }
-        let mut pending_fill = None;
+        let mut pending_fill = false;
         while let Some((position, need)) = queue
             .iter()
             .enumerate()
@@ -2112,7 +2105,7 @@ fn run_batched_loop(
                         .single_text_bytes
                         .is_some_and(|len| len <= chunk.saturating_mul(SHORT_CHAT_BYTES_PER_TOKEN))
                 {
-                    pending_fill = Some(waiting.started);
+                    pending_fill = true;
                 }
                 break;
             }
@@ -2141,6 +2134,9 @@ fn run_batched_loop(
         if actives.is_empty() {
             if channel_closed {
                 return false;
+            }
+            if queue.is_empty() && taken == 0 {
+                fill_deadline = None;
             }
             // A coalesced wake may stand for more than one batch of jobs.
             if taken < JOBS_PER_STEP {
@@ -2178,8 +2174,7 @@ fn run_batched_loop(
         }
         // Coalesce simple short arrivals during initial prefill. Replacing a cancelled
         // queue head cannot renew this budget, and an established decoder never waits.
-        if let Some(enqueued) = pending_fill
-            && let Some(wait) = remaining_fill_wait(&mut fill_deadline, enqueued, Instant::now())
+        if pending_fill && let Some(wait) = remaining_fill_wait(&mut fill_deadline, Instant::now())
         {
             let _ = wakes.recv_timeout(wait);
             continue;
@@ -2188,6 +2183,8 @@ fn run_batched_loop(
         if let Err(error) = engine.step(&mut events) {
             return fail_fatal(actives, &mut queue, rx, error);
         }
+        // Prefill can outlast the wait while other prompts are still arriving.
+        fill_deadline = None;
         // Forward the whole step before stepping again: one Tokens
         // batch per request (first-seen order), then every Finish, so
         // a request's terminal always follows its last token batch.
@@ -2887,7 +2884,7 @@ mod tests {
         let mut deadline = None;
         for ms in [0, 1, 5, 9, 10, 11, 500] {
             let now = start + Duration::from_millis(ms);
-            let wait = remaining_fill_wait(&mut deadline, now, now);
+            let wait = remaining_fill_wait(&mut deadline, now);
             assert_eq!(wait, (ms < 10).then(|| Duration::from_millis(10 - ms)));
         }
     }

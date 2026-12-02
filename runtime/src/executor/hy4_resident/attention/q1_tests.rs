@@ -238,3 +238,144 @@ fn exercise(mode: MathMode) -> Result<(), String> {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires the authenticated Q1, W18 and checkpoint slice artifacts; uses the CUDA mock"]
+fn authenticated_q1_expansion_changes_only_the_eligible_strict_launch() -> Result<(), String> {
+    use crate::cuda::ffi::mock::Operation;
+    use crate::executor::hy4_resident::{ProjectionPrefillSource, Q1ExpandSource};
+    use std::path::PathBuf;
+
+    let env_path = |key| std::env::var(key).map(PathBuf::from).map_err(err);
+    let source = Q1ExpandSource::open(&env_path("HY4_Q1_EXPAND_PACK")?)?;
+    let projection = ProjectionPrefillSource::open(
+        &env_path("HY4_W18_PROJECTION_BUNDLE")?,
+        &env_path("HY4_W18_MOCK_ALLOWLIST")?,
+        64,
+    )?;
+    with_slice(|weights, packs, layers| {
+        assert!(layers >= 3);
+        mock::reset();
+        cublaslt::mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).map_err(err)?;
+        let other = Context::with_driver(mock::driver(), 1).map_err(err)?;
+        let before = mock::allocated_bytes();
+        let mut expand = Some(source.load(&ctx)?);
+        let _rank1 = source.load(&other)?;
+        assert_eq!(mock::allocated_bytes(), before);
+        mock::set_function_registers("hy4_q1_expand_kv_v1", 60);
+        assert!(source.load(&other).err().unwrap().contains("attributes differ"));
+        mock::set_function_registers("hy4_q1_expand_kv_v1", 61);
+
+        let stream = ctx.stream().map_err(err)?;
+        let layout = CacheLayout::new(16384, 16, 0, 64).map_err(err)?;
+        let weights = Weights::load(&ctx, &stream, weights, &(0..3))?;
+        let mut dev = RankDevice::new(
+            &ctx,
+            stream,
+            0,
+            &layout,
+            weights,
+            Kernels::load(&ctx, packs, MathMode::ReuseKvPrefillStrictQ1)?,
+            Blas::with_library(&ctx, cublaslt::mock::library()).map_err(err)?,
+        )?;
+        dev.projection_prefill = Some(projection.load(&ctx)?);
+        let mut attention = Attention::new(&dev, 32)?;
+        let x = ctx.allocate::<u16>(32 * 3072).map_err(err)?;
+        let out = ctx.allocate::<u16>(32 * 3072).map_err(err)?;
+        let mut store = CacheStore::new(layout.clone(), layout.device_bytes()).map_err(err)?;
+        let (slot, _) = store.open(&mut MetadataOnly, 0, &[]).map_err(err)?;
+        let mut committed = 0;
+        let mut hits = [0; 2];
+        for (past, rows, prefill) in [
+            (0, 32, true),
+            (31, 1, true),
+            (31, 1, false),
+            (31, 6, false),
+            (62, 5, false),
+            (505, 6, false),
+            (510, 6, false),
+            (2043, 6, false),
+            (2047, 6, false),
+            (2053, 3, false),
+            (2055, 1, false),
+            (4111, 2, false),
+        ] {
+            while committed < past {
+                let n = (past - committed).min(64);
+                let t = store.begin_prefill(&mut MetadataOnly, slot, &vec![42; n]).map_err(err)?;
+                store.finish(&mut MetadataOnly, t, Decision::Prefill).map_err(err)?;
+                committed += n;
+            }
+            let ticket = if prefill {
+                store.begin_prefill(&mut MetadataOnly, slot, &vec![42; rows])
+            } else {
+                store.begin_verify(&mut MetadataOnly, slot, 42, &vec![42; rows - 1])
+            }.map_err(err)?;
+            let plan = store.target(ticket).map_err(err)?;
+            for independent in [false, true].into_iter().filter(|independent| !prefill || !independent) {
+                dev.independent_q1 = independent;
+                for (rank_case, layer) in [0, 2].into_iter().enumerate() {
+                    let indexed = layer == 0;
+                    let heads = if indexed { 32 } else { 64 };
+                    attention.forward(&dev, layer, &plan, &x, &out)?;
+                    dev.stream.synchronize().map_err(err)?;
+                    let mut records = Vec::new();
+                    for enabled in [false, true] {
+                        if enabled {
+                            dev.q1_expand = expand.take();
+                        }
+                        let bytes = mock::allocated_bytes();
+                        mock::clear_calls();
+                        mock::clear_launches();
+                        attention.forward(&dev, layer, &plan, &x, &out)?;
+                        dev.stream.synchronize().map_err(err)?;
+                        assert_eq!(mock::allocated_bytes(), bytes);
+                        assert!(!mock::calls().contains(&Operation::MemoryAllocate));
+                        records.push((mock::launches(), mock::calls()));
+                    }
+                    expand = dev.q1_expand.take();
+                    let [(off, off_ops), (on, on_ops)]: [_; 2] = records.try_into().unwrap();
+                    assert_eq!(off_ops, on_ops, "copy or synchronization changed");
+                    assert_eq!(off.len(), on.len());
+                    let mut query = 0;
+                    for (old, new) in off.iter().zip(&on) {
+                        if old.name != "hy4_fidelity_expand_kv" {
+                            assert_eq!(old, new);
+                            continue;
+                        }
+                        assert!(rows == 1 || independent);
+                        let context = past + query + 1;
+                        let visible = visible_tokens(indexed, context - 1);
+                        let in_range = (32..=64).contains(&visible)
+                            || if indexed { (2045..=2048).contains(&visible) } else { visible >= 511 };
+                        if in_range {
+                            assert_eq!(new.name, "hy4_q1_expand_kv_v1");
+                            assert_eq!(new.grid, [visible.div_ceil(16) as u32, heads, 7]);
+                            assert_eq!(new.block, [128, 1, 1]);
+                            assert_eq!(new.shared_memory_bytes, 0);
+                            assert_eq!(new.arguments[..3], old.arguments[..3]);
+                            assert_eq!(new.arguments[3..], [visible as u64, context as u64]);
+                            hits[rank_case] += 1;
+                        } else {
+                            assert_eq!(old, new);
+                        }
+                        query += 1;
+                    }
+                    if rows == 1 || independent {
+                        assert_eq!(query, rows);
+                        assert_eq!(on.iter().filter(|l| l.name == "hy4_direct_q1_attention").count(), rows);
+                    } else {
+                        assert_eq!(query, 0);
+                        if prefill {
+                            assert!(on.iter().any(|l| l.name.starts_with("hy4_ordered_bf16_m")));
+                        }
+                    }
+                }
+            }
+            store.discard(ticket).map_err(err)?;
+        }
+        assert!(hits.into_iter().all(|hits| hits > 0));
+        Ok(())
+    })
+}

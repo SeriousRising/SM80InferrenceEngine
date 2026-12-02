@@ -733,6 +733,15 @@ impl Function<'_> {
         self.driver
             .function_get_attribute(self.handle, ffi::FUNCTION_ATTRIBUTE_NUM_REGS)
     }
+
+    pub(crate) fn launch_attributes(&self) -> Result<(i32, i32, i32, i32, i32)> {
+        let get = |attribute| self.driver.function_get_attribute(self.handle, attribute);
+        Ok((get(ffi::FUNCTION_ATTRIBUTE_BINARY_VERSION)?,
+            get(ffi::FUNCTION_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?,
+            get(ffi::FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES)?,
+            get(ffi::FUNCTION_ATTRIBUTE_LOCAL_SIZE_BYTES)?,
+            self.num_registers()?))
+    }
 }
 
 /// Thread interaction mode of a stream capture (`CUstreamCaptureMode`).
