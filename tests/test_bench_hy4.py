@@ -1887,6 +1887,38 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from frozen"):
                 b.decode_trace({**row, field: {**identity, "handback_sha256": "0" * 64}}, sample, run)
 
+            rows = []
+            for sample in b.sample_iter(run):
+                row = trace_row(sample, run) | b.target_trace_contract(service)
+                row["prefill_forwards"] = copy.deepcopy(forwards)
+                for step in row["rounds"]:
+                    step.update(verification_policy="batch", target_forward_rows=[step["verify_rows"]])
+                sample["greedy_id_parity"] = True
+                rows.append(row)
+            trace_path = self.directory / "packed.jsonl"
+            report_path = self.directory / "packed-output.json"
+            raw_path = self.directory / f"packed-{cell}.json"
+            b.write_json(raw_path, run)
+
+            def analyze(expected_exit):
+                trace_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                self.assertEqual(b.main(["--analyze", str(raw_path), "--trace", str(trace_path),
+                                         "--output", str(report_path)]), expected_exit)
+                report = b.read_json(report_path)
+                self.assertTrue(all(s["trace"]["rounds"] for s in b.sample_iter(report)))
+                return report["summary"][cell]["packed_consumer_coverage"], report
+
+            state = "selected" if any(total) else "fallback"
+            counts, _ = analyze(int(state != "selected"))
+            self.assertEqual(counts[state], len(rows))
+            del rows[-1]["prefill_forwards"][-1][calls]
+            counts, report = analyze(1)
+            self.assertEqual(counts[state], len(rows) - 1)
+            self.assertEqual(counts["insufficient"], 1)
+            self.assertIsNone(report["summary"][cell]["aggregate_end_to_end_tok_s"])
+            self.assertEqual([s["trace"]["packed_consumer_coverage"]["state"] for s in b.sample_iter(report)],
+                             [state] * (len(rows) - 1) + ["insufficient"])
+
     def test_independent_q1_has_one_physical_ticket_without_claiming_operator_passes(self):
         self.server.frozen.update(verification_policy="independent-q1", fidelity=True, strict_q1=False, tiled_prefill=False)
         b.write_json(self.frozen, self.server.frozen)
