@@ -428,16 +428,23 @@ def verify_leg(evidence, leg, stage, required, complete):
     return receipt["sha256"]
 
 
-def wave_boundary(evidence, path, bounds):
+def wave_boundary(evidence, path, bounds, process, previous_utc):
     row = evidence.load(path)
     health = row["health"]
     cards = row["gpu_rows"]
+    wall = unix_ns(utc(row["utc"]))
+    mono = row["monotonic_ns"]
     require(health["status"] == "ok" and health["busy"] is False and health["inflight"] == 0
             and [gpu[0] for gpu in cards] == ["0", "1"] and all(float(gpu[4]) == 175 for gpu in cards)
-            and type(row["monotonic_ns"]) is int
-            and bounds[0] <= unix_ns(utc(row["utc"])) <= bounds[1],
+            and type(mono) is int and process["native_listener_ready_unix_ns"] <= wall <= bounds[1],
             "wave boundary has a busy listener or wrong GPU ordinals or power")
-    return row["monotonic_ns"] / 1e9
+    # The VM records UTC (microsecond precision) and CLOCK_MONOTONIC at each idle boundary.
+    # Project both ends of the same worker's lifetime from that pair onto the guard clock.
+    offset = wall - mono
+    require(previous_utc <= wall and bounds[0] <= offset + process["launch_monotonic_ns"] + 999
+            and offset + process["owners_released_monotonic_ns"] <= bounds[1] + 999,
+            "wave UTC chronology or worker lifetime falls outside the guarded operator window")
+    return mono / 1e9, wall
 
 
 def replay_wave(evidence, wave, name, calls, work, process, last, released, *, routes, codec=None):
@@ -646,6 +653,7 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
         observed_responses = set()
         last = record["first_health_monotonic_ns"] / 1e9
         release = record["owners_released_monotonic_ns"] / 1e9
+        last_utc = record["native_listener_ready_unix_ns"]
         missing_wave = False
         for name in stage["workloads"]:
             work = works[name]
@@ -672,11 +680,12 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
                 relative = path.relative_to(leg).as_posix()
                 observed_waves.add(relative)
                 require(sealed is None or relative in sealed, "unsealed completed wave")
-                wave_bounds = record["native_listener_ready_unix_ns"], bounds[1]
-                before = wave_boundary(evidence, wave / "before.json", wave_bounds)
+                before, last_utc = wave_boundary(evidence, wave / "before.json", bounds, record, last_utc)
                 after_path = wave / "after.json"
                 bounded = after_path.is_file()
-                after = wave_boundary(evidence, after_path, wave_bounds) if bounded else release
+                after = release
+                if bounded:
+                    after, last_utc = wave_boundary(evidence, after_path, bounds, record, last_utc)
                 require(last <= before < after <= release and (bounded or sealed is None),
                         "wave idle boundaries overlap, fall outside the process or are incomplete")
                 last_owned = record["last_owned_sample_monotonic_ns"] / 1e9

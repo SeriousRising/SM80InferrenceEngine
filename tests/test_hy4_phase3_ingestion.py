@@ -21,6 +21,25 @@ CPU_ATTEMPT = os.environ.get("HY4_PHASE3_TEST_CPU_ATTEMPT")
 
 
 class QualificationTests(unittest.TestCase):
+    def test_wave_clock_places_the_worker_inside_the_operator_window(self):
+        ns = 1_000_000_000
+        record = {"launch_monotonic_ns": ns, "owners_released_monotonic_ns": 21 * ns,
+                  "native_listener_ready_unix_ns": 101 * ns}
+        row = {"utc": "1970-01-01T00:01:50+00:00", "monotonic_ns": 11 * ns,
+               "gpu_rows": [["0", "P0", 50, 100, 175], ["1", "P0", 50, 100, 175]],
+               "health": {"status": "ok", "busy": False, "inflight": 0}}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            evidence = ingestion.Evidence(baseline.Archive(root), None)
+            boundary = root / "before.json"
+            profile_b.write(boundary, row)
+            bounds = (99 * ns, 121 * ns)
+            self.assertEqual(ingestion.wave_boundary(evidence, boundary, bounds, record, 105 * ns),
+                             (11.0, 110 * ns))
+            for window, previous in (((99 * ns, 115 * ns), 105 * ns), (bounds, 111 * ns)):
+                with self.assertRaisesRegex(ValueError, "wave UTC chronology or worker lifetime"):
+                    ingestion.wave_boundary(evidence, boundary, window, record, previous)
+
     def test_owner_journal_binds_both_cards_to_the_worker_through_readiness(self):
         cards = [["0", "first"], ["1", "second"]]
         argv = ["/guard/work-A/serve", "--instance-id", "/guard/work-A/leg"]
