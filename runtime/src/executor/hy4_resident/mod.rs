@@ -50,7 +50,7 @@ pub const MATH_VERSION: &str = "hy4-serving-v1";
 pub use direct_q1::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
 pub(crate) use index_scores::{IndexScoresSource, ScoreDispatches};
 pub(crate) use kernels::validate_index_score_controls;
-pub(crate) use ordered_expert_prefill::{OrderedExpertPrefillSource, OrderedExpertWidths};
+pub(crate) use ordered_expert_prefill::{OrderedExpertPrefillSource, OrderedExpertWidths, Pack32ExpertSource};
 pub(crate) use ordered_projection_prefill::{ProjectionPrefillSource, ProjectionQ1Source};
 pub(crate) use ordered_head_singleton::OrderedHeadSingletonSource;
 pub(crate) use q1_expand::Q1ExpandSource;
@@ -180,6 +180,7 @@ pub enum HeadRows {
 pub(crate) struct PairedForward {
     pub logits: [Vec<f32>; 2],
     pub ordered_expert_dispatches: [[usize; 2]; 2],
+    pub pack32_expert_dispatches: [[usize; 2]; 2],
     pub score_dispatches: [[ScoreDispatches; 2]; 2],
     pub handoffs: [Option<PrefillHandoff>; 2],
 }
@@ -828,6 +829,7 @@ impl<'c> ResidentTarget<'c> {
         ordered_ihc: Option<&ordered_ihc::OrderedIhcSource>,
         index_scores: Option<&IndexScoresSource>,
         pp_prefill: Option<&PpPrefillSource>,
+        pack32_expert: Option<&Pack32ExpertSource>,
     ) -> Result<Self, String> {
         if projection.is_none()
             && projection_q1.is_none()
@@ -837,6 +839,7 @@ impl<'c> ResidentTarget<'c> {
             && ordered_ihc.is_none()
             && index_scores.is_none()
             && pp_prefill.is_none()
+            && pack32_expert.is_none()
         {
             return Self::load_with_draft(ctx, config, layout, rank1_draft_bytes);
         }
@@ -849,6 +852,9 @@ impl<'c> ResidentTarget<'c> {
         }
         if ordered_expert.is_some() && !mode.ordered() {
             return Err("Hy4 ordered expert prefill requires ordered target arithmetic".into());
+        }
+        if pack32_expert.is_some() && !mode.ordered() {
+            return Err("Hy4 ordered Pack32 singleton expert requires ordered target arithmetic".into());
         }
         if ordered_head.is_some() && !mode.ordered() {
             return Err("Hy4 ordered singleton head requires ordered target arithmetic".into());
@@ -864,6 +870,11 @@ impl<'c> ResidentTarget<'c> {
         }).transpose()?;
         let experts = ordered_expert.map(|source| {
             startup::timed("ordered_expert_prefill_load", || -> Result<_, String> {
+                Ok([source.load(ctx[0])?, source.load(ctx[1])?])
+            })
+        }).transpose()?;
+        let pack32 = pack32_expert.map(|source| {
+            startup::timed("pack32_expert_load", || -> Result<_, String> {
                 Ok([source.load(ctx[0])?, source.load(ctx[1])?])
             })
         }).transpose()?;
@@ -920,6 +931,14 @@ impl<'c> ResidentTarget<'c> {
                 rank.graph.ordered_expert_prefill = Some(kernel);
             }
         }
+        if let Some(kernels) = pack32 {
+            for (rank, kernel) in target.ranks.iter_mut().zip(kernels) {
+                if !rank.graph.moe.pack32_compatible {
+                    return Err("Hy4 ordered Pack32 singleton expert requires the qualified W9 fidelity cubin".into());
+                }
+                rank.graph.pack32_expert = Some(kernel);
+            }
+        }
         Ok(target)
     }
 
@@ -929,6 +948,10 @@ impl<'c> ResidentTarget<'c> {
 
     pub(crate) fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
         self.ranks.each_ref().map(|rank| rank.graph.ordered_expert_dispatches)
+    }
+
+    pub(crate) fn last_pack32_expert_dispatches(&self) -> [usize; 2] {
+        self.ranks.each_ref().map(|rank| rank.graph.pack32_expert_dispatches)
     }
 
     /// Checks both devices before uploading either rank. The draft's authenticated
@@ -1402,6 +1425,17 @@ impl<'c> ResidentTarget<'c> {
         self.forward_pair_lanes::<true, _>(a, b, heads, enter, |_, _, _, _| Ok(()))
     }
 
+    pub(crate) fn forward_verify_pair_scoped<G>(
+        &mut self,
+        a: &TargetPlan<'_>,
+        b: &TargetPlan<'_>,
+        head: HeadRows,
+        enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<([Vec<f32>; 2], [[usize; 2]; 2]), String> {
+        self.forward_pair_lanes::<true, _>(a, b, [head; 2], enter, |_, _, _, _| Ok(()))
+            .map(|forward| (forward.logits, forward.pack32_expert_dispatches))
+    }
+
     fn forward_pair_lanes<const CHECK_FINITE: bool, G>(
         &mut self,
         a: &TargetPlan<'_>,
@@ -1436,6 +1470,7 @@ impl<'c> ResidentTarget<'c> {
             }
             // Each rank resets this counter when it starts the next ticket.
             let counts_a = self.last_ordered_expert_dispatches();
+            let pack32_a = self.last_pack32_expert_dispatches();
             let scores_a = self.last_score_dispatches();
             {
                 let _scope = enter(b.ticket(), 0);
@@ -1454,6 +1489,7 @@ impl<'c> ResidentTarget<'c> {
             Ok(PairedForward {
                 logits: [out_a, out_b],
                 ordered_expert_dispatches: [counts_a, self.last_ordered_expert_dispatches()],
+                pack32_expert_dispatches: [pack32_a, self.last_pack32_expert_dispatches()],
                 score_dispatches: [scores_a, self.last_score_dispatches()],
                 handoffs: [handoff_a, handoff_b],
             })

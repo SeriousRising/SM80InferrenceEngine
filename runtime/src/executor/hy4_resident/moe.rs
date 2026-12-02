@@ -218,6 +218,7 @@ pub(super) struct MoeKernels<'ctx> {
     sms: u32,
     grid: u32,
     fidelity: bool,
+    pub(super) pack32_compatible: bool,
 }
 
 impl<'ctx> MoeKernels<'ctx> {
@@ -267,6 +268,10 @@ impl<'ctx> MoeKernels<'ctx> {
             .into());
         }
         let images = verify_cubins(path, manifest.kernels.iter())?;
+        let pack32_compatible = fidelity && specs.get(Op::FidelityExpert.abi().0).is_some_and(|spec| {
+            spec.sha256.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+                == super::ordered_expert_prefill::PACK32_CONTROL
+        });
         let mut modules = HashMap::new();
         let mut funcs = Vec::with_capacity(Op::ALL.len());
         for &op in entries {
@@ -299,6 +304,7 @@ impl<'ctx> MoeKernels<'ctx> {
             sms,
             grid: sms * if two_fit { 2 } else { 1 },
             fidelity,
+            pack32_compatible,
         })
     }
 
@@ -1056,7 +1062,7 @@ impl<'ctx> Projection<'ctx> {
         c: &DeviceBuffer<'ctx, u16>,
         m: usize,
         top: usize,
-        ordered_expert: Option<&Function<'ctx>>,
+        ordered_expert: Option<super::ordered_expert_prefill::ExpertProjection<'_, 'ctx>>,
     ) -> Checked<()> {
         if kernels.fidelity {
             let args = [
@@ -1071,10 +1077,10 @@ impl<'ctx> Projection<'ctx> {
             ];
             let pairs = (m * top) as u32;
             if let Some(expert) = ordered_expert {
-                use super::ordered_expert_prefill::{THREADS, TILE};
+                use super::ordered_expert_prefill::THREADS;
                 stream.launch(
-                    expert,
-                    LaunchConfig::new([(L / TILE) as u32, pairs, 1], [THREADS, 1, 1], 0),
+                    expert.function,
+                    LaunchConfig::new([(L / expert.tile) as u32, pairs, 1], [THREADS, 1, 1], 0),
                     &args,
                 )?;
                 return Ok(());
@@ -1228,7 +1234,7 @@ impl<'ctx> MoeLayer<'ctx> {
         x: &DeviceBuffer<'ctx, u16>,
         out: &DeviceBuffer<'ctx, u16>,
         rows: usize,
-        ordered_expert: Option<&Function<'ctx>>,
+        ordered_expert: Option<super::ordered_expert_prefill::ExpertProjection<'_, 'ctx>>,
     ) -> Result<usize, String> {
         self.forward_observed::<false>(
             stream, kernels, workspace, x, out, rows, ordered_expert, |_, _, _, _| Ok(()),
@@ -1268,7 +1274,7 @@ impl<'ctx> MoeLayer<'ctx> {
         x: &DeviceBuffer<'ctx, u16>,
         out: &DeviceBuffer<'ctx, u16>,
         rows: usize,
-        ordered_expert: Option<&Function<'ctx>>,
+        ordered_expert: Option<super::ordered_expert_prefill::ExpertProjection<'_, 'ctx>>,
         mut observe: impl FnMut(&'static str, &DeviceBuffer<'ctx, u16>, usize, usize) -> Checked<()>,
     ) -> Result<usize, String> {
         workspace.clear_routing_union();
@@ -1531,6 +1537,7 @@ mod tests {
             sms: 74,
             grid: 148,
             fidelity: false,
+            pack32_compatible: false,
         }
     }
 

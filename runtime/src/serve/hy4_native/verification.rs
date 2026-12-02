@@ -140,6 +140,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         step: Step<P::Work>,
         logits: Vec<f32>,
         experts: Option<Vec<Vec<u16>>>,
+        pack32_launches: [usize; 2],
     ) -> Result<(), ApiError> {
         let inputs = lane.next_inputs();
         let index = lane.outcome.emitted.len();
@@ -200,6 +201,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             lane.forwards.push(ForwardTrace {
                 rows: width,
                 experts,
+                pack32_launches,
             });
         }
         Ok(())
@@ -265,8 +267,8 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             } else {
                 (None, None)
             };
-            let [al, bl] = match result {
-                Ok(logits) => logits,
+            let ([al, bl], [ap, bp]) = match result {
+                Ok(forward) => forward,
                 Err(error) => {
                     let left = self.cache.discard(a.ticket);
                     let right = self.cache.discard(b.ticket);
@@ -274,11 +276,11 @@ impl<T: Target, P: Profiling> Backend<T, P> {
                     return Err(internal(error));
                 }
             };
-            if let Err(error) = self.finish_step(left, a, al, ae) {
+            if let Err(error) = self.finish_step(left, a, al, ae, ap) {
                 self.cache.discard(b.ticket).map_err(internal)?;
                 return Err(error);
             }
-            self.finish_step(right, b, bl, be)
+            self.finish_step(right, b, bl, be, bp)
         } else {
             if capture {
                 self.target.set_routing_trace(true);
@@ -302,7 +304,10 @@ impl<T: Target, P: Profiling> Backend<T, P> {
                 None
             };
             match result {
-                Ok(logits) => self.finish_step(left, a, logits, experts),
+                Ok(logits) => {
+                    let launches = self.target.last_pack32_expert_dispatches();
+                    self.finish_step(left, a, logits, experts, launches)
+                }
                 Err(error) => {
                     self.cache.discard(a.ticket).map_err(internal)?;
                     Err(internal(error))

@@ -75,6 +75,7 @@ pub(super) struct Trace {
     index_scores: Option<serde_json::Value>,
     q1_expand: Option<serde_json::Value>,
     ordered_expert: Option<serde_json::Value>,
+    pack32_expert: Option<Value>,
     strict_q1: bool,
     arithmetic: &'static str,
     draft_arithmetic: Option<&'static str>,
@@ -94,6 +95,7 @@ pub(super) struct RequestTrace {
     prefill_step_rows: Vec<usize>,
     prefill_forwards: Vec<PrefillForward>,
     ordered_expert_dispatches: std::collections::BTreeMap<usize, [usize; 2]>,
+    pack32_expert_dispatches: Option<[usize; 2]>,
     pub prefill_proposal_count: usize,
     rounds: Vec<Value>,
     outputs: Vec<i32>,
@@ -143,6 +145,7 @@ pub(super) enum RoundTiming {
 pub(super) struct ForwardTrace {
     pub rows: usize,
     pub experts: Option<Vec<Vec<u16>>>,
+    pub pack32_launches: [usize; 2],
 }
 
 impl Trace {
@@ -176,6 +179,7 @@ impl Trace {
             index_scores: None,
             q1_expand: None,
             ordered_expert: None,
+            pack32_expert: None,
             strict_q1,
             arithmetic,
             draft_arithmetic,
@@ -217,6 +221,11 @@ impl Trace {
         self
     }
 
+    pub fn with_pack32_expert(mut self, identity: Option<Value>) -> Self {
+        self.pack32_expert = identity;
+        self
+    }
+
     pub fn with_correction_graph(mut self, state: Option<(Value, bool)>) -> Self {
         self.correction_graph = state;
         self
@@ -234,6 +243,7 @@ impl Trace {
             prefill_step_rows: vec![],
             prefill_forwards: vec![],
             ordered_expert_dispatches: Default::default(),
+            pack32_expert_dispatches: self.pack32_expert.as_ref().map(|_| [0; 2]),
             prefill_proposal_count: 0,
             rounds: vec![],
             outputs: vec![],
@@ -293,6 +303,10 @@ impl Trace {
         }
         if let Some(identity) = &self.ordered_expert {
             record["ordered_expert_prefill"] = identity.clone();
+        }
+        if let Some(identity) = &self.pack32_expert {
+            record["ordered_expert_pack32"] = identity.clone();
+            record["ordered_expert_pack32_dispatches"] = json!(request.pack32_expert_dispatches);
         }
         record["ordered_expert_prefill_dispatches"] = json!(request.ordered_expert_dispatches
             .into_iter().map(|(rows, counts)| json!({"rows": rows, "launches_by_rank": counts}))
@@ -357,6 +371,15 @@ impl RequestTrace {
             "verify_rows":widths.iter().sum::<usize>(),"proposed_ids":drafts,"accepted":accepted,"emitted_ids":outcome.emitted,
             "next_proposal_count":outcome.next_drafts.len(),
             "elapsed_ms":ms,"group_timing":group});
+        if let Some(totals) = &mut self.pack32_expert_dispatches {
+            round["target_forward_pack32_launches_by_rank"] =
+                json!(forwards.iter().map(|f| f.pack32_launches).collect::<Vec<_>>());
+            for forward in forwards {
+                for (total, count) in totals.iter_mut().zip(forward.pack32_launches) {
+                    *total += count;
+                }
+            }
+        }
         if capture_experts {
             let steps: Vec<_> = forwards.iter().map(|f| f.experts.as_ref()).collect();
             round["target_forward_expert_ids_by_layer"] = json!(steps);

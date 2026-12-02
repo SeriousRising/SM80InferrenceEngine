@@ -116,6 +116,18 @@ ORDERED_EXPERT_FLAGS = {"--hy4-ordered-expert-prefill": ORDERED_EXPERT,
                         "--hy4-ordered-expert-prefill-w22": ORDERED_EXPERT_W22}
 ORDERED_EXPERT_FIELD = "ordered_expert_prefill"
 ORDERED_EXPERT_DISPATCHES = "ordered_expert_prefill_dispatches"
+PACK32_FLAG = "--hy4-ordered-expert-pack32-v1"
+PACK32_FIELD = "ordered_expert_pack32"
+PACK32_DISPATCHES = "ordered_expert_pack32_dispatches"
+PACK32_FORWARDS = "target_forward_pack32_launches_by_rank"
+PACK32 = {
+    "abi": "hy4-ordered-expert-pack32/v1", "architecture": "sm_80", "scope": "singleton_target_verify",
+    "entry": "hy4_singleton_expert_pack32_v1", "qualified_rows": [1], "latent_width": 1536, "top_k": 16,
+    "manifest_sha256": "fdefbd4cb62ef351b6fa2dc4b043731304d2020b76c6bbcd596a4ef12f0cc411",
+    "cubin_sha256": "a6e1ed12ceef87a797006d1c4d5b992ce346f9ab4743099a960a7617b3e36a14",
+    "w9_fidelity_cubin_sha256": "dbce8f8abfb6ead37538328f5390380493734b2578d18d59ee4b2cbc2276811c",
+    "source_commit": "900abe404158b8995d69b742ddd479c0dd47609c",
+}
 ORDERED_HEAD_FLAG = "--hy4-ordered-head-singleton-v1"
 ORDERED_HEAD_FIELD = "ordered_head_singleton"
 ORDERED_HEAD = {
@@ -139,7 +151,7 @@ PROPOSAL_HEAD = {
     "dfly_cubin_sha256": "be85d3dda8664f2990dc6d6807f9f6d43669da7bf18d574f757d4c04cbdc6ad0",
     "extra_tensor_workspace_bytes_per_rank": [0, 0],
 }
-SINGLETON_SELECTIONS = (ORDERED_HEAD_FIELD, ORDERED_IHC_FIELD, PROPOSAL_HEAD_FIELD)
+SINGLETON_SELECTIONS = (ORDERED_HEAD_FIELD, ORDERED_IHC_FIELD, PROPOSAL_HEAD_FIELD, PACK32_FIELD)
 INDEX_SCORE_FIELD = "index_scores_v1"
 INDEX_SCORE_FLAG = "--hy4-index-scores-v1"
 INDEX_SCORES = json.loads((ROOT / "runtime/src/package/hy4_index_scores_v1.json").read_text())
@@ -153,6 +165,7 @@ TARGET_SELECTIONS = {
     INDEX_SCORE_FIELD: (INDEX_SCORES, "candidate.cubin", None),
     ORDERED_IHC_FIELD: (ORDERED_IHC, "candidate.cubin", None),
     ORDERED_EXPERT_FIELD: (ORDERED_EXPERT, "ordered.cubin", None),
+    PACK32_FIELD: (PACK32, "ordered.cubin", None),
     ORDERED_HEAD_FIELD: (ORDERED_HEAD, "head.cubin", None),
     "ordered_projection_prefill": (ORDERED_PROJECTION, "projection.cubin", "allowlist_sha256"),
     "q1_expand_kv": (Q1_EXPANSION, "project.cubin", "selection_sha256"),
@@ -166,6 +179,7 @@ CORRECTION_GRAPH = {"scope": "dfly2_hidden_correction", "rank": 1, "kernel_nodes
                     "dfly_cubin_sha256": PROPOSAL_HEAD["dfly_cubin_sha256"]}
 TRACE_SELECTIONS = (*TARGET_SELECTIONS, PROPOSAL_HEAD_FIELD, GRAPH_FIELD)
 TARGET_PACK_FLAGS = {
+    PACK32_FIELD: (PACK32_FLAG,),
     INDEX_SCORE_FIELD: (INDEX_SCORE_FLAG,),
     ORDERED_HEAD_FIELD: (ORDERED_HEAD_FLAG,),
     ORDERED_IHC_FIELD: (ORDERED_IHC_FLAG,),
@@ -576,8 +590,11 @@ def check_target_variant(service):
                      else re.fullmatch("[0-9a-f]{64}", str(variant.get(selector)))
                      and artifacts.get(f"{field}/{selector}") == variant[selector])
                 and service.get("fidelity") is True
-                and (field not in ("ordered_projection_q1", ORDERED_HEAD_FIELD)
+                and (field not in ("ordered_projection_q1", ORDERED_HEAD_FIELD, PACK32_FIELD)
                      or service.get("verification_policy") in ("plain-q1", "serial-q1"))
+                and (field != PACK32_FIELD or (service.get("tiled_prefill") is False
+                    and any(name.startswith("moe/") and name.endswith(".cubin")
+                            and pin == PACK32["w9_fidelity_cubin_sha256"] for name, pin in artifacts.items())))
                 and (field != "q1_expand_kv" or service.get("strict_q1") is True)
                 and (field != INDEX_SCORE_FIELD or (service.get("ordered_prefill") is True
                      and all(artifacts.get(name) == pin for name, pin in INDEX_SCORE_CONTROLS.items()))),
@@ -804,6 +821,10 @@ def process_info(pid, url, procfs=Path("/proc")):
         require(argv[1] == "hy4" and fidelity, "ordered singleton head requires ordered Hy4 serving")
         selected[ORDERED_HEAD_FIELD] = selected_target_pack(
             ORDERED_HEAD_FIELD, path(ORDERED_HEAD_FLAG), None, artifacts)
+    if PACK32_FLAG in options:
+        require(argv[1] == "hy4" and fidelity and not math_mode["tiled_prefill"],
+                "Pack32 requires an ordered native target")
+        selected[PACK32_FIELD] = selected_target_pack(PACK32_FIELD, path(PACK32_FLAG), None, artifacts)
     if ORDERED_IHC_FLAG in options:
         require(argv[1] == "hy4" and fidelity and "--hy4-tiled-prefill" not in options,
                 "ordered iHC requires an ordered native target")
@@ -2054,6 +2075,33 @@ def checked_index_score_dispatches(row, service, sample=None):
     return totals
 
 
+def checked_pack32_dispatches(row, service):
+    selected = service.get(PACK32_FIELD) is not None
+    rounds = row.get("rounds") or []
+    if not selected and PACK32_DISPATCHES not in row and not any(PACK32_FORWARDS in r for r in rounds):
+        return None  # Older executables omit disabled selectors.
+    if selected:
+        require(isinstance(row.get("rounds"), list)
+                and row.get("verification_policy") in ("plain-q1", "serial-q1"),
+                "Pack32 requires actual plain or serial target forwards")
+    split = service.get("pp_split", 22)
+    per_forward = [3 * (split - 1), 3 * (42 - split)] if selected else [0, 0]
+    totals = [0, 0]
+    for r in rounds:
+        counts = r.get(PACK32_FORWARDS)
+        if not selected and counts is None:
+            continue
+        widths = r.get("target_forward_rows")
+        require(isinstance(widths, list) and (not selected or all(type(w) is int and w == 1 for w in widths)),
+                "invalid Pack32 target widths")
+        require(digest(counts) == digest([per_forward] * len(widths)),
+                "Pack32 launches differ from the actual per-rank target forwards")
+        totals = [total + len(widths) * launches for total, launches in zip(totals, per_forward)]
+    require(digest(row.get(PACK32_DISPATCHES, [0, 0] if not selected else None)) == digest(totals),
+            "Pack32 request launch totals differ from the target forwards")
+    return totals
+
+
 def decode_trace(row, s, run):
     """Only the linear DFly2 verify path. Group-wide and process-wide counters cannot populate these fields."""
     require(row.get("schema") == "hy4-rounds-v1" and row.get("instance_id") == run["instance_id"]
@@ -2098,6 +2146,7 @@ def decode_trace(row, s, run):
         require(service.get("verification_policy") in (None, "batch" if row["k"] else "plain-q1"),
                 "legacy batch executable disagrees with frozen verification policy")
     score_dispatches = checked_index_score_dispatches(row, service, s)
+    pack32_dispatches = checked_pack32_dispatches(row, service)
     if row.get("rounds") is None:
         return ids, None
     prefix = token_ids(row["prefill_output_ids"])
@@ -2145,6 +2194,7 @@ def decode_trace(row, s, run):
                        "target_forward_count": r.get("target_forward_count"),
                        "source_bound_verification_policy": ("batch" if proposed else "plain-q1") if source_bound else None,
                        "target_forward_expert_counts_by_layer": forward_counts,
+                       **({PACK32_FORWARDS: r[PACK32_FORWARDS]} if PACK32_FORWARDS in r else {}),
                        "next_proposal_count": prepared,
                        "emitted": len(committed), "elapsed_ms": timed(r["elapsed_ms"]) if r.get("elapsed_ms") is not None else None,
                        "group_id": group["group_id"] if group is not None else None,
@@ -2154,6 +2204,7 @@ def decode_trace(row, s, run):
     require(emitted == ids, "rounds do not account for the complete emitted ID sequence")
     return ids, {"rounds": rounds, "verification_policy": policy, "prefill_output_tokens": len(prefix),
                  **({"index_scores_by_rank": score_dispatches} if score_dispatches is not None else {}),
+                 **({PACK32_DISPATCHES: pack32_dispatches} if pack32_dispatches is not None else {}),
                  "source_bound_verification_build": LEGACY_BATCH_BUILD if source_bound else None,
                  "prefill_proposal_count": prefill_proposals,
                  "round_count": len(rounds), "mean_accepted_proposals": mean_field(rounds, "accepted"),
@@ -2664,6 +2715,13 @@ def summarize_run(run):
                     missing.add("request-linked ordered expert dispatch counts")
                 if service.get(INDEX_SCORE_FIELD) is not None and "index_scores_by_rank" not in (s.get("trace") or {}):
                     missing.add("request-linked IndexPool scorer dispatch counts")
+                if trace := s.get("trace"):
+                    try:
+                        checked_pack32_dispatches(trace, service)
+                    except ValueError as exc:
+                        issues.add(str(exc))
+                elif service.get(PACK32_FIELD) is not None:
+                    missing.add("request-linked Pack32 launch counts")
                 if target_contract and (s.get("target_mode_complete") is not True or not run.get("trace_sha256")
                         or s.get("target_mode_trace_sha256") != run["trace_sha256"]):
                     missing.add("request-linked verification policy, target arithmetic and enabled pack pins")

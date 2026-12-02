@@ -311,10 +311,12 @@ pub(super) struct Graph<'c> {
     engrams: BTreeMap<usize, Engram<'c>>,
     pub(super) attention: Attention<'c>,
     routed: BTreeMap<usize, MoeLayer<'c>>,
-    moe: MoeKernels<'c>,
+    pub(super) moe: MoeKernels<'c>,
     moe_workspace: MoeWorkspace<'c>,
     pub(super) ordered_expert_prefill: Option<super::ordered_expert_prefill::OrderedExpertPrefill<'c>>,
     pub(super) ordered_expert_dispatches: usize,
+    pub(super) pack32_expert: Option<crate::cuda::Function<'c>>,
+    pub(super) pack32_expert_dispatches: usize,
     pub(super) scratch: LayerScratch<'c>,
 }
 
@@ -340,6 +342,8 @@ impl<'c> Graph<'c> {
             moe_workspace: MoeWorkspace::new(dev.ctx, rows)?,
             ordered_expert_prefill: None,
             ordered_expert_dispatches: 0,
+            pack32_expert: None,
+            pack32_expert_dispatches: 0,
             scratch: LayerScratch::new(dev.ctx, dev.rank, rows)?,
         };
         crate::hy4_startup::timed("existing_graph_stream_sync", || dev.stream.synchronize())
@@ -374,6 +378,7 @@ impl<'c> Graph<'c> {
         mut after_layer: impl FnMut(usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
     ) -> Result<(), String> {
         self.ordered_expert_dispatches = 0;
+        self.pack32_expert_dispatches = 0;
         dev.score_dispatches.set(Default::default());
         self.moe_workspace.set_routing_trace(routing.is_some());
         let grams: Vec<_> = plan.rows().iter().map(|row| row.ngram).collect();
@@ -384,6 +389,10 @@ impl<'c> Graph<'c> {
         let ordered_expert = self.ordered_expert_prefill.as_ref().and_then(|selector| {
             selector.for_ticket(rows, plan.is_verification(), independent_q1)
         });
+        use super::ordered_expert_prefill::{ExpertProjection, PACK32_TILE, pack32_eligible};
+        let pack32 = self.pack32_expert.as_ref()
+            .filter(|_| pack32_eligible(rows, plan.is_verification(), independent_q1))
+            .map(|function| ExpertProjection { function, tile: PACK32_TILE });
         let s = &self.scratch;
         for i in self.span.clone() {
             let layer = format!("model.layers.{i}");
@@ -458,11 +467,15 @@ impl<'c> Graph<'c> {
                 } else {
                     routed.forward_with_expert(
                         &dev.stream, &self.moe, &mut self.moe_workspace, &s.hidden, &s.block,
-                        rows, ordered_expert,
+                        rows, pack32.or(ordered_expert),
                     )
                 };
-                self.ordered_expert_dispatches +=
-                    dispatches.map_err(|e| format!("{layer} routed FFN: {e}"))?;
+                let dispatches = dispatches.map_err(|e| format!("{layer} routed FFN: {e}"))?;
+                if pack32.is_some() {
+                    self.pack32_expert_dispatches += dispatches;
+                } else {
+                    self.ordered_expert_dispatches += dispatches;
+                }
                 if let Some(report) = routing.as_deref_mut() {
                     report.push(self.moe_workspace.take_routing_union());
                 }

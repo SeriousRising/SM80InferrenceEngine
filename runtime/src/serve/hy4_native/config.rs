@@ -37,6 +37,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-dfly-proposal-head-qualification-sha256 HEX
 --hy4-ordered-expert-prefill DIR  use the W20 SM80 image for qualified ordered multirow routed projections
 --hy4-ordered-expert-prefill-w22 DIR  use the W20 image with the additional W22-qualified widths (32 and 48)
+--hy4-ordered-expert-pack32-v1 DIR     use the qualified SM80 Pack32 image for ordered singleton target decode (default off)
 --hy4-reuse-kv-prefill        use experimental KV reuse for multirow ordered prefill (default off)
                               requires both pinned prefill packs under --packs, including for dry runs
 --hy4-fidelity                use ordered target arithmetic (default off, incompatible with tiled prefill)
@@ -216,6 +217,7 @@ pub(super) struct Options {
     pub ordered_ihc: Option<crate::executor::hy4_resident::ordered_ihc::OrderedIhcSource>,
     pub q1_expand: Option<crate::executor::hy4_resident::Q1ExpandSource>,
     pub ordered_expert_prefill: Option<crate::executor::hy4_resident::OrderedExpertPrefillSource>,
+    pub pack32_expert: Option<crate::executor::hy4_resident::Pack32ExpertSource>,
     pub strict_q1: bool,
     pub fidelity: bool,
     pub prefixes: usize,
@@ -330,6 +332,7 @@ impl Options {
         let mut strict_q1 = false;
         let mut q1_expand = None;
         let mut ordered_expert_prefill = None;
+        let mut pack32_expert = None;
         let mut fidelity = false;
         let mut prefixes = 0;
         let mut pipeline = None;
@@ -389,6 +392,11 @@ impl Options {
                         });
                     }
                     ordered_expert_prefill = Some((widths, dir, flag));
+                }
+                "--hy4-ordered-expert-pack32-v1" => {
+                    if pack32_expert.replace(PathBuf::from(value()?)).is_some() {
+                        return Err(format!("supply {flag} at most once"));
+                    }
                 }
                 "--hy4-ordered-projection-prefill" => {
                     if projection_prefill.replace(PathBuf::from(value()?)).is_some() {
@@ -722,6 +730,13 @@ impl Options {
         if verification == VerificationPolicy::IndependentQ1 && !fidelity {
             return Err("independent-q1 requires ordered target arithmetic (--hy4-fidelity or --hy4-ordered-prefill)".into());
         }
+        let pack32_expert = match pack32_expert {
+            None => None,
+            Some(dir) if fidelity && matches!(verification, VerificationPolicy::PlainQ1 | VerificationPolicy::SerialQ1) => {
+                Some(crate::executor::hy4_resident::Pack32ExpertSource::open(&dir)?)
+            }
+            Some(_) => return Err("--hy4-ordered-expert-pack32-v1 requires ordered target arithmetic and ordinary or serial-q1 decode".into()),
+        };
         let projection_q1 = match projection_q1 {
             None => None,
             Some(dir) if fidelity && matches!(verification, VerificationPolicy::PlainQ1 | VerificationPolicy::SerialQ1) => {
@@ -793,6 +808,7 @@ impl Options {
             pp_prefill,
             q1_expand,
             ordered_expert_prefill,
+            pack32_expert,
             strict_q1,
             fidelity,
             prefixes,

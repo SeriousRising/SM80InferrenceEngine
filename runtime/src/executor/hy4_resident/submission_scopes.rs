@@ -180,6 +180,123 @@ fn env_string(key: &str) -> Result<String, String> {
 }
 
 #[test]
+#[ignore = "requires authenticated L0..2/L41 and DFly2 slices, W22 serving packs, and the Pack32 release; uses the CUDA mock"]
+fn pack32_trained_pair_preserves_router_operands_and_dispatch_scope() -> Result<(), String> {
+    use super::ordered_expert_prefill::{ENTRY, PACK32_ENTRY};
+    use crate::executor::sample::Sampling;
+    use crate::hy4_dfly::{DflyKernelPack, DflyModel, ResidentDfly};
+
+    let source = Pack32ExpertSource::open(Path::new(&env_string("PACK32_EXPERT")?))?;
+    let prefill = OrderedExpertPrefillSource::open(
+        Path::new(&env_string("MOCK_ORDERED_EXPERT")?), OrderedExpertWidths::W22,
+    )?;
+    let draft_model = DflyModel::load(
+        Path::new(&env_string("DFLY_PACKAGE")?),
+        &env_string("DFLY_MANIFEST_SHA256")?,
+        Path::new(&env_string("CHECKPOINT")?),
+    )?;
+    let draft_pack = DflyKernelPack::open(
+        Path::new(&env_string("DFLY_CUBIN")?), &env_string("DFLY_CUBIN_SHA256")?,
+    )?;
+    with_rank_pair(CacheLayout::new(16_384, 16, 0, 64).map_err(err)?, |mut target, mut store| {
+        let [a, b] = [120000, 42].map(|id| {
+            store.open(&mut target, 0, &[id]).unwrap().0
+        });
+        let ready = store.begin_prefill(&mut target, a, &[120000]).map_err(err)?;
+        let m1 = store.target(ready).map_err(err)?;
+        mock::clear_launches();
+        target.forward(&m1, HeadRows::Last)?;
+        let single_prefill = mock::launches();
+        for rank in &mut target.ranks {
+            assert!(rank.graph.moe.pack32_compatible);
+            rank.graph.pack32_expert = Some(source.load(rank.dev.ctx)?);
+            rank.graph.ordered_expert_prefill = Some(prefill.load(rank.dev.ctx)?);
+        }
+        mock::clear_launches();
+        target.forward(&m1, HeadRows::Last)?;
+        assert_eq!(target.last_pack32_expert_dispatches(), [0, 0]);
+        assert_eq!(mock::launches(), single_prefill);
+        store.finish(&mut target, ready, Decision::Prefill).map_err(err)?;
+
+        let ready = store.begin_prefill(&mut target, b, &[42; 32]).map_err(err)?;
+        mock::clear_launches();
+        target.forward(&store.target(ready).map_err(err)?, HeadRows::Last)?;
+        assert_eq!(target.last_ordered_expert_dispatches(), [6, 3]);
+        assert_eq!(target.last_pack32_expert_dispatches(), [0, 0]);
+        assert_eq!(mock::launches().iter().filter(|l| l.name == ENTRY).count(), 9);
+        store.finish(&mut target, ready, Decision::Prefill).map_err(err)?;
+
+        let ta = store.begin_verify(&mut target, a, 220, &[]).map_err(err)?;
+        let tb = store.begin_verify(&mut target, b, 221, &[]).map_err(err)?;
+        let plans = [store.target(ta).map_err(err)?, store.target(tb).map_err(err)?];
+        let pair = |target: &mut ResidentTarget<'_>| {
+            mock::clear_launches();
+            let mut ranges = vec![];
+            let (logits, counts) = target.forward_verify_pair_scoped(
+                &plans[0], &plans[1], HeadRows::All, |ticket, rank| {
+                    ranges.push((ticket, rank, mock::launches().len()));
+                },
+            )?;
+            assert_eq!(logits.map(|rows| rows.len()), [VOCAB; 2]);
+            Ok::<_, String>((counts, ranges, mock::launches()))
+        };
+        let (counts, ranges, candidate) = pair(&mut target)?;
+        assert_eq!(counts, [[6, 3]; 2]);
+        let selected = target.ranks.each_mut().map(|rank| rank.graph.pack32_expert.take());
+        let (counts, control_ranges, mut control) = pair(&mut target)?;
+        assert_eq!(counts, [[0, 0]; 2]);
+        assert_eq!(ranges, control_ranges);
+        for (i, (_, rank, start)) in ranges.iter().copied().enumerate() {
+            let end = ranges.get(i + 1).map_or(candidate.len(), |r| r.2);
+            let changed: Vec<_> = candidate[start..end].iter().filter(|l| l.name == PACK32_ENTRY).collect();
+            if changed.is_empty() {
+                assert_eq!(rank, 1); // The paired schedule also enters rank 1 for the head alone.
+                continue;
+            }
+            assert_eq!(changed.len(), [6, 3][rank]);
+            for trio in changed.chunks_exact(3) {
+                assert_eq!(trio.iter().map(|l| l.arguments[7]).collect::<Vec<_>>(), [16, 16, 1]);
+                assert!(trio.iter().all(|l| l.grid == [48, 16, 1] && l.block == [128, 1, 1]));
+                assert!(trio.iter().all(|l| l.arguments[4..6] == trio[0].arguments[4..6]));
+            }
+        }
+        for launch in &mut control {
+            if launch.name == "hy4_fidelity_expert" {
+                launch.name = PACK32_ENTRY.into();
+            }
+        }
+        assert_eq!(control, candidate);
+        for (rank, kernel) in target.ranks.iter_mut().zip(selected) {
+            rank.graph.pack32_expert = kernel;
+        }
+        mock::clear_launches();
+        target.forward_independent_q1_scoped(&plans[0], HeadRows::All, |_, _| ())?;
+        assert_eq!(target.last_pack32_expert_dispatches(), [0, 0]);
+        assert!(mock::launches().iter().all(|l| l.name != PACK32_ENTRY));
+        for ticket in [ta, tb] {
+            store.discard(ticket).map_err(err)?;
+        }
+
+        let batched = store.begin_verify(&mut target, a, 220, &[221, 222]).map_err(err)?;
+        mock::clear_launches();
+        target.forward(&store.target(batched).map_err(err)?, HeadRows::All)?;
+        assert_eq!(target.last_pack32_expert_dispatches(), [0, 0]);
+        assert!(mock::launches().iter().all(|l| l.name != PACK32_ENTRY));
+        store.discard(batched).map_err(err)?;
+
+        let (ctx, stream, _, _, _) = target.rank1_device();
+        let draft = ResidentDfly::load(&draft_model, ctx, stream, &draft_pack)?;
+        let ticket = store.begin_draft(a).map_err(err)?;
+        mock::clear_launches();
+        draft.propose(&target, &store.draft(ticket).map_err(err)?, 220, Sampling::GREEDY)?;
+        let launches = mock::launches();
+        assert!(!launches.is_empty() && launches.iter().all(|l| l.name != PACK32_ENTRY));
+        store.discard(ticket).map_err(err)?;
+        target.drain()
+    })
+}
+
+#[test]
 #[ignore = "requires authenticated L0..2/L41 slices, pinned reuse packs, and the frozen 14K prompt IDs; uses the CUDA mock"]
 fn large_prefill_submits_the_full_ticket_on_both_trained_rank_slices() -> Result<(), String> {
     let raw = fs::read(env_string("PREFILL_PROMPT_IDS")?).map_err(err)?;

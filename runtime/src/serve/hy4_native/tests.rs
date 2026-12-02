@@ -397,8 +397,9 @@ impl Target for TestTarget {
         head: HeadRows,
         independent_q1: bool,
         enter: impl FnMut(Ticket, usize) -> G,
-    ) -> Result<[Vec<f32>; 2], String> {
+    ) -> Result<([Vec<f32>; 2], [[usize; 2]; 2]), String> {
         self.pair(a, b, [head; 2], independent_q1, enter)
+            .map(|logits| (logits, [[0; 2]; 2]))
     }
     fn forward_prefill_pair<G>(
         &mut self,
@@ -410,6 +411,7 @@ impl Target for TestTarget {
         Ok(PairedForward {
             logits: self.pair(a, b, heads, false, enter)?,
             ordered_expert_dispatches: [[0; 2]; 2],
+            pack32_expert_dispatches: [[0; 2]; 2],
             score_dispatches: Default::default(),
             handoffs: [None; 2],
         })

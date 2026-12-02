@@ -88,11 +88,12 @@ impl Target for Device<'_> {
         head: HeadRows,
         independent_q1: bool,
         enter: impl FnMut(Ticket, usize) -> G,
-    ) -> Result<[Vec<f32>; 2], String> {
+    ) -> Result<([Vec<f32>; 2], [[usize; 2]; 2]), String> {
         if independent_q1 {
-            return self.target.forward_independent_q1_pair_scoped(a, b, head, enter);
+            return self.target.forward_independent_q1_pair_scoped(a, b, head, enter)
+                .map(|logits| (logits, [[0; 2]; 2]));
         }
-        self.target.forward_pair_scoped(a, b, head, enter)
+        self.target.forward_verify_pair_scoped(a, b, head, enter)
     }
     fn forward_prefill_pair<G>(
         &mut self,
@@ -125,6 +126,9 @@ impl Target for Device<'_> {
 
     fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
         self.target.last_ordered_expert_dispatches()
+    }
+    fn last_pack32_expert_dispatches(&self) -> [usize; 2] {
+        self.target.last_pack32_expert_dispatches()
     }
     fn has_drafter(&self) -> bool {
         self.draft.is_some()
@@ -291,6 +295,9 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         }
         if let Some(source) = &options.ordered_expert_prefill {
             identity["ordered_expert_prefill"] = source.identity();
+        }
+        if let Some(source) = &options.pack32_expert {
+            identity["ordered_expert_pack32"] = source.identity();
         }
         if let Some(source) = &options.q1_expand {
             identity["q1_expand_kv"] = source.identity();
@@ -537,6 +544,7 @@ fn start(
     let graph_identity = options.draft.as_ref().and_then(config::DraftConfig::correction_graph_identity);
     let expansion_identity = options.q1_expand.as_ref().map(|s| s.identity());
     let expert_identity = options.ordered_expert_prefill.as_ref().map(|s| s.identity());
+    let pack32_identity = options.pack32_expert.as_ref().map(|s| s.identity());
     if let Some(identity) = &projection_identity {
         plan["ordered_projection_prefill"] = identity.clone();
     }
@@ -554,6 +562,9 @@ fn start(
     }
     if let Some(identity) = &expert_identity {
         plan["ordered_expert_prefill"] = identity.clone();
+    }
+    if let Some(identity) = &pack32_identity {
+        plan["ordered_expert_pack32"] = identity.clone();
     }
     if let Some(identity) = &expansion_identity {
         plan["q1_expand_kv"] = identity.clone();
@@ -607,6 +618,7 @@ fn start(
                 options.ordered_ihc.as_ref(),
                 options.index_scores.as_ref(),
                 options.pp_prefill.as_ref(),
+                options.pack32_expert.as_ref(),
             )
         })?;
         let draft = if let Some(draft) = options.draft {
@@ -663,7 +675,7 @@ fn start(
                     projection_identity, projection_q1_identity, expansion_identity, expert_identity,
                     head_identity, ihc_identity,
                 ).with_dfly_proposal_head(proposal_head_identity).with_correction_graph(graph_state)
-                    .with_index_scores(index_scores_identity))
+                    .with_index_scores(index_scores_identity).with_pack32_expert(pack32_identity))
             })
             .transpose()?;
         if config.parallel_routed_upload || config.overlap_rank_host_verify {

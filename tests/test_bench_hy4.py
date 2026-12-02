@@ -282,7 +282,7 @@ class RunnerTests(unittest.TestCase):
             if k:
                 base += ["--hy4-verify", policy, "--dfly2-package", "draft", "--dfly2-manifest-sha256", "a"*64,
                          "--dfly2-cubin", "draft.cubin", "--dfly2-cubin-sha256", "b"*64]
-            for field in (b.ORDERED_HEAD_FIELD, b.ORDERED_IHC_FIELD):
+            for field in (b.ORDERED_HEAD_FIELD, b.ORDERED_IHC_FIELD, b.PACK32_FIELD):
                 flag, = b.TARGET_PACK_FLAGS[field]
                 pins, image, _ = b.TARGET_SELECTIONS[field]
                 for selected, args in ((False, [flag, "pack"]), (True, []), (True, [flag]), (True, [flag, ""]),
@@ -958,6 +958,11 @@ class RunnerTests(unittest.TestCase):
                         table = None
                         if field == b.ORDERED_HEAD_FIELD:
                             options = ["--hy4-verify", "serial-q1", b.ORDERED_HEAD_FLAG, field]
+                        elif field == b.PACK32_FIELD:
+                            fixtures.enter_context(mock.patch.dict(
+                                pins, w9_fidelity_cubin_sha256=b.file_digest(cwd / "packs/moe/kernel.cubin")
+                            ))
+                            options = ["--hy4-verify", "serial-q1", b.PACK32_FLAG, field]
                         elif field == b.ORDERED_IHC_FIELD:
                             options = ["--hy4-ordered-ihc-v1", field]
                         elif field == b.INDEX_SCORE_FIELD:
@@ -1620,6 +1625,48 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, field):
             b.summarize_run(run)
 
+    def test_pack32_receiver_checks_each_physical_forward_and_accepts_legacy_off(self):
+        for split in (21, 22, 23):
+            for k, policy, widths, output, proposed in (
+                (0, "plain-q1", [1], [7, 8], []),
+                (5, "serial-q1", [1, 1], [7, 8, 9], [8, 10, 11, 12, 13]),
+            ):
+                pins, image, _ = b.TARGET_SELECTIONS[b.PACK32_FIELD]
+                service = dict(k=k, fidelity=True, tiled_prefill=False, verification_policy=policy, pp_split=split)
+                sample = dict(response_id="test-id", prompt_ids_sha256=b.ids_digest([42]),
+                              output_ids=output, completion_tokens=len(output))
+                row = dict(schema="hy4-rounds-v1", instance_id="test", k=k, pp_split=split,
+                           expert_scope="request", verification_policy=policy, prefill_output_ids=output[:1],
+                           rounds=[dict(index=0, round_id="test-id/0", proposed_ids=proposed,
+                                        emitted_ids=output[1:], accepted=len(widths)-1, verify_rows=len(widths),
+                                        target_forward_count=len(widths), target_forward_rows=widths,
+                                        verification_policy=policy, elapsed_ms=1.0)], **sample)
+                run = dict(instance_id="test", service=service)
+                self.assertNotIn(b.PACK32_DISPATCHES, b.decode_trace(row, sample, run)[1])
+                explicit_off = {**row, b.PACK32_FIELD: None, b.PACK32_DISPATCHES: [0, 0]}
+                self.assertEqual(b.decode_trace(explicit_off, sample, run)[1][b.PACK32_DISPATCHES], [0, 0])
+                counts = [3 * (split-1), 3 * (42-split)]
+                step = row["rounds"][0] | {b.PACK32_FORWARDS: [counts] * len(widths)}
+                totals = [v * len(widths) for v in counts]
+                with self.assertRaisesRegex(ValueError, "Pack32 launches"):
+                    b.decode_trace({**row, "rounds": [step]}, sample, run)
+                service[b.PACK32_FIELD] = {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+                service["artifacts"] = {f"{b.PACK32_FIELD}/manifest.json": pins["manifest_sha256"],
+                                        f"{b.PACK32_FIELD}/{image}": pins["cubin_sha256"],
+                                        "moe/fidelity.cubin": pins["w9_fidelity_cubin_sha256"]}
+                measured = {**row, **b.target_trace_contract(service), "rounds": [step], b.PACK32_DISPATCHES: totals}
+                _, summary = b.decode_trace(measured, sample, run)
+                self.assertEqual(summary[b.PACK32_DISPATCHES], totals)
+                self.assertEqual(summary["rounds"][0][b.PACK32_FORWARDS], [counts] * len(widths))
+                for changed in (
+                    {b.PACK32_DISPATCHES: counts[::-1]},
+                    {"rounds": [step | {b.PACK32_FORWARDS: [counts[::-1]] * len(widths)}]},
+                    {"rounds": [step | {b.PACK32_FORWARDS: None}]},
+                    {"rounds": [step | {"target_forward_rows": [2]}]},
+                ):
+                    with self.assertRaisesRegex(ValueError, "Pack32"):
+                        b.decode_trace({**measured, **changed}, sample, run)
+
     def test_offline_analysis_joins_target_and_draft_selectors_to_the_same_request(self):
         _, run = self.collect()
         service = run["service"]
@@ -1637,7 +1684,7 @@ class RunnerTests(unittest.TestCase):
                                      f"{field}/manifest.json": identity["manifest_sha256"],
                                      f"{field}/head.cubin": identity["cubin_sha256"],
                                      f"{field}/{b.PROPOSAL_PROOF_FILE}": identity["qualification_sha256"]})
-        selectors = b.SINGLETON_SELECTIONS
+        selectors = tuple(field for field in b.SINGLETON_SELECTIONS if field in service)
         rows = [{**trace_row(s, run), **b.target_trace_contract(service), "nvtx_enabled": False}
                 for s in b.sample_iter(run)]
         raw, trace, report = (self.directory / name for name in ("combined.json", "combined.jsonl", "report.json"))

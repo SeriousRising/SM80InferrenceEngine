@@ -44,7 +44,7 @@ pub(super) trait Target: CacheIo {
         head: HeadRows,
         independent_q1: bool,
         enter: impl FnMut(Ticket, usize) -> G,
-    ) -> Result<[Vec<f32>; 2], String>;
+    ) -> Result<([Vec<f32>; 2], [[usize; 2]; 2]), String>;
     fn forward_prefill_pair<G>(
         &mut self,
         a: &TargetPlan<'_>,
@@ -62,6 +62,9 @@ pub(super) trait Target: CacheIo {
         [ScoreDispatches::default(); 2]
     }
     fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
+        [0, 0]
+    }
+    fn last_pack32_expert_dispatches(&self) -> [usize; 2] {
         [0, 0]
     }
     fn has_drafter(&self) -> bool;
