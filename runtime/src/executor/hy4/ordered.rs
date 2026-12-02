@@ -6,6 +6,12 @@ use crate::cuda::{
     self, Context, CudaError, DeviceBuffer, Element, Function, LaunchConfig, Stream,
 };
 
+const ORDERED_HC_PTX: &[u8] = include_bytes!("ordered_hc.ptx");
+
+pub(crate) fn load_ordered_norm(ctx: &Context) -> cuda::Result<Function<'_>> {
+    ctx.load_module(ORDERED_HC_PTX)?.get_function("hy4_ordered_norm")
+}
+
 pub(crate) struct OrderedDevice<'ctx> {
     product: Function<'ctx>,
     logits: HeadKernels<'ctx>,
@@ -163,7 +169,7 @@ impl<'ctx> OrderedDevice<'ctx> {
             ));
         }
         let load = || -> crate::cuda::Result<Self> {
-            let hc = ctx.load_module(include_bytes!("ordered_hc.ptx"))?;
+            let hc = ctx.load_module(ORDERED_HC_PTX)?;
             Ok(Self {
                 product: ctx
                     .load_module(include_bytes!("ordered_bf16.ptx"))?

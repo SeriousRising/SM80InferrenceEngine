@@ -9,6 +9,19 @@ use std::{env, fs, path::Path, process::Command};
 #[path = "checkpoint_gate.rs"]
 mod checkpoint_gate;
 
+// The historical calibrated stage gate selects the ordered control with no flags.
+// Explicit modifiers use exactly the same selection rules as the full qualification.
+pub(super) fn stage_mode() -> Result<MathMode, String> {
+    let mode = checkpoint_gate::mode()?;
+    if mode.ordered() {
+        Ok(mode)
+    } else if mode == MathMode::Native && env::var_os("HY4_RESIDENT_FIDELITY").is_none() {
+        Ok(MathMode::Fidelity)
+    } else {
+        Err("trained ordered stage replay requires ordered target arithmetic".into())
+    }
+}
+
 #[path = "submission_scopes.rs"]
 mod submission_scopes;
 
@@ -40,9 +53,12 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
         checkpoint: temp.0.join("unused-checkpoint"),
         packs: temp.0.join("unused-kernels"),
         cublaslt: None,
+        parallel_routed_upload: false,
         experimental_prefill: false,
         experimental_ordered_prefill: false,
         strict_q1: false,
+        reuse_kv_prefill: false,
+        rope_phase_cache: None,
         fidelity: false,
     };
     let draft = MappedFile::open(&temp.0.join("dfly2.ref.qep")).unwrap();
@@ -74,7 +90,17 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
             config.fidelity = false;
             config.experimental_ordered_prefill = true;
             assert_eq!(config.memory_plan(&layout, [74, 74]).unwrap(), ordered);
+            config.rope_phase_cache = Some(RopePhaseSource::new("unused-rope".into(), "a".repeat(64)).unwrap());
+            let with_rope = config.memory_plan(&layout, [74, 74]).unwrap();
+            for (native, exact) in ordered.into_iter().zip(with_rope) {
+                let phase_bytes = context as u64 * 512;
+                assert_eq!(exact.workspaces - native.workspaces, phase_bytes);
+                assert_eq!(exact.peak - native.peak, phase_bytes);
+                assert_eq!((exact.weights, exact.cache), (native.weights, native.cache));
+            }
             config.experimental_ordered_prefill = false;
+            assert!(config.memory_plan(&layout, [74, 74]).is_err());
+            config.rope_phase_cache = None;
             for (rank, report) in plan.into_iter().enumerate() {
                 let routed_layers = [21, 20][rank];
                 // Marlin duplicates each checkpoint FP32 global scale across its two input lanes.
@@ -230,6 +256,12 @@ fn strict_q1_uses_the_ordered_multirow_path_on_normal_tickets() -> Result<(), St
     check_normal_attention_dispatch(MathMode::StrictQ1)
 }
 
+#[test]
+#[ignore = "requires authenticated layers 0..2, W8, reuse and strict Q1 packs; CUDA mock"]
+fn bounded_reuse_uses_the_w8_scorer_and_preserves_true_q1() -> Result<(), String> {
+    check_normal_attention_dispatch(MathMode::ReuseKvPrefillStrictQ1)
+}
+
 fn check_normal_attention_dispatch(mode: MathMode) -> Result<(), String> {
     struct DiscardCopies;
     impl CacheIo for DiscardCopies {
@@ -289,6 +321,7 @@ fn check_normal_attention_dispatch(mode: MathMode) -> Result<(), String> {
             let count = |name: &str| launches[offset..].iter().filter(|l| l.name == name).count();
             let scored = start + rows > 2048;
             let tiled = mode.tiled_rows(rows);
+            let reuse = tiled && mode.reuse_kv_prefill();
             let direct = mode.strict_q1() && rows == 1;
             let index_layers = crate::hy4_cache::DSA_LAYERS
                 .iter()
@@ -306,12 +339,22 @@ fn check_normal_attention_dispatch(mode: MathMode) -> Result<(), String> {
             assert_eq!(count("hy4_index_select"), index_layers);
             assert_eq!(
                 count("hy4_prefill_dsa"),
-                if tiled { index_layers } else { 0 }
+                if tiled && !reuse { index_layers } else { 0 }
             );
             assert_eq!(
                 count("hy4_prefill_swa"),
-                if tiled { 3 - index_layers } else { 0 }
+                if tiled && !reuse { 3 - index_layers } else { 0 }
             );
+            let tiles = if reuse { rows.div_ceil(32) } else { 0 };
+            assert_eq!(count("hy4_reuse_positions"), 3 * tiles);
+            let stripes: usize = (0..tiles).map(|i| {
+                let count = (rows - i * 32).min(32);
+                let end = start + i * 32 + count;
+                let dsa_heads = (65536 / end.min(count * 2048)).min(32);
+                index_layers * 32usize.div_ceil(dsa_heads) + 3 - index_layers
+            }).sum();
+            assert_eq!(count("hy4_reuse_project"), stripes);
+            assert_eq!(count("hy4_reuse_consume"), stripes);
             assert_eq!(count("hy4_fidelity_eager"), if !tiled && !direct { 3 * rows } else { 0 });
             assert_eq!(count("hy4_direct_q1_attention"), if direct { 3 } else { 0 });
             assert_eq!(
@@ -322,6 +365,17 @@ fn check_normal_attention_dispatch(mode: MathMode) -> Result<(), String> {
                 .finish(&mut DiscardCopies, t, Decision::Prefill)
                 .map_err(err)?;
             past += rows;
+        }
+        if mode.reuse_kv_prefill() {
+            let t = store.begin_verify(&mut DiscardCopies, slot, 12, &[12; 5]).map_err(err)?;
+            let offset = mock::launches().len();
+            rank.graph.forward(&rank.dev, &store.target(t).map_err(err)?, None)?;
+            rank.dev.stream.synchronize().map_err(err)?;
+            let launches = mock::launches();
+            let batch = &launches[offset..];
+            assert!(!batch.iter().any(|l| l.name.starts_with("hy4_reuse_")));
+            assert_eq!(batch.iter().filter(|l| matches!(l.name.as_str(), "hy4_prefill_dsa" | "hy4_prefill_swa")).count(), 3);
+            store.discard(t).map_err(err)?;
         }
         Ok(())
     })

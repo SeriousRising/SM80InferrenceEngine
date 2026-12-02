@@ -380,6 +380,10 @@ class NsightTest(unittest.TestCase):
         wrong = n.systems(path, pid, devices, ("inst", expected, {("a", 0): [2]}))["request_or_round_attribution"]
         self.assertEqual(wrong["work"][0]["linked_kernel_events"], 0)
         self.assertIn("NVTX target forward differs from native trace", wrong["unlinked_or_rejected"])
+        with sqlite3.connect(path) as db:
+            db.execute("ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL RENAME COLUMN demangledName TO shortName")
+        short = n.systems(path, pid, devices, ("inst", expected, shapes))["request_or_round_attribution"]
+        self.assertEqual(short["work"][0]["kernel_profiles"], checked["work"][0]["kernel_profiles"])
 
     def test_ncu_actions_match_both_pinned_exports_and_observed_device(self):
         path, names = self.d / "raw.csv", self.d / "names.csv"

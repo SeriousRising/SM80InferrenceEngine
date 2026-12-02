@@ -118,6 +118,25 @@ fn batched_fp32_accumulates_independent_192_column_fma_panels() {
 }
 
 #[test]
+fn target_router_switches_to_fp32_panels_at_four_rows() {
+    let bytes = 0x3f80u16.to_le_bytes().repeat(EXPERTS * HIDDEN);
+    let weights = || Matrix {
+        data: MatrixData::Bf16(&bytes),
+        n: EXPERTS,
+        k: HIDDEN,
+    };
+    let mut x = vec![0.; 4 * HIDDEN];
+    x[0] = 16_777_216.;
+    x[192] = 1.;
+    x[193] = -16_777_216.;
+    assert_eq!(
+        Math::CpuF32.project(&x[..3 * HIDDEN], weights()).unwrap()[0],
+        0.
+    );
+    assert_eq!(Math::CpuF32.project(&x, weights()).unwrap()[0], 1.);
+}
+
+#[test]
 fn ordered_resident_launches_use_checked_device_buffers_and_preserve_batch_order() {
     use crate::cuda::{Context, ffi::mock};
     mock::reset();
@@ -194,6 +213,10 @@ fn bf16_capture_preserves_typed_history_head_and_arithmetic() {
         "target.logits".into(),
         Array::F32(vec![1, 2, VOCAB], vec![0.12501; 2 * VOCAB]),
     );
+    state.outputs.insert(
+        "target.terminal_logits".into(),
+        Array::F32(vec![1, 1, VOCAB], vec![0.23567; VOCAB]),
+    );
     state
         .outputs
         .insert("history.41.selected".into(), Array::I64(vec![1], vec![1]));
@@ -207,6 +230,9 @@ fn bf16_capture_preserves_typed_history_head_and_arithmetic() {
     );
     state.save(&path, Backend::CpuBf16).unwrap();
     let restored = Boundary::restore(&path).unwrap();
+    let (shape, terminal) = restored.output_f32("target.terminal_logits").unwrap();
+    assert_eq!(shape, [1, 1, VOCAB]);
+    assert_eq!(terminal[0], 0.23567);
     assert_eq!(restored.arithmetic(), Some(Arithmetic::Bf16));
     assert_eq!(
         restored.output_i64("history.41.selected").unwrap(),

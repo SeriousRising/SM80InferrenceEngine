@@ -3398,6 +3398,14 @@ pub trait BatchedEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError>;
     /// Requests that can still be submitted (active + prefilling counted).
     fn capacity(&self) -> usize;
+    /// Explicit live-slot limit for resident engines that can fill a prompt burst.
+    fn resident_slot_limit(&self) -> Option<usize> {
+        None
+    }
+    /// Prompt chunk size while the resident slots hold only fresh, single-chunk requests.
+    fn initial_resident_chunk(&self) -> Option<usize> {
+        None
+    }
     /// Returns the prompt tokens the request does not prefill because a
     /// retained prefix already holds them (`--prefix-cache`), else 0.
     fn submit(
@@ -7002,6 +7010,7 @@ pub struct BatchedScheduler<B: BatchBackend> {
     eos_ids: Vec<i64>,
     requests: Vec<SchedRequest<B::Slot>>,
     prefill_turn: bool,
+    resident_fill_steps: usize,
     batched_prefill: bool,
     /// `--overlap-mixed-turns` (Unit P8), default off.
     overlap_mixed_turns: bool,
@@ -7043,6 +7052,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             eos_ids,
             requests: Vec::new(),
             prefill_turn: true,
+            resident_fill_steps: 0,
             batched_prefill: false,
             overlap_mixed_turns: false,
             queued_events: Vec::new(),
@@ -7230,6 +7240,22 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         self.rotate_after(self.last_decode);
         let last = self.decoding_window().last().map(|r| r.id);
         self.last_decode = last;
+    }
+
+    fn complete_short_resident_burst(&self) -> bool {
+        self.resident_slots.is_some_and(|slots| {
+            self.requests.len() == slots
+                && self.groups.is_empty()
+                && self.resident_fill_steps < slots.div_ceil(self.max_batch)
+                && self.requests.iter().all(|request| match &request.phase {
+                    SchedPhase::Prefilling { prefilled, .. } => {
+                        self.prefill_limit(request) == request.prompt.len()
+                            && request.prompt.len() - prefilled <= self.prefill_chunk
+                    }
+                    SchedPhase::Decoding(state) => state.generated == 1,
+                    SchedPhase::Held(_) => false,
+                })
+        })
     }
 
     fn finish(
@@ -7971,7 +7997,15 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         events.append(&mut self.queued_events);
         let has_prefill = self.requests.iter().any(|request| request.is_prefilling());
         let has_decode = self.requests.iter().any(|request| request.is_decoding());
-        if has_prefill && (!has_decode || self.prefill_turn) {
+        if !has_decode {
+            self.resident_fill_steps = 0;
+        }
+        // A new short burst can span several bounded dispatch windows.
+        // Finish those prompts before a first decode round can free their peers.
+        let fill =
+            has_prefill && has_decode && !self.prefill_turn && self.complete_short_resident_burst();
+        if has_prefill && (!has_decode || self.prefill_turn || fill) {
+            self.resident_fill_steps += usize::from(fill);
             self.prefill_turn = false;
             // An exact hit is at its fork boundary before its first
             // prefill and must fork before any suffix rows are packed.
@@ -8060,6 +8094,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         // in peer mode still names rank 0's payload rows.
         self.backend.prefill_drain()?;
         if has_decode {
+            self.resident_fill_steps = 0;
             self.rotate_decode_window();
         }
         if has_decode && self.backend.draft_count() > 0 {
@@ -8153,6 +8188,25 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             .unwrap_or(self.max_batch)
             .min(slots)
             .saturating_sub(self.occupied())
+    }
+
+    fn resident_slot_limit(&self) -> Option<usize> {
+        self.resident_slots
+    }
+
+    fn initial_resident_chunk(&self) -> Option<usize> {
+        self.resident_slots.filter(|&slots| slots > 1)?;
+        (self.groups.is_empty()
+            && !self.requests.is_empty()
+            && self.requests.iter().all(|r| {
+                r.prompt.len() <= self.prefill_chunk
+                    && match &r.phase {
+                        SchedPhase::Prefilling { .. } => true,
+                        SchedPhase::Decoding(state) => state.generated == 1,
+                        SchedPhase::Held(_) => false,
+                    }
+            }))
+        .then_some(self.prefill_chunk)
     }
 
     fn submit_request(&mut self, request: GroupMember) -> Result<usize, ApiError> {

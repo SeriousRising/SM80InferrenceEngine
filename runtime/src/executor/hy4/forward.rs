@@ -1,7 +1,6 @@
 use super::capture::{Array, Boundary};
 use super::math::{
-    Arithmetic, Math, dot, dot4, inv_rms, rms, rms_affine, sigmoid, silu, vector_exp,
-    vector_sigmoid,
+    Arithmetic, Math, dot_bf16, dot4, inv_rms, rms, rms_affine, sigmoid, silu, vector_sigmoid,
 };
 use super::weights::{FP8, RankWeights};
 use super::{EXPERTS, HIDDEN, STREAM_WIDTH, STREAMS, VOCAB};
@@ -24,6 +23,7 @@ pub(super) struct Layer<'r, 'ctx> {
     pub index: usize,
     pub weights: &'r RankWeights,
     pub math: &'r Math<'ctx>,
+    pub rope_cache: Option<&'r super::RopePhaseCache>,
 }
 
 impl Layer<'_, '_> {
@@ -105,10 +105,10 @@ impl Layer<'_, '_> {
         for (t, row) in raw.chunks_exact(KV_RANK + ROPE).enumerate() {
             latent.extend_from_slice(&row[..KV_RANK]);
             rope.extend_from_slice(&row[KV_RANK..]);
-            let mut frequencies = [(0., 0.); ROPE / 2];
-            for (pair, &bits) in frequencies.iter_mut().zip(inverse) {
-                *pair = (t as f32 * f32::from_bits(bits)).sin_cos();
-            }
+            let frequencies = self.rope_cache.map_or_else(
+                || std::array::from_fn(|i| (t as f32 * f32::from_bits(inverse[i])).sin_cos()),
+                |cache| cache.pairs(indexed, t),
+            );
             rotate(&mut rope[t * ROPE..(t + 1) * ROPE], &frequencies, a);
             for head in q[t * heads * QK..(t + 1) * heads * QK].chunks_exact_mut(QK) {
                 rotate(&mut head[NOPE..], &frequencies, a);
@@ -153,21 +153,28 @@ impl Layer<'_, '_> {
                     let qk = if a == Arithmetic::Fp32 {
                         qk_fp32(query, key_nope, key_rope, tokens)
                     } else {
-                        dot(&query[..NOPE], key_nope) + dot(&query[NOPE..], key_rope)
+                        let mut key = [0.; QK];
+                        key[..NOPE].copy_from_slice(key_nope);
+                        key[NOPE..].copy_from_slice(key_rope);
+                        dot_bf16(query, &key, tokens)
                     };
                     let score = a.cast(a.cast(qk) * 0.0625);
                     scores.push(score);
                     peak = peak.max(score);
                 }
-                let mut denominator = 0.;
-                for score in &mut scores {
-                    *score = vector_exp(*score - peak, a);
-                    denominator += *score;
-                }
-                let inverse = (denominator + vector_exp(sink - peak, a)).recip();
+                masked_softmax(&mut scores, first, tokens, sink, peak);
                 let out = &mut v[index * VALUE..(index + 1) * VALUE];
-                for (s, score) in (first..=t).zip(&scores) {
-                    let prob = a.cast(score * inverse);
+                for i in 0..scores.len() {
+                    // The BF16 P@V dot instruction accumulates the high member
+                    // of a pair before the low member, including masked tails.
+                    let peer = i ^ 1;
+                    let j = if a == Arithmetic::Bf16 && peer < scores.len() {
+                        peer
+                    } else {
+                        i
+                    };
+                    let prob = a.cast(scores[j]);
+                    let s = first + j;
                     let start = (s * heads + h) * KV + NOPE;
                     for (dest, val) in out.iter_mut().zip(&expanded[start..start + VALUE]) {
                         *dest += prob * val;
@@ -457,6 +464,51 @@ fn qk_fp32(query: &[f32], key_nope: &[f32], key_rope: &[f32], rows: usize) -> f3
         + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]))
 }
 
+// Concatenating the learned FP32 sink promotes the masked logits to FP32.
+// ATen reduces over the original key axis plus that last column. Masked keys
+// have zero mass but still determine the sink's lane and the reduction order.
+pub(super) fn masked_softmax(scores: &mut [f32], first: usize, keys: usize, sink: f32, peak: f32) {
+    for score in scores.iter_mut() {
+        *score = super::aten_exp::exp(*score - peak);
+    }
+    let sink_mass = super::aten_exp::exp(sink - peak);
+    let mass = if keys + 1 < 16 {
+        scores.iter().sum::<f32>() + sink_mass
+    } else {
+        let mut lanes = [0f32; 16];
+        for (i, &score) in scores.iter().enumerate() {
+            lanes[(first + i) % 16] += score;
+        }
+        lanes[keys % 16] += sink_mass;
+        for stride in [8, 4, 2, 1] {
+            for i in 0..stride {
+                lanes[i] += lanes[i + stride];
+            }
+        }
+        lanes[0]
+    };
+    let inverse = mass.recip();
+    for score in scores {
+        *score *= inverse;
+    }
+}
+
+#[test]
+fn eager_softmax_preserves_the_masked_key_axis_and_sink() {
+    for (keys, active, peak, first, last) in [
+        (3, 2, -0.0625, 0x3e65_9bc8, 0x3f01_5b92),
+        (32, 27, 0.75, 0x3c6b_ab24, 0x3d0d_55b8),
+        (36, 11, 0.75, 0x3cec_2f03, 0x3de9_87f6),
+    ] {
+        let mut scores: Vec<_> = (0..active)
+            .map(|i| ((i * 13 % 27) as f32 - 14.) * 0.0625)
+            .collect();
+        masked_softmax(&mut scores, 0, keys, -0.6875, peak);
+        assert_eq!(scores[0].to_bits(), first);
+        assert_eq!(scores[active - 1].to_bits(), last);
+    }
+}
+
 fn route(logits: &[f32], bias: &[f32]) -> Vec<(usize, f32)> {
     let mut candidates: Vec<_> = logits
         .iter()
@@ -570,13 +622,13 @@ fn hyper_mix(
     let base = weights.small(&format!("{key}_base"), F32, &[n])?;
     let mut output = Vec::with_capacity(streams.len() / STREAMS);
     let mut mix = Vec::new();
-    for row in streams.chunks_exact(STREAM_WIDTH) {
+    let rows = streams.len() / STREAM_WIDTH;
+    for (position, row) in streams.chunks_exact(STREAM_WIDTH).enumerate() {
         let inv = inv_rms(row, NORM_EPS);
         let mut hidden = vec![0.; HIDDEN];
         for (i, w) in f.chunks_exact(STREAM_WIDTH).enumerate() {
-            let p = sigmoid(
-                dot4(row, w, streams.len() == STREAM_WIDTH) * inv * scale[i / STREAMS] + base[i],
-            );
+            let logit = dot4(row, w, rows == 1) * inv * scale[i / STREAMS] + base[i];
+            let p = hc_sigmoid(logit, position, rows);
             if i < STREAMS {
                 let pre = p + HC_EPS;
                 for (v, x) in hidden.iter_mut().zip(&row[i * HIDDEN..(i + 1) * HIDDEN]) {
@@ -589,6 +641,44 @@ fn hyper_mix(
         output.extend(hidden.into_iter().map(|v| a.cast(v)));
     }
     Ok((output, mix))
+}
+
+// Each pre or post sigmoid sees a contiguous [rows, 4] FP32 tensor. The
+// pinned AVX512 ATen loop handles two 16-element vectors per iteration and
+// calls the scalar exponential for the remaining elements.
+fn hc_sigmoid(logit: f32, position: usize, rows: usize) -> f32 {
+    const VECTOR_ROWS: usize = 32 / STREAMS;
+    if position < rows - rows % VECTOR_ROWS {
+        vector_sigmoid(logit, Arithmetic::Fp32)
+    } else {
+        unsafe { sm80_hy4_scalar_sigmoid_v1(logit) }
+    }
+}
+
+unsafe extern "C" {
+    fn sm80_hy4_scalar_sigmoid_v1(logit: f32) -> f32;
+}
+
+#[test]
+fn hc_uses_the_pinned_vector_sigmoid_only_for_complete_blocks() {
+    let logit = f32::from_bits(0xc091_e5fe);
+    for (position, rows, expected) in [
+        (0, 1, 0x3c29_bfbb),
+        (6, 7, 0x3c29_bfbb),
+        (7, 8, 0x3c29_bfbc),
+        (31, 36, 0x3c29_bfbc),
+        (32, 36, 0x3c29_bfbb),
+    ] {
+        assert_eq!(hc_sigmoid(logit, position, rows).to_bits(), expected);
+    }
+}
+
+#[test]
+fn hc_scalar_sigmoid_matches_the_pinned_q1_post_gate() {
+    let logit = f32::from_bits(0xc038_df04);
+    let p = hc_sigmoid(logit, 0, 1);
+    assert_eq!(p.to_bits(), 0x3d57_f04c);
+    assert_eq!((2. * p + HC_EPS).to_bits(), 0x3dd7_f0d2);
 }
 
 fn inject(streams: &mut [f32], x: &[f32], post: &[f32], a: Arithmetic) {
@@ -606,6 +696,7 @@ pub(super) fn head(
     weights: &RankWeights,
     math: &Math<'_>,
     streams: &[f32],
+    all_logits: bool,
 ) -> Result<(Vec<f32>, Vec<f32>), String> {
     let (mut hidden, _) = hyper_mix(
         weights,
@@ -620,9 +711,23 @@ pub(super) fn head(
         NORM_EPS,
         math.arithmetic(),
     );
-    let logits = math.project_head(&hidden, weights.matrix("lm_head", VOCAB, HIDDEN, None)?)?;
+    let input = if all_logits {
+        &hidden[..]
+    } else {
+        &hidden[hidden.len() - HIDDEN..]
+    };
+    let logits = project_logits(weights, math, input)?;
+    Ok((hidden, logits))
+}
+
+pub(super) fn project_logits(
+    weights: &RankWeights,
+    math: &Math<'_>,
+    hidden: &[f32],
+) -> Result<Vec<f32>, String> {
+    let logits = math.project_head(hidden, weights.matrix("lm_head", VOCAB, HIDDEN, None)?)?;
     if !logits.iter().all(|v| v.is_finite()) {
         return Err("non-finite Hy4 logits".into());
     }
-    Ok((hidden, logits))
+    Ok(logits)
 }

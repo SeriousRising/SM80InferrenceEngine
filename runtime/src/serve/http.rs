@@ -1497,6 +1497,20 @@ const MEMBER_GONE: &str = "a start group member disconnected before the group st
 /// Jobs taken off the channel between two scheduler steps, so a client
 /// looping on `/tokenize` cannot keep the engine from stepping.
 const JOBS_PER_STEP: usize = 16;
+const RESIDENT_PROMPT_FILL_WAIT: Duration = Duration::from_millis(10);
+// A cheap size hint before we know the actual token count. Only affects coalescing.
+const SHORT_CHAT_BYTES_PER_TOKEN: usize = 4;
+
+/// All tokenizer wakes and replacements in one busy period share the first deadline.
+fn remaining_fill_wait(
+    deadline: &mut Option<Instant>,
+    enqueued: Instant,
+    now: Instant,
+) -> Option<Duration> {
+    let end = *deadline.get_or_insert(enqueued + RESIDENT_PROMPT_FILL_WAIT);
+    end.checked_duration_since(now)
+        .filter(|wait| !wait.is_zero())
+}
 
 struct PromptInput {
     messages: Vec<super::openai::Message>,
@@ -1510,9 +1524,8 @@ struct PromptOutput {
     tools: Vec<Value>,
 }
 
-/// The scheduler owns the backlog and sends one prompt at a time. Its
-/// HTTP reservation can be released on cancellation or group expiry while
-/// the single outstanding helper call runs to its own timeout.
+/// One encoder processes a bounded queue of prompts in dispatch order.
+/// Cancellation can release an HTTP reservation while its encode is in flight.
 struct PromptEncoder {
     inputs: std_mpsc::SyncSender<PromptInput>,
     outputs: std_mpsc::Receiver<PromptOutput>,
@@ -1608,6 +1621,8 @@ struct WaitingJob {
     ticket: u64,
     started: Instant,
     prompt: PromptState,
+    // The encoder takes ownership of messages before the admission loop sees them.
+    single_text_bytes: Option<usize>,
 }
 
 struct EncodedJob {
@@ -1713,11 +1728,18 @@ fn fail_waiting(entry: &Queued, error: &ApiError) {
 fn enqueue_job(job: Job, ticket: u64, queue: &mut VecDeque<Queued>, group_wait: Duration) {
     let started = Instant::now();
     let start = job.request.start_group.clone();
+    let single_text_bytes = match job.request.messages.as_slice() {
+        [m] if !m.native_fallback && m.extra.is_empty() && job.request.tools.is_empty() => {
+            Some(m.content.len())
+        }
+        _ => None,
+    };
     let waiting = WaitingJob {
         job,
         ticket,
         started,
         prompt: PromptState::Unencoded,
+        single_text_bytes,
     };
     let Some(start) = start else {
         queue.push_back(if waiting.job.tokenize_only {
@@ -1989,6 +2011,7 @@ fn run_batched_loop(
     let mut ticket = 0;
     let mut channel_closed = false;
     let mut events: Vec<BatchEvent> = Vec::new();
+    let mut fill_deadline = None;
     let fail_fatal = |actives: Vec<ActiveJob>,
                       queue: &mut VecDeque<Queued>,
                       mut rx: mpsc::UnboundedReceiver<Job>,
@@ -2049,17 +2072,32 @@ fn run_batched_loop(
         if let Err(error) = encode_progress {
             return fail_fatal(actives, &mut queue, rx, error);
         }
+        if actives.is_empty() {
+            fill_deadline = None;
+        }
+        let mut pending_fill = None;
         while let Some((position, need)) = queue
             .iter()
             .enumerate()
             .find_map(|(position, entry)| entry.admission_slots().map(|need| (position, need)))
         {
-            if engine.capacity() < need
-                || queue[position]
-                    .jobs()
-                    .iter()
-                    .any(|waiting| !matches!(waiting.prompt, PromptState::Ready(_)))
+            if engine.capacity() < need {
+                break;
+            }
+            let entry = &queue[position];
+            if entry
+                .jobs()
+                .iter()
+                .any(|waiting| !matches!(waiting.prompt, PromptState::Ready(_)))
             {
+                if let Queued::Single(waiting) = entry
+                    && let Some(chunk) = engine.initial_resident_chunk()
+                    && waiting
+                        .single_text_bytes
+                        .is_some_and(|len| len <= chunk.saturating_mul(SHORT_CHAT_BYTES_PER_TOKEN))
+                {
+                    pending_fill = Some(waiting.started);
+                }
                 break;
             }
             match queue.remove(position).expect("position just found") {
@@ -2120,6 +2158,14 @@ fn run_batched_loop(
             }
         }
         if actives.is_empty() {
+            continue;
+        }
+        // Coalesce simple short arrivals during initial prefill. Replacing a cancelled
+        // queue head cannot renew this budget, and an established decoder never waits.
+        if let Some(enqueued) = pending_fill
+            && let Some(wait) = remaining_fill_wait(&mut fill_deadline, enqueued, Instant::now())
+        {
+            let _ = wakes.recv_timeout(wait);
             continue;
         }
         events.clear();
@@ -2260,7 +2306,9 @@ where
             let encoder = PromptEncoder::spawn_with_capacity(
                 tokenizer,
                 wake.clone(),
-                if fast_tokenizer_ipc { 16 } else { 1 },
+                engine
+                    .resident_slot_limit()
+                    .unwrap_or(if fast_tokenizer_ipc { 16 } else { 1 }),
             );
             let (detok_tx, mut notice_rx, detok_thread) =
                 spawn_detok_thread_with_options(detok_tokenizer, Some(wake), fast_tokenizer_ipc);
@@ -2815,6 +2863,17 @@ mod tests {
     use crate::serve::engine::{BatchedScheduler, FakeBatchBackend, MockEngine, ThinkingBudget};
     use crate::serve::tokenizer::{MOCK_EOS, MOCK_FUNCTION, MockTokenizer, mock_reply_ids};
     use crate::serve::tool_calls::HeaderIds;
+
+    #[test]
+    fn replacing_a_waiting_prompt_cannot_extend_the_resident_fill_budget() {
+        let start = Instant::now();
+        let mut deadline = None;
+        for ms in [0, 1, 5, 9, 10, 11, 500] {
+            let now = start + Duration::from_millis(ms);
+            let wait = remaining_fill_wait(&mut deadline, now, now);
+            assert_eq!(wait, (ms < 10).then(|| Duration::from_millis(10 - ms)));
+        }
+    }
 
     struct Harness {
         server: Server,

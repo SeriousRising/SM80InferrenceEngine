@@ -5,6 +5,7 @@ use super::RankDevice;
 #[cfg(test)]
 mod q1_tests;
 use crate::cuda::{CudaError, DeviceBuffer, KernelArg};
+use crate::executor::hy4::{PHASE_PAIRS, RopePhaseCache};
 use crate::hy4_cache::{
     Buffer, GROUP, INDEX_BYTES, IndexedPages, KV_BYTES, PAGE, SELECTED_GROUPS, Slot, Span,
     TargetPlan, WINDOW,
@@ -66,6 +67,49 @@ fn cuda(e: CudaError) -> String {
     e.to_string()
 }
 
+type PhaseRows<'ctx> = [DeviceBuffer<'ctx, f32>; 2];
+
+struct DevicePhases<'ctx> {
+    data: DeviceBuffer<'ctx, f32>,
+    positions: usize,
+}
+
+impl<'ctx> DevicePhases<'ctx> {
+    fn upload(dev: &RankDevice<'ctx>, cache: &RopePhaseCache) -> Result<Self, String> {
+        const CHUNK: usize = 8192;
+        let positions = dev.layout.context();
+        let data = dev.ctx.allocate::<f32>(4 * positions * PHASE_PAIRS).map_err(cuda)?;
+        let row_bytes = PHASE_PAIRS * size_of::<f32>();
+        let mut host = dev.ctx.allocate_pinned::<u8>(CHUNK.min(positions) * row_bytes).map_err(cuda)?;
+        for indexed in [true, false] {
+            for sine in [false, true] {
+                let plane = 2 * usize::from(!indexed) + usize::from(sine);
+                for base in (0..positions).step_by(CHUNK) {
+                    let count = CHUNK.min(positions - base);
+                    let raw = cache.rows(indexed, sine, base, count);
+                    host.as_mut_slice().map_err(cuda)?[..raw.len()].copy_from_slice(raw);
+                    let target = data.view((plane * positions + base) * PHASE_PAIRS, count * PHASE_PAIRS).map_err(cuda)?;
+                    crate::hy4_startup::h2d("h2d_rope_phase_cache", raw.len(), || {
+                        dev.stream.copy_from_host_bytes_async(&host, 0, &target)?;
+                        dev.stream.record_event()?.synchronize()
+                    }).map_err(cuda)?;
+                }
+            }
+        }
+        Ok(Self { data, positions })
+    }
+
+    fn view(&self, indexed: bool, start: usize, stride: usize, rows: usize) -> Result<PhaseRows<'ctx>, String> {
+        let span = (rows - 1) * stride + 1;
+        if start >= self.positions || span > self.positions - start {
+            return Err("absolute text position exceeds the resident RoPE phase cache".into());
+        }
+        let first = if indexed { 0 } else { 2 };
+        let plane = |p| self.data.view((p * self.positions + start) * PHASE_PAIRS, span * PHASE_PAIRS).map_err(cuda);
+        Ok([plane(first)?, plane(first + 1)?])
+    }
+}
+
 fn slice(span: Span, start: usize, bytes: usize) -> Result<Span, String> {
     let end = start.checked_add(bytes).ok_or("attention span overflow")?;
     if end as u64 > span.bytes || bytes == 0 {
@@ -94,6 +138,9 @@ pub(super) struct Attention<'ctx> {
     residual: DeviceBuffer<'ctx, u16>,
     cosine: DeviceBuffer<'ctx, f32>,
     sine: DeviceBuffer<'ctx, f32>,
+    phase_cache: Option<DevicePhases<'ctx>>,
+    #[cfg(test)]
+    reference_phases: Option<[Vec<f32>; 2]>,
     inv: DeviceBuffer<'ctx, f32>,
     gathered: DeviceBuffer<'ctx, u16>,
     expanded: DeviceBuffer<'ctx, u16>,
@@ -108,10 +155,35 @@ impl<'ctx> Attention<'ctx> {
     }
 
     #[cfg(test)]
-    pub(super) fn rotate_fresh_queries(&self, dev: &RankDevice<'ctx>,
-        q: &DeviceBuffer<'ctx, u16>, rows: usize, heads: usize) -> Result<(), String> {
-        self.phases(dev, heads == 32, 0, 1, rows)?;
-        self.rotate(dev, q, rows, heads, WIDTH as i32)
+    pub(super) fn rotate_probe_queries(
+        &self,
+        dev: &RankDevice<'ctx>,
+        q: &DeviceBuffer<'ctx, u16>,
+        rows: usize,
+        heads: usize,
+        start: u32,
+    ) -> Result<PhaseRows<'ctx>, String> {
+        let phases = self.phases(dev, heads == 32, start, 1, rows)?;
+        self.rotate(dev, q, rows, heads, WIDTH as i32, &phases)?;
+        Ok(phases)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_probe_phases(&mut self, phases: [Vec<f32>; 2]) {
+        self.reference_phases = Some(phases);
+    }
+
+    pub(super) fn install_phase_cache(
+        &mut self,
+        dev: &RankDevice<'ctx>,
+        cache: &RopePhaseCache,
+    ) -> Result<(), String> {
+        self.phase_cache = Some(DevicePhases::upload(dev, cache)?);
+        Ok(())
+    }
+
+    pub(super) fn phase_cache_covers(&self, absolute: u32) -> bool {
+        self.phase_cache.as_ref().is_none_or(|cache| (absolute as usize) < cache.positions)
     }
 
     pub(super) fn workspace_bytes(max_rows: usize) -> Result<usize, String> {
@@ -146,6 +218,9 @@ impl<'ctx> Attention<'ctx> {
             residual: dev.ctx.allocate(max_rows * Q_RANK).map_err(cuda)?,
             cosine: dev.ctx.allocate(max_rows * 32).map_err(cuda)?,
             sine: dev.ctx.allocate(max_rows * 32).map_err(cuda)?,
+            phase_cache: None,
+            #[cfg(test)]
+            reference_phases: None,
             gathered: dev.ctx.allocate(MAX_VISIBLE * PACKED).map_err(cuda)?,
             expanded: dev
                 .ctx
@@ -161,7 +236,43 @@ impl<'ctx> Attention<'ctx> {
         absolute: u32,
         step: i32,
         rows: usize,
-    ) -> Result<(), String> {
+    ) -> Result<PhaseRows<'ctx>, String> {
+        if rows == 0 || step <= 0 {
+            return Err("invalid RoPE phase extent or stride".into());
+        }
+        let scratch = || -> Result<PhaseRows<'ctx>, String> {
+            Ok([
+                self.cosine.view(0, rows * PHASE_PAIRS).map_err(cuda)?,
+                self.sine.view(0, rows * PHASE_PAIRS).map_err(cuda)?,
+            ])
+        };
+        #[cfg(test)]
+        if let Some(phases) = &self.reference_phases {
+            if indexed || step != 1 || phases.iter().any(|values| values.len() != rows * 32) {
+                return Err("reference phases require an exact sliding-attention query".into());
+            }
+            let output = scratch()?;
+            for (values, buffer) in phases.iter().zip(&output) {
+                let mut host = dev.stream.allocate_pinned(values.len()).map_err(cuda)?;
+                host.as_mut_slice().map_err(cuda)?.copy_from_slice(values);
+                dev.stream.copy_from_host_range(&host, buffer, 0).map_err(cuda)?;
+            }
+            return Ok(output);
+        }
+        if let Some(cache) = &self.phase_cache {
+            let values = cache.view(indexed, absolute as usize, step as usize, rows)?;
+            if step == 1 || rows == 1 {
+                return Ok(values);
+            }
+            let output = scratch()?;
+            for (source, dest) in values.iter().zip(&output) {
+                dev.stream.copy_device_strided(
+                    source, 0, step as usize * PHASE_PAIRS,
+                    dest, 0, PHASE_PAIRS, PHASE_PAIRS, rows,
+                ).map_err(cuda)?;
+            }
+            return Ok(output);
+        }
         let start =
             i32::try_from(absolute).map_err(|_| "HY4 absolute RoPE position exceeds i32")?;
         let inv = self
@@ -169,7 +280,7 @@ impl<'ctx> Attention<'ctx> {
             .as_arg_at(if indexed { 0 } else { 32 })
             .map_err(cuda)?;
         if dev.fidelity() {
-            return dev.launch(
+            dev.launch(
                 "hy4_fidelity_frequencies",
                 [rows as u32, 1, 1],
                 &[
@@ -180,19 +291,21 @@ impl<'ctx> Attention<'ctx> {
                     start.into(),
                     step.into(),
                 ],
-            );
+            )?;
+        } else {
+            dev.launch(
+                "hy4_text_frequencies",
+                [rows as u32, 1, 1],
+                &[
+                    inv,
+                    self.cosine.as_arg(),
+                    self.sine.as_arg(),
+                    start.into(),
+                    step.into(),
+                ],
+            )?;
         }
-        dev.launch(
-            "hy4_text_frequencies",
-            [rows as u32, 1, 1],
-            &[
-                inv,
-                self.cosine.as_arg(),
-                self.sine.as_arg(),
-                start.into(),
-                step.into(),
-            ],
-        )
+        scratch()
     }
 
     fn rotate(
@@ -202,14 +315,15 @@ impl<'ctx> Attention<'ctx> {
         rows: usize,
         heads: usize,
         dim: i32,
+        phases: &PhaseRows<'ctx>,
     ) -> Result<(), String> {
         dev.launch(
             "hy4_apply_rope",
             [rows as u32, heads as u32, 1],
             &[
                 x.as_arg(),
-                self.cosine.as_arg(),
-                self.sine.as_arg(),
+                phases[0].as_arg(),
+                phases[1].as_arg(),
                 x.as_arg(),
                 dim.into(),
             ],
@@ -275,6 +389,7 @@ impl<'ctx> Attention<'ctx> {
         pages: Span,
         tiled: bool,
         direct_q1: bool,
+        query_phases: &PhaseRows<'ctx>,
     ) -> Result<Span, String> {
         let rows = plan.rows().len();
         let past = plan.past().len();
@@ -313,7 +428,7 @@ impl<'ctx> Attention<'ctx> {
                 16 * 128,
                 Q_RANK,
             )?;
-            self.rotate(dev, &self.scratch, rows, 16, 128)?;
+            self.rotate(dev, &self.scratch, rows, 16, 128, query_phases)?;
             dev.linear(
                 &index("head_weight_projection"),
                 x,
@@ -326,7 +441,7 @@ impl<'ctx> Attention<'ctx> {
         let new = plan.write_pooled(layer);
         if let Some(dest) = new {
             let complete = total_groups - past / GROUP;
-            self.phases(
+            let phases = self.phases(
                 dev,
                 true,
                 plan.pool_start().absolute,
@@ -351,8 +466,8 @@ impl<'ctx> Attention<'ctx> {
                         .as_arg(),
                     dev.f32(&index("intra_group_ape"), &[4, 128])?.as_arg(),
                     dev.f32(&index("key_norm.weight"), &[128])?.as_arg(),
-                    self.cosine.as_arg(),
-                    self.sine.as_arg(),
+                    phases[0].as_arg(),
+                    phases[1].as_arg(),
                     dev.cache_arg(dest)?,
                     1e-5f32.into(),
                 ],
@@ -498,8 +613,8 @@ impl<'ctx> Attention<'ctx> {
             heads * WIDTH,
             Q_RANK,
         )?;
-        self.phases(dev, indexed, plan.rows()[0].position.absolute, 1, rows)?;
-        self.rotate(dev, &self.q, rows, heads, WIDTH as i32)?;
+        let query_phases = self.phases(dev, indexed, plan.rows()[0].position.absolute, 1, rows)?;
+        self.rotate(dev, &self.q, rows, heads, WIDTH as i32, &query_phases)?;
         dev.linear(
             &format!("{name}.kv_a_proj_with_mqa"),
             x,
@@ -520,8 +635,8 @@ impl<'ctx> Attention<'ctx> {
                 self.scratch.as_arg(),
                 dev.bf16(&format!("{name}.kv_a_layernorm.weight"), &[512])?
                     .as_arg(),
-                self.cosine.as_arg(),
-                self.sine.as_arg(),
+                query_phases[0].as_arg(),
+                query_phases[1].as_arg(),
                 dev.cache_arg(staged)?,
                 1e-5f32.into(),
             ],
@@ -529,7 +644,7 @@ impl<'ctx> Attention<'ctx> {
         let (history, stride, pages, selected) = if let Some(physical) = layer_pages {
             let ids = self.page_ids(dev, plan)?;
             let group_ids =
-                self.index(dev, layer, physical, plan, x, &name, ids, tiled, direct_q1)?;
+                self.index(dev, layer, physical, plan, x, &name, ids, tiled, direct_q1, &query_phases)?;
             let stride = i32::try_from(physical.kv_stride / KV_BYTES as u64)
                 .map_err(|_| "invalid KV page stride")?;
             (physical.kv, stride, Some(ids), Some(group_ids))
@@ -550,7 +665,12 @@ impl<'ctx> Attention<'ctx> {
             &[heads * EXPANDED, 512],
         )?;
         let sinks = dev.f32(&format!("{name}.learnable_sink_param"), &[heads])?;
-        if tiled {
+        if tiled && dev.reuse_kv_prefill() && !plan.is_verification() {
+            super::reuse_prefill::attention(
+                dev, plan, layer, &self.q, &self.scratch, kv_b, sinks, pages.zip(selected),
+                &self.gathered, &self.expanded,
+            )?;
+        } else if tiled {
             super::prefill::attention(
                 dev,
                 plan,
@@ -693,6 +813,31 @@ impl<'ctx> Attention<'ctx> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phase_cache_uses_absolute_bank_rows_without_crossing_plane_boundaries() {
+        use super::{DevicePhases, PHASE_PAIRS};
+        use crate::cuda::{Context, ffi::mock};
+
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let positions = 1_048_576;
+        let data = ctx.allocate::<f32>(4 * positions * PHASE_PAIRS).unwrap();
+        let start = data.raw_address();
+        let cache = DevicePhases { data, positions };
+        for (indexed, plane) in [(true, 0), (false, 2)] {
+            let [cosine, sine] = cache.view(indexed, positions - 3, 1, 3).unwrap();
+            let address = |p| start + ((p * positions + positions - 3) * PHASE_PAIRS * 4) as u64;
+            assert_eq!(cosine.raw_address(), address(plane));
+            assert_eq!(sine.raw_address(), address(plane + 1));
+            assert_eq!(cosine.len(), 3 * PHASE_PAIRS);
+            assert!(cache.view(indexed, positions, 1, 1).is_err());
+        }
+        let [cosine, sine] = cache.view(true, positions - 9, 4, 3).unwrap();
+        assert_eq!(cosine.len(), 9 * PHASE_PAIRS);
+        assert_eq!(sine.len(), 9 * PHASE_PAIRS);
+        assert!(cache.view(true, positions - 8, 4, 3).is_err());
+    }
+
     use super::*;
     use crate::cuda::{Context, LaunchConfig, ffi::mock};
     use crate::executor::{

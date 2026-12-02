@@ -48,7 +48,7 @@ pub(super) const ABI: &[(&str, &str)] = &[
     ),
 ];
 
-fn dimensions(dev: &RankDevice<'_>, plan: &TargetPlan<'_>) -> Result<(usize, usize), String> {
+pub(super) fn dimensions(dev: &RankDevice<'_>, plan: &TargetPlan<'_>) -> Result<(usize, usize), String> {
     let rows = plan.rows().len();
     let past = plan.past().len();
     if plan.layout() != &dev.layout
@@ -63,7 +63,7 @@ fn dimensions(dev: &RankDevice<'_>, plan: &TargetPlan<'_>) -> Result<(usize, usi
     Ok((past, rows))
 }
 
-fn check_pages(dev: &RankDevice<'_>, plan: &TargetPlan<'_>, pages: Span) -> Result<(), String> {
+pub(super) fn check_pages(dev: &RankDevice<'_>, plan: &TargetPlan<'_>, pages: Span) -> Result<(), String> {
     let count = plan.past().len().div_ceil(PAGE).max(1);
     let expected = dev
         .layout
@@ -74,7 +74,7 @@ fn check_pages(dev: &RankDevice<'_>, plan: &TargetPlan<'_>, pages: Span) -> Resu
     Ok(())
 }
 
-fn stride(bytes: u64, row_bytes: usize, minimum: usize) -> Result<i32, String> {
+pub(super) fn stride(bytes: u64, row_bytes: usize, minimum: usize) -> Result<i32, String> {
     let rows = bytes / row_bytes as u64;
     if !bytes.is_multiple_of(row_bytes as u64) || rows < minimum as u64 {
         return Err("invalid Hy4 physical page stride".into());

@@ -189,6 +189,9 @@ impl<'c> RankDevice<'c> {
     pub(super) fn strict_q1(&self) -> bool {
         self.kernels.mode.strict_q1()
     }
+    pub(super) fn reuse_kv_prefill(&self) -> bool {
+        self.kernels.mode.reuse_kv_prefill()
+    }
 
     pub(super) fn tiled_rows(&self, rows: usize) -> bool {
         self.kernels.mode.tiled_rows(rows)

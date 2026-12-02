@@ -109,6 +109,30 @@ fn check(spec: &KernelSpec, name: &str, args: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn required_entries<'a>(
+    manifest: &'a KernelManifest, dir: &Path, entries: &[(&str, &str)],
+) -> Result<Vec<&'a KernelSpec>, String> {
+    entries.iter().map(|&(name, abi)| {
+        let spec = manifest.kernels.iter().find(|k| k.name == name)
+            .ok_or_else(|| format!("missing resident kernel {name} in {}", dir.display()))?;
+        check(spec, name, abi)?;
+        Ok(spec)
+    }).collect()
+}
+
+/// Authenticate the W8 scorer/control and the KV-reuse release without opening a CUDA context.
+pub fn validate_reuse_prefill_packs(root: &Path) -> Result<(), String> {
+    for (pack, digest, entries) in [
+        (super::prefill::ORDERED_PACK, super::ORDERED_PREFILL_MANIFEST_SHA256, super::prefill::ABI),
+        (super::reuse_prefill::PACK, super::REUSE_PREFILL_MANIFEST_SHA256, super::reuse_prefill::ABI),
+    ] {
+        let dir = root.join(pack);
+        let manifest = super::prefill::pinned_manifest(&dir, digest)?;
+        verify_cubins(&dir, required_entries(&manifest, &dir, entries)?).map_err(err)?;
+    }
+    Ok(())
+}
+
 pub(super) struct Kernels<'c> {
     functions: HashMap<&'static str, (Function<'c>, usize)>,
     pub(super) mode: MathMode,
@@ -130,32 +154,23 @@ impl<'c> Kernels<'c> {
         ];
         let prefill = match mode {
             MathMode::Tiled => Some(("prefill", super::prefill::ABI)),
-            MathMode::OrderedPrefill | MathMode::OrderedPrefillStrictQ1 => Some((super::prefill::ORDERED_PACK, super::prefill::ABI)),
+            MathMode::OrderedPrefill | MathMode::OrderedPrefillStrictQ1 | MathMode::ReuseKvPrefill | MathMode::ReuseKvPrefillStrictQ1 => Some((super::prefill::ORDERED_PACK, super::prefill::ABI)),
             _ => None,
         };
         let ordered = mode
             .ordered()
             .then_some(("mla_fidelity", super::attention::FIDELITY_ABI));
         let direct = mode.strict_q1().then_some((super::direct_q1::PACK, super::direct_q1::ABI));
-        for (pack, entries) in packs.into_iter().chain(ordered).chain(prefill).chain(direct) {
+        let reuse = mode.reuse_kv_prefill().then_some((super::reuse_prefill::PACK, super::reuse_prefill::ABI));
+        for (pack, entries) in packs.into_iter().chain(ordered).chain(prefill).chain(direct).chain(reuse) {
             let dir = root.join(pack);
             let manifest = match pack {
                 super::prefill::ORDERED_PACK => super::prefill::pinned_manifest(&dir, super::ORDERED_PREFILL_MANIFEST_SHA256)?,
                 super::direct_q1::PACK => super::prefill::pinned_manifest(&dir, super::DIRECT_Q1_MANIFEST_SHA256)?,
+                super::reuse_prefill::PACK => super::prefill::pinned_manifest(&dir, super::REUSE_PREFILL_MANIFEST_SHA256)?,
                 _ => KernelManifest::read_native(&dir, pack).map_err(err)?,
             };
-            let mut required = Vec::with_capacity(entries.len());
-            for &(name, abi) in entries {
-                let spec = manifest
-                    .kernels
-                    .iter()
-                    .find(|k| k.name == name)
-                    .ok_or_else(|| {
-                        format!("missing resident kernel {name} in {}", dir.display())
-                    })?;
-                check(spec, name, abi)?;
-                required.push(spec);
-            }
+            let required = required_entries(&manifest, &dir, entries)?;
             let images = verify_cubins(&dir, required.iter().copied()).map_err(err)?;
             let mut modules = HashMap::new();
             for (&(name, _), spec) in entries.iter().zip(required) {

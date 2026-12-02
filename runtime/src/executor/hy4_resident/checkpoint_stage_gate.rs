@@ -1,15 +1,17 @@
-//! Replay the first W7/W9 failures from exact, independently authenticated incoming streams.
+//! Replay resident layer failures from exact, independently authenticated incoming streams.
 //! HY4_RESIDENT_STAGE_CASE/SHA256 identify the frozen eager stages. ORACLE/SHA256 name
 //! their audited original capture. SLICE/SHA256 may be the original full rank manifest.
 use super::*;
 use crate::cuda::{Blas, Element, Stream, cublaslt, ffi::mock};
 use crate::execution_package::{hy4::ReferencePackage, sha256};
-use crate::executor::hy4_resident::{Input, MappedFile, MathMode, Rank};
+use crate::executor::hy4_resident::{
+    Input, MappedFile, Rank, direct_q1, prefill, reuse_prefill, tests::stage_mode,
+};
 use crate::executor::{
     e1::{bf16_to_f32, f32_to_bf16},
     hy4::{CaptureTrust, CheckedCapture},
 };
-use crate::hy4_cache::{CacheIo, CacheLayout, CacheStore, CopyOp};
+use crate::hy4_cache::{CacheIo, CacheLayout, CacheStore, CopyOp, DSA_LAYERS, Decision, WINDOW};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -38,10 +40,13 @@ fn read<'c, T: Element>(
         .map_err(err)?;
     Ok(h.as_slice().map_err(err)?.to_vec())
 }
-struct NoCopies;
-impl CacheIo for NoCopies {
+struct OracleHistory {
+    has_prefix: bool,
+}
+impl CacheIo for OracleHistory {
     fn copy(&mut self, ops: &[CopyOp]) -> Result<(), String> {
-        if ops.is_empty() {
+        // Only the probed SWA ring is read. Its authenticated bytes are uploaded below.
+        if self.has_prefix || ops.is_empty() {
             Ok(())
         } else {
             Err("unexpected cache copy at a fresh prefix".into())
@@ -218,9 +223,34 @@ fn replay(mocked: bool) -> Result<(), String> {
     }
     let i = case["layer"].as_u64().ok_or("missing layer")? as usize;
     let tokens: Vec<u32> = serde_json::from_value(case["tokens"].clone()).map_err(err)?;
-    let rows = tokens.len();
-    if !matches!((i, rows), (4, 3) | (8, 1) | (31, 3) | (0, 36)) {
-        return Err("unsupported trained resident first-divergence case".into());
+    let past = case["past"].as_u64().unwrap_or(0) as usize;
+    let rows = tokens
+        .len()
+        .checked_sub(past)
+        .ok_or("invalid past extent")?;
+    if i >= 42 || rows == 0 || tokens.len() > 128 {
+        return Err("expected a trained layer and a short unpadded query".into());
+    }
+    if past != 0 {
+        let meta = oracle.metadata()?;
+        let calls: Value = serde_json::from_str(
+            meta["schedule_calls"]
+                .as_str()
+                .ok_or("missing cached schedule")?,
+        )
+        .map_err(err)?;
+        let calls = calls.as_array().ok_or("invalid cached schedule")?;
+        let last = calls.last().ok_or("empty cached schedule")?;
+        if DSA_LAYERS.contains(&i)
+            || rows != 1
+            || past >= WINDOW
+            || last["past"].as_u64() != Some(past as u64)
+            || last["query"] != json!(tokens[past..])
+            || last["retained_query_rows"].as_u64() != Some(rows as u64)
+            || case["parent_sha256"] != meta["cold32_parent_capture_sha256"]
+        {
+            return Err("cached stage probe requires the audited sliding singleton call".into());
+        }
     }
     let original = oracle.restore()?;
     if !original
@@ -248,7 +278,12 @@ fn replay(mocked: bool) -> Result<(), String> {
         let source = oracle
             .streams(next)?
             .ok_or("missing trained layer boundary")?;
-        if !source.into_iter().map(f32_to_bf16).eq(check.words(name)?) {
+        if !source[past * STREAM_WIDTH..]
+            .iter()
+            .copied()
+            .map(f32_to_bf16)
+            .eq(check.words(name)?)
+        {
             return Err(format!("independent {name} differs from anchored capture"));
         }
     }
@@ -258,6 +293,35 @@ fn replay(mocked: bool) -> Result<(), String> {
     let package = ReferencePackage::open_for_layers(file.bytes(), &package_sha, &checkpoint, &[i])
         .map_err(err)?;
     let packs = PathBuf::from(setting("PACKS")?);
+    let mode = stage_mode()?;
+    let phase_source = crate::executor::hy4_resident::probe_rope_phase_source()?;
+    let reference_phases = env::var("HY4_RESIDENT_STAGE_REFERENCE_PHASES").as_deref() == Ok("1");
+    if reference_phases && phase_source.is_some() {
+        return Err("select either the test intervention or the production RoPE cache".into());
+    }
+    let phase_cache = phase_source
+        .as_ref()
+        .map(|source| crate::executor::hy4::RopePhaseCache::open(source, &checkpoint))
+        .transpose()?;
+    let mut manifests = BTreeMap::new();
+    for name in [
+        "fp8",
+        "engram_ihc",
+        "mla",
+        "moe",
+        "engram_fidelity",
+        "mla_fidelity",
+    ]
+    .into_iter()
+    .chain(mode.tiled_rows(2).then_some(prefill::ORDERED_PACK))
+    .chain(mode.reuse_kv_prefill().then_some(reuse_prefill::PACK))
+    .chain(mode.strict_q1().then_some(direct_q1::PACK))
+    {
+        manifests.insert(
+            name,
+            hex(&fs::read(packs.join(name).join("manifest.json")).map_err(err)?),
+        );
+    }
     let ctx = if mocked {
         mock::reset();
         cublaslt::mock::reset();
@@ -279,7 +343,7 @@ fn replay(mocked: bool) -> Result<(), String> {
     }
     .map_err(err)?;
     let rank_index = usize::from(i >= super::super::DEFAULT_SPLIT);
-    let layout = CacheLayout::new(16384, 16, 0, rows.max(6)).map_err(err)?;
+    let layout = CacheLayout::new(16384, 16, 0, rows.max(past).max(6)).map_err(err)?;
     let mut rank = Rank::from_source(
         &ctx,
         rank_index,
@@ -287,25 +351,68 @@ fn replay(mocked: bool) -> Result<(), String> {
         i..i + 1,
         &package,
         &packs,
-        MathMode::Fidelity,
+        mode,
         blas,
     )?;
     let dev = &rank.dev;
     let g = &mut rank.graph;
+    if let Some(cache) = &phase_cache {
+        g.attention.install_phase_cache(dev, cache)?;
+    }
     let s = &g.scratch;
     let mut store = CacheStore::new(layout.clone(), layout.device_bytes()).map_err(err)?;
-    let slot = store.open(&mut NoCopies, 0, &[]).map_err(err)?.0;
+    let mut history = OracleHistory {
+        has_prefix: past != 0,
+    };
+    let slot = store.open(&mut history, 0, &[]).map_err(err)?.0;
+    if past != 0 {
+        let prefix = store
+            .begin_prefill(&mut history, slot, &tokens[..past])
+            .map_err(err)?;
+        store
+            .finish(&mut history, prefix, Decision::Prefill)
+            .map_err(err)?;
+        let packed = check.words("past.kv")?;
+        if packed.len() != past * 576 {
+            return Err("invalid independently reproduced sliding prefix KV".into());
+        }
+        let ring = store
+            .committed(slot)
+            .map_err(err)?
+            .swa_ring(i)
+            .ok_or("missing SWA ring")?;
+        let offset = dev.cache_range(ring)?.start;
+        let mut host = ctx.allocate_pinned(packed.len() * 2).map_err(err)?;
+        for (dest, value) in host
+            .as_mut_slice()
+            .map_err(err)?
+            .chunks_exact_mut(2)
+            .zip(packed)
+        {
+            dest.copy_from_slice(&value.to_le_bytes());
+        }
+        dev.stream
+            .copy_from_host_range(&host, &dev.cache, offset)
+            .map_err(err)?;
+    }
     let t = store
-        .begin_prefill(&mut NoCopies, slot, &tokens)
+        .begin_prefill(&mut history, slot, &tokens[past..])
         .map_err(err)?;
     let plan = store.target(t).map_err(err)?;
     let key = format!("model.layers.{i}");
     let att = format!("{key}.self_attn");
     let h = rows * HIDDEN;
+    if reference_phases {
+        g.attention
+            .set_probe_phases([check.floats("attn.cosine")?, check.floats("attn.sine")?]);
+    }
     println!(
         "{}",
         json!({"phase":"resident_layer_stages","stage":"begin","layer":i,"pp_rank":rank_index,"tokens":tokens,"driver_mock":mocked,"oracle_sha256":oracle_sha,
-        "stage_case_sha256":digest,"rank_package_sha256":package_sha,"math":"ordered","source_isa":case["cpu_provenance"]["aten_isa"]})
+        "stage_case_sha256":digest,"rank_package_sha256":package_sha,"math":"ordered","arithmetic":format!("{mode:?}"),
+        "past_rows":past,"query_rows":rows,"reference_phases":reference_phases,
+        "rope_cache_sha256":phase_source.as_ref().map(|s| &s.sha256),
+        "kernel_manifest_sha256":manifests,"source_isa":case["cpu_provenance"]["aten_isa"]})
     );
     if i == 0 {
         let table = package
@@ -380,8 +487,14 @@ fn replay(mocked: bool) -> Result<(), String> {
         1024,
     )?;
     check.bf("attn.q_b", dev, &temp, rows * query_width)?;
-    if matches!(i, 0 | 31) {
-        g.attention.rotate_fresh_queries(dev, &temp, rows, heads)?;
+    if check.fields.get("attn.rotated_q").is_some() {
+        let [cosine, sine] =
+            g.attention
+                .rotate_probe_queries(dev, &temp, rows, heads, past as u32)?;
+        if check.fields.get("attn.cosine").is_some() {
+            check.fp("attn.cosine", dev, &cosine, rows * 32)?;
+            check.fp("attn.sine", dev, &sine, rows * 32)?;
+        }
         check.bf("attn.rotated_q", dev, &temp, rows * query_width)?;
     }
     dev.linear(
@@ -399,7 +512,15 @@ fn replay(mocked: bool) -> Result<(), String> {
         .map_err(err)?;
     check.bf("attn.kv", dev, &temp, rows * 576)?;
     check.bf("attn.gate", dev, gate, rows * query_width)?;
-    check.bf("attn.expanded", dev, expanded, rows * heads * 448)?;
+    if dev.tiled_rows(rows) {
+        println!(
+            "{}",
+            json!({"phase":"resident_layer_stages","layer":i,"stage":"attn.expanded",
+            "measurement":"internal_to_fused_attention","materialized":false})
+        );
+    } else {
+        check.bf("attn.expanded", dev, expanded, (past + rows) * heads * 448)?;
+    }
     if heads == 32 {
         use crate::hy4_cache::{GROUP, SELECTED_GROUPS};
         let span = dev.cache_range(plan.write_selection(i).ok_or("missing staged groups")?)?;

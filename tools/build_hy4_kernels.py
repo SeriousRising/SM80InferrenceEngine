@@ -22,6 +22,7 @@ from kernels.hy4_mla_cuda.pack import build as build_attention
 from kernels.hy4_mla_cuda.pack import build_fidelity as build_ordered_attention
 from kernels.hy4_prefill_cuda.pack import build as build_prefill
 from kernels.hy4_prefill_cuda.direct_pack import build as build_direct_q1
+from kernels.hy4_prefill_cuda.reuse_pack import PACK as REUSE_PACK, RELEASE_MANIFEST, build as build_reuse
 from tools._cuda_test_common import parse_ptxas_v
 from tools.test_hy4_engram_fidelity import build as build_ordered_engram
 from tools.test_hy4_engram_ihc import build as build_engram
@@ -192,6 +193,7 @@ def main():
     parser.add_argument("--prefill", action="store_true", help="include the optional tiled prefill pack")
     parser.add_argument("--fidelity", action="store_true", help="include the ordered Engram and attention packs")
     parser.add_argument("--strict-q1", action="store_true", help="include the separately pinned ordered direct-Q1 pack")
+    parser.add_argument("--reuse-kv-prefill", action="store_true", help="include bounded multirow KV reuse and its W8 scorer/control")
     parser.add_argument("--ordered-prefill", action="store_true",
                         help="include ordered target packs and the W8-pinned multirow release")
     parser.add_argument("--dfly2", action="store_true", help="include the draft cubin and ordered PTX assembly")
@@ -207,12 +209,14 @@ def main():
         parser.error("the audit requires cuobjdump and compilation requires nvcc")
     results = {}
     packs = dict(PACKS)
-    if args.fidelity or args.ordered_prefill or args.strict_q1:
+    if args.fidelity or args.ordered_prefill or args.strict_q1 or args.reuse_kv_prefill:
         packs.update(engram_fidelity=build_ordered_engram, mla_fidelity=build_ordered_attention)
     if args.strict_q1:
         packs["direct_q1"] = build_direct_q1
-    if args.ordered_prefill:
+    if args.ordered_prefill or args.reuse_kv_prefill:
         packs["prefill_faithful"] = partial(build_prefill, faithful=True)
+    if args.reuse_kv_prefill:
+        packs[REUSE_PACK] = build_reuse
     if args.prefill:
         packs["prefill"] = build_prefill
     for name, builder in packs.items():
@@ -220,6 +224,8 @@ def main():
         if args.build:
             builder(directory, nvcc)
         results[name] = audit(directory, cuobjdump)
+        if name == REUSE_PACK and results[name]["manifest_sha256"] != RELEASE_MANIFEST:
+            raise ValueError("bounded KV reuse build differs from its pinned SM80 release")
         if name == "direct_q1" and results[name]["manifest_sha256"] != "ba437643fad95e6630e56db6be961e503792f6ea82c911cf1512caedbc71a3f3":
             raise ValueError("strict direct-Q1 build differs from the pinned SM80 image")
         if name == "prefill_faithful":

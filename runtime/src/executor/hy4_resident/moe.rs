@@ -9,10 +9,12 @@ use crate::cuda::{
     SyncEvent,
 };
 use crate::execution_package::{DType, Layout, hy4::ReferencePackage};
+use crate::executor::hy4::load_ordered_norm;
 use crate::executor::manifest::{KernelManifest, KernelSpec, verify_cubins};
 use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
 use crate::hy4_startup as startup;
 use sha2::{Digest, Sha256};
+use std::sync::mpsc::sync_channel;
 use std::{borrow::Cow, collections::HashMap, error::Error, os::unix::fs::FileExt, path::Path};
 
 const H: usize = 3072;
@@ -23,6 +25,9 @@ const MAX_CHUNK: usize = 96;
 const LOAD_EXPERTS: usize = 8;
 const CODE_BYTES: usize = L * L / 2;
 const SCALE_BYTES: usize = L * L / 16;
+const PROJECTIONS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
+const STAGING_BYTES: usize = LOAD_EXPERTS * (CODE_BYTES + SCALE_BYTES);
+const READER_STACK_BYTES: usize = 256 * 1024;
 const MARLIN_SHARED: u32 = 48 * 1024;
 const MARLIN_TMP: usize = 16 * 128;
 type Checked<T> = Result<T, Box<dyn Error>>;
@@ -203,6 +208,7 @@ impl Op {
 
 pub(super) struct MoeKernels<'ctx> {
     funcs: Vec<Function<'ctx>>,
+    ordered_norm: Option<Function<'ctx>>,
     sms: u32,
     grid: u32,
     fidelity: bool,
@@ -283,6 +289,7 @@ impl<'ctx> MoeKernels<'ctx> {
             regs_per_cta > 0 && regs_per_cta <= 32768 && max_shared >= 2 * (MARLIN_SHARED + 1024);
         Ok(Self {
             funcs,
+            ordered_norm: fidelity.then(|| load_ordered_norm(ctx)).transpose()?,
             sms,
             grid: sms * if two_fit { 2 } else { 1 },
             fidelity,
@@ -295,6 +302,37 @@ impl<'ctx> MoeKernels<'ctx> {
         } else {
             Op::Route
         }
+    }
+
+    fn normalize(
+        &self,
+        stream: &Stream<'ctx>,
+        output: &DeviceBuffer<'ctx, u16>,
+        gain: &DeviceBuffer<'ctx, u16>,
+        offset: usize,
+        rows: usize,
+    ) -> Checked<()> {
+        // The fast warp tree can cross BF16 rounding boundaries at the MoE residual.
+        if self.fidelity {
+            stream.launch(
+                self.ordered_norm.as_ref().ok_or("missing ordered Hy4 MoE RMSNorm")?,
+                LaunchConfig::one_dimensional(rows as u32, 32),
+                &[
+                    output.as_arg_at(offset)?,
+                    gain.as_arg(),
+                    output.as_arg_at(offset)?,
+                    (H as i32).into(),
+                ],
+            )?;
+        } else {
+            self.launch(
+                stream,
+                Op::Norm,
+                [rows as u32, 1, 1],
+                &[output.as_arg_at(offset)?, gain.as_arg(), output.as_arg_at(offset)?],
+            )?;
+        }
+        Ok(())
     }
 
     fn launch(
@@ -381,13 +419,50 @@ impl<'a> Plane<'a> {
         })
     }
 
-    fn read(&self, offset: usize, dst: &mut [u8], hash: &mut Sha256) -> Checked<()> {
+    fn read(&self, offset: usize, dst: &mut [u8], hash: &mut Sha256) -> std::io::Result<()> {
         let _time = startup::span("moe_plane_read_sha");
         self.source
             .file
             .read_exact_at(dst, self.source.offset + offset as u64)?;
         hash.update(dst);
         Ok(())
+    }
+}
+
+struct RoutedPlanes<'a> {
+    weights: Plane<'a>,
+    scales: Plane<'a>,
+}
+
+impl RoutedPlanes<'_> {
+    fn read(&self, first: usize, dst: &mut [u8], hashes: &mut [Sha256; 2]) -> std::io::Result<()> {
+        let (raw_w, raw_s) = dst.split_at_mut(LOAD_EXPERTS * CODE_BYTES);
+        self.weights
+            .read(first * CODE_BYTES, raw_w, &mut hashes[0])?;
+        self.scales.read(first * SCALE_BYTES, raw_s, &mut hashes[1])
+    }
+
+    fn verify(&self, hashes: [Sha256; 2], prefix: &str) -> Result<(), String> {
+        let [weight_hash, scale_hash] = hashes;
+        if weight_hash.finalize()[..] != self.weights.digest
+            || scale_hash.finalize()[..] != self.scales.digest
+        {
+            return Err(format!(
+                "Hy4 expert weight or scale SHA-256 mismatch for {prefix}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn verified(&self) {
+        for p in [&self.weights, &self.scales] {
+            startup::verified(
+                "moe_plane_pread_sha",
+                p.source.path,
+                p.source.byte_length as u64,
+            );
+            drop_device_range_page_cache(&p.source);
+        }
     }
 }
 
@@ -449,7 +524,11 @@ impl<'ctx> Loader<'_, 'ctx> {
         Ok(buf)
     }
 
-    fn packed(&mut self, source: &ReferencePackage<'_>, prefix: &str) -> Checked<Projection<'ctx>> {
+    fn projection<'p>(
+        &mut self,
+        source: &'p ReferencePackage<'_>,
+        prefix: &str,
+    ) -> Checked<(Projection<'ctx>, RoutedPlanes<'p>)> {
         let weights = Plane::open(
             source,
             &format!("{prefix}.weight"),
@@ -485,61 +564,141 @@ impl<'ctx> Loader<'_, 'ctx> {
             self.stream.copy_from_host_bytes_async(&self.staging, 0, &g)
         })?;
         startup::timed("existing_stream_sync", || self.stream.synchronize())?;
-        let mut weight_hash = Sha256::new();
-        let mut scale_hash = Sha256::new();
+        Ok((Projection { w, s, g }, RoutedPlanes { weights, scales }))
+    }
+
+    fn repack(&self, projection: &Projection<'ctx>, first: usize) -> Checked<()> {
         let codes_len = LOAD_EXPERTS * CODE_BYTES;
         let words = (L * L / 8) as i32;
+        startup::h2d("h2d_enqueue", self.raw.byte_len(), || {
+            self.stream.copy_from_host_async(&self.staging, &self.raw)
+        })?;
+        let repack = startup::span("moe_pack_and_scale_enqueue");
+        self.kernels.launch(
+            self.stream,
+            Op::Pack,
+            [self.kernels.sms, LOAD_EXPERTS as u32, 1],
+            &[
+                self.raw.as_arg(),
+                projection.w.as_arg_at(first * CODE_BYTES)?,
+                (L as i32).into(),
+                (L as i32).into(),
+                words.into(),
+                words.into(),
+            ],
+        )?;
+        self.kernels.launch(
+            self.stream,
+            Op::Scale,
+            [(SCALE_BYTES as u32).div_ceil(256), LOAD_EXPERTS as u32, 1],
+            &[
+                self.raw.as_arg_at(codes_len)?,
+                projection.s.as_arg_at(first * SCALE_BYTES)?,
+                (L as i32).into(),
+                ((L / 16) as i32).into(),
+            ],
+        )?;
+        drop(repack);
+        startup::repack_submitted(codes_len, self.raw.byte_len() - codes_len);
+        startup::timed("existing_repack_stream_sync", || self.stream.synchronize())?;
+        Ok(())
+    }
+
+    fn packed(&mut self, source: &ReferencePackage<'_>, prefix: &str) -> Checked<Projection<'ctx>> {
+        let (projection, planes) = self.projection(source, prefix)?;
+        let mut hashes = [Sha256::new(), Sha256::new()];
         for first in (0..E).step_by(LOAD_EXPERTS) {
-            let (raw_w, raw_s) = self.staging.as_mut_slice()?.split_at_mut(codes_len);
-            weights.read(first * CODE_BYTES, raw_w, &mut weight_hash)?;
-            scales.read(first * SCALE_BYTES, raw_s, &mut scale_hash)?;
-            startup::h2d("h2d_enqueue", self.raw.byte_len(), || {
-                self.stream.copy_from_host_async(&self.staging, &self.raw)
-            })?;
-            let repack = startup::span("moe_pack_and_scale_enqueue");
-            self.kernels.launch(
-                self.stream,
-                Op::Pack,
-                [self.kernels.sms, LOAD_EXPERTS as u32, 1],
-                &[
-                    self.raw.as_arg(),
-                    w.as_arg_at(first * CODE_BYTES)?,
-                    (L as i32).into(),
-                    (L as i32).into(),
-                    words.into(),
-                    words.into(),
-                ],
-            )?;
-            self.kernels.launch(
-                self.stream,
-                Op::Scale,
-                [(SCALE_BYTES as u32).div_ceil(256), LOAD_EXPERTS as u32, 1],
-                &[
-                    self.raw.as_arg_at(codes_len)?,
-                    s.as_arg_at(first * SCALE_BYTES)?,
-                    (L as i32).into(),
-                    ((L / 16) as i32).into(),
-                ],
-            )?;
-            drop(repack);
-            startup::repack_submitted(codes_len, self.raw.byte_len() - codes_len);
-            startup::timed("existing_repack_stream_sync", || self.stream.synchronize())?;
+            planes.read(first, self.staging.as_mut_slice()?, &mut hashes)?;
+            self.repack(&projection, first)?;
         }
-        if weight_hash.finalize()[..] != weights.digest
-            || scale_hash.finalize()[..] != scales.digest
-        {
-            return Err(format!("Hy4 expert weight or scale SHA-256 mismatch for {prefix}").into());
+        planes.verify(hashes, prefix)?;
+        planes.verified();
+        Ok(projection)
+    }
+
+    fn packed_layer(
+        &mut self,
+        source: &ReferencePackage<'_>,
+        prefix: &str,
+    ) -> Checked<[Projection<'ctx>; 3]> {
+        let names = PROJECTIONS.map(|part| format!("{prefix}.experts.{part}"));
+        let [gate, up, down] = &names;
+        if !source.parallel_routed_upload() {
+            return Ok([
+                self.packed(source, gate)?,
+                self.packed(source, up)?,
+                self.packed(source, down)?,
+            ]);
         }
-        for p in [&weights, &scales] {
-            startup::verified(
-                "moe_plane_pread_sha",
-                p.source.path,
-                p.source.byte_length as u64,
-            );
+        let [(gate, wg), (up, wu), (down, wd)] = [
+            self.projection(source, gate)?,
+            self.projection(source, up)?,
+            self.projection(source, down)?,
+        ];
+        let planes = [wg, wu, wd];
+        let projections = [gate, up, down];
+        let _stage = startup::span("parallel_routed_repack");
+        std::thread::scope(|scope| -> Checked<()> {
+            let mut channels = Vec::with_capacity(PROJECTIONS.len());
+            let mut readers = Vec::with_capacity(PROJECTIONS.len());
+            for (planes, name) in planes.iter().zip(&names) {
+                let (send, ready) = sync_channel(1);
+                let (recycle, reuse) = sync_channel(1);
+                readers.push(
+                    std::thread::Builder::new()
+                        .stack_size(READER_STACK_BYTES)
+                        .spawn_scoped(scope, move || -> Result<(), String> {
+                            let mut batch = vec![0; STAGING_BYTES].into_boxed_slice();
+                            let mut hashes = [Sha256::new(), Sha256::new()];
+                            // The reader cannot change a batch while the CUDA owner copies it.
+                            for first in (0..E).step_by(LOAD_EXPERTS) {
+                                planes.read(first, &mut batch, &mut hashes).map_err(|e| {
+                                    format!("reading Hy4 expert planes for {name}: {e}")
+                                })?;
+                                if first + LOAD_EXPERTS == E {
+                                    planes.verify(hashes, name)?;
+                                    let _ = send.send(batch);
+                                    return Ok(());
+                                }
+                                if send.send(batch).is_err() {
+                                    return Ok(());
+                                }
+                                match reuse.recv() {
+                                    Ok(returned) => batch = returned,
+                                    Err(_) => return Ok(()),
+                                }
+                            }
+                            unreachable!("nonempty routed plane")
+                        })?,
+                );
+                channels.push((ready, recycle));
+            }
+            let repacked = (|| -> Checked<()> {
+                for first in (0..E).step_by(LOAD_EXPERTS) {
+                    for ((ready, recycle), projection) in channels.iter().zip(&projections) {
+                        let batch = startup::timed("parallel_routed_batch_wait", || ready.recv())?;
+                        self.staging.as_mut_slice()?.copy_from_slice(&batch);
+                        if first + LOAD_EXPERTS < E {
+                            recycle.send(batch).map_err(
+                                |_| "Hy4 routed reader stopped before recycling its batch",
+                            )?;
+                        }
+                        self.repack(projection, first)?;
+                    }
+                }
+                Ok(())
+            })();
+            // Disconnect before joining, including after a failed CUDA upload or stream wait.
+            drop(channels);
+            for reader in readers {
+                reader.join().map_err(|_| "Hy4 routed reader panicked")??;
+            }
+            repacked
+        })?;
+        for p in &planes {
+            p.verified();
         }
-        drop_device_range_page_cache(&weights.source);
-        drop_device_range_page_cache(&scales.source);
-        Ok(Projection { w, s, g })
+        Ok(projections)
     }
 }
 
@@ -566,7 +725,9 @@ pub(super) struct MoeLayer<'ctx> {
 impl<'ctx> MoeLayer<'ctx> {
     pub(super) const DEVICE_BYTES: usize =
         3 * E * (CODE_BYTES + SCALE_BYTES + 8) + 2 * (5 * H * L + E * H + H) + 4 * E;
-    pub(super) const PREPACK_EXTRA_DEVICE_BYTES: usize = LOAD_EXPERTS * (CODE_BYTES + SCALE_BYTES);
+    pub(super) const PREPACK_EXTRA_DEVICE_BYTES: usize = STAGING_BYTES;
+    pub(crate) const PARALLEL_ROUTED_EXTRA_HOST_BYTES: usize =
+        PROJECTIONS.len() * (STAGING_BYTES + READER_STACK_BYTES);
 
     pub(super) fn load(
         ctx: &'ctx Context,
@@ -588,53 +749,62 @@ impl<'ctx> MoeLayer<'ctx> {
             };
             let prefix = format!("model.layers.{layer}.mlp");
             let name = |suffix: &str| format!("{prefix}.{suffix}");
+            let pre = loader.native(
+                source,
+                &name("routed_expert_down_proj.weight"),
+                DType::Bf16,
+                &[L, H],
+            )?;
+            let router = loader.native(source, &name("gate.weight"), DType::Bf16, &[E, H])?;
+            let bias = loader.native(
+                source,
+                &name("gate.e_score_correction_bias"),
+                DType::F32,
+                &[E],
+            )?;
+            let shared_gate = loader.native(
+                source,
+                &name("shared_experts.gate_proj.weight"),
+                DType::Bf16,
+                &[L, H],
+            )?;
+            let shared_up = loader.native(
+                source,
+                &name("shared_experts.up_proj.weight"),
+                DType::Bf16,
+                &[L, H],
+            )?;
+            let post = loader.native(
+                source,
+                &name("routed_expert_up_proj.weight"),
+                DType::Bf16,
+                &[H, L],
+            )?;
+            let shared_down = loader.native(
+                source,
+                &name("shared_experts.down_proj.weight"),
+                DType::Bf16,
+                &[H, L],
+            )?;
+            let norm = loader.native(
+                source,
+                &name("combine_output_norm.weight"),
+                DType::Bf16,
+                &[H],
+            )?;
+            let [gate, up, down] = loader.packed_layer(source, &prefix)?;
             Ok(Self {
-                pre: loader.native(
-                    source,
-                    &name("routed_expert_down_proj.weight"),
-                    DType::Bf16,
-                    &[L, H],
-                )?,
-                router: loader.native(source, &name("gate.weight"), DType::Bf16, &[E, H])?,
-                bias: loader.native(
-                    source,
-                    &name("gate.e_score_correction_bias"),
-                    DType::F32,
-                    &[E],
-                )?,
-                shared_gate: loader.native(
-                    source,
-                    &name("shared_experts.gate_proj.weight"),
-                    DType::Bf16,
-                    &[L, H],
-                )?,
-                shared_up: loader.native(
-                    source,
-                    &name("shared_experts.up_proj.weight"),
-                    DType::Bf16,
-                    &[L, H],
-                )?,
-                post: loader.native(
-                    source,
-                    &name("routed_expert_up_proj.weight"),
-                    DType::Bf16,
-                    &[H, L],
-                )?,
-                shared_down: loader.native(
-                    source,
-                    &name("shared_experts.down_proj.weight"),
-                    DType::Bf16,
-                    &[H, L],
-                )?,
-                norm: loader.native(
-                    source,
-                    &name("combine_output_norm.weight"),
-                    DType::Bf16,
-                    &[H],
-                )?,
-                gate: loader.packed(source, &name("experts.gate_proj"))?,
-                up: loader.packed(source, &name("experts.up_proj"))?,
-                down: loader.packed(source, &name("experts.down_proj"))?,
+                pre,
+                router,
+                bias,
+                shared_gate,
+                shared_up,
+                post,
+                shared_down,
+                norm,
+                gate,
+                up,
+                down,
             })
         };
         load().map_err(|e| {
@@ -1114,16 +1284,7 @@ impl<'ctx> MoeLayer<'ctx> {
                     single,
                 )?;
                 observe("joined", output, idx, m * H)?;
-                kernels.launch(
-                    stream,
-                    Op::Norm,
-                    [m as u32, 1, 1],
-                    &[
-                        output.as_arg_at(idx)?,
-                        self.norm.as_arg(),
-                        output.as_arg_at(idx)?,
-                    ],
-                )?;
+                kernels.normalize(stream, output, &self.norm, idx, m)?;
                 observe("output", output, idx, m * H)?;
             }
             stream.record_sync_event(&workspace.complete)?;
@@ -1211,6 +1372,7 @@ mod tests {
                 .iter()
                 .map(|op| module.get_function(op.abi().0).unwrap())
                 .collect(),
+            ordered_norm: Some(load_ordered_norm(ctx).unwrap()),
             sms: 74,
             grid: 148,
             fidelity: false,
@@ -1354,6 +1516,11 @@ mod tests {
                 .flat_map(|&m| [[(L / 32) as u32, m * TOP as u32, 1]; 3])
                 .collect();
             assert_eq!(grids("hy4_fidelity_expert"), expert_grids);
+            assert_eq!(
+                grids("hy4_ordered_norm"),
+                chunks.iter().map(|&m| [m, 1, 1]).collect::<Vec<_>>()
+            );
+            assert!(grids("hy4_output_norm").is_empty());
             assert!(grids("hy4_marlin").is_empty());
             assert!(grids("hy4_align8").is_empty());
             assert!(mock::downloads().is_empty());

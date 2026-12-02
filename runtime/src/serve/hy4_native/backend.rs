@@ -278,9 +278,9 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             } else {
                 HeadRows::Last
             };
-            let logits = self
-                .target
-                .forward(&plan, rows, false, |_, rank| work.enter(rank))?;
+            let logits = self.target.forward(&plan, rows, false, |_, rank| {
+                work.enter_prefill(rank, plan.rows().len(), plan.past().len())
+            })?;
             let token = match next {
                 // The scheduler discards the intermediate prediction. The next input is known.
                 Some(id) => id as i32,
@@ -326,7 +326,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
                 ));
             }
             let logits = {
-                let _rank = work.enter(1);
+                let _rank = work.enter_prefill(1, 1, start);
                 self.target.restored_head(&past).map_err(internal)?
             };
             return Ok(head(&logits).map_err(internal)?.sample(

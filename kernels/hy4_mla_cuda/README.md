@@ -134,3 +134,36 @@ export HY4_RESIDENT_PACKS="$PWD/.local/hillclimb-hy4/prefill-faithful/w8-review/
 cargo test --release --offline --locked --manifest-path runtime/Cargo.toml --lib \
   executor::hy4_resident::attention::q1_tests:: -- --ignored --test-threads=1
 ```
+
+## Trained chat and cold-prefill attention
+
+The dense comparison uses projected, rotary-encoded inputs from the 36-token chat at layers 0 and 1 and the 32-token cold prefill at layer 0. Each source includes the genuine causal mask, FP32 sinks, expanded BF16 KV and the complete upstream gated output. The fixture authenticates the checkpoint shard containing both expansion weights. Its separate direct-Q1 references run the pinned eager attention operator once per position on the corresponding prefix, including the shape-sensitive KV expansion.
+
+The CPU gate checks scaled QK, normalized BF16 probabilities, ungated PV, sigmoid and gated BF16 output. It also records the FP32 value entering each probability cast and the sink probability. The instrumented host entries must reproduce all observable BF16 words from their original entries. The reusable-KV path is checked on its actual compact maps, including the 32+4 query split for the chat inputs.
+
+| Full-prefill capture | Scalar FP32 probability words changed, including sink | Scalar BF16 gated words changed | Scalar gated words over one ULP | Maximum gated ULP |
+|---|---:|---:|---:|---:|
+| Chat, layer 0, 36 tokens | 11,273 | 0 | 0 | 0 |
+| Chat, layer 1, 36 tokens | 10,434 | 0 | 0 | 0 |
+| Cold, layer 0, 32 tokens | 8,157 | 4 | 2 | 3 |
+
+The existing W8 and reusable-KV host implementations matched every checked stage on all three full-prefill captures. Their 119,040 FP32 probability slots include the sink and masked positions. The strict direct-Q1 host implementation matched its separate reference for all 104 queries. On cold32 the scalar control first changed one BF16 probability at query 26, head 18, key 15. Supplying pinned BF16 probabilities to that same scalar value and gate calculation restored every output word.
+
+The CPU command returns success when W8, reusable-KV and strict direct Q1 all match their corresponding references bit for bit. The receipt separately reports the original scalar result and the differences between independently evaluated Q1 and full-prefill references.
+
+Use `--hy4-ordered-prefill` to select W8 or `--hy4-reuse-kv-prefill` for the reusable-KV candidate. `--hy4-strict-q1` selects the direct arithmetic at logical query width one. The outcome measures the attention operator on matched inputs. The full layer and device release gates retain their own receipts.
+
+```sh
+w=.local/hillclimb-hy4
+fixture="$w/mla-dense/fixture.npz"
+pin=9d5379ed4824f72abf356ea642744e48e8f6d464ad8b130d6f49b80d7e981a18
+# Re-create the portable fixture from the pinned captures and local checkpoint.
+.local/hy4-reference/venv/bin/python -I tools/test_hy4_mla_dense.py --freeze \
+  --captures "$w/w9-native-chat" --checkpoint .local/hy4-reference/verified-local --fixture "$fixture"
+# This replay uses NumPy and a C++ compiler with OpenMP.
+OMP_NUM_THREADS=3 python3 -I tools/test_hy4_mla_dense.py --cpu \
+  --fixture "$fixture" --fixture-sha256 "$pin" --json "$w/mla-dense/cpu-observed.json"
+# Compare the existing W8 and reusable-KV images in an approved SM80 window.
+python3 -I tools/test_hy4_reuse_prefill.py --execute --device 0 --dense "$fixture" \
+  --case chat_l0_m36 --case chat_l1_m36 --case cold_l0_m32 --json "$w/mla-dense/device-reuse.json"
+```

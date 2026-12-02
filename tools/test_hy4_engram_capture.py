@@ -21,7 +21,7 @@ def words(tensor):
 
 
 @torch.inference_mode()
-def freeze(checkpoint, capture, layer):
+def freeze(checkpoint, capture, layer, *, details=False):
     source = Checkpoint(checkpoint)
     if not source.pinned_metadata:
         raise ValueError("unrecognized checkpoint metadata")
@@ -35,6 +35,13 @@ def freeze(checkpoint, capture, layer):
         streams = frozen.get_tensor(f"layer.{layer-1}.streams")
         wanted_rows = frozen.get_tensor(f"layer.{layer}.engram_rows")
         anchor = frozen.get_tensor(f"layer.{layer}.linear_gate.last_input")
+        if details:
+            import hashlib
+            evidence = bytes(frozen.get_tensor("provenance.weight_evidence").tolist())
+            if (meta.get("weight_provenance") != "pinned-shards-sha256-v1"
+                    or hashlib.sha256(evidence).hexdigest() != meta.get("weight_evidence_sha256")):
+                raise ValueError("detailed Engram replay requires an audited checkpoint capture")
+            original_hashes = frozen.get_tensor(f"layer.{layer}.engram_hash_ids")
     origin_cpu = json.loads(meta["cpu_provenance"])
     torch.set_num_threads(origin_cpu["intraop_threads"])
     current_cpu = cpu_provenance("bf16", "production")
@@ -85,10 +92,17 @@ def freeze(checkpoint, capture, layer):
     updated = streams + delta
     # The gates are internal to HF.forward. Extract them from the actual trained
     # key/query norm outputs and verify their product against the module's returned delta.
+    gate_stages = []
     gates = []
     for h in range(cfg.hc_mult):
-        dot = (captured[f"k_norm{h}"] * captured[f"q_norm{h}"]).sum(-1) * cfg.hidden_size**-0.5
-        gates.append((dot.abs().clamp_min(1e-6).sqrt() * dot.sign()).sigmoid())
+        k, q = captured[f"k_norm{h}"], captured[f"q_norm{h}"]
+        product = k * q
+        total = product.sum(-1)
+        dot = total * cfg.hidden_size**-0.5
+        root = dot.abs().clamp_min(1e-6).sqrt() * dot.sign()
+        gates.append(root.sigmoid())
+        if details:
+            gate_stages.append((k, q, product, total, dot, root))
     gates = torch.stack(gates, dim=2)
     reconstructed = gates[..., None] * captured["signal"].unsqueeze(2) + captured["branch"]
     torch.testing.assert_close(reconstructed.masked_fill(~valid[:, :, None, None], 0), delta, rtol=0, atol=0)
@@ -99,10 +113,26 @@ def freeze(checkpoint, capture, layer):
               {name: "hc_" + name for name in ("fn", "base", "scale")}, dtype=torch.float32)
     norm = bind(hf.HYV4FlashRMSNorm(cfg.hidden_size, cfg.rms_norm_eps), source,
                 prefix + "input_layernorm.", dtype=torch.bfloat16)
-    torch.testing.assert_close(norm(hc(updated)[1])[:, -1:], anchor, rtol=0, atol=0)
+    post, collapsed = hc(updated)
+    normalized = norm(collapsed)
+    torch.testing.assert_close(normalized[:, -1:], anchor, rtol=0, atol=0)
     keys = torch.stack([captured[f"key{h}"] for h in range(cfg.hc_mult)], dim=2)
-    return {"format": "hy4-engram-fidelity/v1", **contract, "source_capture_sha256": file_sha256(capture),
+    result = {"format": "hy4-engram-fidelity/v1", **contract, "source_capture_sha256": file_sha256(capture),
             "cpu_torch_git": current_cpu["torch_git"], "cpu_aten_isa": current_cpu["aten_isa"],
             "layer": layer, "tokens": ids.flatten().tolist(), "row_ids": wanted_rows.flatten().tolist(),
             "input": words(streams), "dequant": words(captured["dequant"]), "lookup": words(captured["lookup"]),
             "keys": words(keys), "value": words(captured["value"]), "gates": words(gates), "updated": words(updated)}
+    if details:
+        hashes = memory.hash_ngrams(grams)
+        torch.testing.assert_close(hashes, original_hashes, rtol=0, atol=0)
+        canonical = memory.lookup_table[torch.where(grams < len(memory.lookup_table), grams, cfg.engram_pad_id)]
+        names = ("key_norm", "query_norm", "products", "dot_sum", "scaled_dot", "signed_root")
+        stages = {name: torch.stack(values, dim=2) for name, values in zip(names, zip(*gate_stages), strict=True)}
+        result["detail"] = {name: words(value) for name, value in {**stages, "signal": captured["signal"],
+            "branch": captured["branch"], "gated_signal": gates[..., None] * captured["signal"].unsqueeze(2),
+            "delta": delta, "hc_collapsed": collapsed, "attn_input": normalized,
+        }.items()}
+        result["detail"].update(ngrams=grams.reshape(-1, 3).tolist(), canonical=canonical.reshape(-1, 3).tolist(),
+                                hash_ids=hashes.flatten().tolist(), active=valid.flatten().tolist(),
+                                hc_post=post.flatten().tolist(), weight_evidence_sha256=meta["weight_evidence_sha256"])
+    return result

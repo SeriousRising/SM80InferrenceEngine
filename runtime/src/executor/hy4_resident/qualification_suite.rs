@@ -10,6 +10,8 @@
 //! Optional `retained_prefix_rows` selects page-aligned replay lengths such as 128 and 512.
 //! Each `normal_decode` names a prefill and subsequent single-token reference snapshots. It
 //! compares only the vocabulary row that the normal last-only prefill and decode calls emit.
+//! SUITE_Q1=1 and SUITE_TERMINAL_Q1=1 add the independent verifier and the timed ordinary
+//! Q1 entry to this same target load. Their detached reference digests are checked up front.
 use super::*;
 use crate::executor::hy4::Boundary;
 use crate::hy4_cache::Slot;
@@ -105,12 +107,12 @@ impl Case {
     }
 }
 
-#[path = "scheduled_qualification.rs"]
-mod scheduled;
-#[path = "q1_gate.rs"]
-mod q1_gate;
 #[path = "normal_decode_gate.rs"]
 mod normal_decode;
+#[path = "q1_gate.rs"]
+mod q1_gate;
+#[path = "scheduled_qualification.rs"]
+mod scheduled;
 
 struct Rollback {
     prefix: String,
@@ -121,12 +123,15 @@ struct Rollback {
 }
 
 struct Suite {
+    sha256: String,
     cases: BTreeMap<String, Case>,
     whole: Vec<String>,
     rollback: Vec<Rollback>,
     no_spec: Vec<scheduled::NoSpec>,
     decode: Vec<normal_decode::Decode>,
     retained: Vec<usize>,
+    q1: Option<q1_gate::Qualification>,
+    terminal_entry: Option<super::direct_entry::Qualification>,
 }
 
 fn string(value: &Value) -> Result<&str, String> {
@@ -157,7 +162,18 @@ fn references<const N: usize>(
 
 impl Suite {
     fn read(path: &Path) -> Result<Self, String> {
-        let json: Value = serde_json::from_slice(&fs::read(path).map_err(err)?).map_err(err)?;
+        let raw = fs::read(path).map_err(err)?;
+        let sha256: String = crate::execution_package::sha256(&raw)
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if let Some(expected) = env::var_os("HY4_RESIDENT_SUITE_SHA256") {
+            if expected.to_str() != Some(&sha256) {
+                return Err("resident suite SHA-256 differs".into());
+            }
+        }
+        let json: Value = serde_json::from_slice(&raw).map_err(err)?;
         let items = json["captures"]
             .as_array()
             .ok_or("suite requires captures")?;
@@ -193,8 +209,12 @@ impl Suite {
             .map(named)
             .collect::<Result<Vec<_>, _>>()?;
         let decode = match json.get("normal_decode") {
-            Some(v) => v.as_array().ok_or("normal_decode must be an array")?
-                .iter().map(|d| normal_decode::Decode::parse(d, named)).collect::<Result<Vec<_>, _>>()?,
+            Some(v) => v
+                .as_array()
+                .ok_or("normal_decode must be an array")?
+                .iter()
+                .map(|d| normal_decode::Decode::parse(d, named))
+                .collect::<Result<Vec<_>, _>>()?,
             None => Vec::new(),
         };
         if whole.is_empty() && decode.is_empty() {
@@ -253,13 +273,43 @@ impl Suite {
             }
         }
         Ok(Self {
+            sha256,
             cases,
             whole,
             rollback,
             no_spec,
             decode,
             retained,
+            q1: flag("HY4_RESIDENT_SUITE_Q1")?
+                .then(q1_gate::Qualification::open)
+                .transpose()?,
+            terminal_entry: flag("HY4_RESIDENT_SUITE_TERMINAL_Q1")?
+                .then(super::direct_entry::Qualification::open)
+                .transpose()?,
         })
+    }
+
+    fn paired(&self) -> bool {
+        !self.whole.is_empty()
+            || !self.rollback.is_empty()
+            || !self.no_spec.is_empty()
+            || !self.retained.is_empty()
+    }
+
+    fn geometry(&self) -> Result<Geometry, String> {
+        if env::var("HY4_RESIDENT_SUITE_PROFILE").as_deref() == Ok("1M") {
+            if self.paired() || self.q1.is_some() {
+                return Err("single-slot 1M supports normal_decode and terminal_q1; paired controls need profile A or B".into());
+            }
+            return Ok(Geometry {
+                profile: "1M",
+                context: 1_048_576,
+                slots: 1,
+                max_active: 1,
+                prefill_rows: 64,
+            });
+        }
+        Geometry::from_env()
     }
 
     fn preflight(&self) -> Result<(), String> {
@@ -278,7 +328,8 @@ impl Suite {
             layers.insert(&n.prefix);
             layers.insert(&n.reference);
         }
-        let decode: std::collections::BTreeSet<_> = self.decode.iter().flat_map(|d| d.names()).collect();
+        let decode: std::collections::BTreeSet<_> =
+            self.decode.iter().flat_map(|d| d.names()).collect();
         layers.extend(decode.iter().map(|n| n.as_str()));
         let terminal: std::collections::BTreeSet<_> = self
             .rollback
@@ -295,14 +346,20 @@ impl Suite {
             let oracle = case.open()?;
             if decode.contains(name) {
                 if oracle.checked.trust() != CaptureTrust::Audited {
-                    return Err(format!("normal decode {name} requires an audited reference"));
+                    return Err(format!(
+                        "normal decode {name} requires an audited reference"
+                    ));
                 }
-                let logits = oracle.boundary.output_f32("target.logits").ok_or("missing normal decode logits")?.1;
-                let last = &logits[(oracle.ids.len()-1)*VOCAB..];
+                let logits = oracle
+                    .boundary
+                    .output_f32("target.logits")
+                    .ok_or("missing normal decode logits")?
+                    .1;
+                let last = &logits[(oracle.ids.len() - 1) * VOCAB..];
                 if last.len() != VOCAB || last.iter().any(|v| !v.is_finite()) {
                     return Err(format!("normal decode {name} lacks a finite terminal head"));
                 }
-                last_ids.insert(name.clone(),greedy(last) as u32);
+                last_ids.insert(name.clone(), greedy(last) as u32);
             }
             if terminal.contains(name) {
                 for layer in crate::hy4_cache::DFLY_LAYERS {
@@ -384,7 +441,7 @@ impl Suite {
             scheduled::clean_references(n, prefix, full, &metadata)?;
         }
         for d in &self.decode {
-            d.preflight(&ids,&metadata,&last_ids)?;
+            d.preflight(&ids, &metadata, &last_ids)?;
         }
         Ok(())
     }
@@ -747,7 +804,15 @@ fn rollback(
 #[test]
 #[ignore = "requires suite JSON and externally pinned CPU captures; runs without CUDA"]
 fn resident_suite_preflights_oracles() -> Result<(), String> {
-    Suite::read(Path::new(&env_string("SUITE")?))?.preflight()
+    let suite = Suite::read(Path::new(&env_string("SUITE")?))?;
+    let geometry = suite.geometry()?;
+    suite.preflight()?;
+    println!(
+        "{}",
+        json!({"phase":"suite_preflight","profile":geometry.profile,"suite_sha256":suite.sha256,
+        "independent_q1":suite.q1.is_some(),"terminal_q1_sha256":suite.terminal_entry.as_ref().map(|t|t.sha256())})
+    );
+    Ok(())
 }
 
 fn digest(path: &Path) -> Result<String, String> {
@@ -765,7 +830,11 @@ fn resident_target_qualification_suite() -> Result<(), String> {
     let path = PathBuf::from(env_string("SUITE")?);
     let suite = Suite::read(&path)?;
     suite.preflight()?;
+    let geometry = suite.geometry()?;
     let (config, [a, b]) = rank_config_and_devices()?;
+    if (suite.q1.is_some() || suite.terminal_entry.is_some()) && !config.math_mode()?.ordered() {
+        return Err("joint Q1 qualification requires ordered target arithmetic".into());
+    }
     let mut packs = BTreeMap::new();
     for pack in ["fp8", "engram_ihc", "mla", "moe"]
         .into_iter()
@@ -773,6 +842,7 @@ fn resident_target_qualification_suite() -> Result<(), String> {
         .chain(config.math_mode()?.ordered().then_some("engram_fidelity"))
         .chain(config.experimental_prefill.then_some("prefill"))
         .chain(config.strict_q1.then_some(direct_q1::PACK))
+        .chain(config.reuse_kv_prefill.then_some(reuse_prefill::PACK))
         .chain(
             config
                 .experimental_ordered_prefill
@@ -786,15 +856,12 @@ fn resident_target_qualification_suite() -> Result<(), String> {
     }
     println!(
         "{}",
-        json!({"phase":"tested_artifacts","suite_sha256":digest(&path)?,
+        json!({"phase":"tested_artifacts","suite_sha256":suite.sha256,
         "lib_test_sha256":digest(&env::current_exe().map_err(err)?)?,"kernel_manifest_sha256":packs,
-        "rank_manifest_sha256":config.ranks.each_ref().map(|r|&r.manifest_sha256),"math_version":MATH_VERSION})
+        "rank_manifest_sha256":config.ranks.each_ref().map(|r|&r.manifest_sha256),"math_version":MATH_VERSION,
+        "arithmetic":format!("{:?}",config.math_mode()?),"q1_references_sha256":suite.q1.as_ref().map(|_|env_string("Q1_REFERENCES_SHA256")).transpose()?,
+        "terminal_q1_sha256":suite.terminal_entry.as_ref().map(|t|t.sha256())})
     );
-    let paired = !suite.whole.is_empty() || !suite.rollback.is_empty()
-        || !suite.no_spec.is_empty() || !suite.retained.is_empty();
-    let geometry = if env::var("HY4_RESIDENT_SUITE_PROFILE").as_deref() == Ok("1M") && !paired {
-        Geometry { profile:"1M", context:1_048_576, slots:1, max_active:1, prefill_rows:64 }
-    } else { Geometry::from_env()? };
     let prefixes = usize::from(!suite.retained.is_empty());
     let layout = CacheLayout::new(
         geometry.context,
@@ -809,7 +876,7 @@ fn resident_target_qualification_suite() -> Result<(), String> {
         "{}",
         json!({"phase":"profile","profile":geometry.profile,"max_context":geometry.context,
         "physical_slots":geometry.slots,"normal_profile_max_active_requests":geometry.max_active,
-        "prefill_chunk_rows":geometry.prefill_rows,"paired_forward_requests":if paired {2} else {0},"prefix_banks":prefixes,
+        "prefill_chunk_rows":geometry.prefill_rows,"paired_forward_requests":if suite.paired() || suite.q1.is_some() {2} else {0},"prefix_banks":prefixes,
         "planned_cache_bytes":layout.device_bytes(),"before_load_free_total_bytes":before})
     );
     let mut target = ResidentTarget::load([&a, &b], &config, &layout)?;
@@ -819,6 +886,12 @@ fn resident_target_qualification_suite() -> Result<(), String> {
         json!({"phase":"loaded","target_loads":1,"profile":geometry.profile,"cache_bytes":target.cache_bytes(),
             "after_load_free_total_bytes":[a.memory_info().map_err(err)?,b.memory_info().map_err(err)?]})
     );
+    // Time first on this load, with the ordinary entry's own warm-up and no layer observer.
+    let terminal_q1 = if let Some(entry) = &suite.terminal_entry {
+        entry.run(&mut target, &mut store, &config)?
+    } else {
+        0
+    };
     let mut whole_failures = 0;
     for name in &suite.whole {
         let oracle = suite.cases[name].open()?;
@@ -856,8 +929,13 @@ fn resident_target_qualification_suite() -> Result<(), String> {
     }
     let mut decode = 0;
     for d in &suite.decode {
-        decode += d.run(&mut target,&mut store,&suite.cases)?;
+        decode += d.run(&mut target, &mut store, &suite.cases)?;
     }
+    let independent_q1 = if let Some(qualification) = &suite.q1 {
+        qualification.run(&mut target, &mut store)?
+    } else {
+        0
+    };
     target.drain()?;
     let failures = whole_failures
         + full_sequence_shape_control
@@ -865,12 +943,16 @@ fn resident_target_qualification_suite() -> Result<(), String> {
         + no_spec.bitwise
         + no_spec.reference
         + decode
+        + independent_q1
+        + terminal_q1
         + retained;
     println!(
         "{}",
         json!({"phase":"suite_summary","failed_stage_count":failures,"target_loads":1,
         "whole_shape_failed_stages":whole_failures,"whole_shape_cases":suite.whole.len(),
         "normal_decode_cases":suite.decode.len(),"normal_decode_failed_stages":decode,
+        "independent_q1_enabled":suite.q1.is_some(),"independent_q1_failed_stages":independent_q1,
+        "terminal_q1_enabled":suite.terminal_entry.is_some(),"terminal_q1_failed_stages":terminal_q1,
         "full_sequence_shape_control_failed_stages":full_sequence_shape_control,
         "full_sequence_shape_control_cases":suite.rollback.iter().filter(|r| r.terminal_reference.is_none()).count(),
         "scheduled_rollback_failed_stages":scheduled_rollback,

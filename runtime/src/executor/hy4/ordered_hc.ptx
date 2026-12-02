@@ -11,6 +11,7 @@
 .address_size 64
 
 	// .globl	hy4_ordered_hc
+.const .align 8 .b8 hy4_exp2_adjusted[256] = {0, 0, 0, 0, 0, 0, 240, 63, 116, 133, 21, 211, 176, 217, 239, 63, 15, 137, 249, 108, 88, 181, 239, 63, 81, 91, 18, 208, 1, 147, 239, 63, 123, 81, 125, 60, 184, 114, 239, 63, 170, 185, 104, 49, 135, 84, 239, 63, 56, 98, 117, 110, 122, 56, 239, 63, 225, 222, 31, 245, 157, 30, 239, 63, 21, 183, 49, 10, 254, 6, 239, 63, 203, 169, 58, 55, 167, 241, 238, 63, 34, 52, 18, 76, 166, 222, 238, 63, 45, 137, 97, 96, 8, 206, 238, 63, 39, 42, 54, 213, 218, 191, 238, 63, 130, 79, 157, 86, 43, 180, 238, 63, 41, 84, 72, 221, 7, 171, 238, 63, 133, 85, 58, 176, 126, 164, 238, 63, 205, 59, 127, 102, 158, 160, 238, 63, 116, 95, 236, 232, 117, 159, 238, 63, 135, 1, 235, 115, 20, 161, 238, 63, 19, 206, 76, 153, 137, 165, 238, 63, 219, 160, 42, 66, 229, 172, 238, 63, 229, 197, 205, 176, 55, 183, 238, 63, 144, 240, 163, 130, 145, 196, 238, 63, 93, 37, 62, 178, 3, 213, 238, 63, 173, 211, 90, 153, 159, 232, 238, 63, 71, 94, 251, 242, 118, 255, 238, 63, 156, 82, 133, 221, 155, 25, 239, 63, 105, 144, 239, 220, 32, 55, 239, 63, 135, 164, 251, 220, 24, 88, 239, 63, 95, 155, 123, 51, 151, 124, 239, 63, 218, 144, 164, 162, 175, 164, 239, 63, 64, 69, 110, 91, 118, 208, 239, 63};
 
 .visible .entry hy4_ordered_hc(
 	.param .u64 hy4_ordered_hc_param_0,
@@ -22,12 +23,12 @@
 	.param .u32 hy4_ordered_hc_param_6
 )
 {
-	.reg .pred 	%p<41>;
+	.reg .pred 	%p<44>;
 	.reg .b16 	%rs<43>;
-	.reg .f32 	%f<218>;
-	.reg .b32 	%r<131>;
-	.reg .f64 	%fd<43>;
-	.reg .b64 	%rd<94>;
+	.reg .f32 	%f<254>;
+	.reg .b32 	%r<122>;
+	.reg .f64 	%fd<17>;
+	.reg .b64 	%rd<101>;
 
 
 	ld.param.u64 	%rd43, [hy4_ordered_hc_param_0];
@@ -36,679 +37,696 @@
 	ld.param.u64 	%rd41, [hy4_ordered_hc_param_3];
 	ld.param.u64 	%rd42, [hy4_ordered_hc_param_4];
 	ld.param.u64 	%rd45, [hy4_ordered_hc_param_5];
-	ld.param.u32 	%r40, [hy4_ordered_hc_param_6];
-	cvta.to.global.u64 	%rd93, %rd43;
+	ld.param.u32 	%r37, [hy4_ordered_hc_param_6];
+	cvta.to.global.u64 	%rd100, %rd43;
 	cvta.to.global.u64 	%rd2, %rd45;
 	cvta.to.global.u64 	%rd3, %rd44;
-	mov.u32 	%r129, %tid.x;
-	shr.s32 	%r42, %r129, 31;
-	shr.u32 	%r43, %r42, 30;
-	add.s32 	%r44, %r129, %r43;
-	shr.s32 	%r2, %r44, 2;
-	mov.u32 	%r45, %ctaid.x;
-	cvt.u64.u32 	%rd4, %r45;
-	mul.wide.u32 	%rd5, %r45, 12288;
+	mov.u32 	%r120, %tid.x;
+	shr.s32 	%r39, %r120, 31;
+	shr.u32 	%r40, %r39, 30;
+	add.s32 	%r41, %r120, %r40;
+	shr.s32 	%r2, %r41, 2;
+	mov.u32 	%r42, %ctaid.x;
+	cvt.u64.u32 	%rd4, %r42;
+	mul.wide.u32 	%rd5, %r42, 12288;
 	shl.b64 	%rd46, %rd5, 1;
-	add.s64 	%rd85, %rd93, %rd46;
-	cvt.s64.s32 	%rd7, %r129;
-	mul.wide.s32 	%rd8, %r129, 2;
-	mov.f32 	%f33, 0f00000000;
-	mov.u32 	%r121, 7;
-	mov.f32 	%f212, %f33;
-	mov.f32 	%f211, %f33;
-	mov.f32 	%f210, %f33;
+	add.s64 	%rd92, %rd100, %rd46;
+	cvt.s64.s32 	%rd7, %r120;
+	mul.wide.s32 	%rd8, %r120, 2;
+	mov.f32 	%f36, 0f00000000;
+	mov.u32 	%r112, 7;
+	mov.f32 	%f247, %f36;
+	mov.f32 	%f246, %f36;
+	mov.f32 	%f245, %f36;
 
 $L__BB0_1:
-	add.s64 	%rd47, %rd85, %rd8;
+	add.s64 	%rd47, %rd92, %rd8;
 	ld.global.u16 	%rs1, [%rd47];
 	// begin inline asm
-	{ mov.b32 %f34, {0,%rs1};}
+	{ mov.b32 %f37, {0,%rs1};}
 
 	// end inline asm
-	mul.rn.f32 	%f42, %f34, %f34;
-	add.rn.f32 	%f43, %f210, %f42;
+	mul.rn.f32 	%f45, %f37, %f37;
+	add.rn.f32 	%f46, %f245, %f45;
 	ld.global.u16 	%rs2, [%rd47+64];
 	// begin inline asm
-	{ mov.b32 %f35, {0,%rs2};}
+	{ mov.b32 %f38, {0,%rs2};}
 
 	// end inline asm
-	mul.rn.f32 	%f44, %f35, %f35;
-	add.rn.f32 	%f45, %f43, %f44;
+	mul.rn.f32 	%f47, %f38, %f38;
+	add.rn.f32 	%f48, %f46, %f47;
 	ld.global.u16 	%rs3, [%rd47+128];
 	// begin inline asm
-	{ mov.b32 %f36, {0,%rs3};}
+	{ mov.b32 %f39, {0,%rs3};}
 
 	// end inline asm
-	mul.rn.f32 	%f46, %f36, %f36;
-	add.rn.f32 	%f47, %f45, %f46;
+	mul.rn.f32 	%f49, %f39, %f39;
+	add.rn.f32 	%f50, %f48, %f49;
 	ld.global.u16 	%rs4, [%rd47+192];
 	// begin inline asm
-	{ mov.b32 %f37, {0,%rs4};}
+	{ mov.b32 %f40, {0,%rs4};}
 
 	// end inline asm
-	mul.rn.f32 	%f48, %f37, %f37;
-	add.rn.f32 	%f49, %f47, %f48;
+	mul.rn.f32 	%f51, %f40, %f40;
+	add.rn.f32 	%f52, %f50, %f51;
 	ld.global.u16 	%rs5, [%rd47+256];
 	// begin inline asm
-	{ mov.b32 %f38, {0,%rs5};}
+	{ mov.b32 %f41, {0,%rs5};}
 
 	// end inline asm
-	mul.rn.f32 	%f50, %f38, %f38;
-	add.rn.f32 	%f51, %f49, %f50;
+	mul.rn.f32 	%f53, %f41, %f41;
+	add.rn.f32 	%f54, %f52, %f53;
 	ld.global.u16 	%rs6, [%rd47+320];
 	// begin inline asm
-	{ mov.b32 %f39, {0,%rs6};}
+	{ mov.b32 %f42, {0,%rs6};}
 
 	// end inline asm
-	mul.rn.f32 	%f52, %f39, %f39;
-	add.rn.f32 	%f53, %f51, %f52;
+	mul.rn.f32 	%f55, %f42, %f42;
+	add.rn.f32 	%f56, %f54, %f55;
 	ld.global.u16 	%rs7, [%rd47+384];
 	// begin inline asm
-	{ mov.b32 %f40, {0,%rs7};}
+	{ mov.b32 %f43, {0,%rs7};}
 
 	// end inline asm
-	mul.rn.f32 	%f54, %f40, %f40;
-	add.rn.f32 	%f55, %f53, %f54;
+	mul.rn.f32 	%f57, %f43, %f43;
+	add.rn.f32 	%f58, %f56, %f57;
 	ld.global.u16 	%rs8, [%rd47+448];
 	// begin inline asm
-	{ mov.b32 %f41, {0,%rs8};}
+	{ mov.b32 %f44, {0,%rs8};}
 
 	// end inline asm
-	mul.rn.f32 	%f56, %f41, %f41;
-	add.rn.f32 	%f210, %f55, %f56;
-	and.b32  	%r46, %r121, 15;
-	setp.ne.s32 	%p5, %r46, 15;
+	mul.rn.f32 	%f59, %f44, %f44;
+	add.rn.f32 	%f245, %f58, %f59;
+	and.b32  	%r43, %r112, 15;
+	setp.ne.s32 	%p5, %r43, 15;
 	@%p5 bra 	$L__BB0_4;
 
-	add.rn.f32 	%f211, %f211, %f210;
-	and.b32  	%r47, %r121, 255;
-	setp.ne.s32 	%p6, %r47, 255;
-	mov.f32 	%f210, %f33;
+	add.rn.f32 	%f246, %f246, %f245;
+	and.b32  	%r44, %r112, 255;
+	setp.ne.s32 	%p6, %r44, 255;
+	mov.f32 	%f245, %f36;
 	@%p6 bra 	$L__BB0_4;
 
-	add.rn.f32 	%f212, %f212, %f211;
-	mov.f32 	%f211, 0f00000000;
-	mov.f32 	%f210, %f33;
+	add.rn.f32 	%f247, %f247, %f246;
+	mov.f32 	%f246, 0f00000000;
+	mov.f32 	%f245, %f36;
 
 $L__BB0_4:
-	add.s64 	%rd85, %rd85, 512;
-	add.s32 	%r121, %r121, 8;
-	setp.ne.s32 	%p7, %r121, 391;
+	add.s64 	%rd92, %rd92, 512;
+	add.s32 	%r112, %r112, 8;
+	setp.ne.s32 	%p7, %r112, 391;
 	@%p7 bra 	$L__BB0_1;
 
 	cvta.to.global.u64 	%rd11, %rd40;
 	cvta.to.global.u64 	%rd12, %rd42;
 	cvta.to.global.u64 	%rd13, %rd41;
-	and.b32  	%r5, %r129, 3;
-	mov.u32 	%r48, 3;
-	add.rn.f32 	%f61, %f210, %f211;
-	add.rn.f32 	%f62, %f61, %f212;
-	mov.b32 	%r49, %f62;
-	and.b32  	%r50, %r129, 7;
-	mov.u32 	%r51, 7;
-	mov.u32 	%r126, 0;
-	mov.u32 	%r53, 31;
-	mov.u32 	%r54, -1;
-	shfl.sync.idx.b32 	%r55|%p8, %r49, %r50, %r53, %r54;
-	mov.b32 	%f63, %r55;
-	or.b32  	%r56, %r50, 8;
-	shfl.sync.idx.b32 	%r57|%p9, %r49, %r56, %r53, %r54;
-	mov.b32 	%f64, %r57;
-	add.rn.f32 	%f65, %f63, %f64;
-	or.b32  	%r58, %r50, 16;
-	shfl.sync.idx.b32 	%r59|%p10, %r49, %r58, %r53, %r54;
-	mov.b32 	%f66, %r59;
-	add.rn.f32 	%f67, %f65, %f66;
-	or.b32  	%r60, %r50, 24;
-	shfl.sync.idx.b32 	%r61|%p11, %r49, %r60, %r53, %r54;
-	mov.b32 	%f68, %r61;
-	add.rn.f32 	%f69, %f67, %f68;
-	mov.b32 	%r62, %f69;
-	shfl.sync.idx.b32 	%r63|%p12, %r62, %r126, %r53, %r54;
-	mov.b32 	%f70, %r63;
-	mov.f32 	%f215, 0f00000000;
-	add.rn.f32 	%f71, %f215, %f70;
-	mov.u32 	%r64, 1;
-	shfl.sync.idx.b32 	%r65|%p13, %r62, %r64, %r53, %r54;
-	mov.b32 	%f72, %r65;
-	add.rn.f32 	%f73, %f71, %f72;
-	mov.u32 	%r66, 2;
-	shfl.sync.idx.b32 	%r67|%p14, %r62, %r66, %r53, %r54;
-	mov.b32 	%f74, %r67;
-	add.rn.f32 	%f75, %f73, %f74;
-	shfl.sync.idx.b32 	%r68|%p15, %r62, %r48, %r53, %r54;
-	mov.b32 	%f76, %r68;
-	add.rn.f32 	%f77, %f75, %f76;
-	mov.u32 	%r69, 4;
-	shfl.sync.idx.b32 	%r70|%p16, %r62, %r69, %r53, %r54;
-	mov.b32 	%f78, %r70;
-	add.rn.f32 	%f79, %f77, %f78;
-	mov.u32 	%r71, 5;
-	shfl.sync.idx.b32 	%r72|%p17, %r62, %r71, %r53, %r54;
-	mov.b32 	%f80, %r72;
-	add.rn.f32 	%f81, %f79, %f80;
-	mov.u32 	%r73, 6;
-	shfl.sync.idx.b32 	%r74|%p18, %r62, %r73, %r53, %r54;
-	mov.b32 	%f82, %r74;
-	add.rn.f32 	%f83, %f81, %f82;
-	shfl.sync.idx.b32 	%r75|%p19, %r62, %r51, %r53, %r54;
-	mov.b32 	%f84, %r75;
-	add.rn.f32 	%f10, %f83, %f84;
+	and.b32  	%r5, %r120, 3;
+	mov.u32 	%r45, 3;
+	add.rn.f32 	%f64, %f245, %f246;
+	add.rn.f32 	%f65, %f64, %f247;
+	mov.b32 	%r46, %f65;
+	and.b32  	%r47, %r120, 7;
+	mov.u32 	%r48, 7;
+	mov.u32 	%r117, 0;
+	mov.u32 	%r50, 31;
+	mov.u32 	%r51, -1;
+	shfl.sync.idx.b32 	%r52|%p8, %r46, %r47, %r50, %r51;
+	mov.b32 	%f66, %r52;
+	or.b32  	%r53, %r47, 8;
+	shfl.sync.idx.b32 	%r54|%p9, %r46, %r53, %r50, %r51;
+	mov.b32 	%f67, %r54;
+	add.rn.f32 	%f68, %f66, %f67;
+	or.b32  	%r55, %r47, 16;
+	shfl.sync.idx.b32 	%r56|%p10, %r46, %r55, %r50, %r51;
+	mov.b32 	%f69, %r56;
+	add.rn.f32 	%f70, %f68, %f69;
+	or.b32  	%r57, %r47, 24;
+	shfl.sync.idx.b32 	%r58|%p11, %r46, %r57, %r50, %r51;
+	mov.b32 	%f71, %r58;
+	add.rn.f32 	%f72, %f70, %f71;
+	mov.b32 	%r59, %f72;
+	shfl.sync.idx.b32 	%r60|%p12, %r59, %r117, %r50, %r51;
+	mov.b32 	%f73, %r60;
+	mov.f32 	%f250, 0f00000000;
+	add.rn.f32 	%f74, %f250, %f73;
+	mov.u32 	%r61, 1;
+	shfl.sync.idx.b32 	%r62|%p13, %r59, %r61, %r50, %r51;
+	mov.b32 	%f75, %r62;
+	add.rn.f32 	%f76, %f74, %f75;
+	mov.u32 	%r63, 2;
+	shfl.sync.idx.b32 	%r64|%p14, %r59, %r63, %r50, %r51;
+	mov.b32 	%f77, %r64;
+	add.rn.f32 	%f78, %f76, %f77;
+	shfl.sync.idx.b32 	%r65|%p15, %r59, %r45, %r50, %r51;
+	mov.b32 	%f79, %r65;
+	add.rn.f32 	%f80, %f78, %f79;
+	mov.u32 	%r66, 4;
+	shfl.sync.idx.b32 	%r67|%p16, %r59, %r66, %r50, %r51;
+	mov.b32 	%f81, %r67;
+	add.rn.f32 	%f82, %f80, %f81;
+	mov.u32 	%r68, 5;
+	shfl.sync.idx.b32 	%r69|%p17, %r59, %r68, %r50, %r51;
+	mov.b32 	%f83, %r69;
+	add.rn.f32 	%f84, %f82, %f83;
+	mov.u32 	%r70, 6;
+	shfl.sync.idx.b32 	%r71|%p18, %r59, %r70, %r50, %r51;
+	mov.b32 	%f85, %r71;
+	add.rn.f32 	%f86, %f84, %f85;
+	shfl.sync.idx.b32 	%r72|%p19, %r59, %r48, %r50, %r51;
+	mov.b32 	%f87, %r72;
+	add.rn.f32 	%f10, %f86, %f87;
 	mov.u32 	%r6, %nctaid.x;
-	setp.ge.s32 	%p20, %r2, %r40;
+	setp.ge.s32 	%p20, %r2, %r37;
 	@%p20 bra 	$L__BB0_13;
 
 	setp.ne.s32 	%p21, %r6, 1;
-	mul.lo.s32 	%r76, %r2, 12288;
-	cvt.s64.s32 	%rd14, %r76;
+	mul.lo.s32 	%r73, %r2, 12288;
+	cvt.s64.s32 	%rd14, %r73;
 	setp.ne.s32 	%p22, %r5, 0;
-	mov.f32 	%f215, 0f00000000;
+	mov.f32 	%f250, 0f00000000;
 	or.pred  	%p23, %p21, %p22;
 	@%p23 bra 	$L__BB0_8;
 
-	add.s64 	%rd49, %rd93, %rd46;
+	add.s64 	%rd49, %rd100, %rd46;
 	ld.global.u16 	%rs9, [%rd49];
 	// begin inline asm
-	{ mov.b32 %f86, {0,%rs9};}
+	{ mov.b32 %f89, {0,%rs9};}
 
 	// end inline asm
 	shl.b64 	%rd50, %rd14, 2;
 	add.s64 	%rd51, %rd11, %rd50;
-	ld.global.f32 	%f90, [%rd51];
-	mul.rn.f32 	%f91, %f86, %f90;
-	mov.f32 	%f92, 0f00000000;
-	add.rn.f32 	%f93, %f92, %f91;
+	ld.global.f32 	%f93, [%rd51];
+	mul.rn.f32 	%f94, %f89, %f93;
+	mov.f32 	%f95, 0f00000000;
+	add.rn.f32 	%f96, %f95, %f94;
 	ld.global.u16 	%rs10, [%rd49+2];
 	// begin inline asm
-	{ mov.b32 %f87, {0,%rs10};}
+	{ mov.b32 %f90, {0,%rs10};}
 
 	// end inline asm
-	ld.global.f32 	%f94, [%rd51+4];
-	mul.rn.f32 	%f95, %f87, %f94;
-	add.rn.f32 	%f96, %f93, %f95;
+	ld.global.f32 	%f97, [%rd51+4];
+	mul.rn.f32 	%f98, %f90, %f97;
+	add.rn.f32 	%f99, %f96, %f98;
 	ld.global.u16 	%rs11, [%rd49+4];
 	// begin inline asm
-	{ mov.b32 %f88, {0,%rs11};}
+	{ mov.b32 %f91, {0,%rs11};}
 
 	// end inline asm
-	ld.global.f32 	%f97, [%rd51+8];
-	mul.rn.f32 	%f98, %f88, %f97;
-	add.rn.f32 	%f99, %f96, %f98;
+	ld.global.f32 	%f100, [%rd51+8];
+	mul.rn.f32 	%f101, %f91, %f100;
+	add.rn.f32 	%f102, %f99, %f101;
 	ld.global.u16 	%rs12, [%rd49+6];
 	// begin inline asm
-	{ mov.b32 %f89, {0,%rs12};}
+	{ mov.b32 %f92, {0,%rs12};}
 
 	// end inline asm
-	ld.global.f32 	%f100, [%rd51+12];
-	mul.rn.f32 	%f101, %f89, %f100;
-	add.rn.f32 	%f215, %f99, %f101;
+	ld.global.f32 	%f103, [%rd51+12];
+	mul.rn.f32 	%f104, %f92, %f103;
+	add.rn.f32 	%f250, %f102, %f104;
 
 $L__BB0_8:
 	setp.eq.s32 	%p24, %r6, 1;
-	selp.b32 	%r77, 4, 0, %p24;
-	or.b32  	%r124, %r77, %r5;
-	not.b32 	%r78, %r124;
-	shr.u32 	%r79, %r78, 2;
-	add.s32 	%r80, %r79, 1;
-	and.b32  	%r123, %r80, 3;
-	setp.eq.s32 	%p25, %r123, 0;
+	selp.b32 	%r74, 4, 0, %p24;
+	or.b32  	%r115, %r74, %r5;
+	not.b32 	%r75, %r115;
+	shr.u32 	%r76, %r75, 2;
+	add.s32 	%r77, %r76, 1;
+	and.b32  	%r114, %r77, 3;
+	setp.eq.s32 	%p25, %r114, 0;
 	@%p25 bra 	$L__BB0_11;
 
-	cvt.u64.u32 	%rd52, %r124;
+	cvt.u64.u32 	%rd52, %r115;
 	add.s64 	%rd53, %rd14, %rd52;
 	shl.b64 	%rd54, %rd53, 2;
-	add.s64 	%rd87, %rd11, %rd54;
+	add.s64 	%rd94, %rd11, %rd54;
 	add.s64 	%rd55, %rd5, %rd52;
 	shl.b64 	%rd56, %rd55, 1;
-	add.s64 	%rd86, %rd93, %rd56;
+	add.s64 	%rd93, %rd100, %rd56;
 
 $L__BB0_10:
 	.pragma "nounroll";
-	ld.global.u16 	%rs13, [%rd86];
+	ld.global.u16 	%rs13, [%rd93];
 	// begin inline asm
-	{ mov.b32 %f102, {0,%rs13};}
+	{ mov.b32 %f105, {0,%rs13};}
 
 	// end inline asm
-	ld.global.f32 	%f103, [%rd87];
-	mul.rn.f32 	%f104, %f102, %f103;
-	add.rn.f32 	%f215, %f215, %f104;
-	add.s32 	%r124, %r124, 4;
-	add.s64 	%rd87, %rd87, 16;
-	add.s64 	%rd86, %rd86, 8;
-	add.s32 	%r123, %r123, -1;
-	setp.ne.s32 	%p26, %r123, 0;
+	ld.global.f32 	%f106, [%rd94];
+	mul.rn.f32 	%f107, %f105, %f106;
+	add.rn.f32 	%f250, %f250, %f107;
+	add.s32 	%r115, %r115, 4;
+	add.s64 	%rd94, %rd94, 16;
+	add.s64 	%rd93, %rd93, 8;
+	add.s32 	%r114, %r114, -1;
+	setp.ne.s32 	%p26, %r114, 0;
 	@%p26 bra 	$L__BB0_10;
 
 $L__BB0_11:
-	add.s32 	%r125, %r124, -4;
-	cvt.u64.u32 	%rd57, %r124;
+	add.s32 	%r116, %r115, -4;
+	cvt.u64.u32 	%rd57, %r115;
 	add.s64 	%rd58, %rd14, %rd57;
 	shl.b64 	%rd59, %rd58, 2;
 	add.s64 	%rd60, %rd11, %rd59;
-	add.s64 	%rd89, %rd60, 32;
+	add.s64 	%rd96, %rd60, 32;
 	add.s64 	%rd61, %rd5, %rd57;
 	shl.b64 	%rd62, %rd61, 1;
-	add.s64 	%rd63, %rd93, %rd62;
-	add.s64 	%rd88, %rd63, 16;
+	add.s64 	%rd63, %rd100, %rd62;
+	add.s64 	%rd95, %rd63, 16;
 
 $L__BB0_12:
-	ld.global.u16 	%rs14, [%rd88+-16];
+	ld.global.u16 	%rs14, [%rd95+-16];
 	// begin inline asm
-	{ mov.b32 %f105, {0,%rs14};}
+	{ mov.b32 %f108, {0,%rs14};}
 
 	// end inline asm
-	ld.global.f32 	%f109, [%rd89+-32];
-	mul.rn.f32 	%f110, %f105, %f109;
-	add.rn.f32 	%f111, %f215, %f110;
-	ld.global.u16 	%rs15, [%rd88+-8];
+	ld.global.f32 	%f112, [%rd96+-32];
+	mul.rn.f32 	%f113, %f108, %f112;
+	add.rn.f32 	%f114, %f250, %f113;
+	ld.global.u16 	%rs15, [%rd95+-8];
 	// begin inline asm
-	{ mov.b32 %f106, {0,%rs15};}
+	{ mov.b32 %f109, {0,%rs15};}
 
 	// end inline asm
-	ld.global.f32 	%f112, [%rd89+-16];
-	mul.rn.f32 	%f113, %f106, %f112;
-	add.rn.f32 	%f114, %f111, %f113;
-	ld.global.u16 	%rs16, [%rd88];
-	// begin inline asm
-	{ mov.b32 %f107, {0,%rs16};}
-
-	// end inline asm
-	ld.global.f32 	%f115, [%rd89];
-	mul.rn.f32 	%f116, %f107, %f115;
+	ld.global.f32 	%f115, [%rd96+-16];
+	mul.rn.f32 	%f116, %f109, %f115;
 	add.rn.f32 	%f117, %f114, %f116;
-	ld.global.u16 	%rs17, [%rd88+8];
+	ld.global.u16 	%rs16, [%rd95];
 	// begin inline asm
-	{ mov.b32 %f108, {0,%rs17};}
+	{ mov.b32 %f110, {0,%rs16};}
 
 	// end inline asm
-	ld.global.f32 	%f118, [%rd89+16];
-	mul.rn.f32 	%f119, %f108, %f118;
-	add.rn.f32 	%f215, %f117, %f119;
-	add.s64 	%rd89, %rd89, 64;
-	add.s64 	%rd88, %rd88, 32;
-	add.s32 	%r125, %r125, 16;
-	setp.lt.u32 	%p27, %r125, 12284;
+	ld.global.f32 	%f118, [%rd96];
+	mul.rn.f32 	%f119, %f110, %f118;
+	add.rn.f32 	%f120, %f117, %f119;
+	ld.global.u16 	%rs17, [%rd95+8];
+	// begin inline asm
+	{ mov.b32 %f111, {0,%rs17};}
+
+	// end inline asm
+	ld.global.f32 	%f121, [%rd96+16];
+	mul.rn.f32 	%f122, %f111, %f121;
+	add.rn.f32 	%f250, %f120, %f122;
+	add.s64 	%rd96, %rd96, 64;
+	add.s64 	%rd95, %rd95, 32;
+	add.s32 	%r116, %r116, 16;
+	setp.lt.u32 	%p27, %r116, 12284;
 	@%p27 bra 	$L__BB0_12;
 
 $L__BB0_13:
-	mov.b32 	%r82, %f215;
-	mov.u32 	%r83, 7199;
-	shfl.sync.bfly.b32 	%r86|%p28, %r82, %r66, %r83, %r54;
-	mov.b32 	%f120, %r86;
-	add.rn.f32 	%f121, %f215, %f120;
-	mov.b32 	%r87, %f121;
-	shfl.sync.bfly.b32 	%r89|%p29, %r87, %r64, %r83, %r54;
-	mov.b32 	%f122, %r89;
-	add.rn.f32 	%f19, %f121, %f122;
-	@%p20 bra 	$L__BB0_21;
+	mov.b32 	%r79, %f250;
+	mov.u32 	%r80, 7199;
+	shfl.sync.bfly.b32 	%r83|%p28, %r79, %r63, %r80, %r51;
+	mov.b32 	%f123, %r83;
+	add.rn.f32 	%f124, %f250, %f123;
+	mov.b32 	%r84, %f124;
+	shfl.sync.bfly.b32 	%r86|%p29, %r84, %r61, %r80, %r51;
+	mov.b32 	%f125, %r86;
+	add.rn.f32 	%f19, %f124, %f125;
+	@%p20 bra 	$L__BB0_27;
 
-	mov.f32 	%f123, 0f46400000;
-	div.rn.f32 	%f124, %f10, %f123;
-	mov.f32 	%f125, 0f3727C5AC;
-	add.rn.f32 	%f126, %f124, %f125;
-	sqrt.rn.f32 	%f127, %f126;
-	mov.f32 	%f128, 0f3F800000;
-	div.rn.f32 	%f129, %f128, %f127;
-	mul.rn.f32 	%f130, %f19, %f129;
-	shr.u32 	%r91, %r42, 28;
-	add.s32 	%r92, %r129, %r91;
-	shr.s32 	%r93, %r92, 4;
-	mul.wide.s32 	%rd64, %r93, 4;
+	cvt.u32.u64 	%r87, %rd4;
+	shr.u32 	%r89, %r39, 28;
+	add.s32 	%r90, %r120, %r89;
+	shr.s32 	%r91, %r90, 4;
+	mul.wide.s32 	%rd64, %r91, 4;
 	add.s64 	%rd65, %rd13, %rd64;
-	ld.global.f32 	%f131, [%rd65];
-	mul.rn.f32 	%f132, %f130, %f131;
+	ld.global.f32 	%f126, [%rd65];
+	mov.f32 	%f127, 0f46400000;
+	div.rn.f32 	%f128, %f10, %f127;
+	mov.f32 	%f129, 0f3727C5AC;
+	add.rn.f32 	%f130, %f128, %f129;
+	sqrt.rn.f32 	%f131, %f130;
+	mov.f32 	%f132, 0f3F800000;
+	div.rn.f32 	%f133, %f132, %f131;
+	mul.rn.f32 	%f134, %f19, %f133;
+	mul.rn.f32 	%f135, %f134, %f126;
 	cvt.s64.s32 	%rd27, %r2;
 	mul.wide.s32 	%rd66, %r2, 4;
 	add.s64 	%rd67, %rd3, %rd66;
-	ld.global.f32 	%f133, [%rd67];
-	add.rn.f32 	%f20, %f132, %f133;
-	cvt.f64.f32 	%fd1, %f20;
-	neg.f64 	%fd6, %fd1;
-	mov.f64 	%fd7, 0d4338000000000000;
-	mov.f64 	%fd8, 0d3FF71547652B82FE;
-	fma.rn.f64 	%fd9, %fd6, %fd8, %fd7;
-	{
-	.reg .b32 %temp;
-	mov.b64 	{%r17, %temp}, %fd9;
-	}
-	mov.f64 	%fd10, 0dC338000000000000;
-	add.rn.f64 	%fd11, %fd9, %fd10;
-	mov.f64 	%fd12, 0dBFE62E42FEFA39EF;
-	fma.rn.f64 	%fd13, %fd11, %fd12, %fd6;
-	mov.f64 	%fd14, 0dBC7ABC9E3B39803F;
-	fma.rn.f64 	%fd15, %fd11, %fd14, %fd13;
-	mov.f64 	%fd16, 0d3E928AF3FCA213EA;
-	mov.f64 	%fd17, 0d3E5ADE1569CE2BDF;
-	fma.rn.f64 	%fd18, %fd17, %fd15, %fd16;
-	mov.f64 	%fd19, 0d3EC71DEE62401315;
-	fma.rn.f64 	%fd20, %fd18, %fd15, %fd19;
-	mov.f64 	%fd21, 0d3EFA01997C89EB71;
-	fma.rn.f64 	%fd22, %fd20, %fd15, %fd21;
-	mov.f64 	%fd23, 0d3F2A01A014761F65;
-	fma.rn.f64 	%fd24, %fd22, %fd15, %fd23;
-	mov.f64 	%fd25, 0d3F56C16C1852B7AF;
-	fma.rn.f64 	%fd26, %fd24, %fd15, %fd25;
-	mov.f64 	%fd27, 0d3F81111111122322;
-	fma.rn.f64 	%fd28, %fd26, %fd15, %fd27;
-	mov.f64 	%fd29, 0d3FA55555555502A1;
-	fma.rn.f64 	%fd30, %fd28, %fd15, %fd29;
-	mov.f64 	%fd31, 0d3FC5555555555511;
-	fma.rn.f64 	%fd32, %fd30, %fd15, %fd31;
-	mov.f64 	%fd33, 0d3FE000000000000B;
-	fma.rn.f64 	%fd34, %fd32, %fd15, %fd33;
-	mov.f64 	%fd35, 0d3FF0000000000000;
-	fma.rn.f64 	%fd36, %fd34, %fd15, %fd35;
-	fma.rn.f64 	%fd37, %fd36, %fd15, %fd35;
-	{
-	.reg .b32 %temp;
-	mov.b64 	{%r18, %temp}, %fd37;
-	}
-	{
-	.reg .b32 %temp;
-	mov.b64 	{%temp, %r19}, %fd37;
-	}
-	shl.b32 	%r94, %r17, 20;
-	add.s32 	%r95, %r19, %r94;
-	mov.b64 	%fd42, {%r18, %r95};
-	{
-	.reg .b32 %temp;
-	mov.b64 	{%temp, %r96}, %fd6;
-	}
-	mov.b32 	%f134, %r96;
-	abs.f32 	%f21, %f134;
-	setp.lt.f32 	%p31, %f21, 0f4086232B;
-	@%p31 bra 	$L__BB0_17;
-
-	setp.gt.f32 	%p32, %f20, 0f80000000;
-	mov.f64 	%fd38, 0d7FF0000000000000;
-	sub.rn.f64 	%fd39, %fd38, %fd1;
-	selp.f64 	%fd42, 0d0000000000000000, %fd39, %p32;
-	setp.geu.f32 	%p33, %f21, 0f40874800;
-	@%p33 bra 	$L__BB0_17;
-
-	shr.u32 	%r97, %r17, 31;
-	add.s32 	%r98, %r17, %r97;
-	shr.s32 	%r99, %r98, 1;
-	shl.b32 	%r100, %r99, 20;
-	add.s32 	%r101, %r19, %r100;
-	mov.b64 	%fd40, {%r18, %r101};
-	sub.s32 	%r102, %r17, %r99;
-	shl.b32 	%r103, %r102, 20;
-	add.s32 	%r104, %r103, 1072693248;
-	mov.u32 	%r105, 0;
-	mov.b64 	%fd41, {%r105, %r104};
-	mul.rn.f64 	%fd42, %fd40, %fd41;
-
-$L__BB0_17:
-	cvt.rn.f32.f64 	%f135, %fd42;
-	add.rn.f32 	%f137, %f128, %f135;
-	div.rn.f32 	%f22, %f128, %f137;
-	setp.lt.s32 	%p34, %r129, 16;
-	@%p34 bra 	$L__BB0_20;
-	bra.uni 	$L__BB0_18;
+	ld.global.f32 	%f136, [%rd67];
+	add.rn.f32 	%f20, %f135, %f136;
+	and.b32  	%r92, %r6, -8;
+	setp.lt.u32 	%p31, %r87, %r92;
+	neg.f32 	%f21, %f20;
+	@%p31 bra 	$L__BB0_20;
+	bra.uni 	$L__BB0_15;
 
 $L__BB0_20:
-	mov.f32 	%f142, 0f358637BD;
-	add.rn.f32 	%f143, %f22, %f142;
-	mov.b32 	%r126, %f143;
-	bra.uni 	$L__BB0_21;
+	setp.gt.f32 	%p35, %f20, 0f42D00000;
+	mov.f32 	%f253, %f132;
+	@%p35 bra 	$L__BB0_23;
 
-$L__BB0_18:
-	mov.u32 	%r126, 0;
-	setp.ne.s32 	%p35, %r5, 0;
-	@%p35 bra 	$L__BB0_21;
+	setp.lt.f32 	%p36, %f20, 0fC2C80000;
+	mov.f32 	%f253, 0f00000000;
+	@%p36 bra 	$L__BB0_23;
 
-	mov.u32 	%r126, 0;
-	mov.f32 	%f138, 0f40000000;
-	mul.rn.f32 	%f139, %f138, %f22;
-	mov.f32 	%f140, 0f358637BD;
-	add.rn.f32 	%f141, %f139, %f140;
-	shl.b64 	%rd68, %rd4, 2;
-	add.s64 	%rd69, %rd68, %rd27;
-	shl.b64 	%rd70, %rd69, 2;
-	add.s64 	%rd71, %rd12, %rd70;
-	st.global.f32 	[%rd71+-16], %f141;
+	mov.f32 	%f145, 0f3FB8AA3B;
+	mul.rn.f32 	%f146, %f21, %f145;
+	cvt.rni.f32.f32 	%f147, %f146;
+	mov.f32 	%f148, 0fBF317200;
+	fma.rn.f32 	%f149, %f147, %f148, %f21;
+	mov.f32 	%f150, 0fB5BFBE8E;
+	fma.rn.f32 	%f151, %f147, %f150, %f149;
+	mov.f32 	%f152, 0f3AB696C9;
+	mov.f32 	%f153, 0f39502BDA;
+	fma.rn.f32 	%f154, %f153, %f151, %f152;
+	mov.f32 	%f155, 0f3C0888A6;
+	fma.rn.f32 	%f156, %f154, %f151, %f155;
+	mov.f32 	%f157, 0f3D2AAA7A;
+	fma.rn.f32 	%f158, %f156, %f151, %f157;
+	mov.f32 	%f159, 0f3E2AAAAB;
+	fma.rn.f32 	%f160, %f158, %f151, %f159;
+	mov.f32 	%f161, 0f3F000000;
+	fma.rn.f32 	%f162, %f160, %f151, %f161;
+	mul.rn.f32 	%f163, %f151, %f151;
+	fma.rn.f32 	%f164, %f163, %f162, %f151;
+	mov.f32 	%f165, 0f3F800000;
+	add.rn.f32 	%f166, %f165, %f164;
+	cvt.rzi.s32.f32 	%r93, %f147;
+	shr.s32 	%r94, %r93, 1;
+	shl.b32 	%r95, %r94, 23;
+	add.s32 	%r96, %r95, 1065353216;
+	mov.b32 	%f167, %r96;
+	mul.rn.f32 	%f168, %f166, %f167;
+	add.s32 	%r97, %r93, 127;
+	sub.s32 	%r98, %r97, %r94;
+	shl.b32 	%r99, %r98, 23;
+	mov.b32 	%f169, %r99;
+	mul.rn.f32 	%f170, %f168, %f169;
+	add.rn.f32 	%f171, %f165, %f170;
+	div.rn.f32 	%f253, %f165, %f171;
+	bra.uni 	$L__BB0_23;
 
-$L__BB0_21:
-	mov.u32 	%r108, 31;
-	mov.u32 	%r109, 0;
-	mov.u32 	%r110, -1;
-	shfl.sync.idx.b32 	%r22|%p1, %r126, %r109, %r108, %r110;
-	mov.u32 	%r111, 4;
-	shfl.sync.idx.b32 	%r23|%p2, %r126, %r111, %r108, %r110;
-	mov.u32 	%r112, 8;
-	shfl.sync.idx.b32 	%r24|%p3, %r126, %r112, %r108, %r110;
-	mov.u32 	%r113, 12;
-	shfl.sync.idx.b32 	%r25|%p4, %r126, %r113, %r108, %r110;
-	setp.gt.s32 	%p36, %r129, 3071;
-	@%p36 bra 	$L__BB0_28;
+$L__BB0_15:
+	abs.f32 	%f137, %f21;
+	setp.gtu.f32 	%p32, %f137, 0f7F800000;
+	@%p32 bra 	$L__BB0_19;
+	bra.uni 	$L__BB0_16;
 
-	max.s32 	%r114, %r129, 3040;
-	add.s32 	%r115, %r114, 31;
-	sub.s32 	%r30, %r115, %r129;
-	shr.u32 	%r116, %r30, 5;
-	add.s32 	%r117, %r116, 1;
-	and.b32  	%r128, %r117, 3;
-	setp.eq.s32 	%p37, %r128, 0;
-	@%p37 bra 	$L__BB0_25;
+$L__BB0_19:
+	sub.rn.f32 	%f253, %f21, %f20;
+	bra.uni 	$L__BB0_23;
 
-	mov.u32 	%r119, %ctaid.x;
-	mul.wide.u32 	%rd84, %r119, 12288;
-	mov.b32 	%f23, %r22;
-	mov.b32 	%f24, %r23;
-	mov.b32 	%f25, %r24;
-	mov.b32 	%f26, %r25;
-	mul.lo.s64 	%rd72, %rd4, 3072;
-	add.s64 	%rd73, %rd72, %rd7;
-	shl.b64 	%rd74, %rd73, 1;
-	add.s64 	%rd91, %rd2, %rd74;
-	add.s64 	%rd75, %rd84, %rd7;
-	shl.b64 	%rd76, %rd75, 1;
-	add.s64 	%rd90, %rd93, %rd76;
+$L__BB0_16:
+	setp.lt.f32 	%p33, %f20, 0fC2B17217;
+	mov.f32 	%f253, 0f00000000;
+	@%p33 bra 	$L__BB0_23;
+
+	setp.gt.f32 	%p34, %f20, 0f42CFF1B4;
+	mov.f32 	%f253, %f132;
+	@%p34 bra 	$L__BB0_23;
+
+	cvt.f64.f32 	%fd1, %f21;
+	mov.f64 	%fd2, 0d4338000000000000;
+	mov.f64 	%fd3, 0d40471547652B82FE;
+	fma.rn.f64 	%fd4, %fd1, %fd3, %fd2;
+	sub.rn.f64 	%fd5, %fd2, %fd4;
+	fma.rn.f64 	%fd6, %fd1, %fd3, %fd5;
+	mov.b64 	%rd68, %fd4;
+	shl.b64 	%rd69, %rd68, 3;
+	and.b64  	%rd70, %rd69, 248;
+	mov.u64 	%rd71, hy4_exp2_adjusted;
+	add.s64 	%rd72, %rd71, %rd70;
+	shl.b64 	%rd73, %rd68, 47;
+	ld.const.u64 	%rd74, [%rd72];
+	add.s64 	%rd75, %rd74, %rd73;
+	mov.b64 	%fd7, %rd75;
+	mov.f64 	%fd8, 0d3F2EBFCE50FAC4F3;
+	mov.f64 	%fd9, 0d3EBC6AF84B912394;
+	fma.rn.f64 	%fd10, %fd9, %fd6, %fd8;
+	mov.f64 	%fd11, 0d3FF0000000000000;
+	mov.f64 	%fd12, 0d3F962E42FF0C52D6;
+	fma.rn.f64 	%fd13, %fd12, %fd6, %fd11;
+	mul.rn.f64 	%fd14, %fd6, %fd6;
+	fma.rn.f64 	%fd15, %fd10, %fd14, %fd13;
+	mul.rn.f64 	%fd16, %fd15, %fd7;
+	cvt.rn.f32.f64 	%f140, %fd16;
+	mov.f32 	%f141, 0f3F800000;
+	add.rn.f32 	%f142, %f141, %f140;
+	div.rn.f32 	%f253, %f141, %f142;
+
+$L__BB0_23:
+	setp.lt.s32 	%p37, %r120, 16;
+	@%p37 bra 	$L__BB0_26;
+	bra.uni 	$L__BB0_24;
+
+$L__BB0_26:
+	mov.f32 	%f176, 0f358637BD;
+	add.rn.f32 	%f177, %f253, %f176;
+	mov.b32 	%r117, %f177;
+	bra.uni 	$L__BB0_27;
 
 $L__BB0_24:
-	.pragma "nounroll";
-	ld.global.u16 	%rs18, [%rd90];
-	// begin inline asm
-	{ mov.b32 %f144, {0,%rs18};}
+	setp.ne.s32 	%p38, %r5, 0;
+	@%p38 bra 	$L__BB0_27;
 
-	// end inline asm
-	mul.rn.f32 	%f149, %f23, %f144;
-	mov.f32 	%f150, 0f00000000;
-	add.rn.f32 	%f151, %f150, %f149;
-	ld.global.u16 	%rs19, [%rd90+6144];
-	// begin inline asm
-	{ mov.b32 %f145, {0,%rs19};}
-
-	// end inline asm
-	mul.rn.f32 	%f152, %f24, %f145;
-	add.rn.f32 	%f153, %f151, %f152;
-	ld.global.u16 	%rs20, [%rd90+12288];
-	// begin inline asm
-	{ mov.b32 %f146, {0,%rs20};}
-
-	// end inline asm
-	mul.rn.f32 	%f154, %f25, %f146;
-	add.rn.f32 	%f155, %f153, %f154;
-	ld.global.u16 	%rs21, [%rd90+18432];
-	// begin inline asm
-	{ mov.b32 %f147, {0,%rs21};}
-
-	// end inline asm
-	mul.rn.f32 	%f156, %f26, %f147;
-	add.rn.f32 	%f148, %f155, %f156;
-	// begin inline asm
-	{  cvt.rn.bf16.f32 %rs22, %f148;}
-
-	// end inline asm
-	st.global.u16 	[%rd91], %rs22;
-	add.s32 	%r129, %r129, 32;
-	add.s64 	%rd91, %rd91, 64;
-	add.s64 	%rd90, %rd90, 64;
-	add.s32 	%r128, %r128, -1;
-	setp.ne.s32 	%p38, %r128, 0;
-	@%p38 bra 	$L__BB0_24;
-
-$L__BB0_25:
-	setp.lt.u32 	%p39, %r30, 96;
-	@%p39 bra 	$L__BB0_28;
-
-	mov.b32 	%f27, %r22;
-	mov.b32 	%f28, %r23;
-	mov.b32 	%f29, %r24;
-	mov.b32 	%f30, %r25;
-	add.s32 	%r130, %r129, -128;
-	cvt.s64.s32 	%rd77, %r129;
-	mul.lo.s64 	%rd78, %rd4, 3072;
-	add.s64 	%rd79, %rd78, %rd77;
-	shl.b64 	%rd80, %rd79, 1;
-	add.s64 	%rd92, %rd2, %rd80;
-	mul.wide.s32 	%rd81, %r129, 2;
-	mul.lo.s64 	%rd82, %rd4, 24576;
-	add.s64 	%rd35, %rd82, %rd81;
+	mov.f32 	%f172, 0f40000000;
+	mul.rn.f32 	%f173, %f172, %f253;
+	mov.f32 	%f174, 0f358637BD;
+	add.rn.f32 	%f175, %f173, %f174;
+	shl.b64 	%rd76, %rd4, 2;
+	add.s64 	%rd77, %rd76, %rd27;
+	shl.b64 	%rd78, %rd77, 2;
+	add.s64 	%rd79, %rd12, %rd78;
+	st.global.f32 	[%rd79+-16], %f175;
 
 $L__BB0_27:
-	add.s64 	%rd83, %rd93, %rd35;
-	ld.global.u16 	%rs23, [%rd83];
+	mov.u32 	%r102, 31;
+	mov.u32 	%r103, 0;
+	mov.u32 	%r104, -1;
+	shfl.sync.idx.b32 	%r19|%p1, %r117, %r103, %r102, %r104;
+	mov.u32 	%r105, 4;
+	shfl.sync.idx.b32 	%r20|%p2, %r117, %r105, %r102, %r104;
+	mov.u32 	%r106, 8;
+	shfl.sync.idx.b32 	%r21|%p3, %r117, %r106, %r102, %r104;
+	mov.u32 	%r107, 12;
+	shfl.sync.idx.b32 	%r22|%p4, %r117, %r107, %r102, %r104;
+	setp.gt.s32 	%p39, %r120, 3071;
+	@%p39 bra 	$L__BB0_34;
+
+	max.s32 	%r108, %r120, 3040;
+	add.s32 	%r109, %r108, 31;
+	sub.s32 	%r27, %r109, %r120;
+	shr.u32 	%r110, %r27, 5;
+	add.s32 	%r111, %r110, 1;
+	and.b32  	%r119, %r111, 3;
+	setp.eq.s32 	%p40, %r119, 0;
+	@%p40 bra 	$L__BB0_31;
+
+	mov.b32 	%f26, %r19;
+	mov.b32 	%f27, %r20;
+	mov.b32 	%f28, %r21;
+	mov.b32 	%f29, %r22;
+	mul.lo.s64 	%rd80, %rd4, 3072;
+	add.s64 	%rd81, %rd80, %rd7;
+	shl.b64 	%rd82, %rd81, 1;
+	add.s64 	%rd98, %rd2, %rd82;
+	add.s64 	%rd83, %rd5, %rd7;
+	shl.b64 	%rd84, %rd83, 1;
+	add.s64 	%rd97, %rd100, %rd84;
+
+$L__BB0_30:
+	.pragma "nounroll";
+	ld.global.u16 	%rs18, [%rd97];
 	// begin inline asm
-	{ mov.b32 %f157, {0,%rs23};}
+	{ mov.b32 %f178, {0,%rs18};}
 
 	// end inline asm
-	mul.rn.f32 	%f177, %f27, %f157;
-	mov.f32 	%f178, 0f00000000;
-	add.rn.f32 	%f179, %f178, %f177;
-	ld.global.u16 	%rs24, [%rd83+6144];
+	mul.rn.f32 	%f183, %f26, %f178;
+	mov.f32 	%f184, 0f00000000;
+	add.rn.f32 	%f185, %f184, %f183;
+	ld.global.u16 	%rs19, [%rd97+6144];
 	// begin inline asm
-	{ mov.b32 %f158, {0,%rs24};}
+	{ mov.b32 %f179, {0,%rs19};}
 
 	// end inline asm
-	mul.rn.f32 	%f180, %f28, %f158;
-	add.rn.f32 	%f181, %f179, %f180;
-	ld.global.u16 	%rs25, [%rd83+12288];
+	mul.rn.f32 	%f186, %f27, %f179;
+	add.rn.f32 	%f187, %f185, %f186;
+	ld.global.u16 	%rs20, [%rd97+12288];
 	// begin inline asm
-	{ mov.b32 %f159, {0,%rs25};}
+	{ mov.b32 %f180, {0,%rs20};}
 
 	// end inline asm
-	mul.rn.f32 	%f182, %f29, %f159;
-	add.rn.f32 	%f183, %f181, %f182;
-	ld.global.u16 	%rs26, [%rd83+18432];
+	mul.rn.f32 	%f188, %f28, %f180;
+	add.rn.f32 	%f189, %f187, %f188;
+	ld.global.u16 	%rs21, [%rd97+18432];
 	// begin inline asm
-	{ mov.b32 %f160, {0,%rs26};}
+	{ mov.b32 %f181, {0,%rs21};}
 
 	// end inline asm
-	mul.rn.f32 	%f184, %f30, %f160;
-	add.rn.f32 	%f161, %f183, %f184;
+	mul.rn.f32 	%f190, %f29, %f181;
+	add.rn.f32 	%f182, %f189, %f190;
 	// begin inline asm
-	{  cvt.rn.bf16.f32 %rs27, %f161;}
+	{  cvt.rn.bf16.f32 %rs22, %f182;}
 
 	// end inline asm
-	st.global.u16 	[%rd92], %rs27;
-	ld.global.u16 	%rs28, [%rd83+64];
+	st.global.u16 	[%rd98], %rs22;
+	add.s32 	%r120, %r120, 32;
+	add.s64 	%rd98, %rd98, 64;
+	add.s64 	%rd97, %rd97, 64;
+	add.s32 	%r119, %r119, -1;
+	setp.ne.s32 	%p41, %r119, 0;
+	@%p41 bra 	$L__BB0_30;
+
+$L__BB0_31:
+	setp.lt.u32 	%p42, %r27, 96;
+	@%p42 bra 	$L__BB0_34;
+
+	mov.b32 	%f30, %r19;
+	mov.b32 	%f31, %r20;
+	mov.b32 	%f32, %r21;
+	mov.b32 	%f33, %r22;
+	add.s32 	%r121, %r120, -128;
+	cvt.s64.s32 	%rd85, %r120;
+	mul.lo.s64 	%rd86, %rd4, 3072;
+	add.s64 	%rd87, %rd86, %rd85;
+	shl.b64 	%rd88, %rd87, 1;
+	add.s64 	%rd99, %rd2, %rd88;
+	mul.wide.s32 	%rd89, %r120, 2;
+	mul.lo.s64 	%rd90, %rd4, 24576;
+	add.s64 	%rd35, %rd90, %rd89;
+
+$L__BB0_33:
+	add.s64 	%rd91, %rd100, %rd35;
+	ld.global.u16 	%rs23, [%rd91];
 	// begin inline asm
-	{ mov.b32 %f162, {0,%rs28};}
+	{ mov.b32 %f191, {0,%rs23};}
 
 	// end inline asm
-	mul.rn.f32 	%f185, %f27, %f162;
-	add.rn.f32 	%f186, %f178, %f185;
-	ld.global.u16 	%rs29, [%rd83+6208];
+	mul.rn.f32 	%f211, %f30, %f191;
+	mov.f32 	%f212, 0f00000000;
+	add.rn.f32 	%f213, %f212, %f211;
+	ld.global.u16 	%rs24, [%rd91+6144];
 	// begin inline asm
-	{ mov.b32 %f163, {0,%rs29};}
+	{ mov.b32 %f192, {0,%rs24};}
 
 	// end inline asm
-	mul.rn.f32 	%f187, %f28, %f163;
-	add.rn.f32 	%f188, %f186, %f187;
-	ld.global.u16 	%rs30, [%rd83+12352];
+	mul.rn.f32 	%f214, %f31, %f192;
+	add.rn.f32 	%f215, %f213, %f214;
+	ld.global.u16 	%rs25, [%rd91+12288];
 	// begin inline asm
-	{ mov.b32 %f164, {0,%rs30};}
+	{ mov.b32 %f193, {0,%rs25};}
 
 	// end inline asm
-	mul.rn.f32 	%f189, %f29, %f164;
-	add.rn.f32 	%f190, %f188, %f189;
-	ld.global.u16 	%rs31, [%rd83+18496];
+	mul.rn.f32 	%f216, %f32, %f193;
+	add.rn.f32 	%f217, %f215, %f216;
+	ld.global.u16 	%rs26, [%rd91+18432];
 	// begin inline asm
-	{ mov.b32 %f165, {0,%rs31};}
+	{ mov.b32 %f194, {0,%rs26};}
 
 	// end inline asm
-	mul.rn.f32 	%f191, %f30, %f165;
-	add.rn.f32 	%f166, %f190, %f191;
+	mul.rn.f32 	%f218, %f33, %f194;
+	add.rn.f32 	%f195, %f217, %f218;
 	// begin inline asm
-	{  cvt.rn.bf16.f32 %rs32, %f166;}
+	{  cvt.rn.bf16.f32 %rs27, %f195;}
 
 	// end inline asm
-	st.global.u16 	[%rd92+64], %rs32;
-	ld.global.u16 	%rs33, [%rd83+128];
+	st.global.u16 	[%rd99], %rs27;
+	ld.global.u16 	%rs28, [%rd91+64];
 	// begin inline asm
-	{ mov.b32 %f167, {0,%rs33};}
+	{ mov.b32 %f196, {0,%rs28};}
 
 	// end inline asm
-	mul.rn.f32 	%f192, %f27, %f167;
-	add.rn.f32 	%f193, %f178, %f192;
-	ld.global.u16 	%rs34, [%rd83+6272];
+	mul.rn.f32 	%f219, %f30, %f196;
+	add.rn.f32 	%f220, %f212, %f219;
+	ld.global.u16 	%rs29, [%rd91+6208];
 	// begin inline asm
-	{ mov.b32 %f168, {0,%rs34};}
+	{ mov.b32 %f197, {0,%rs29};}
 
 	// end inline asm
-	mul.rn.f32 	%f194, %f28, %f168;
-	add.rn.f32 	%f195, %f193, %f194;
-	ld.global.u16 	%rs35, [%rd83+12416];
+	mul.rn.f32 	%f221, %f31, %f197;
+	add.rn.f32 	%f222, %f220, %f221;
+	ld.global.u16 	%rs30, [%rd91+12352];
 	// begin inline asm
-	{ mov.b32 %f169, {0,%rs35};}
+	{ mov.b32 %f198, {0,%rs30};}
 
 	// end inline asm
-	mul.rn.f32 	%f196, %f29, %f169;
-	add.rn.f32 	%f197, %f195, %f196;
-	ld.global.u16 	%rs36, [%rd83+18560];
+	mul.rn.f32 	%f223, %f32, %f198;
+	add.rn.f32 	%f224, %f222, %f223;
+	ld.global.u16 	%rs31, [%rd91+18496];
 	// begin inline asm
-	{ mov.b32 %f170, {0,%rs36};}
+	{ mov.b32 %f199, {0,%rs31};}
 
 	// end inline asm
-	mul.rn.f32 	%f198, %f30, %f170;
-	add.rn.f32 	%f171, %f197, %f198;
+	mul.rn.f32 	%f225, %f33, %f199;
+	add.rn.f32 	%f200, %f224, %f225;
 	// begin inline asm
-	{  cvt.rn.bf16.f32 %rs37, %f171;}
+	{  cvt.rn.bf16.f32 %rs32, %f200;}
 
 	// end inline asm
-	st.global.u16 	[%rd92+128], %rs37;
-	ld.global.u16 	%rs38, [%rd83+192];
+	st.global.u16 	[%rd99+64], %rs32;
+	ld.global.u16 	%rs33, [%rd91+128];
 	// begin inline asm
-	{ mov.b32 %f172, {0,%rs38};}
+	{ mov.b32 %f201, {0,%rs33};}
 
 	// end inline asm
-	mul.rn.f32 	%f199, %f27, %f172;
-	add.rn.f32 	%f200, %f178, %f199;
-	ld.global.u16 	%rs39, [%rd83+6336];
+	mul.rn.f32 	%f226, %f30, %f201;
+	add.rn.f32 	%f227, %f212, %f226;
+	ld.global.u16 	%rs34, [%rd91+6272];
 	// begin inline asm
-	{ mov.b32 %f173, {0,%rs39};}
+	{ mov.b32 %f202, {0,%rs34};}
 
 	// end inline asm
-	mul.rn.f32 	%f201, %f28, %f173;
-	add.rn.f32 	%f202, %f200, %f201;
-	ld.global.u16 	%rs40, [%rd83+12480];
+	mul.rn.f32 	%f228, %f31, %f202;
+	add.rn.f32 	%f229, %f227, %f228;
+	ld.global.u16 	%rs35, [%rd91+12416];
 	// begin inline asm
-	{ mov.b32 %f174, {0,%rs40};}
+	{ mov.b32 %f203, {0,%rs35};}
 
 	// end inline asm
-	mul.rn.f32 	%f203, %f29, %f174;
-	add.rn.f32 	%f204, %f202, %f203;
-	ld.global.u16 	%rs41, [%rd83+18624];
+	mul.rn.f32 	%f230, %f32, %f203;
+	add.rn.f32 	%f231, %f229, %f230;
+	ld.global.u16 	%rs36, [%rd91+18560];
 	// begin inline asm
-	{ mov.b32 %f175, {0,%rs41};}
+	{ mov.b32 %f204, {0,%rs36};}
 
 	// end inline asm
-	mul.rn.f32 	%f205, %f30, %f175;
-	add.rn.f32 	%f176, %f204, %f205;
+	mul.rn.f32 	%f232, %f33, %f204;
+	add.rn.f32 	%f205, %f231, %f232;
 	// begin inline asm
-	{  cvt.rn.bf16.f32 %rs42, %f176;}
+	{  cvt.rn.bf16.f32 %rs37, %f205;}
 
 	// end inline asm
-	st.global.u16 	[%rd92+192], %rs42;
-	add.s64 	%rd93, %rd93, 256;
-	add.s64 	%rd92, %rd92, 256;
-	add.s32 	%r130, %r130, 128;
-	setp.lt.s32 	%p40, %r130, 2944;
-	@%p40 bra 	$L__BB0_27;
+	st.global.u16 	[%rd99+128], %rs37;
+	ld.global.u16 	%rs38, [%rd91+192];
+	// begin inline asm
+	{ mov.b32 %f206, {0,%rs38};}
 
-$L__BB0_28:
+	// end inline asm
+	mul.rn.f32 	%f233, %f30, %f206;
+	add.rn.f32 	%f234, %f212, %f233;
+	ld.global.u16 	%rs39, [%rd91+6336];
+	// begin inline asm
+	{ mov.b32 %f207, {0,%rs39};}
+
+	// end inline asm
+	mul.rn.f32 	%f235, %f31, %f207;
+	add.rn.f32 	%f236, %f234, %f235;
+	ld.global.u16 	%rs40, [%rd91+12480];
+	// begin inline asm
+	{ mov.b32 %f208, {0,%rs40};}
+
+	// end inline asm
+	mul.rn.f32 	%f237, %f32, %f208;
+	add.rn.f32 	%f238, %f236, %f237;
+	ld.global.u16 	%rs41, [%rd91+18624];
+	// begin inline asm
+	{ mov.b32 %f209, {0,%rs41};}
+
+	// end inline asm
+	mul.rn.f32 	%f239, %f33, %f209;
+	add.rn.f32 	%f210, %f238, %f239;
+	// begin inline asm
+	{  cvt.rn.bf16.f32 %rs42, %f210;}
+
+	// end inline asm
+	st.global.u16 	[%rd99+192], %rs42;
+	add.s64 	%rd100, %rd100, 256;
+	add.s64 	%rd99, %rd99, 256;
+	add.s32 	%r121, %r121, 128;
+	setp.lt.s32 	%p43, %r121, 2944;
+	@%p43 bra 	$L__BB0_33;
+
+$L__BB0_34:
 	ret;
 
 }

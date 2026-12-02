@@ -81,6 +81,7 @@ pub(super) fn mode() -> Result<MathMode, String> {
         fidelity()?,
         flag("HY4_RESIDENT_ORDERED_PREFILL")?,
         flag("HY4_RESIDENT_STRICT_Q1")?,
+        flag("HY4_RESIDENT_REUSE_KV_PREFILL")?,
     )
 }
 
@@ -330,13 +331,17 @@ fn rank_config_and_devices() -> Result<(ResidentConfig, [Context; 2]), String> {
         })
     };
     let experimental_prefill = tiled_prefill()?;
+    let rope_phase_cache = crate::executor::hy4_resident::probe_rope_phase_source()?;
     let config = ResidentConfig {
+        parallel_routed_upload: false,
         ranks: [rank(0)?, rank(1)?],
         checkpoint: env_string("CHECKPOINT")?.into(),
         packs: env_string("PACKS")?.into(),
         cublaslt: env::var_os("HY4_RESIDENT_CUBLASLT").map(Into::into),
         experimental_prefill,
-        experimental_ordered_prefill: flag("HY4_RESIDENT_ORDERED_PREFILL")?,
+        experimental_ordered_prefill: flag("HY4_RESIDENT_ORDERED_PREFILL")? || flag("HY4_RESIDENT_REUSE_KV_PREFILL")?,
+        reuse_kv_prefill: flag("HY4_RESIDENT_REUSE_KV_PREFILL")?,
+        rope_phase_cache,
         strict_q1: flag("HY4_RESIDENT_STRICT_Q1")?,
         fidelity: fidelity()?,
     };
@@ -351,6 +356,8 @@ fn rank_config_and_devices() -> Result<(ResidentConfig, [Context; 2]), String> {
         "{}",
         json!({"math_version":MATH_VERSION,"target_math":if config.math_mode()?.ordered(){"ordered-fidelity"}else{"native"},
         "experimental_ordered_prefill":config.experimental_ordered_prefill,"strict_q1":config.strict_q1,
+        "reuse_kv_prefill":config.reuse_kv_prefill,"reuse_prefill_manifest_sha256":config.reuse_kv_prefill.then_some(REUSE_PREFILL_MANIFEST_SHA256),
+        "reuse_prefill_cubin_sha256":config.reuse_kv_prefill.then_some(REUSE_PREFILL_CUBIN_SHA256),
         "direct_q1_manifest_sha256":config.strict_q1.then_some(DIRECT_Q1_MANIFEST_SHA256),"direct_q1_cubin_sha256":config.strict_q1.then_some(DIRECT_Q1_CUBIN_SHA256),
         "ordered_prefill_manifest_sha256":config.experimental_ordered_prefill.then_some(ORDERED_PREFILL_MANIFEST_SHA256),
         "ordered_prefill_cubin_sha256":config.experimental_ordered_prefill.then_some(ORDERED_PREFILL_CUBIN_SHA256),

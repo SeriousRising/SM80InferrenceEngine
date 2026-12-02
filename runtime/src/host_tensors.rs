@@ -327,9 +327,12 @@ pub struct FileIdentity {
 
 impl FileIdentity {
     pub fn from_open_file(path: &Path, file: &File) -> std::io::Result<Self> {
-        let metadata = file.metadata()?;
+        Ok(Self::from_metadata(path, file.metadata()?))
+    }
+
+    fn from_metadata(path: &Path, metadata: std::fs::Metadata) -> Self {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        Ok(Self {
+        Self {
             path: canonical,
             len: metadata.len(),
             modified: metadata.modified().ok(),
@@ -341,7 +344,7 @@ impl FileIdentity {
             ctime: metadata.ctime(),
             #[cfg(unix)]
             ctime_nsec: metadata.ctime_nsec(),
-        })
+        }
     }
 }
 
@@ -876,6 +879,7 @@ pub struct HostTensors {
     host_file_flags: Vec<bool>,
     tensors: HashMap<String, (HostTensorDescriptor, usize)>,
     device_tensors: HashMap<String, (DeviceTensorDescriptor, Vec<usize>)>,
+    startup_identities: Option<Vec<FileIdentity>>,
 }
 
 impl fmt::Debug for HostTensors {
@@ -916,7 +920,25 @@ impl HostTensors {
         descriptors: &[HostTensorDescriptor],
         device_descriptors: &[DeviceTensorDescriptor],
         directory: &Path,
+        cache: Option<&mut VerifiedHostCache>,
+    ) -> Result<Self, HostTensorError> {
+        Self::open_with_device_inner(descriptors, device_descriptors, directory, cache, false)
+    }
+
+    pub(crate) fn open_with_startup_identities(
+        descriptors: &[HostTensorDescriptor],
+        device_descriptors: &[DeviceTensorDescriptor],
+        directory: &Path,
+    ) -> Result<Self, HostTensorError> {
+        Self::open_with_device_inner(descriptors, device_descriptors, directory, None, true)
+    }
+
+    fn open_with_device_inner(
+        descriptors: &[HostTensorDescriptor],
+        device_descriptors: &[DeviceTensorDescriptor],
+        directory: &Path,
         mut cache: Option<&mut VerifiedHostCache>,
+        track_startup: bool,
     ) -> Result<Self, HostTensorError> {
         let mut files: Vec<String> = Vec::new();
         let mut file_index = |file: &str| match files.iter().position(|known| known == file) {
@@ -995,7 +1017,7 @@ impl HostTensors {
                 }
             }
         }
-        let identities = if cache.is_some() {
+        let identities = if cache.is_some() || track_startup {
             let mut ids = Vec::with_capacity(files.len());
             for (path, source) in paths.iter().zip(&sources) {
                 let id = FileIdentity::from_open_file(path, source).map_err(|source| {
@@ -1014,7 +1036,7 @@ impl HostTensors {
         let mut work = Vec::new();
         let mut uncached_files = std::collections::HashSet::new();
         for (descriptor, index) in tensors.values() {
-            let key = identities.as_ref().map(|ids| {
+            let key = identities.as_ref().filter(|_| cache.is_some()).map(|ids| {
                 (
                     ids[*index].clone(),
                     descriptor.offset,
@@ -1088,14 +1110,17 @@ impl HostTensors {
                 });
             }
         }
-        Ok(Self {
+        let host = Self {
             mappings,
             files: sources,
             paths,
             host_file_flags,
             tensors,
             device_tensors,
-        })
+            startup_identities: identities.filter(|_| track_startup),
+        };
+        host.verify_startup_identities()?;
+        Ok(host)
     }
 
     /// Thread-safe variant of [`Self::open_with_device_cached`] taking a shared
@@ -1351,6 +1376,7 @@ impl HostTensors {
             host_file_flags,
             tensors,
             device_tensors,
+            startup_identities: None,
         });
         let deferred = if deferred_items.is_empty() {
             None
@@ -1424,6 +1450,25 @@ impl HostTensors {
         })
     }
 
+    pub(crate) fn verify_startup_identities(&self) -> Result<(), HostTensorError> {
+        if let Some(ids) = &self.startup_identities {
+            for ((file, path), expected) in self.files.iter().zip(&self.paths).zip(ids) {
+                let io = |source| HostTensorError::Io {
+                    path: path.clone(),
+                    source,
+                };
+                let open = FileIdentity::from_open_file(path, file).map_err(io)?;
+                let named = FileIdentity::from_metadata(path, path.metadata().map_err(io)?);
+                if open != *expected || named != *expected {
+                    return Err(io(std::io::Error::other(
+                        "checkpoint file changed during startup",
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Best-effort whole-file page-cache release (`POSIX_FADV_DONTNEED`, `len = 0`) across
     /// every backing checkpoint file that holds NO host tensors (`!host_file_flags[index]`).
     ///
@@ -1473,12 +1518,22 @@ impl HostTensors {
         &self,
         verified: &mut VerifiedDeviceRanges,
     ) -> Result<usize, HostTensorError> {
-        self.preverify_device_ranges_inner(verified, || {})
+        self.preverify_device_ranges_inner(verified, |_| true, || {})
+    }
+
+    pub(crate) fn preverify_selected_device_ranges(
+        &self,
+        include: impl Fn(&DeviceTensorDescriptor) -> bool,
+    ) -> Result<VerifiedDeviceRanges, HostTensorError> {
+        let mut verified = VerifiedDeviceRanges::default();
+        self.preverify_device_ranges_inner(&mut verified, include, || {})?;
+        Ok(verified)
     }
 
     fn preverify_device_ranges_inner(
         &self,
         verified: &mut VerifiedDeviceRanges,
+        include: impl Fn(&DeviceTensorDescriptor) -> bool,
         after_read_hook: impl FnOnce(),
     ) -> Result<usize, HostTensorError> {
         if self.device_tensors.is_empty() {
@@ -1498,6 +1553,9 @@ impl HostTensors {
         let mut involved_files = vec![false; self.files.len()];
         let mut items: Vec<DevicePreverifyItem> = Vec::new();
         for (descriptor, indices) in self.device_tensors.values() {
+            if !include(descriptor) {
+                continue;
+            }
             for (range, &file_idx) in descriptor.ranges.iter().zip(indices) {
                 let byte_length = usize::try_from(range.byte_length).map_err(|_| {
                     HostTensorError::Package(PackageError::TensorOutOfBounds(
@@ -1655,6 +1713,30 @@ mod tests {
     use super::*;
     use crate::execution_package::{DType, Layout, sha256};
     use std::num::NonZeroU64;
+
+    #[test]
+    fn startup_identity_rejects_in_place_write_and_path_replacement() {
+        let dir = std::env::temp_dir().join(format!("sm80-startup-identity-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("weights");
+        let original = b"verified checkpoint bytes";
+        std::fs::write(&path, original).unwrap();
+        let ranges = [descriptor("weight", "weights", 0, original)];
+        let open = || HostTensors::open_with_startup_identities(&ranges, &[], &dir).unwrap();
+        let host = open();
+        let before = path.metadata().unwrap().modified().unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(b"changed!", 0).unwrap();
+        file.write_all_at(original, 0).unwrap();
+        file.set_modified(before).unwrap();
+        assert!(host.verify_startup_identities().is_err());
+        let host = open();
+        std::fs::rename(&path, dir.join("old")).unwrap();
+        std::fs::write(&path, original).unwrap();
+        assert!(host.verify_startup_identities().is_err());
+        open().verify_startup_identities().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn descriptor(name: &str, file: &str, offset: u64, bytes: &[u8]) -> HostTensorDescriptor {
         HostTensorDescriptor {

@@ -383,12 +383,7 @@ fn check_case<'c>(
                 rows == 1,
             )?;
             diagnostic.check_buffer(stream, scope, "joined", &out)?;
-            kernels.launch(
-                stream,
-                Op::Norm,
-                [rows as u32, 1, 1],
-                &[out.as_arg(), moe.norm.as_arg(), out.as_arg()],
-            )?;
+            kernels.normalize(stream, &out, &moe.norm, 0, rows)?;
             diagnostic.check_buffer(stream, scope, "output", &out)?;
         }
     }
@@ -445,12 +440,7 @@ fn check_case<'c>(
         case.check_buffer(stream, "eager_operands", name, &out)?;
     }
     upload(stream, &out, &case.bf("joined")?)?;
-    kernels.launch(
-        stream,
-        Op::Norm,
-        [rows as u32, 1, 1],
-        &[out.as_arg(), moe.norm.as_arg(), out.as_arg()],
-    )?;
+    kernels.normalize(stream, &out, &moe.norm, 0, rows)?;
     case.check_buffer(stream, "eager_operands", "output", &out)?;
     println!(
         "{}",

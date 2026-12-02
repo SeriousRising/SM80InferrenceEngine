@@ -377,9 +377,13 @@ impl Boundary {
             }
         }
         if layer == LAYERS {
-            for (key, width) in [("target.hidden", HIDDEN), ("target.logits", super::VOCAB)] {
+            for (key, rows, width) in [
+                ("target.hidden", n, HIDDEN),
+                ("target.logits", n, super::VOCAB),
+                ("target.terminal_logits", 1, super::VOCAB),
+            ] {
                 if !header[key].is_null() {
-                    let shape = vec![1, n, width];
+                    let shape = vec![1, rows, width];
                     let values = view.floats(key, &shape, key == "target.hidden")?;
                     outputs.insert(key.to_owned(), Array::F32(shape, values));
                 }
@@ -421,6 +425,10 @@ impl Boundary {
                 "arithmetic":arithmetic.name(), "backend":backend.name(), "next_layer":self.next_layer.to_string()
             }),
         );
+        if self.outputs.contains_key("target.terminal_logits") {
+            header["__metadata__"]["terminal_vocabulary_projection"] =
+                json!("last-normalized-hidden-q1");
+        }
         let mut start = 0;
         for (name, array) in &self.outputs {
             let (dtype, shape, bytes) = match array {
@@ -648,11 +656,36 @@ impl Boundary {
             &[1, n, STREAMS, HIDDEN],
             &self.streams,
         )?;
+        let terminal = self.output_f32("target.terminal_logits").map(|(_, v)| v);
+        let scheduled_terminal = terminal.filter(|_| {
+            reference.header["__metadata__"]["schedule_terminal_head"] == "q1-last-row"
+        });
         for (name, arr) in &self.outputs {
             if let Array::F32(shape, v) = arr
                 && !name.ends_with(".expert_weights")
             {
-                compare(name, name, shape, v)?;
+                if name == "target.terminal_logits" && reference.header[name].is_null() {
+                    // A whole-query oracle has no independent one-row vocabulary projection.
+                    continue;
+                }
+                if name == "target.logits"
+                    && let Some(last_row) = scheduled_terminal
+                {
+                    // The scheduled envelope stores the actual Q1 vocabulary read in its
+                    // final row, leaving all preceding query rows in their original shape.
+                    let mut held = v.clone();
+                    let last = held
+                        .chunks_exact_mut(super::VOCAB)
+                        .next_back()
+                        .ok_or("missing Hy4 query logits")?;
+                    if last_row.len() != last.len() {
+                        return Err("invalid terminal Hy4 logits shape".into());
+                    }
+                    last.copy_from_slice(last_row);
+                    compare(name, name, shape, &held)?;
+                } else {
+                    compare(name, name, shape, v)?;
+                }
             }
         }
         for (name, arr) in &self.outputs {
@@ -705,7 +738,8 @@ impl Boundary {
             }
         }
         Ok((
-            json!({"passed":passed,"arithmetic":reference.arithmetic.name(),"math_version":self.math_version.tag(),"max_allowed_bf16_ulp":1,"tensors":results}),
+            json!({"passed":passed,"arithmetic":reference.arithmetic.name(),"math_version":self.math_version.tag(),"max_allowed_bf16_ulp":1,"tensors":results,
+                "terminal_logits":if scheduled_terminal.is_some() {"compared-to-scheduled-last-row"} else if terminal.is_some() && reference.header["target.terminal_logits"].is_null() {"supplemental-without-reference"} else if terminal.is_some() {"compared"} else {"not-recorded"}}),
             passed,
         ))
     }

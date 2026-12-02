@@ -1078,6 +1078,7 @@ pub(crate) mod mock {
         uploads: Vec<Upload>,
         downloads: Vec<usize>,
         upload_contents: Vec<Vec<u8>>,
+        upload_digests: Option<Vec<crate::execution_package::Sha256>>,
         download_contents: VecDeque<(DevicePointer, Vec<u8>)>,
         record_upload_contents: bool,
         capturing: bool,
@@ -1239,6 +1240,14 @@ pub(crate) mod mock {
 
     pub(crate) fn enable_upload_contents() {
         STATE.with(|state| state.borrow_mut().record_upload_contents = true);
+    }
+
+    pub(crate) fn enable_upload_digests() {
+        STATE.with(|state| state.borrow_mut().upload_digests = Some(Vec::new()));
+    }
+
+    pub(crate) fn take_upload_digests() -> Vec<crate::execution_package::Sha256> {
+        STATE.with(|state| state.borrow_mut().upload_digests.take().unwrap_or_default())
     }
 
     pub(crate) fn is_capturing() -> bool {
@@ -1698,6 +1707,11 @@ pub(crate) mod mock {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.uploads.push(Upload { destination, bytes });
+                if let Some(digests) = &mut state.upload_digests {
+                    // SAFETY: mock callers pass a live host allocation of at least `bytes` bytes.
+                    let contents = unsafe { std::slice::from_raw_parts(source.cast::<u8>(), bytes) };
+                    digests.push(crate::execution_package::sha256(contents));
+                }
                 if state.record_upload_contents {
                     // SAFETY: mock callers pass a live host allocation of at least `bytes` bytes.
                     let contents =
@@ -2135,6 +2149,7 @@ pub(crate) mod mock {
                     "hy4_ordered_fp32_batched_head" => (5, &[3, 4]),
                     "hy4_ordered_hc" => (7, &[6]),
                     "hy4_engram_project" => (5, &[4]),
+                    "hy4_repack_scales" => (4, &[2, 3]),
                     "moe_reduce_shared_gate_kernel" => (4, &[]),
                     "router_top10_cuda" => (5, &[3, 4]),
                     "silu_and_mul_strided_bf16" => (4, &[2, 3]),

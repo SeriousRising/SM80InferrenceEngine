@@ -346,9 +346,10 @@ pub(super) fn validate_manifest(
 fn verify_device_ranges(
     external: &HostTensors,
     tensors: &[DeviceTensorDescriptor],
+    include: impl Fn(&DeviceTensorDescriptor) -> bool,
 ) -> Result<(), HostTensorError> {
-    let verified = external.preverify_device_ranges(None)?;
-    for t in tensors {
+    let verified = external.preverify_selected_device_ranges(&include)?;
+    for t in tensors.iter().filter(|t| include(t)) {
         let (_, sources) = external
             .device(&t.name)
             .expect("mapped Hy4 device descriptor");
@@ -361,10 +362,27 @@ fn verify_device_ranges(
     Ok(())
 }
 
+fn routed_plane(tensor: &DeviceTensorDescriptor) -> bool {
+    let suffix = tensor
+        .name
+        .split_once(".mlp.experts.")
+        .map(|(_, suffix)| suffix);
+    let Some((projection, plane)) = suffix.and_then(|suffix| suffix.split_once('.')) else {
+        return false;
+    };
+    matches!(projection, "gate_proj" | "up_proj" | "down_proj")
+        && matches!(
+            (plane, tensor.layout),
+            ("weight", Layout::ModeloptNvfp4WeightV1)
+                | ("weight_scale", Layout::ModeloptNvfp4BlockScaleV1)
+        )
+}
+
 /// Owns the checked external files alongside the manifest that describes them.
 pub struct ReferencePackage<'a> {
     package: ValidatedPackage<'a>,
     external: Arc<HostTensors>,
+    parallel_routed_upload: bool,
 }
 
 impl<'a> ReferencePackage<'a> {
@@ -399,23 +417,55 @@ impl<'a> ReferencePackage<'a> {
         manifest_sha256: &str,
         checkpoint: &Path,
     ) -> Result<Self, HostTensorError> {
+        Self::open_for_routed_upload(bytes, manifest_sha256, checkpoint, false)
+    }
+
+    /// The resident loader must authenticate every deferred routed plane in the bytes
+    /// it uploads, and check the opened files' identities before publishing readiness.
+    pub(crate) fn open_for_routed_upload(
+        bytes: &'a [u8],
+        manifest_sha256: &str,
+        checkpoint: &Path,
+        parallel_routed_upload: bool,
+    ) -> Result<Self, HostTensorError> {
         let package = Self::validate_package(bytes, manifest_sha256)?;
         let m = package.manifest();
+        if parallel_routed_upload
+            && matches!(m.shape, ExecutionShape::Hy4Flash(s) if s.part == Part::Dfly2)
+        {
+            return Err(HostTensorError::Package(invalid(
+                "expected a Hy4 target rank",
+            )));
+        }
         let external = startup::timed("host_map_open_verify", || {
-            HostTensors::open_with_device(&m.host_tensors, &m.device_tensors, checkpoint)
+            if parallel_routed_upload {
+                HostTensors::open_with_startup_identities(
+                    &m.host_tensors,
+                    &m.device_tensors,
+                    checkpoint,
+                )
+            } else {
+                HostTensors::open_with_device(&m.host_tensors, &m.device_tensors, checkpoint)
+            }
         })?;
         if startup::enabled() {
             for t in &m.host_tensors {
                 startup::verified("host_mmap_sha", &checkpoint.join(&t.file), t.byte_length);
             }
         }
+        let include = |t: &DeviceTensorDescriptor| !parallel_routed_upload || !routed_plane(t);
         startup::timed("device_preverify_read_sha", || {
-            verify_device_ranges(&external, &m.device_tensors)
+            verify_device_ranges(&external, &m.device_tensors, include)
         })?;
         if startup::enabled() {
             // The preverification worker pool reads each distinct extent once.
             let mut seen = BTreeSet::new();
-            for r in m.device_tensors.iter().flat_map(|t| &t.ranges) {
+            for r in m
+                .device_tensors
+                .iter()
+                .filter(|t| include(t))
+                .flat_map(|t| &t.ranges)
+            {
                 if seen.insert((&r.file, r.offset, r.byte_length)) {
                     startup::verified(
                         "device_preverify_pread_sha",
@@ -428,6 +478,7 @@ impl<'a> ReferencePackage<'a> {
         Ok(Self {
             package,
             external: Arc::new(external),
+            parallel_routed_upload,
         })
     }
 
@@ -476,15 +527,20 @@ impl<'a> ReferencePackage<'a> {
             .cloned()
             .collect();
         let external = HostTensors::open_with_device(&host, &device, checkpoint)?;
-        verify_device_ranges(&external, &device)?;
+        verify_device_ranges(&external, &device, |_| true)?;
         Ok(Self {
             package,
             external: Arc::new(external),
+            parallel_routed_upload: false,
         })
     }
 
     pub fn manifest(&self) -> &Manifest {
         self.package.manifest()
+    }
+
+    pub(crate) fn parallel_routed_upload(&self) -> bool {
+        self.parallel_routed_upload
     }
 
     /// Share the verified, read-only mappings with host embedding and Engram consumers.
@@ -569,7 +625,7 @@ mod tests {
         let tensors = [tensor];
         let verify = || {
             let external = HostTensors::open_with_device(&[], &tensors, &dir)?;
-            verify_device_ranges(&external, &tensors)
+            verify_device_ranges(&external, &tensors, |_| true)
         };
         verify().unwrap();
         std::fs::write(&path, b"prefixpayloAdsuffix").unwrap();

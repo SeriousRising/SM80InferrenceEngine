@@ -247,6 +247,8 @@ def main():
     parser.add_argument("--run", action="store_true")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--capture", type=Path)
+    parser.add_argument("--capture-sha256", help="detached digest of the original production capture")
+    parser.add_argument("--details", action="store_true", help="freeze original Engram arithmetic and following iHC stages")
     parser.add_argument("--layer", type=int, choices=(1, 11, 21, 31), default=1)
     parser.add_argument("--case", type=Path)
     parser.add_argument("--case-sha256")
@@ -260,6 +262,8 @@ def main():
         return
     if args.freeze and (args.cpu or args.run):
         parser.error("freeze the case first, then replay with its --case-sha256")
+    if args.details and not (args.freeze and args.capture_sha256):
+        parser.error("--details requires --freeze and --capture-sha256")
     if args.build:
         if not args.nvcc:
             parser.error("--build requires --nvcc, NVCC or nvcc on PATH")
@@ -274,8 +278,16 @@ def main():
             from .test_hy4_engram_capture import freeze
         else:
             from test_hy4_engram_capture import freeze
-        case = freeze(args.checkpoint, args.capture, args.layer)
-        case["checkpoint_inputs_sha256"] = input_digest(checkpoint_inputs(args.checkpoint, case))
+        if args.capture_sha256 and sha256(args.capture.read_bytes()) != args.capture_sha256:
+            parser.error("source capture SHA-256 mismatch")
+        case = freeze(args.checkpoint, args.capture, args.layer, details=args.details)
+        inputs = checkpoint_inputs(args.checkpoint, case)
+        case["checkpoint_inputs_sha256"] = input_digest(inputs)
+        if args.details:
+            import torch
+            if case["source_capture_sha256"] != args.capture_sha256:
+                raise ValueError("source capture changed during replay")
+            case["detail"].update(codes=inputs.codes.flatten().tolist(), scale_bits=inputs.scales.view(torch.uint32).flatten().tolist())
         args.case.parent.mkdir(parents=True, exist_ok=True)
         data = (json.dumps(case, sort_keys=True, separators=(",", ":")) + "\n").encode()
         with tempfile.NamedTemporaryFile(dir=args.case.parent, delete=False) as f:

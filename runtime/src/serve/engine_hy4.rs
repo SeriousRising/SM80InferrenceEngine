@@ -5,6 +5,7 @@ use super::{Hy4Tokenizer, ReplyFormat, ServeConfig, Server, spawn_worker};
 use crate::executor::hy4::{
     self, Backend, Boundary, CaptureTrust, CheckedCapture, DEFAULT_SPLIT, EOS, Hy4Executor, LAYERS,
     MAX_PREFIX, MathVersion, RankLayout, TILE_ELEMENTS, WORKSPACE_BYTES, WeightLayout, rank_spans,
+    ROPE_PHASE_CACHE_VERSION, RopePhaseSource,
 };
 use serde_json::json;
 use std::net::SocketAddr;
@@ -30,6 +31,9 @@ hy4-forward executes a half-open target layer range. Supply only ranks it touche
 --start-layer N                   select an intermediate boundary from a traced --resume file
 --stop-layer N                    exclusive layer end, 1..42 (default 1)
 --output FILE                     write streams, IDs, trained draft KV, and hidden/logits at end 42
+--terminal-head                   also capture a one-row FP32 vocabulary projection of the last normalized hidden row
+--hy4-rope-cache FILE --hy4-rope-cache-sha256 HEX
+                                  use the pinned text phase cache for CPU replay
 --trace                           also record intermediate streams, routing and attention probes
 --compare FILE                    compare output against oracle (at most one BF16 ULP, exact IDs)
 --compare-sha256 HEX              trusted SHA-256 of the comparison capture
@@ -72,6 +76,8 @@ struct Options {
     capture_trust: Option<CaptureTrust>,
     resume_sha256: Option<String>,
     trace: bool,
+    terminal_head: bool,
+    rope_phase_cache: Option<RopePhaseSource>,
     tokenizer: Option<PathBuf>,
     listen: SocketAddr,
     serve: ServeConfig,
@@ -95,6 +101,8 @@ impl Options {
             capture_trust: None,
             resume_sha256: None,
             trace: false,
+            terminal_head: false,
+            rope_phase_cache: None,
             tokenizer: None,
             listen: "127.0.0.1:18431".parse().unwrap(),
             serve: ServeConfig {
@@ -113,6 +121,7 @@ impl Options {
         let mut start_layer = None;
         let mut compare_sha: Option<String> = None;
         let mut resume_sha: Option<String> = None;
+        let (mut rope_path, mut rope_digest) = (None, None);
         while let Some(flag) = args.next() {
             let mut value = || {
                 args.next()
@@ -125,6 +134,8 @@ impl Options {
                 "--rank0-manifest-sha256" => opts.packages[0].digest = Some(value()?),
                 "--rank1-manifest-sha256" => opts.packages[1].digest = Some(value()?),
                 "--cublaslt" => opts.library = Some(value()?.into()),
+                "--hy4-rope-cache" if forward => rope_path = Some(value()?.into()),
+                "--hy4-rope-cache-sha256" if forward => rope_digest = Some(value()?),
                 "--pp-split" => opts.split = value()?.parse().map_err(|_| "invalid pp split")?,
                 "--device0" => opts.devices[0] = value()?.parse().map_err(|_| "invalid device0")?,
                 "--device1" => opts.devices[1] = value()?.parse().map_err(|_| "invalid device1")?,
@@ -181,6 +192,7 @@ impl Options {
                 "--output" if forward => opts.output = Some(value()?.into()),
                 "--compare" if forward => opts.compare = Some(value()?.into()),
                 "--trace" if forward => opts.trace = true,
+                "--terminal-head" if forward => opts.terminal_head = true,
                 "--listen" if !forward => {
                     opts.listen = value()?.parse().map_err(|_| "invalid listen address")?
                 }
@@ -213,6 +225,15 @@ impl Options {
             return Err("--start-layer requires --resume".into());
         }
         if forward {
+            opts.rope_phase_cache = match (rope_path, rope_digest) {
+                (Some(path), Some(sha)) if !opts.backend.uses_cuda() =>
+                    Some(RopePhaseSource::new(path, sha)?),
+                (None, None) => None,
+                _ => return Err("a diagnostic RoPE cache requires a CPU backend, file and trusted SHA-256".into()),
+            };
+            if opts.terminal_head && opts.stop != LAYERS {
+                return Err("--terminal-head requires the final target layer".into());
+            }
             if (compare_sha.is_some() && opts.compare.is_none())
                 || (resume_sha.is_some() && resume.is_none())
             {
@@ -366,6 +387,7 @@ fn protect_sources(output: &Path, options: &Options, input: Option<&Path>) -> Re
                 .filter_map(|p| p.file.as_deref())
                 .chain(input)
                 .chain(options.compare.as_deref())
+                .chain(options.rope_phase_cache.as_ref().map(|source| source.path.as_path()))
                 .any(|p| p.canonicalize().is_ok_and(|path| path == out))
         {
             return Err(
@@ -394,6 +416,8 @@ pub async fn run(forward: bool, args: Vec<String>) -> Result<(), String> {
         "backend":options.backend.name(),"pp_split":options.split,"ranks":plan,"context_limit":options.serve.max_context,
         "capture_trust":options.capture_trust.map(CaptureTrust::name),"resume_sha256":options.resume_sha256,
         "compare_sha256":options.checked_compare.as_ref().map(CheckedCapture::sha256),
+        "rope_phase_cache":options.rope_phase_cache.as_ref().map(|source|
+            json!({"sha256":source.sha256,"version":ROPE_PHASE_CACHE_VERSION})),
         "matrix_tile_limit_elements":TILE_ELEMENTS,"cublas_workspace_bytes":if options.backend == Backend::Cuda {WORKSPACE_BYTES} else {0},
         "math_version":options.boundary.as_ref().map_or(MathVersion::Production, Boundary::math_version).tag(),
         "tokens":options.boundary.as_ref().map(|b| b.tokens().len())})
@@ -402,14 +426,20 @@ pub async fn run(forward: bool, args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     if forward {
-        let engine = Hy4Executor::load(
+        let mut engine = Hy4Executor::load(
             layouts,
             &options.checkpoint,
             options.backend,
             options.library,
         )?;
+        if let Some(source) = &options.rope_phase_cache {
+            engine.set_cpu_rope_cache(source, &options.checkpoint)?;
+        }
         let mut state = options.boundary.take().unwrap();
         engine.forward(&mut state, options.trace)?;
+        if options.terminal_head {
+            engine.capture_terminal_logits(&mut state)?;
+        }
         let output = options.output.as_deref().unwrap();
         let comparison = match &options.checked_compare {
             Some(file) => Some(file.compare(&state)),
@@ -418,7 +448,8 @@ pub async fn run(forward: bool, args: Vec<String>) -> Result<(), String> {
         state.save(output, options.backend)?;
         println!(
             "{}",
-            json!({"output":output,"layers":[start,options.stop],"backend":options.backend.name()})
+            json!({"output":output,"layers":[start,options.stop],"backend":options.backend.name(),
+                   "terminal_head":options.terminal_head})
         );
         if let Some(result) = comparison {
             let (report, pass) = result?;

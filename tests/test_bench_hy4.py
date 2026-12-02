@@ -321,6 +321,7 @@ class RunnerTests(unittest.TestCase):
                 return b.phase2_check(plan_path, self.directory, proc, trace, "serial-q1")
         all_ok = check()
         self.assertTrue(all_ok["smoke_passed"])
+        self.assertEqual(all_ok["common_client_in_flight_ns"], 184)
         self.assertEqual((all_ok["submitted"], all_ok["exact_answers"], all_ok["trace_joins"]), (16,16,16))
         self.assertEqual(all_ok["residency"]["common_overlap_ns"], 35)
         self.assertEqual(all_ok["completed_waves"], 1)
@@ -338,23 +339,81 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(b.main(["--phase2-plan", "A-short", "--k", "5", "--tokenizer-dir", "fixture",
                                      "--expect-verification", "independent-q1", "--repetitions", "1", "--output", str(named)]), 0)
             self.assertEqual(b.read_json(named)["expected_verification_policy"], "independent-q1")
+        receipt_path = self.directory / "lane-00.json"
+        sse_path = self.directory / "lane-00.sse"
+        receipt = b.read_json(receipt_path)
+        for fault, cached_tokens, cold, cache_counts in (
+            ("cold_hit", 4, False, (15, 1, 0)),
+            ("missing_cache", None, None, (15, 0, 1)),
+        ):
+            with self.subTest(fault=fault):
+                sse_path.write_bytes(frames("r0", b.SERVED_ID, cases[0]["expected_answer"],
+                                            cases[0]["input_tokens"], [1], fault))
+                b.write_json(receipt_path, {**receipt, "response": {**receipt["response"], "cached_tokens": cached_tokens}})
+                result = check()
+                self.assertFalse(result["smoke_passed"])
+                self.assertEqual(result["exact_answers"], 16)
+                self.assertEqual(result["common_client_in_flight_ns"], 184)
+                self.assertEqual(result["residency"]["common_overlap_ns"], 35)
+                self.assertEqual(result["lanes"][0]["cached_tokens"], cached_tokens)
+                cache = result["cold_cache"]
+                self.assertIs(cache["all_lanes_cold"], cold)
+                self.assertEqual((cache["zero_cache_lanes"], cache["reused_cache_lanes"],
+                                  cache["unmeasured_cache_lanes"]), cache_counts)
+        self.assertTrue(all_ok["cold_cache"]["all_lanes_cold"])
+        sse_path.write_bytes(frames("r0", b.SERVED_ID, cases[0]["expected_answer"], cases[0]["input_tokens"], [1]))
+        b.write_json(receipt_path, receipt)
+        for key, value in (("start_ns", 1000), ("end_ns", 1201), ("response_id", "another-response")):
+            with self.subTest(bad_barrier_field=key):
+                sub = barrier["submissions"][0]
+                original = sub[key]
+                sub[key] = value
+                b.write_json(self.directory / "barrier.json", barrier)
+                result = check()
+                self.assertFalse(result["smoke_passed"])
+                self.assertIsNone(result["common_client_in_flight_ns"])
+                self.assertEqual(result["residency"]["common_overlap_ns"], 35)
+                self.assertTrue(result["cold_cache"]["all_lanes_cold"])
+                sub[key] = original
+        b.write_json(self.directory / "barrier.json", barrier)
+        sub = barrier["submissions"][0]
+        sub["end_ns"] = 1002
+        b.write_json(self.directory / "barrier.json", barrier)
+        b.write_json(receipt_path, {**receipt, "client_end_monotonic_ns": 1002})
+        disjoint = check()
+        self.assertFalse(disjoint["smoke_passed"])
+        self.assertEqual(disjoint["common_client_in_flight_ns"], 0)
+        self.assertTrue(disjoint["residency"]["all_full_prompts_overlap"])
+        sub["end_ns"] = receipt["client_end_monotonic_ns"]
+        b.write_json(self.directory / "barrier.json", barrier)
+        b.write_json(receipt_path, receipt)
         records[-1]["residency"].update(start_ns=100, end_ns=120, slot=0)
         partial = check()
         self.assertEqual(partial["residency"]["peak_simultaneously_resident_slots"], 15)
+        self.assertEqual(partial["common_client_in_flight_ns"], 184)
+        self.assertTrue(partial["cold_cache"]["all_lanes_cold"])
         self.assertFalse(partial["smoke_passed"])
         records[-1]["residency"].update(start_ns=0, end_ns=50)
         self.assertIn("same slot", check()["errors"][0])
         records[-1]["residency"].update(slot=15, clock="different")
         self.assertIsNone(check()["residency"]["peak_simultaneously_resident_slots"])
         records[-1]["residency"]["clock"] = "monotonic_ns_since_trace_open"
+        records[2]["instance_id"] = "different"
+        foreign_slot = check()
+        self.assertEqual(foreign_slot["residency"]["peak_simultaneously_resident_slots"], 15)
+        self.assertIsNone(foreign_slot["residency"]["all_full_prompts_overlap"])
+        self.assertEqual(foreign_slot["common_client_in_flight_ns"], 184)
+        self.assertTrue(foreign_slot["cold_cache"]["all_lanes_cold"])
         (self.directory/"lane-00.sse").write_bytes(frames("r0", b.SERVED_ID, "wrong", cases[0]["input_tokens"], [1]))
         (self.directory/"lane-01.sse").write_bytes(frames("r1", b.SERVED_ID, "wrong", cases[1]["input_tokens"], [2], "partial"))
-        records[2]["instance_id"] = "different"
         partial = check()
         self.assertFalse(partial["smoke_passed"])
         self.assertEqual((partial["submitted"], partial["completed_streams"], partial["exact_answers"],
                           partial["trace_joins"], partial["completed_waves"]), (16,15,14,14,0))
         self.assertIsNone(partial["residency"]["all_full_prompts_overlap"])
+        self.assertIsNone(partial["common_client_in_flight_ns"])
+        self.assertIsNone(partial["cold_cache"]["all_lanes_cold"])
+        self.assertIsNone(partial["lanes"][1]["cached_tokens"])
         self.assertTrue(any("before [DONE]" in e for e in partial["lanes"][1]["errors"]))
 
     def test_phase2_execution_captures_wire_bytes_and_preserves_partial_streams(self):

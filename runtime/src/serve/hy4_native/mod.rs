@@ -14,7 +14,7 @@ use super::http::{
 use super::openai::parse_chat_request_with_format;
 use super::{Hy4Tokenizer, Server, Tokenizer};
 use crate::execution_package::hy4::ReferencePackage;
-use crate::executor::hy4::{DEFAULT_SPLIT, EOS};
+use crate::executor::hy4::{DEFAULT_SPLIT, EOS, RopePhaseCache};
 use crate::executor::hy4_resident::{HeadRows, ResidentTarget};
 use crate::executor::sample::Sampling;
 use crate::host_tensors::MappedFile;
@@ -175,7 +175,7 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         let source = |s: &crate::executor::hy4_resident::RankSource| {
             json!({"path":s.package, "manifest_sha256":s.manifest_sha256})
         };
-        Receipt::create(path, json!({
+        let mut identity = json!({
             "entry_point":"sm80-serve hy4", "execute":options.execute,
             "checkpoint_revision":"f9eac06cf022cfd3dc2e8ed423922466b2adcd87",
             "tokenizer_revision":"d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
@@ -184,17 +184,27 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
             "slots":options.profile.slots, "max_batch":options.profile.batch, "devices":options.devices,
             "arithmetic":options.arithmetic(), "prefill_chunk":options.prefill_chunk,
             "verification_policy":options.verification.name(), "tiled_prefill":options.tiled_prefill,
+            "parallel_routed_upload":options.parallel_routed_upload,
             "nvtx":options.nvtx, "round_trace":options.trace.is_some(), "trace_experts":options.experts,
             "strict_q1":options.strict_q1, "direct_q1_pack":config::direct_q1_pins(options.strict_q1),
-            "ordered_prefill":options.ordered_prefill, "ordered_prefill_pack":config::ordered_prefill_pins(options.ordered_prefill),
             "prefix_cache_entries":options.prefixes, "pipeline":options.pipeline,
             "checkpoint_dir":options.resident.as_ref().map(|c| &c.checkpoint),
+            "rope_phase_cache":trace::rope_phase_identity(
+                options.resident.as_ref().and_then(|c| c.rope_phase_cache.as_ref()).map(|source| source.sha256.as_str())),
             "packs":options.resident.as_ref().map(|c| &c.packs),
             "rank_packages":options.resident.as_ref().map(|c| c.ranks.each_ref().map(source)),
             "dfly2":options.draft.as_ref().map(|d| json!({"rank":1,"package":source(&d.source),
                 "cubin":d.cubin,"cubin_sha256":d.cubin_sha256,"arithmetic":d.arithmetic()})),
             "tokenizer_dir":options.tokenizer,
-        }))
+        });
+        if let Some((_, every)) = &options.cuda_profile {
+            identity["cuda_profile_every"] = every.get().into();
+        }
+        options.ordered_prefill.record(&mut identity);
+        if options.ordered_prefill == config::OrderedPrefill::ReuseKv {
+            identity["packs"] = json!(options.packs);
+        }
+        Receipt::create(path, identity)
     }).transpose()?;
     let result = start(options, receipt.as_ref().map(|r| r.observer.clone()));
     if let Some(receipt) = receipt {
@@ -225,12 +235,30 @@ fn start(
     observer: Option<Observer>,
 ) -> Result<Option<(Server, WorkerHandle)>, String> {
     let _scope = observer.as_ref().map(|o| o.enter("service"));
+    let reuse_kv_prefill = options.ordered_prefill == config::OrderedPrefill::ReuseKv;
+    if reuse_kv_prefill {
+        let root = options
+            .packs
+            .as_deref()
+            .ok_or("--hy4-reuse-kv-prefill requires --packs DIR")?;
+        startup::timed("reuse_prefill_pack_validation", || {
+            crate::executor::hy4_resident::validate_reuse_prefill_packs(root)
+        })?;
+    }
     let nvtx = options.nvtx.then(nvtx::Nvtx::load).transpose()?;
     let arithmetic = options.arithmetic();
     let draft_arithmetic = options.draft.as_ref().map(config::DraftConfig::arithmetic);
     let p = options.profile;
     let layout = CacheLayout::new(p.context, p.slots, options.prefixes, options.prefill_chunk)
         .map_err(|e| e.to_string())?;
+    let rope_phase_source = options.resident.as_ref().and_then(|config| {
+        config.rope_phase_cache.as_ref().map(|source| (config, source))
+    });
+    if !options.execute && let Some((config, source)) = rope_phase_source {
+        startup::timed("rope_phase_cache_authenticate", || {
+            RopePhaseCache::open(source, &config.checkpoint)
+        })?;
+    }
     // The dry run sizes target workspaces for the two 74-SM CMP 170HX cards on VM131.
     let memory = options
         .resident
@@ -277,12 +305,17 @@ fn start(
         "pp_split":DEFAULT_SPLIT,"devices":options.devices,"prefill_chunk":options.prefill_chunk,
         "experimental_tiled_prefill":options.tiled_prefill,"arithmetic":arithmetic,
         "strict_q1":options.strict_q1,"direct_q1_pack":config::direct_q1_pins(options.strict_q1),
-        "experimental_ordered_prefill":options.ordered_prefill,"ordered_prefill_pack":config::ordered_prefill_pins(options.ordered_prefill),
+        "experimental_ordered_prefill":options.ordered_prefill.enabled(),
+        "reuse_kv_prefill_packs_checked":reuse_kv_prefill,
         "dfly2_arithmetic":draft_arithmetic,
         "verification_policy":options.verification.name(),
         "max_target_forwards_per_verify_round":if options.verification == config::VerificationPolicy::SerialQ1 { SLOTS+1 } else { 1 },
         "max_rows_per_verify_forward":if matches!(options.verification, config::VerificationPolicy::Batch | config::VerificationPolicy::IndependentQ1) { SLOTS+1 } else { 1 },
         "target_math":crate::executor::hy4_resident::MATH_VERSION,
+        "rope_phase_cache":rope_phase_source.map(|(_, source)|
+            json!({"sha256":source.sha256,"version":crate::executor::hy4::ROPE_PHASE_CACHE_VERSION,
+                "device_bytes_per_rank":crate::executor::hy4::RopePhaseSource::device_bytes(p.context),
+                "positions_per_rank":p.context})),
         "prefix_cache_entries":options.prefixes,"cache_arena_bytes_per_rank":layout.device_bytes(),
         "target_manifests_checked":memory.is_some(),
         "target_allocation_plan":memory.map(|ranks| json!({
@@ -304,6 +337,16 @@ fn start(
         "nvtx_requested":options.nvtx, "nvtx_library_checked":nvtx.is_some(),
         "paired_decode_dispatch":options.pipeline,"fused_multi_request_batch":false,"hardware_qualification":"unverified"
     });
+    if options.parallel_routed_upload {
+        plan["parallel_routed_upload"] = json!({
+            "extra_host_batch_and_stack_bytes":crate::executor::hy4_resident::PARALLEL_ROUTED_EXTRA_HOST_BYTES,
+            "extra_pinned_bytes":0, "extra_device_peak_bytes":0
+        });
+    }
+    if let Some((_, every)) = &options.cuda_profile {
+        plan["cuda_profile_every"] = every.get().into();
+    }
+    options.ordered_prefill.record(&mut plan);
     if let Some(request) = request {
         plan["request"] = request;
     }
@@ -322,6 +365,13 @@ fn start(
     let worker = spawn_worker_batched_with_contexts(false, move |contexts| {
         let _worker = observer.as_ref().map(|o| o.enter("worker"));
         let ctx = startup::timed("cuda_context_pair", || contexts.sm80_pair(options.devices))?;
+        let cuda_profile = options
+            .cuda_profile
+            .as_ref()
+            .map(|(path, every)| {
+                crate::cuda::profile::Session::prepare(path, *every, &instance, ctx)
+            })
+            .transpose()?;
         let target = startup::timed("resident_target_load", || {
             ResidentTarget::load_with_draft(ctx, &config, &layout, draft_bytes)
         })?;
@@ -362,12 +412,28 @@ fn start(
                     options.strict_q1,
                     arithmetic,
                     draft_arithmetic,
+                    config.rope_phase_cache.as_ref().map(|source| source.sha256.clone()),
                 )
             })
             .transpose()?;
+        if config.parallel_routed_upload {
+            startup::timed("rank_file_identity_recheck", || {
+                target.verify_startup_sources()
+            })?;
+        }
+        let cuda_profile = cuda_profile
+            .map(crate::cuda::profile::Session::activate)
+            .transpose()?;
         let device = Device { target, draft };
-        let engine = if let Some(api) = nvtx {
-            let ranges = nvtx::RequestRanges::new(api, instance, options.devices, p.slots);
+        let engine = if nvtx.is_some() || cuda_profile.is_some() {
+            let ranges = nvtx::RequestRanges::new(
+                nvtx,
+                instance,
+                options.devices,
+                p.slots,
+                options.ordered_prefill,
+            )
+            .with_cuda(cuda_profile);
             let backend = Backend::new(
                 device,
                 cache,

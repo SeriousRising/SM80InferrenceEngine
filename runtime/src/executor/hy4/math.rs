@@ -184,6 +184,12 @@ impl<'a> Math<'a> {
                 } else {
                     x
                 };
+                // The pinned [512,3072] FP32 router changes from dot4 to
+                // 192-column panels at four logical rows, as does the LM head.
+                let router = w.n == super::EXPERTS && w.k == super::HIDDEN;
+                let panels = (m >= 4 && (head || router))
+                    || (matches!(m, 6 | 7) && w.n >= 512)
+                    || (m >= 6 && w.n == 14336 && w.k == 512);
                 for start in (0..w.n).step_by(tile_rows) {
                     let end = (start + tile_rows).min(w.n);
                     let wt = w.tile(start..end, |v| a.cast(v));
@@ -191,11 +197,7 @@ impl<'a> Math<'a> {
                         for (dest, weight) in row[start..end].iter_mut().zip(wt.chunks_exact(w.k)) {
                             *dest = if a == Arithmetic::Bf16 {
                                 dot_bf16(input, weight, m)
-                            } else if (head && m >= 4)
-                                || (!head
-                                    && ((matches!(m, 6 | 7) && w.n >= 512)
-                                        || (m >= 6 && w.n == 14336 && w.k == 512)))
-                            {
+                            } else if panels {
                                 dot_fma_panels(input, weight)
                             } else {
                                 dot4(input, weight, m == 1)
@@ -337,7 +339,7 @@ pub(super) fn dot4(a: &[f32], b: &[f32], single: bool) -> f32 {
 // The pinned CPU BF16 oracle uses 16 FP32 lanes of paired BF16 products.
 // Its dot instruction accumulates the high member before the low one, then
 // horizontally reduces the lanes. BF16 products are exact in FP32 here.
-fn dot_bf16(a: &[f32], b: &[f32], rows: usize) -> f32 {
+pub(super) fn dot_bf16(a: &[f32], b: &[f32], rows: usize) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     if rows > 1 {
         // The batched primitive vectorizes across outputs instead of K.

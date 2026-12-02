@@ -60,12 +60,94 @@ fn ranges(instance: &str, slots: usize) -> nvtx::RequestRanges {
         instance.to_owned(),
         [5, 3],
         slots,
+        config::OrderedPrefill::Off,
     )
 }
 
 fn label(raw: &str) -> Value {
     assert!(raw.is_ascii());
     serde_json::from_str(raw.strip_prefix("hy4.work.v1 ").unwrap()).unwrap()
+}
+
+#[test]
+fn reuse_kv_prefill_identifies_both_packs_on_request_and_prefill_ranges() {
+    let opts = opts(&["--profile", "B", "--hy4-reuse-kv-prefill"]).unwrap();
+    let instance = "cpu-mock-reuse-prefill";
+    let path = trace_path(instance);
+    let trace = trace::Trace::open(
+        &path,
+        instance.into(),
+        false,
+        opts.tiled_prefill,
+        opts.ordered_prefill,
+        opts.strict_q1,
+        opts.arithmetic(),
+        Some("ordered"),
+        None,
+    )
+    .unwrap();
+    let ranges = nvtx::RequestRanges::new(
+        nvtx::Nvtx::recording(push, pop),
+        instance.into(),
+        opts.devices,
+        opts.profile.slots,
+        opts.ordered_prefill,
+    );
+    let (mut scheduler, _) = profiled_scheduler("B", 0, true, Some(trace), ranges);
+    let (events, rec) = capture(|| {
+        scheduler.submit(17, vec![24; 32], 6).unwrap();
+        finish(&mut scheduler)
+    });
+    let raw = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let row: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(row["output_ids"], json!(tokens(&events, 17)));
+    assert_eq!(row["arithmetic"], "ordered-fidelity");
+    assert_eq!(row["ordered_prefill"], true);
+    assert_eq!(row["reuse_kv_prefill"], true);
+    assert_eq!(row["ordered_prefill_pack"]["pack"], "prefill_faithful");
+    assert_eq!(row["reuse_kv_prefill_pack"]["pack"], "prefill_reuse_kv");
+
+    let mut prefill_ranks = [false; 2];
+    let mut verify = false;
+    let mut proposal = false;
+    for (_, rank, _, raw) in &rec.submissions {
+        let range = label(raw.as_ref().unwrap());
+        let work = &range["work"][0];
+        assert_eq!(work[0], row["response_id"]);
+        assert_eq!(range["rank"], *rank);
+        assert_eq!(range["device"], opts.devices[*rank]);
+        if work[2] == "prefill" {
+            prefill_ranks[*rank] = true;
+            assert!(work[1].is_null());
+            assert!(range.get("target_forward_index").is_none());
+            for field in [
+                "arithmetic",
+                "ordered_prefill",
+                "ordered_prefill_pack",
+                "reuse_kv_prefill",
+                "reuse_kv_prefill_pack",
+            ] {
+                assert_eq!(range[field], row[field]);
+            }
+        } else {
+            assert!(range.get("reuse_kv_prefill").is_none());
+            assert!(range.get("reuse_kv_prefill_pack").is_none());
+            verify |= work[2] == "verify" && range["target_forward_rows"].is_number();
+            proposal |= work[2] == "next_proposal";
+        }
+    }
+    assert_eq!(prefill_ranks, [true, true]);
+    assert!(verify && proposal);
+    if let Some(dir) = std::env::var_os("HY4_TEST_REUSE_PREFILL_RECEIPTS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::write(dir.join("cpu-mock-rounds.jsonl"), raw).unwrap();
+        std::fs::write(
+            dir.join("cpu-mock-nvtx.json"),
+            json!(rec.submissions).to_string(),
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -100,6 +182,7 @@ fn single_and_paired_ranges_join_the_issuing_slot_rank_phase_and_http_round() {
         let mut copies = 0;
         for (kind, rank, slot, raw) in &rec.submissions {
             let v = label(raw.as_ref().expect("submission is scoped"));
+            assert!(v.get("reuse_kv_prefill").is_none());
             assert_eq!(v["instance_id"], instance);
             assert_eq!(v["rank"], *rank);
             assert_eq!(v["device"], [5, 3][*rank]);
@@ -314,4 +397,101 @@ fn disabled_dispatch_and_unrelated_threads_have_no_range_and_errors_pop() {
     });
     assert_eq!(parent.max_depth, 1);
     assert!(parent.submissions[0].3.is_some());
+}
+
+#[test]
+fn native_profile_uses_attached_identity_actual_prefill_rows_and_verify_index() {
+    use crate::cuda::{Context, LaunchConfig, ffi::mock, profile};
+    use nvtx::{Phase, Profiling, RankRanges};
+    mock::reset();
+    let r0 = Context::with_driver(mock::driver(), 1).unwrap();
+    let r1 = Context::with_driver(mock::driver(), 0).unwrap();
+    let instance = "native-cuda-scope";
+    let path = trace_path(instance);
+    let session = profile::Session::prepare(&path, std::num::NonZeroU32::MIN, instance, [&r0, &r1])
+        .unwrap()
+        .activate()
+        .unwrap();
+    let mut ranges = nvtx::RequestRanges::new(
+        None,
+        instance.into(),
+        [1, 0],
+        16,
+        config::OrderedPrefill::Off,
+    )
+    .with_cuda(Some(session));
+    let layout = CacheLayout::new(16_384, 16, 0, 8).unwrap();
+    let bytes = layout.device_bytes();
+    let mut store = CacheStore::new(layout, bytes).unwrap();
+    let (_, audit) = scheduler(0, true);
+    let mut target = TestTarget {
+        audit,
+        words: HashMap::new(),
+        draft: false,
+        tracing: false,
+        routes: vec![],
+    };
+    let (a, _) = store.open(&mut target, 0, &[]).unwrap();
+    let (b, _) = store.open(&mut target, 0, &[]).unwrap();
+    ranges.attach(a, 71);
+    ranges.attach(b, 72);
+    ranges.advance(b);
+    let prefill = ranges.work(a, Phase::Prefill, None).unwrap();
+    let verify = ranges
+        .work(
+            b,
+            Phase::Verify {
+                forward_index: 5,
+                rows: 1,
+            },
+            Some(7),
+        )
+        .unwrap();
+    let stream = r0.stream().unwrap();
+    let module = r0.load_module(b"module").unwrap();
+    let body = module.get_function("body").unwrap();
+    let launch = || {
+        stream
+            .launch(&body, LaunchConfig::one_dimensional(3, 32), &[])
+            .unwrap()
+    };
+    {
+        let _guard = prefill.enter_prefill(0, 3, 8);
+        launch();
+    }
+    {
+        let _guard = verify.enter(0);
+        launch();
+    }
+    launch();
+    stream.close().unwrap();
+    drop(ranges);
+    let data = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let rows: Vec<Value> = data
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let fence = rows.iter().find(|row| row["record"] == "fence").unwrap();
+    let cells = fence["batches"][0]["observations"].as_array().unwrap();
+    let scope = |request| {
+        cells
+            .iter()
+            .find_map(|c| {
+                (c["scope"]["response_id"] == trace::response_id(instance, request))
+                    .then_some(&c["scope"])
+            })
+            .unwrap()
+    };
+    assert_eq!(fence["rank"], 0);
+    assert_eq!(fence["device"], 1);
+    assert_eq!(scope(71)["rows"], 3);
+    assert_eq!(scope(71)["prefill_start"], 8);
+    assert_eq!(scope(71)["phase"], "prefill");
+    assert_eq!(scope(72)["forward_index"], 5);
+    assert_eq!(scope(72)["rows"], 1);
+    assert_eq!(scope(72)["round"], 1);
+    assert_eq!(scope(72)["group_id"], trace::group_id(instance, 7));
+    assert_eq!(scope(72)["slot"], b.index());
+    assert_eq!(cells.iter().filter(|c| c["scope"].is_null()).count(), 1);
 }

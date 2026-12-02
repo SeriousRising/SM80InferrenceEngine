@@ -83,6 +83,7 @@ fn with_rank_pair(
             Blas::with_library(&b, cublaslt::mock::library()).map_err(err)?,
         )?;
         let target = ResidentTarget {
+            startup_sources: None,
             head: Head::new(&r1, rows)?,
             input: Input::new(&a, first.host_tensors().clone(), rows)?,
             ranks: [r0, r1],

@@ -334,8 +334,9 @@ def systems(db, tables, pid, instance, devices, expected, forward_shapes=None, p
                 rejected["device activity missing correlation fields"] += 1
                 continue
             kernel = table in KERNELS
-            names = " LEFT JOIN StringIds kn ON kn.id=g.demangledName" if (
-                kernel and "demangledName" in cols and "StringIds" in tables
+            name_col = next((col for col in ("demangledName", "shortName") if col in cols), None)
+            names = f" LEFT JOIN StringIds kn ON kn.id=g.{name_col}" if (
+                kernel and name_col and "StringIds" in tables
             ) else ""
             name = "kn.value" if names else "NULL"
             sql = (

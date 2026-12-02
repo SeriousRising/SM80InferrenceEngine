@@ -1,9 +1,10 @@
 use super::super::{ReplyFormat, ServeConfig};
-use crate::executor::hy4::DEFAULT_SPLIT;
+use crate::executor::hy4::{DEFAULT_SPLIT, RopePhaseSource};
 use crate::executor::hy4_resident::{RankSource, ResidentConfig};
 use crate::executor::sample::Sampling;
 use crate::serve::openai::{HY4_MODEL_CARD, hy4_top_k};
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 pub(super) const USAGE: &str = r#"sm80-serve hy4 [--profile A|1M|B] [OPTIONS]
@@ -20,7 +21,11 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-tiled-prefill           use the experimental SM80 prefill pack (default off)
 --hy4-strict-q1               use experimental direct-Q1 scoring and attention on the ordered backbone (default off)
 --hy4-ordered-prefill         use the W8-pinned multirow scorer and attention with ordered target arithmetic (default off)
+--hy4-reuse-kv-prefill        use experimental KV reuse for multirow ordered prefill (default off)
+                              requires both pinned prefill packs under --packs, including for dry runs
 --hy4-fidelity                use ordered target arithmetic (default off, incompatible with tiled prefill)
+--hy4-rope-cache FILE --hy4-rope-cache-sha256 HEX
+                              use pinned full-domain text RoPE phases with ordered target arithmetic
 --prefix-cache N              retain up to N prompt cuts (default 0)
 --rank0-package FILE --rank0-manifest-sha256 HEX
 --rank1-package FILE --rank1-manifest-sha256 HEX
@@ -41,7 +46,10 @@ The default prints a checked allocation plan without opening CUDA or a socket.
                               independent-q1 uses one experimental ordered multirow ticket
 --round-trace FILE            create a request-linked JSONL trace at a new path
 --startup-trace FILE          create a JSONL receipt for startup host timings and authenticated file passes
+--hy4-parallel-routed-upload  verify and stage routed NVFP4 planes in parallel (default off)
 --hy4-nvtx                    emit per-request CUDA launch ranges for Nsight (requires libnvToolsExt.so.1)
+--hy4-cuda-profile FILE       create a native CUDA event profile at a new path (default off)
+--hy4-cuda-profile-every N    select about one in N dispatches for event timing (default 16)
 --trace-experts               record actual MoE routing during verification (requires --round-trace)
 --instance-id ID              override the Linux boot ID/PID/start-time instance key
 --validate-request FILE       parse and tokenize a chat-completions JSON body during a dry run
@@ -142,17 +150,50 @@ impl VerificationPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OrderedPrefill {
+    Off,
+    Faithful,
+    ReuseKv,
+}
+
+impl OrderedPrefill {
+    pub fn enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn record(self, fields: &mut serde_json::Value) {
+        use crate::executor::hy4_resident::{
+            ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256,
+            REUSE_PREFILL_CUBIN_SHA256, REUSE_PREFILL_MANIFEST_SHA256,
+        };
+        let pack = |name: &str, manifest: &str, image: &str| {
+            serde_json::json!({"pack":name, "manifest_sha256":manifest, "cubin_sha256":image})
+        };
+        fields["ordered_prefill"] = self.enabled().into();
+        fields["ordered_prefill_pack"] = self.enabled()
+            .then(|| pack("prefill_faithful", ORDERED_PREFILL_MANIFEST_SHA256, ORDERED_PREFILL_CUBIN_SHA256))
+            .into();
+        let reuse = self == Self::ReuseKv;
+        fields["reuse_kv_prefill"] = reuse.into();
+        fields["reuse_kv_prefill_pack"] = reuse
+            .then(|| pack("prefill_reuse_kv", REUSE_PREFILL_MANIFEST_SHA256, REUSE_PREFILL_CUBIN_SHA256))
+            .into();
+    }
+}
+
 pub(super) struct Options {
     pub profile: Profile,
     pub prefill_chunk: usize,
     pub tiled_prefill: bool,
-    pub ordered_prefill: bool,
+    pub ordered_prefill: OrderedPrefill,
     pub strict_q1: bool,
     pub fidelity: bool,
     pub prefixes: usize,
     pub pipeline: bool,
     pub devices: [i32; 2],
     pub resident: Option<ResidentConfig>,
+    pub packs: Option<PathBuf>,
     pub draft: Option<DraftConfig>,
     pub verification: VerificationPolicy,
     pub tokenizer: Option<PathBuf>,
@@ -162,7 +203,9 @@ pub(super) struct Options {
     pub execute: bool,
     pub trace: Option<PathBuf>,
     pub startup_trace: Option<PathBuf>,
+    pub parallel_routed_upload: bool,
     pub nvtx: bool,
+    pub cuda_profile: Option<(PathBuf, NonZeroU32)>,
     pub experts: bool,
 }
 
@@ -190,14 +233,6 @@ impl DraftConfig {
     }
 }
 
-pub(super) fn ordered_prefill_pins(enabled: bool) -> Option<serde_json::Value> {
-    use crate::executor::hy4_resident::{
-        ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256,
-    };
-    enabled.then(|| serde_json::json!({"pack":"prefill_faithful",
-        "manifest_sha256":ORDERED_PREFILL_MANIFEST_SHA256,"cubin_sha256":ORDERED_PREFILL_CUBIN_SHA256}))
-}
-
 pub(super) fn direct_q1_pins(enabled: bool) -> Option<serde_json::Value> {
     use crate::executor::hy4_resident::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
     enabled.then(|| serde_json::json!({"pack":"direct_q1",
@@ -217,13 +252,16 @@ impl Options {
         let mut profile = None;
         let mut trace = None;
         let mut startup_trace = None;
+        let mut parallel_routed_upload = false;
         let mut nvtx = false;
+        let (mut cuda_profile, mut cuda_profile_every) = (None, None);
         let mut experts = false;
         let (mut context, mut slots, mut batch) = (None, None, None);
         let mut split = DEFAULT_SPLIT;
         let mut prefill_chunk = 64;
         let mut tiled_prefill = false;
         let mut ordered_prefill = false;
+        let mut reuse_kv_prefill = false;
         let mut strict_q1 = false;
         let mut fidelity = false;
         let mut prefixes = 0;
@@ -235,6 +273,7 @@ impl Options {
         let mut draft_tensor_core = None;
         let mut verification = None;
         let (mut checkpoint, mut packs, mut cublaslt) = (None, None, None);
+        let (mut rope_path, mut rope_digest) = (None, None);
         let (mut tokenizer, mut request) = (None, None);
         let mut listen = SocketAddr::from(([127, 0, 0, 1], 18431));
         let mut serve = ServeConfig {
@@ -260,8 +299,11 @@ impl Options {
             match flag.as_str() {
                 "--hy4-tiled-prefill" => tiled_prefill = true,
                 "--hy4-ordered-prefill" => ordered_prefill = true,
+                "--hy4-reuse-kv-prefill" => reuse_kv_prefill = true,
                 "--hy4-strict-q1" => strict_q1 = true,
                 "--hy4-fidelity" => fidelity = true,
+                "--hy4-rope-cache" => rope_path = Some(value()?.into()),
+                "--hy4-rope-cache-sha256" => rope_digest = Some(value()?),
                 "--profile" => {
                     let name = value()?;
                     profile = Some(
@@ -304,7 +346,16 @@ impl Options {
                 }
                 "--round-trace" => trace = Some(PathBuf::from(value()?)),
                 "--startup-trace" => startup_trace = Some(PathBuf::from(value()?)),
+                "--hy4-parallel-routed-upload" => parallel_routed_upload = true,
                 "--hy4-nvtx" => nvtx = true,
+                "--hy4-cuda-profile" => cuda_profile = Some(PathBuf::from(value()?)),
+                "--hy4-cuda-profile-every" => {
+                    cuda_profile_every = Some(
+                        value()?
+                            .parse::<NonZeroU32>()
+                            .map_err(|_| "--hy4-cuda-profile-every requires a positive integer")?,
+                    );
+                }
                 "--trace-experts" => experts = true,
                 "--instance-id" => {
                     let id = value()?;
@@ -383,11 +434,26 @@ impl Options {
             ));
         }
         let pipeline = pipeline.unwrap_or(profile.batch > 1);
+        if reuse_kv_prefill && tiled_prefill {
+            return Err("--hy4-reuse-kv-prefill conflicts with --hy4-tiled-prefill".into());
+        }
         if ordered_prefill && tiled_prefill {
             return Err("--hy4-ordered-prefill conflicts with --hy4-tiled-prefill".into());
         }
         if strict_q1 && tiled_prefill { return Err("--hy4-strict-q1 conflicts with --hy4-tiled-prefill".into()); }
-        fidelity |= ordered_prefill || strict_q1;
+        let ordered_prefill = if reuse_kv_prefill {
+            OrderedPrefill::ReuseKv
+        } else if ordered_prefill {
+            OrderedPrefill::Faithful
+        } else {
+            OrderedPrefill::Off
+        };
+        fidelity |= ordered_prefill.enabled() || strict_q1;
+        let rope_phase_cache = match (rope_path, rope_digest) {
+            (Some(path), Some(digest)) if fidelity => Some(RopePhaseSource::new(path, digest)?),
+            (None, None) => None,
+            _ => return Err("Hy4 RoPE cache requires a file, trusted SHA-256 and ordered target arithmetic".into()),
+        };
         if fidelity && tiled_prefill {
             return Err(
                 "--hy4-fidelity and --hy4-tiled-prefill select incompatible target arithmetic"
@@ -425,6 +491,17 @@ impl Options {
         if startup_trace.is_some() && startup_trace == trace {
             return Err("--startup-trace and --round-trace need separate output files".into());
         }
+        if cuda_profile_every.is_some() && cuda_profile.is_none() {
+            return Err("--hy4-cuda-profile-every requires --hy4-cuda-profile FILE".into());
+        }
+        if cuda_profile.as_ref().is_some_and(|p| {
+            p.as_os_str().is_empty() || trace.as_ref() == Some(p) || startup_trace.as_ref() == Some(p)
+        }) {
+            return Err("--hy4-cuda-profile requires a separate, nonempty output path".into());
+        }
+        let cuda_profile = cuda_profile.map(|p| {
+            (p, cuda_profile_every.unwrap_or(crate::cuda::profile::DEFAULT_EVERY))
+        });
         let [left, right] = sources;
         let draft = match (draft.path, draft.digest, draft_cubin, draft_cubin_sha256) {
             (None, None, None, None) if draft_count.is_none_or(|n| n == 0) && draft_tensor_core.is_none() => None,
@@ -446,14 +523,17 @@ impl Options {
             (Some(left), Some(right)) => Some(ResidentConfig {
                 ranks: [left, right],
                 checkpoint: checkpoint.unwrap_or_default(),
-                packs: packs.unwrap_or_default(),
+                packs: packs.clone().unwrap_or_default(),
                 cublaslt,
+                parallel_routed_upload,
                 experimental_prefill: tiled_prefill,
-                experimental_ordered_prefill: ordered_prefill,
+                experimental_ordered_prefill: ordered_prefill.enabled(),
+                reuse_kv_prefill,
+                rope_phase_cache,
                 strict_q1,
                 fidelity,
             }),
-            (None, None) if !execute => None,
+            (None, None) if !execute && rope_phase_cache.is_none() => None,
             _ => {
                 return Err(
                     "supply both Hy4 rank packages and their trusted manifest digests".into(),
@@ -474,6 +554,7 @@ impl Options {
             pipeline,
             devices,
             resident,
+            packs,
             draft,
             verification,
             tokenizer,
@@ -483,7 +564,9 @@ impl Options {
             execute,
             trace,
             startup_trace,
+            parallel_routed_upload,
             nvtx,
+            cuda_profile,
             experts,
         })
     }

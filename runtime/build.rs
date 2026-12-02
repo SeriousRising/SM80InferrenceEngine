@@ -26,6 +26,13 @@ fn main() {
         .opt_level(3)
         .warnings(false)
         .compile("sm80_bend_policy");
+    println!("cargo:rerun-if-changed=src/executor/hy4/aten_scalar_exp.c");
+    println!("cargo:rerun-if-changed=src/executor/hy4/aten_scalar_exp.h");
+    cc::Build::new()
+        .file("src/executor/hy4/aten_scalar_exp.c")
+        .std("c11")
+        .opt_level(3)
+        .compile("sm80_hy4_scalar_exp");
     println!("cargo:rustc-link-lib=pthread");
     println!("cargo:rustc-link-lib=m");
 }

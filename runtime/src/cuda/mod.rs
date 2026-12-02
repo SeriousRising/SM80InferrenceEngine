@@ -17,6 +17,9 @@ mod ffi;
 #[cfg(test)]
 pub(crate) mod ffi;
 
+pub(crate) mod profile;
+use profile::{CopyKind, Dispatch};
+
 pub(crate) use ffi::DynamicLibrary;
 
 pub use blas::{
@@ -135,7 +138,7 @@ pub struct DeviceInfo {
     pub compute_capability_minor: i32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct LaunchConfig {
     pub grid: [u32; 3],
     pub block: [u32; 3],
@@ -181,6 +184,7 @@ struct ContextInner {
     id: u64,
     handle: Cell<ffi::ContextHandle>,
     active_captures: Cell<usize>,
+    ordinal: i32,
 }
 
 impl ContextInner {
@@ -255,6 +259,7 @@ impl Context {
                 id,
                 handle: Cell::new(handle),
                 active_captures: Cell::new(0),
+                ordinal,
             }),
             info: DeviceInfo {
                 ordinal,
@@ -339,6 +344,7 @@ impl Context {
                 pending: RefCell::new(Vec::new()),
                 spare_events: RefCell::new(Vec::new()),
                 next_event: Cell::new(1),
+                profile: RefCell::new(None),
             }),
             brand: PhantomData,
         })
@@ -694,11 +700,12 @@ pub struct Module<'ctx> {
 impl<'ctx> Module<'ctx> {
     pub fn get_function(&self, name: &str) -> Result<Function<'ctx>> {
         self.context.make_current()?;
-        let name = CString::new(name).map_err(|_| CudaError::InteriorNul("function name"))?;
-        let handle = self.driver.module_get_function(self.handle, &name)?;
+        let c_name = CString::new(name).map_err(|_| CudaError::InteriorNul("function name"))?;
+        let handle = self.driver.module_get_function(self.handle, &c_name)?;
         Ok(Function {
             driver: Rc::clone(&self.driver),
             handle,
+            name: name.into(),
             brand: PhantomData,
         })
     }
@@ -709,6 +716,7 @@ impl<'ctx> Module<'ctx> {
 pub struct Function<'ctx> {
     driver: Rc<Driver>,
     handle: ffi::FunctionHandle,
+    name: Rc<str>,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
 
@@ -994,13 +1002,14 @@ pub struct Event<'ctx> {
 impl<'ctx> Event<'ctx> {
     pub fn synchronize(&self) -> Result<()> {
         self.inner.make_current()?;
-        self.inner
-            .driver
-            .event_synchronize(self.inner.handle.get())?;
+        let result = self.inner.driver.event_synchronize(self.inner.handle.get());
         if let Some(stream) = self.inner.stream.upgrade() {
-            stream.reclaim_through(self.id)?;
+            stream.profile_reclaim(self.id, &result);
+            result?;
+            stream.reclaim_through(self.id)
+        } else {
+            result
         }
-        Ok(())
     }
 
     pub fn elapsed_time(&self, later: &Event<'ctx>) -> Result<f32> {
@@ -1070,6 +1079,7 @@ struct StreamInner {
     pending: RefCell<Vec<Resource>>,
     spare_events: RefCell<Vec<ffi::EventHandle>>,
     next_event: Cell<u64>,
+    profile: RefCell<Option<Box<profile::Recorder>>>,
 }
 
 impl StreamInner {
@@ -1143,7 +1153,9 @@ impl StreamInner {
 
     fn synchronize(&self) -> Result<()> {
         self.context.make_current()?;
-        self.context.driver.stream_synchronize(self.handle.get())?;
+        let result = self.context.driver.stream_synchronize(self.handle.get());
+        self.profile_reclaim(u64::MAX, &result);
+        result?;
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         let recorded = self.reclaim_through(u64::MAX);
         reclaim_resources(pending).and(recorded)
@@ -1190,6 +1202,10 @@ impl StreamInner {
             return Ok(());
         }
         if let Err(error) = self.finish_capture().and_then(|()| self.synchronize()) {
+            self.profile_reclaim(u64::MAX, &Err(error.clone()));
+            if self.context.active_captures.get() == 0 {
+                self.profile_close();
+            }
             self.handle.replace(std::ptr::null_mut());
             for work in self.in_flight.borrow_mut().drain(..) {
                 std::mem::forget(work);
@@ -1200,6 +1216,7 @@ impl StreamInner {
             std::mem::forget(Rc::clone(&self.context));
             return Err(error);
         }
+        self.profile_close();
         let mut first_error = None;
         for event in self.spare_events.borrow_mut().drain(..) {
             if let Err(error) = self.context.driver.event_destroy(event)
@@ -1356,11 +1373,17 @@ impl<'ctx> Stream<'ctx> {
             .iter_mut()
             .map(|value| value.as_mut_pointer())
             .collect::<Vec<_>>();
-        self.inner.context.driver.launch_kernel(
-            function.handle,
-            config,
-            self.inner.handle.get(),
-            &mut pointers,
+        self.inner.profile_dispatch(
+            || Dispatch::Kernel(Rc::clone(&function.name), function.handle as usize, config),
+            0,
+            || {
+                self.inner.context.driver.launch_kernel(
+                    function.handle,
+                    config,
+                    self.inner.handle.get(),
+                    &mut pointers,
+                )
+            },
         )?;
         self.inner
             .submit(args.iter().filter_map(|argument| match &argument.value {
@@ -1421,11 +1444,17 @@ impl<'ctx> Stream<'ctx> {
             .raw_address()
             .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
             .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
-        self.inner.context.driver.copy_host_to_device(
-            destination_pointer,
-            source.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::H2d),
             source.byte_len(),
-            self.inner.handle.get(),
+            || {
+                self.inner.context.driver.copy_host_to_device(
+                    destination_pointer,
+                    source.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
+                    source.byte_len(),
+                    self.inner.handle.get(),
+                )
+            },
         )?;
         source.allocation.submit();
         self.inner.submit([
@@ -1457,11 +1486,17 @@ impl<'ctx> Stream<'ctx> {
         let bytes = len
             .checked_mul(std::mem::size_of::<T>())
             .ok_or(CudaError::SizeOverflow("host prefix copy"))?;
-        self.inner.context.driver.copy_host_to_device(
-            destination.raw_address(),
-            source.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::H2d),
             bytes,
-            self.inner.handle.get(),
+            || {
+                self.inner.context.driver.copy_host_to_device(
+                    destination.raw_address(),
+                    source.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
+                    bytes,
+                    self.inner.handle.get(),
+                )
+            },
         )?;
         source.allocation.submit();
         self.inner.submit([
@@ -1518,11 +1553,17 @@ impl<'ctx> Stream<'ctx> {
             .raw_address()
             .checked_add(destination_byte_offset as u64)
             .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
-        self.inner.context.driver.copy_host_to_device(
-            destination_pointer,
-            source_pointer,
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::H2d),
             bytes,
-            self.inner.handle.get(),
+            || {
+                self.inner.context.driver.copy_host_to_device(
+                    destination_pointer,
+                    source_pointer,
+                    bytes,
+                    self.inner.handle.get(),
+                )
+            },
         )?;
         source.allocation.submit();
         self.inner.submit([
@@ -1553,11 +1594,17 @@ impl<'ctx> Stream<'ctx> {
             .checked_add(source_offset)
             .ok_or(CudaError::SizeOverflow("pinned source pointer"))?
             as *mut std::ffi::c_void;
-        self.inner.context.driver.copy_host_to_device(
-            destination.raw_address(),
-            source_pointer,
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::H2d),
             destination.byte_len(),
-            self.inner.handle.get(),
+            || {
+                self.inner.context.driver.copy_host_to_device(
+                    destination.raw_address(),
+                    source_pointer,
+                    destination.byte_len(),
+                    self.inner.handle.get(),
+                )
+            },
         )?;
         source.allocation.submit();
         self.inner.submit([
@@ -1633,11 +1680,17 @@ impl<'ctx> Stream<'ctx> {
         let bytes = len
             .checked_mul(std::mem::size_of::<T>())
             .ok_or(CudaError::SizeOverflow("device download"))?;
-        self.inner.context.driver.copy_device_to_host(
-            destination.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
-            source_pointer,
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::D2h),
             bytes,
-            self.inner.handle.get(),
+            || {
+                self.inner.context.driver.copy_device_to_host(
+                    destination.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
+                    source_pointer,
+                    bytes,
+                    self.inner.handle.get(),
+                )
+            },
         )?;
         destination.allocation.submit();
         self.inner.submit([
@@ -1667,18 +1720,30 @@ impl<'ctx> Stream<'ctx> {
         let host_pointer = host.allocation.allocation.pointer.get() as *mut std::ffi::c_void;
         let device_pointer = device.raw_address();
         if to_device {
-            self.inner.context.driver.copy_host_to_device(
-                device_pointer,
-                host_pointer,
+            self.inner.profile_dispatch(
+                || Dispatch::Copy(CopyKind::H2d),
                 device.byte_len(),
-                self.inner.handle.get(),
+                || {
+                    self.inner.context.driver.copy_host_to_device(
+                        device_pointer,
+                        host_pointer,
+                        device.byte_len(),
+                        self.inner.handle.get(),
+                    )
+                },
             )?;
         } else {
-            self.inner.context.driver.copy_device_to_host(
-                host_pointer,
-                device_pointer,
+            self.inner.profile_dispatch(
+                || Dispatch::Copy(CopyKind::D2h),
                 device.byte_len(),
-                self.inner.handle.get(),
+                || {
+                    self.inner.context.driver.copy_device_to_host(
+                        host_pointer,
+                        device_pointer,
+                        device.byte_len(),
+                        self.inner.handle.get(),
+                    )
+                },
             )?;
         }
         host.allocation.submit();
@@ -1725,11 +1790,17 @@ impl<'ctx> Stream<'ctx> {
             .raw_address()
             .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
             .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
-        self.inner.context.driver.copy_device_to_device(
-            destination_pointer,
-            source_pointer,
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::D2d),
             bytes,
-            self.inner.handle.get(),
+            || {
+                self.inner.context.driver.copy_device_to_device(
+                    destination_pointer,
+                    source_pointer,
+                    bytes,
+                    self.inner.handle.get(),
+                )
+            },
         )?;
         self.inner.submit([
             Resource::Device(Rc::clone(&source.allocation)),
@@ -1779,11 +1850,17 @@ impl<'ctx> Stream<'ctx> {
             return Err(CudaError::InvalidLaunch("overlapping device byte copy"));
         }
         self.inner.context.make_current()?;
-        self.inner.context.driver.copy_device_to_device(
-            dst,
-            src,
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::D2d),
             bytes,
-            self.inner.handle.get(),
+            || {
+                self.inner.context.driver.copy_device_to_device(
+                    dst,
+                    src,
+                    bytes,
+                    self.inner.handle.get(),
+                )
+            },
         )?;
         self.inner.submit([
             Resource::Device(Rc::clone(&source.allocation)),
@@ -1835,13 +1912,19 @@ impl<'ctx> Stream<'ctx> {
             .raw_address()
             .checked_add((destination_offset * width) as u64)
             .ok_or(CudaError::SizeOverflow("peer destination pointer"))?;
-        self.inner.context.driver.copy_peer(
-            destination_pointer,
-            self.inner.context.handle.get(),
-            source_pointer,
-            source_context.inner.handle.get(),
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::Peer),
             bytes,
-            self.inner.handle.get(),
+            || {
+                self.inner.context.driver.copy_peer(
+                    destination_pointer,
+                    self.inner.context.handle.get(),
+                    source_pointer,
+                    source_context.inner.handle.get(),
+                    bytes,
+                    self.inner.handle.get(),
+                )
+            },
         )?;
         self.inner.submit([
             Resource::Device(Rc::clone(&source.allocation)),
@@ -1877,13 +1960,19 @@ impl<'ctx> Stream<'ctx> {
             .raw_address()
             .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
             .ok_or(CudaError::SizeOverflow("peer destination pointer"))?;
-        self.inner.context.driver.copy_peer(
-            destination_pointer,
-            self.inner.context.handle.get(),
-            source,
-            source_context as ffi::ContextHandle,
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::Peer),
             bytes,
-            self.inner.handle.get(),
+            || {
+                self.inner.context.driver.copy_peer(
+                    destination_pointer,
+                    self.inner.context.handle.get(),
+                    source,
+                    source_context as ffi::ContextHandle,
+                    bytes,
+                    self.inner.handle.get(),
+                )
+            },
         )?;
         self.inner
             .submit([Resource::Device(Rc::clone(&destination.allocation))]);
@@ -1937,14 +2026,20 @@ impl<'ctx> Stream<'ctx> {
             .raw_address()
             .checked_add((destination_offset * width) as u64)
             .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
-        self.inner.context.driver.copy_device_to_device_2d(
-            destination_pointer,
-            destination_pitch * width,
-            source_pointer,
-            source_pitch * width,
-            row_len * width,
-            rows,
-            self.inner.handle.get(),
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::D2dStrided),
+            row_len * width * rows,
+            || {
+                self.inner.context.driver.copy_device_to_device_2d(
+                    destination_pointer,
+                    destination_pitch * width,
+                    source_pointer,
+                    source_pitch * width,
+                    row_len * width,
+                    rows,
+                    self.inner.handle.get(),
+                )
+            },
         )?;
         self.inner.submit([
             Resource::Device(Rc::clone(&source.allocation)),
@@ -2025,10 +2120,16 @@ impl<'ctx> Stream<'ctx> {
     /// responsibility (see [`Graph`]): nothing is submitted to the stream's fences.
     pub fn launch_graph(&self, exec: &GraphExec<'ctx>) -> Result<()> {
         self.inner.context.make_current()?;
-        self.inner
-            .context
-            .driver
-            .graph_launch(exec.handle.get(), self.inner.handle.get())
+        self.inner.profile_dispatch(
+            || Dispatch::Graph,
+            0,
+            || {
+                self.inner
+                    .context
+                    .driver
+                    .graph_launch(exec.handle.get(), self.inner.handle.get())
+            },
+        )
     }
 }
 

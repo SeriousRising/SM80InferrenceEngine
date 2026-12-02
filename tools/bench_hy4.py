@@ -915,15 +915,18 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
         i = case["lane"]
         row = {"lane": i, "expected_answer": case["expected_answer"], "completed_stream": False, "submitted": False,
                "planned_request_sha256": case["request_sha256"], "prompt_ids_sha256": case["prompt_ids_sha256"],
-               "prompt_verified": False, "exact_answer": None, "trace_joined": False, "errors": []}
+               "prompt_verified": False, "exact_answer": None, "cached_tokens": None, "cold_qualified": None,
+               "trace_joined": False, "errors": []}
         lanes.append(row)
         receipt = {}
+        receipt_matches_lane = False
         try:
             path = directory / f"lane-{i:02d}.json"
             receipt = read_json(path)
             row["receipt_sha256"] = file_digest(path)
             require(receipt["lane"] == i and receipt["request"] == case["body"]
                     and receipt["expected"] == case["expected_answer"], "captured request differs from planned lane")
+            receipt_matches_lane = True
             prompt = token_ids(receipt["prompt_ids"])
             require(len(prompt) == case["input_tokens"] and
                     ids_digest(prompt) == receipt["prompt_ids_sha256"] == case["prompt_ids_sha256"],
@@ -933,8 +936,9 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
             row["errors"].append(str(exc))
         try:
             sub = submissions[i]
-            start = receipt.get("client_start_monotonic_ns")
-            require(type(released) is int and type(start) is int and 0 < released <= start == sub["start_ns"],
+            start = receipt.get("client_start_monotonic_ns") if receipt_matches_lane else None
+            require(type(released) is int and type(start) is int and type(sub["start_ns"]) is int
+                    and 0 < released <= start == sub["start_ns"],
                     "missing submission after barrier release")
             row.update(submitted=True, start_ns=start)
         except (OSError, KeyError, TypeError, ValueError) as exc:
@@ -948,20 +952,27 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
             row["output_text_sha256"] = sha(result["content"].encode())
             row["output_ids_sha256"] = ids_digest(result["output_ids"]) if result["output_ids"] is not None else None
             row["exact_answer"] = answer_ok("exact", case["expected_answer"], result["content"])
+            if row["prompt_verified"] and result["prompt_tokens"] == case["input_tokens"] and result["cached_tokens"] is not None:
+                row["cold_qualified"] = result["cached_tokens"] == 0
+            if row["cold_qualified"] is not True:
+                row["errors"].append("cold lane has reused or unmeasured cache")
             require(completion_length_ok(result, case["body"]["max_tokens"]), "unexpected completion length")
             require(row["prompt_tokens"] == case["input_tokens"], "wrong prompt usage")
             require(row["output_ids"] is not None, "missing generated IDs in stream")
-            require(row["cached_tokens"] == 0, "cold lane has reused or unmeasured cache")
-            recorded = receipt.get("response") or {}
-            require(all(recorded.get(key) == value for key, value in result.items()), "lane receipt differs from raw stream")
-            sub = submissions[i]
-            end = receipt.get("client_end_monotonic_ns")
-            require(type(end) is int and row["submitted"] and row["start_ns"] < end == sub["end_ns"]
-                    and result["response_id"] == sub["response_id"], "completion differs from barrier receipt")
-            row["end_ns"] = end
+            recorded = receipt.get("response") if receipt_matches_lane else None
+            require(isinstance(recorded, dict) and all(recorded.get(key) == value for key, value in result.items()),
+                    "lane receipt differs from raw stream")
         except (OSError, KeyError, TypeError, ValueError) as exc:
             row["errors"].append(str(exc))
-        if "response_id" in row:
+        if row["completed_stream"]:
+            try:
+                sub = submissions[i]
+                end = receipt.get("client_end_monotonic_ns") if row["submitted"] else None
+                require(type(end) is int and type(sub["end_ns"]) is int and row["start_ns"] < end == sub["end_ns"]
+                        and row["response_id"] == sub["response_id"], "completion differs from barrier receipt")
+                row["end_ns"] = end
+            except (KeyError, TypeError, ValueError) as exc:
+                row["errors"].append(str(exc))
             samples.setdefault(row["response_id"], []).append((case, row))
     joined, groups = set(), {}
     trace_hash = hashlib.sha256()
@@ -1003,8 +1014,13 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
         issues.append(str(exc))
         overlap = {**residency_overlap([], requested), "measured_intervals": len(spans), "slots": sorted({r["slot"] for r in spans})}
     client_common = (max(0, min(r["end_ns"] for r in lanes) - max(r["start_ns"] for r in lanes))
-                     if all("end_ns" in r for r in lanes) else None)
-    passed = (not issues and client_common is not None and client_common > 0 and overlap["all_full_prompts_overlap"] is True and
+                     if len(samples) == requested and all("end_ns" in r for r in lanes) else None)
+    cold_flags = [r["cold_qualified"] for r in lanes]
+    cold_cache = {"zero_cache_lanes": cold_flags.count(True), "reused_cache_lanes": cold_flags.count(False),
+                  "unmeasured_cache_lanes": cold_flags.count(None),
+                  "all_lanes_cold": False if False in cold_flags else None if None in cold_flags else True}
+    passed = (not issues and cold_cache["all_lanes_cold"] is True and
+              client_common is not None and client_common > 0 and overlap["all_full_prompts_overlap"] is True and
               all(not r["errors"] and r["exact_answer"] is True and r["submitted"] and r["trace_joined"] for r in lanes))
     return {"schema": "hy4-phase2-check-v1", "case": plan["case"], "profile": plan["profile"], "k": plan["k"],
             "full_context_exercised": plan["profile"] == "1M" and passed,
@@ -1013,7 +1029,7 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
             "verification_policy": policy, **instance, "service_sha256": digest(service), "process_sha256": file_digest(process_path),
             "plan_sha256": file_digest(plan_path), "barrier_sha256": file_digest(barrier_path), "trace_sha256": trace_hash.hexdigest(),
             "barrier_parties": requested, "barrier_released_monotonic_ns": released, "submitted": sum(r["submitted"] for r in lanes),
-            "common_client_in_flight_ns": client_common,
+            "common_client_in_flight_ns": client_common, "cold_cache": cold_cache,
             "completed_streams": sum(r["completed_stream"] for r in lanes), "exact_answers": sum(r["exact_answer"] is True for r in lanes),
             "trace_joins": sum(r["trace_joined"] for r in lanes), "decode_groups": groups, "residency": overlap, "lanes": lanes, "errors": issues,
             "smoke_passed": passed, "scheduled_waves": 1,

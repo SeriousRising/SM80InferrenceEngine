@@ -2,6 +2,7 @@
 //! one-row target tickets, the audited HF target, and its frozen dense sampling probability.
 use super::*;
 use crate::hy4_cache::{DFLY_LAYERS, DSA_LAYERS, GROUP, KV_BYTES, SELECTED_GROUPS};
+use crate::hy4_engram::TokenHistory;
 use serde_json::Value;
 
 #[path = "q1_reference.rs"]
@@ -63,22 +64,33 @@ fn submit<'c>(
     store: &CacheStore,
     ticket: Ticket,
     independent: bool,
-    reference: &Oracle,
-    visibility: Option<&[u8]>,
+    reference: Option<(&Oracle, Option<&[u8]>)>,
     phase: &str,
 ) -> Result<Submission, String> {
     let plan = store.target(ticket).map_err(err)?;
     let past = plan.past().len();
     let n = plan.rows().len();
     let end = past + n;
-    if end > reference.ids.len()
-        || plan
-            .rows()
-            .iter()
-            .map(|r| r.token)
-            .ne(reference.ids[past..end].iter().copied())
-    {
-        return Err("submitted Q1 tokens disagree with the scheduled independent reference".into());
+    if let Some((reference, _)) = reference {
+        let mut history = TokenHistory::default();
+        if end > reference.ids.len()
+            || plan.past().origin() != 0
+            || plan
+                .rows()
+                .iter()
+                .map(|r| r.token)
+                .ne(reference.ids[past..end].iter().copied())
+        {
+            return Err(
+                "submitted Q1 tokens disagree with the scheduled independent reference".into(),
+            );
+        }
+        for (row, &token) in reference.ids[..past].iter().enumerate() {
+            history.push(token, Some(row as u32));
+        }
+        if history != plan.past().history() {
+            return Err("committed Q1 n-gram history differs from the reference".into());
+        }
     }
     let mut layers = Vec::with_capacity(LAYERS);
     let mut errors = 0;
@@ -87,20 +99,22 @@ fn submit<'c>(
             return Err("incomplete or out-of-order target layer observations".into());
         }
         let streams = read_streams(dev, buf, n)?;
-        let expected = reference
-            .checked
-            .streams(i + 1)?
-            .ok_or("missing reference streams")?;
-        errors += usize::from(
-            compare(
-                &format!("{phase}.layer.{i}.streams"),
-                &streams,
-                &expected[past * STREAM_WIDTH..end * STREAM_WIDTH],
-                STREAM_WIDTH,
-                past,
-            )
-            .is_err(),
-        );
+        if let Some((reference, _)) = reference {
+            let expected = reference
+                .checked
+                .streams(i + 1)?
+                .ok_or("missing reference streams")?;
+            errors += usize::from(
+                compare(
+                    &format!("{phase}::layer.{i}.streams"),
+                    &streams,
+                    &expected[past * STREAM_WIDTH..end * STREAM_WIDTH],
+                    STREAM_WIDTH,
+                    past,
+                )
+                .is_err(),
+            );
+        }
         let kv = cache_bytes(dev, plan.write_kv(i).ok_or("missing staged KV")?)?;
         if kv.len() != n * KV_BYTES {
             return Err("staged KV does not contain every query row".into());
@@ -117,7 +131,7 @@ fn submit<'c>(
             for (row, group) in selected_ids.chunks_exact(SELECTED_GROUPS * 4).enumerate() {
                 let abs = past + row;
                 let positions = selected(group, abs)?;
-                if let Some(mask) = visibility {
+                if let Some((reference, Some(mask))) = reference {
                     let total = reference.ids.len();
                     let off = (abs * LAYERS + i) * total;
                     let want: Vec<_> = mask
@@ -135,7 +149,9 @@ fn submit<'c>(
                         );
                     }
                 }
-                if abs + 1 == reference.ids.len() {
+                if let Some((reference, _)) = reference
+                    && abs + 1 == reference.ids.len()
+                {
                     let want = reference
                         .checked
                         .selected_tokens(i)?
@@ -149,7 +165,9 @@ fn submit<'c>(
                 }
             }
         }
-        if DFLY_LAYERS.contains(&i) {
+        if let Some((reference, _)) = reference
+            && DFLY_LAYERS.contains(&i)
+        {
             for (key, offset, w) in [("latent", 0, 512), ("rope", 512, 64)] {
                 let field = format!("history.{i}.{key}");
                 let want = reference
@@ -165,7 +183,7 @@ fn submit<'c>(
                 }
                 errors += usize::from(
                     compare(
-                        &format!("{phase}.{field}"),
+                        &format!("{phase}::{field}"),
                         &got,
                         &want[past * w..end * w],
                         w,
@@ -194,27 +212,29 @@ fn submit<'c>(
     if layers.len() != LAYERS {
         return Err("missing physical target layers".into());
     }
-    for (key, got, w) in [
-        ("target.hidden", &hidden, HIDDEN),
-        ("target.logits", &logits, VOCAB),
-    ] {
-        let want = reference
-            .boundary
-            .output_f32(key)
-            .ok_or("missing reference output")?
-            .1;
-        let want = &want[past * w..end * w];
-        let differing = got
-            .iter()
-            .zip(want)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        println!(
-            "{}",
-            json!({"phase":phase,"stage":format!("{key}.exact_hf_words"),"past":past,
-            "queries":n,"words":got.len(),"differing":differing})
-        );
-        errors += usize::from(compare(&format!("{phase}.{key}"), got, want, w, past).is_err());
+    if let Some((reference, _)) = reference {
+        for (key, got, w) in [
+            ("target.hidden", &hidden, HIDDEN),
+            ("target.logits", &logits, VOCAB),
+        ] {
+            let want = reference
+                .boundary
+                .output_f32(key)
+                .ok_or("missing reference output")?
+                .1;
+            let want = &want[past * w..end * w];
+            let differing = got
+                .iter()
+                .zip(want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            println!(
+                "{}",
+                json!({"phase":phase,"stage":format!("{key}.exact_hf_words"),"past":past,
+                "queries":n,"words":got.len(),"differing":differing})
+            );
+            errors += usize::from(compare(&format!("{phase}::{key}"), got, want, w, past).is_err());
+        }
     }
     Ok(Submission {
         layers,
@@ -288,18 +308,18 @@ fn run_case(
     store: &mut CacheStore,
     f: reference::Fixture,
     name: &str,
-) -> Result<usize, String> {
+) -> Result<FailedStages, String> {
     let ids = &f.full.ids;
     let tag = |s: &str| format!("independent_q1.{name}.{s}");
     let (batch, _) = store.open(target, 0, &[]).map_err(err)?;
     let start = store.begin_prefill(target, batch, &ids[..1]).map_err(err)?;
-    let mut errors = submit(
+    let mut failures = FailedStages::default();
+    failures.reference += submit(
         target,
         store,
         start,
         false,
-        &f.full,
-        Some(&f.visible),
+        Some((&f.full, Some(&f.visible))),
         &tag("bos"),
     )?
     .errors;
@@ -315,13 +335,14 @@ fn run_case(
         store,
         bt,
         true,
-        &f.full,
-        Some(&f.visible),
+        Some((&f.full, Some(&f.visible))),
         &tag("one_ticket"),
     )?;
-    errors += got.errors;
-    let (law, accepted, next) = f.distribution(&tag("one_ticket"), &got.logits)?;
-    errors += law;
+    failures.reference += got.errors;
+    let evaluated = f.distribution(&tag("one_ticket"), &got.logits, false)?;
+    failures.reference += evaluated.reference_failures;
+    let next = evaluated.anchor;
+    let accepted = evaluated.decision.emitted.len() - 1;
     let keep = accepted + 1;
     let mut clean = None;
     let mut true_logits = Vec::with_capacity(6 * VOCAB);
@@ -354,11 +375,11 @@ fn run_case(
             store,
             st,
             false,
-            &f.full,
-            Some(&f.visible),
+            Some((&f.full, Some(&f.visible))),
             &tag("serial"),
         )?;
-        errors += one.errors + bitwise_row(&got, row, &one, &tag("teacher"))?;
+        failures.reference += one.errors;
+        failures.bitwise += bitwise_row(&got, row, &one, &tag("teacher"))?;
         true_logits.extend_from_slice(&one.logits);
         store
             .finish(
@@ -371,7 +392,9 @@ fn run_case(
             )
             .map_err(err)?;
     }
-    errors += f.distribution(&tag("serial"), &true_logits)?.0;
+    let serial_eval = f.distribution(&tag("serial"), &true_logits, true)?;
+    failures.reference += serial_eval.reference_failures;
+    failures.bitwise += evaluated.compare_native(&serial_eval, &tag("teacher"));
     store
         .finish(
             target,
@@ -387,40 +410,41 @@ fn run_case(
         store.committed(batch).map_err(err)?,
         store.committed(clean).map_err(err)?,
     );
-    errors += scheduled::cache(target, &a, &b, &tag("released"))?;
+    failures.bitwise += scheduled::cache(target, &a, &b, &tag("released"))?;
     let release_matches = a.len() == f.release.ids.len() && a.pending_anchor() == Some(f.anchor);
-    errors += usize::from(!release_matches);
+    failures.reference += usize::from(!release_matches);
     if release_matches {
-        errors += scheduled::published_history(target, &a, &f.release, &tag("released"), 0)?;
+        failures.reference +=
+            scheduled::published_history(target, &a, &f.release, &tag("released"), 0)?;
         let h = read_hidden(target, a.hidden().ok_or("missing accepted hidden")?)?;
         let logits = target.head_from_committed(&a)?;
-        errors += scheduled::terminal(&tag("released"), 0, &f.release, &h, &logits)?;
-        let after = [
-            store.begin_verify(target, batch, next, &[]).map_err(err)?,
-            store.begin_verify(target, clean, next, &[]).map_err(err)?,
-        ];
-        let l = submit(
-            target,
-            store,
-            after[0],
-            false,
-            &f.next,
-            None,
-            &tag("after_correction_or_bonus"),
-        )?;
-        let r = submit(
-            target,
-            store,
-            after[1],
-            false,
-            &f.next,
-            None,
-            &tag("clean_next"),
-        )?;
-        errors += l.errors + r.errors + bitwise_row(&l, 0, &r, &tag("next"))?;
-        for t in after {
-            store.discard(t).map_err(err)?;
-        }
+        failures.reference += scheduled::terminal(&tag("released"), 0, &f.release, &h, &logits)?;
+    }
+    let after = [
+        store.begin_verify(target, batch, next, &[]).map_err(err)?,
+        store.begin_verify(target, clean, next, &[]).map_err(err)?,
+    ];
+    let next_reference = release_matches.then_some((&f.next, None));
+    let l = submit(
+        target,
+        store,
+        after[0],
+        false,
+        next_reference,
+        &tag("after_correction_or_bonus"),
+    )?;
+    let r = submit(
+        target,
+        store,
+        after[1],
+        false,
+        next_reference,
+        &tag("clean_next"),
+    )?;
+    failures.reference += l.errors + r.errors;
+    failures.bitwise += bitwise_row(&l, 0, &r, &tag("next"))?;
+    for t in after {
+        store.discard(t).map_err(err)?;
     }
     for slot in [batch, serial, clean] {
         store.cancel(slot).map_err(err)?;
@@ -428,9 +452,11 @@ fn run_case(
     println!(
         "{}",
         json!({"phase":tag("summary"),"physical_ticket_rows":6,"serial_verify_tickets":6,
-        "accepted":accepted,"pending_anchor":next,"failed_stages":errors})
+        "accepted":accepted,"pending_anchor":next,"hf_release_matches":release_matches,
+        "native_failed_stages":failures.bitwise,"hf_failed_stages":failures.reference,
+        "failed_stages":failures.bitwise+failures.reference})
     );
-    Ok(errors)
+    Ok(failures)
 }
 
 fn report() -> Result<(PathBuf, Value), String> {
@@ -515,7 +541,7 @@ fn paired_fillers(
     store: &mut CacheStore,
     root: &Path,
     v: &Value,
-) -> Result<usize, String> {
+) -> Result<FailedStages, String> {
     let a = reference::capture(root, &v["forced_branches"]["forced_71"])?;
     let b = reference::capture(root, &v["forced_branches"]["forced_89"])?;
     let common = reference::capture(root, &v["forced_common_prefix"])?;
@@ -538,23 +564,23 @@ fn paired_fillers(
         HeadRows::All,
         |_, _| (),
     )?;
-    let mut errors = 0;
+    let mut failures = FailedStages::default();
     let shared = 2 * VOCAB;
     let changed = logits[0][..shared]
         .iter()
         .zip(&logits[1][..shared])
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
-    errors += usize::from(changed != 0);
+    failures.bitwise += usize::from(changed != 0);
     for ((case, observed), ticket) in [a, b].iter().zip(&logits).zip([ta, tb]) {
         let want = case
             .boundary
             .output_f32("target.logits")
             .ok_or("missing Q1 filler logits")?
             .1;
-        errors += usize::from(
+        failures.reference += usize::from(
             compare(
-                "independent_q1.paired_filler.target.logits",
+                "independent_q1.paired_filler::target.logits",
                 observed,
                 &want[VOCAB..],
                 VOCAB,
@@ -576,13 +602,13 @@ fn paired_fillers(
     }
     let left_cache = store.committed(left).map_err(err)?;
     let right_cache = store.committed(right).map_err(err)?;
-    errors += scheduled::cache(
+    failures.bitwise += scheduled::cache(
         target,
         &left_cache,
         &right_cache,
         "independent_q1.paired_filler",
     )?;
-    errors += scheduled::published_history(
+    failures.reference += scheduled::published_history(
         target,
         &left_cache,
         &common,
@@ -594,36 +620,109 @@ fn paired_fillers(
     }
     println!(
         "{}",
-        json!({"phase":"independent_q1.paired_filler","shared_logit_words":shared,"shared_logit_differences":changed,"failures":errors})
+        json!({"phase":"independent_q1.paired_filler","shared_logit_words":shared,"shared_logit_differences":changed,
+        "native_failed_stages":failures.bitwise,"hf_failed_stages":failures.reference,
+        "failures":failures.bitwise+failures.reference})
     );
-    Ok(errors)
+    Ok(failures)
+}
+
+pub(super) struct Qualification {
+    root: PathBuf,
+    manifest: Value,
+}
+
+impl Qualification {
+    pub(super) fn open() -> Result<Self, String> {
+        let (root, manifest) = report()?;
+        if manifest["schema"] != "hy4-cached-q1-verification-v1" {
+            return Err("full Q1 reference suite required".into());
+        }
+        forced_prefix(&root, &manifest)?;
+        let cases = manifest["verification_cases"]
+            .as_object()
+            .ok_or("missing Q1 cases")?;
+        for name in [
+            "dfly_greedy",
+            "dfly_seed713_t09",
+            "dfly_seed713_t06",
+            "dfly_seed6_t08",
+            "forced_all_accept",
+        ] {
+            if !cases.contains_key(name) {
+                return Err(format!("missing required Q1 case {name}"));
+            }
+        }
+        for case in cases.values() {
+            reference::Fixture::open(&root, case)?;
+        }
+        Ok(Self { root, manifest })
+    }
+
+    pub(super) fn run(
+        &self,
+        target: &mut ResidentTarget<'_>,
+        store: &mut CacheStore,
+    ) -> Result<usize, String> {
+        self.run_selected(target, store, None)
+    }
+
+    fn run_selected(
+        &self,
+        target: &mut ResidentTarget<'_>,
+        store: &mut CacheStore,
+        selected: Option<&str>,
+    ) -> Result<usize, String> {
+        let cases = self.manifest["verification_cases"]
+            .as_object()
+            .ok_or("missing Q1 cases")?;
+        let mut failures = FailedStages::default();
+        if selected.is_none() || selected == Some("paired_filler") {
+            failures = paired_fillers(target, store, &self.root, &self.manifest)?;
+        }
+        let mut ran = 0;
+        for (name, spec) in cases {
+            if selected.is_some_and(|s| s != name) {
+                continue;
+            }
+            let case = run_case(
+                target,
+                store,
+                reference::Fixture::open(&self.root, spec)?,
+                name,
+            )?;
+            failures.reference += case.reference;
+            failures.bitwise += case.bitwise;
+            ran += 1;
+        }
+        target.drain()?;
+        println!(
+            "{}",
+            json!({"phase":"independent_q1.summary","cases":ran,"selected_case":selected,
+            "native_failed_stages":failures.bitwise,"hf_failed_stages":failures.reference,
+            "failed_stages":failures.bitwise+failures.reference})
+        );
+        Ok(failures.bitwise + failures.reference)
+    }
 }
 
 #[test]
 #[ignore = "requires both SM80 ranks, complete checkpoint and detached full Q1 reference bundle"]
 fn resident_one_ticket_q1_matches_serial_target_and_hf() -> Result<(), String> {
-    let (root, v) = report()?;
-    if v["schema"] != "hy4-cached-q1-verification-v1" {
-        return Err("full Q1 reference suite required".into());
-    }
-    forced_prefix(&root, &v)?;
-    let cases = v["verification_cases"]
-        .as_object()
-        .ok_or("missing Q1 cases")?;
-    for name in [
-        "dfly_greedy",
-        "dfly_seed713_t09",
-        "dfly_seed713_t06",
-        "dfly_seed6_t08",
-        "forced_all_accept",
-    ] {
-        reference::Fixture::open(
-            &root,
-            cases
-                .get(name)
-                .ok_or("missing required rejected, sampled or bonus Q1 case")?,
-        )?;
-    }
+    let references = Qualification::open()?;
+    let case = match env::var("HY4_RESIDENT_Q1_CASE") {
+        Ok(case)
+            if case == "paired_filler"
+                || references.manifest["verification_cases"]
+                    .get(&case)
+                    .is_some() =>
+        {
+            Some(case)
+        }
+        Ok(case) => return Err(format!("unknown resident Q1 case {case}")),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(err(error)),
+    };
     let (config, [a, b]) = rank_config_and_devices()?;
     if !config.math_mode()?.ordered() {
         return Err("physical Q1 gate requires ordered rank math".into());
@@ -638,20 +737,7 @@ fn resident_one_ticket_q1_matches_serial_target_and_hf() -> Result<(), String> {
         "lib_test_sha256":digest(&env::current_exe().map_err(err)?)?,"rank_manifests":config.ranks.each_ref().map(|s|&s.manifest_sha256),
         "q1_references_sha256":env_string("Q1_REFERENCES_SHA256")?,"arithmetic":format!("{:?}",config.math_mode()?),"target_loads":1})
     );
-    let mut failures = paired_fillers(&mut target, &mut store, &root, &v)?;
-    for (name, spec) in cases {
-        failures += run_case(
-            &mut target,
-            &mut store,
-            reference::Fixture::open(&root, spec)?,
-            name,
-        )?;
-    }
-    target.drain()?;
-    println!(
-        "{}",
-        json!({"phase":"independent_q1.summary","cases":cases.len(),"failed_stages":failures})
-    );
+    let failures = references.run_selected(&mut target, &mut store, case.as_deref())?;
     if failures == 0 {
         Ok(())
     } else {

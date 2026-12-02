@@ -7,13 +7,16 @@ mod capture;
 pub mod dfly;
 mod forward;
 mod math;
+mod rope_cache;
+pub use rope_cache::{ROPE_PHASE_CACHE_VERSION, RopePhaseSource};
+pub(crate) use rope_cache::{PHASE_PAIRS, RopePhaseCache};
 mod ordered;
 mod weights;
 
 use capture::Array;
 pub use capture::{Boundary, CaptureTrust, CheckedCapture, MathVersion};
 pub use math::{Arithmetic, Backend, TILE_ELEMENTS, WORKSPACE_BYTES};
-pub(crate) use ordered::OrderedDevice;
+pub(crate) use ordered::{OrderedDevice, load_ordered_norm};
 pub use weights::WeightLayout;
 
 use crate::cuda::Context;
@@ -93,6 +96,7 @@ pub struct Hy4Executor {
     ranks: Vec<Rank>,
     backend: Backend,
     cublaslt: Option<PathBuf>,
+    rope: Option<RopePhaseCache>,
 }
 
 impl Hy4Executor {
@@ -130,7 +134,20 @@ impl Hy4Executor {
             ranks,
             backend,
             cublaslt,
+            rope: None,
         })
+    }
+
+    pub fn set_cpu_rope_cache(
+        &mut self,
+        source: &RopePhaseSource,
+        checkpoint: &Path,
+    ) -> Result<(), String> {
+        if self.backend.uses_cuda() {
+            return Err("the diagnostic forward cache requires a CPU backend".into());
+        }
+        self.rope = Some(RopePhaseCache::open(source, checkpoint)?);
+        Ok(())
     }
 
     fn advance(
@@ -173,6 +190,7 @@ impl Hy4Executor {
                     index: i,
                     weights: &rank.weights,
                     math: &math,
+                    rope_cache: self.rope.as_ref(),
                 }
                 .run(state, trace)
                 .map_err(|e| format!("Hy4 layer {i}: {e}"))?;
@@ -181,12 +199,8 @@ impl Hy4Executor {
                 if cancel() {
                     return Ok(None);
                 }
-                let to_head = if all_logits {
-                    &state.streams[..]
-                } else {
-                    &state.streams[state.streams.len() - STREAM_WIDTH..]
-                };
-                let (hidden, logits) = forward::head(&rank.weights, &math, to_head)?;
+                let (hidden, logits) =
+                    forward::head(&rank.weights, &math, &state.streams, all_logits)?;
                 if all_logits {
                     state.outputs.insert(
                         "target.hidden".into(),
@@ -248,6 +262,34 @@ impl Hy4Executor {
             }
         }
         Ok(Some(best as i32))
+    }
+
+    /// Project a published normalized hidden row with the one-row vocabulary head
+    /// used for a cached terminal read. The preceding hyperconnection retains its
+    /// original full-query arithmetic.
+    pub fn capture_terminal_logits(&self, state: &mut Boundary) -> Result<(), String> {
+        let rank = self.ranks.last().ok_or("missing Hy4 LM-head rank")?;
+        if rank.weights.layers.end != LAYERS
+            || state.next_layer != LAYERS
+            || state.arithmetic != Some(self.backend.arithmetic())
+        {
+            return Err("terminal logits require a matching final Hy4 boundary and rank".into());
+        }
+        let (shape, hidden) = state
+            .output_f32("target.hidden")
+            .ok_or("final Hy4 boundary has no normalized hidden rows")?;
+        if shape != [1, state.ids.len(), HIDDEN] || state.ids.is_empty() {
+            return Err("invalid terminal Hy4 hidden shape".into());
+        }
+        let context = rank.context()?;
+        let math = Math::for_backend(self.backend, context.as_ref(), self.cublaslt.as_deref())?;
+        let logits =
+            forward::project_logits(&rank.weights, &math, &hidden[hidden.len() - HIDDEN..])?;
+        state.outputs.insert(
+            "target.terminal_logits".into(),
+            Array::F32(vec![1, 1, VOCAB], logits),
+        );
+        Ok(())
     }
 }
 

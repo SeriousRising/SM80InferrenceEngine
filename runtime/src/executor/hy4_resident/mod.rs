@@ -8,13 +8,14 @@ mod kernels;
 mod layer;
 mod moe;
 mod prefill;
+mod reuse_prefill;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 #[path = "../../hy4_startup/resident_tests.rs"]
 mod startup_probe;
 
-use super::hy4::{DEFAULT_SPLIT, HIDDEN, LAYERS, STREAMS, VOCAB};
+use super::hy4::{DEFAULT_SPLIT, HIDDEN, LAYERS, RopePhaseCache, RopePhaseSource, STREAMS, VOCAB};
 use crate::cuda::{Blas, Context, DeviceBuffer, PinnedBuffer, Stream};
 use crate::execution_package::{
     ExecutionPackage, ExecutionShape, Manifest,
@@ -37,6 +38,20 @@ use std::sync::Arc;
 pub const MATH_VERSION: &str = "hy4-serving-v1";
 pub use direct_q1::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
 pub use prefill::{ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256};
+pub use reuse_prefill::{REUSE_PREFILL_CUBIN_SHA256, REUSE_PREFILL_MANIFEST_SHA256};
+pub use kernels::validate_reuse_prefill_packs;
+
+#[cfg(test)]
+fn probe_rope_phase_source() -> Result<Option<RopePhaseSource>, String> {
+    match (
+        std::env::var_os("HY4_RESIDENT_ROPE_CACHE"),
+        std::env::var("HY4_RESIDENT_ROPE_CACHE_SHA256").ok(),
+    ) {
+        (Some(file), Some(digest)) => RopePhaseSource::new(file.into(), digest).map(Some),
+        (None, None) => Ok(None),
+        _ => Err("a resident RoPE phase cache requires both file and digest".into()),
+    }
+}
 
 /// FP32 bit patterns for the 32 indexed text RoPE frequencies shared with DFly.
 pub(crate) fn indexed_inverse_frequencies() -> &'static [u32] {
@@ -65,12 +80,18 @@ pub struct ResidentConfig {
     /// and checks the additional ordered entries in moe.
     pub packs: PathBuf,
     pub cublaslt: Option<PathBuf>,
+    /// Verify routed planes from the exact bounded batches sent to CUDA.
+    pub parallel_routed_upload: bool,
     /// Explicitly enable the optional tiled attention and IndexPool prefill pack.
     pub experimental_prefill: bool,
     /// Use the W8-pinned scorer and attention for multirow blocks with the ordered backbone.
     pub experimental_ordered_prefill: bool,
     /// Select the strict single-query scorer and attention for true Q1 calls.
     pub strict_q1: bool,
+    /// Project each visible key/head once per bounded multirow query tile.
+    pub reuse_kv_prefill: bool,
+    /// Exact target text phases from a pinned full-domain cache.
+    pub rope_phase_cache: Option<RopePhaseSource>,
     /// Select ordered CUDA arithmetic for comparison against the pinned production reference.
     pub fidelity: bool,
 }
@@ -83,10 +104,16 @@ pub(super) enum MathMode {
     OrderedPrefill,
     StrictQ1,
     OrderedPrefillStrictQ1,
+    ReuseKvPrefill,
+    ReuseKvPrefillStrictQ1,
 }
 
 impl MathMode {
-    fn select(tiled: bool, fidelity: bool, ordered_prefill: bool, strict_q1: bool) -> Result<Self, String> {
+    fn select(tiled: bool, fidelity: bool, ordered_prefill: bool, strict_q1: bool, reuse: bool) -> Result<Self, String> {
+        if reuse {
+            if tiled { return Err("KV reuse conflicts with original tiled prefill".into()); }
+            return Ok(if strict_q1 { Self::ReuseKvPrefillStrictQ1 } else { Self::ReuseKvPrefill });
+        }
         if strict_q1 {
             if tiled { return Err("strict Q1 conflicts with original tiled prefill".into()); }
             return Ok(if ordered_prefill { Self::OrderedPrefillStrictQ1 } else { Self::StrictQ1 });
@@ -106,13 +133,15 @@ impl MathMode {
     }
 
     fn ordered(self) -> bool {
-        matches!(self, Self::Fidelity | Self::OrderedPrefill | Self::StrictQ1 | Self::OrderedPrefillStrictQ1)
+        matches!(self, Self::Fidelity | Self::OrderedPrefill | Self::StrictQ1 | Self::OrderedPrefillStrictQ1) || self.reuse_kv_prefill()
     }
 
-    fn strict_q1(self) -> bool { matches!(self, Self::StrictQ1 | Self::OrderedPrefillStrictQ1) }
+    fn strict_q1(self) -> bool { matches!(self, Self::StrictQ1 | Self::OrderedPrefillStrictQ1 | Self::ReuseKvPrefillStrictQ1) }
+
+    fn reuse_kv_prefill(self) -> bool { matches!(self, Self::ReuseKvPrefill | Self::ReuseKvPrefillStrictQ1) }
 
     fn tiled_rows(self, rows: usize) -> bool {
-        rows > 1 && matches!(self, Self::Tiled | Self::OrderedPrefill | Self::OrderedPrefillStrictQ1)
+        rows > 1 && (matches!(self, Self::Tiled | Self::OrderedPrefill | Self::OrderedPrefillStrictQ1) || self.reuse_kv_prefill())
     }
 }
 
@@ -149,12 +178,17 @@ fn weights_for_rank(manifest: &Manifest, rank: usize) -> Result<u64, String> {
 
 impl ResidentConfig {
     fn math_mode(&self) -> Result<MathMode, String> {
-        MathMode::select(
+        let mode = MathMode::select(
             self.experimental_prefill,
             self.fidelity,
             self.experimental_ordered_prefill,
             self.strict_q1,
-        )
+            self.reuse_kv_prefill,
+        )?;
+        if self.rope_phase_cache.is_some() && !mode.ordered() {
+            return Err("the Hy4 RoPE phase cache requires ordered target arithmetic".into());
+        }
+        Ok(mode)
     }
 
     /// Authenticates exported package manifests and validates the pinned shape and placement.
@@ -226,6 +260,7 @@ fn memory(
     layout: &CacheLayout,
     sms: usize,
     mode: MathMode,
+    rope_bytes: u64,
 ) -> Result<RankMemory, String> {
     weights_for_rank(manifest, rank)?;
     let rows = layout.max_stage_rows();
@@ -254,7 +289,7 @@ fn memory(
         + Graph::joined_engram_bytes(span)
         + device::BLAS_BYTES
         + 2 * device::DEQUANT_ELEMENTS
-        + head) as u64;
+        + head) as u64 + rope_bytes;
     let peak = weights
         .checked_add(
             cache
@@ -279,6 +314,8 @@ impl ResidentConfig {
         sms: [usize; 2],
     ) -> Result<[RankMemory; 2], String> {
         let mode = self.math_mode()?;
+        let rope_bytes = self.rope_phase_cache.as_ref()
+            .map_or(0, |_| RopePhaseSource::device_bytes(layout.context()));
         let plan = |rank: usize| -> Result<RankMemory, String> {
             let _scope = startup::scope(["rank0", "rank1"][rank]);
             let source = &self.ranks[rank];
@@ -286,7 +323,7 @@ impl ResidentConfig {
             let package =
                 ReferencePackage::validate_package(mapped.bytes(), &source.manifest_sha256)
                     .map_err(err)?;
-            memory(package.manifest(), rank, layout, sms[rank], mode)
+            memory(package.manifest(), rank, layout, sms[rank], mode, rope_bytes)
         };
         Ok([plan(0)?, plan(1)?])
     }
@@ -297,6 +334,8 @@ struct Rank<'c> {
     graph: Graph<'c>,
 }
 
+pub(crate) const PARALLEL_ROUTED_EXTRA_HOST_BYTES: usize = MoeLayer::PARALLEL_ROUTED_EXTRA_HOST_BYTES;
+
 impl<'c> Rank<'c> {
     fn load(
         ctx: &'c Context,
@@ -305,17 +344,19 @@ impl<'c> Rank<'c> {
         layout: &CacheLayout,
         plan: RankMemory,
         draft_bytes: u64,
+        phase_cache: Option<&RopePhaseCache>,
     ) -> Result<(Self, Arc<HostTensors>), String> {
         let _scope = startup::scope(["rank0", "rank1"][rank]);
         let _load = startup::span("rank_load");
         let source = &config.ranks[rank];
         let file = MappedFile::open(&source.package).map_err(err)?;
-        let package =
-            ReferencePackage::open(file.bytes(), &source.manifest_sha256, &config.checkpoint)
-                .map_err(err)?;
+        let package = ReferencePackage::open_for_routed_upload(
+            file.bytes(), &source.manifest_sha256, &config.checkpoint, config.parallel_routed_upload,
+        ).map_err(err)?;
+        weights_for_rank(package.manifest(), rank)?;
         let mode = config.math_mode()?;
         plan.check_free(ctx, rank, draft_bytes)?;
-        let result = Self::from_source(
+        let mut result = Self::from_source(
             ctx,
             rank,
             layout,
@@ -325,6 +366,9 @@ impl<'c> Rank<'c> {
             mode,
             Blas::new(ctx, config.cublaslt.as_deref()).map_err(err)?,
         )?;
+        if let Some(cache) = phase_cache {
+            result.graph.attention.install_phase_cache(&result.dev, cache)?;
+        }
         Ok((result, package.host_tensors().clone()))
     }
 
@@ -339,6 +383,12 @@ impl<'c> Rank<'c> {
         mode: MathMode,
         blas: Blas<'c>,
     ) -> Result<Self, String> {
+        if source.parallel_routed_upload()
+            && !matches!(source.manifest().shape, ExecutionShape::Hy4Flash(s)
+                if s.first_layer as usize == span.start && s.last_layer as usize + 1 == span.end)
+        {
+            return Err("parallel routed upload must consume the full authenticated rank span".into());
+        }
         let stream = ctx.stream().map_err(err)?;
         let modules = startup::span("target_modules_load");
         let kernels = Kernels::load(ctx, packs, mode)?;
@@ -365,6 +415,7 @@ impl<'c> Rank<'c> {
             source.host_tensors().clone(),
             layout.max_stage_rows(),
         )?;
+        source.host_tensors().verify_startup_identities().map_err(err)?;
         Ok(Self { dev, graph })
     }
 }
@@ -600,6 +651,7 @@ pub struct ResidentTarget<'ctx> {
     trace_enabled: bool,
     routing: HashMap<Ticket, Vec<Vec<u16>>>,
     retired: Option<String>,
+    startup_sources: Option<[Arc<HostTensors>; 2]>,
 }
 
 impl<'c> ResidentTarget<'c> {
@@ -634,11 +686,15 @@ impl<'c> ResidentTarget<'c> {
         let plans = config.memory_plan(layout, [sms(ctx[0])?, sms(ctx[1])?])?;
         plans[0].check_free(ctx[0], 0, 0)?;
         plans[1].check_free(ctx[1], 1, rank1_draft_bytes)?;
+        let phase_cache = config.rope_phase_cache.as_ref().map(|source| {
+            startup::timed("rope_phase_cache_authenticate", || RopePhaseCache::open(source, &config.checkpoint))
+        }).transpose()?;
         let rows = layout.max_stage_rows();
-        let (first, host) = Rank::load(ctx[0], config, 0, layout, plans[0], 0)
+        let (first, host) = Rank::load(ctx[0], config, 0, layout, plans[0], 0, phase_cache.as_ref())
             .map_err(|e| format!("Hy4 rank 0: {e}"))?;
-        let (second, _) = Rank::load(ctx[1], config, 1, layout, plans[1], rank1_draft_bytes)
+        let (second, host1) = Rank::load(ctx[1], config, 1, layout, plans[1], rank1_draft_bytes, phase_cache.as_ref())
             .map_err(|e| format!("Hy4 rank 1: {e}"))?;
+        let startup_sources = config.parallel_routed_upload.then(|| [Arc::clone(&host), host1]);
         let input = Input::new(ctx[0], host, rows)?;
         let head = Head::new(&second, rows)?;
         let transfer = if ctx[1].can_access_peer(a.ordinal).map_err(err)? {
@@ -654,7 +710,7 @@ impl<'c> ResidentTarget<'c> {
                     .map_err(err)?,
             }
         };
-        Ok(Self {
+        let target = Self {
             ranks: [first, second],
             input,
             head,
@@ -663,7 +719,20 @@ impl<'c> ResidentTarget<'c> {
             trace_enabled: false,
             routing: HashMap::new(),
             retired: None,
-        })
+            startup_sources,
+        };
+        target.verify_startup_sources()?;
+        Ok(target)
+    }
+
+    /// Recheck both ranks at the normal worker's readiness boundary.
+    pub(crate) fn verify_startup_sources(&self) -> Result<(), String> {
+        if let Some(sources) = &self.startup_sources {
+            for source in sources {
+                source.verify_startup_identities().map_err(err)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn cache_bytes(&self) -> [u64; 2] {
@@ -748,6 +817,9 @@ impl<'c> ResidentTarget<'c> {
                 return Err(format!(
                     "invalid Hy4 text token or causal position in row {i}"
                 ));
+            }
+            if !self.ranks[0].graph.attention.phase_cache_covers(row.position.absolute) {
+                return Err(format!("Hy4 RoPE phase cache does not cover absolute row {i}"));
             }
         }
         Ok(())

@@ -1,4 +1,5 @@
-use super::config::VerificationPolicy;
+use super::config::{OrderedPrefill, VerificationPolicy};
+use crate::executor::hy4::ROPE_PHASE_CACHE_VERSION;
 use crate::executor::hy4_resident::MATH_VERSION;
 use crate::executor::sample::Sampling;
 use crate::hy4_dfly::sampling_widths;
@@ -32,6 +33,12 @@ pub(super) fn group_id(instance: &str, group: u64) -> String {
     format!("{instance}/{group}")
 }
 
+pub(super) fn rope_phase_identity(digest: Option<&str>) -> Value {
+    digest.map_or(Value::Null, |sha256| {
+        json!({"sha256":sha256,"version":ROPE_PHASE_CACHE_VERSION})
+    })
+}
+
 pub(super) fn sampling_parameters(sampling: &Sampling, with_draft: bool) -> Value {
     let (target_width, draft_width) = sampling_widths(sampling);
     json!({
@@ -48,10 +55,11 @@ pub(super) struct Trace {
     pub instance: String,
     pub experts: bool,
     tiled_prefill: bool,
-    ordered_prefill: bool,
+    ordered_prefill: OrderedPrefill,
     strict_q1: bool,
     arithmetic: &'static str,
     draft_arithmetic: Option<&'static str>,
+    rope_phase_sha256: Option<String>,
     start: Instant,
 }
 
@@ -85,10 +93,11 @@ impl Trace {
         instance: String,
         experts: bool,
         tiled_prefill: bool,
-        ordered_prefill: bool,
+        ordered_prefill: OrderedPrefill,
         strict_q1: bool,
         arithmetic: &'static str,
         draft_arithmetic: Option<&'static str>,
+        rope_phase_sha256: Option<String>,
     ) -> Result<Self, String> {
         let file = File::create_new(path)
             .map_err(|e| format!("cannot create new trace {}: {e}", path.display()))?;
@@ -101,6 +110,7 @@ impl Trace {
             strict_q1,
             arithmetic,
             draft_arithmetic,
+            rope_phase_sha256,
             start: Instant::now(),
         })
     }
@@ -141,19 +151,20 @@ impl Trace {
         nvtx_enabled: bool,
     ) -> Result<(), String> {
         let (first, start_ns) = request.prefill.ok_or("missing trace prefill boundary")?;
-        let record = json!({"schema":"hy4-rounds-v1","instance_id":self.instance,"response_id":request.response_id,
+        let mut record = json!({"schema":"hy4-rounds-v1","instance_id":self.instance,"response_id":request.response_id,
             "target_math":MATH_VERSION,"checkpoint_revision":"f9eac06cf022cfd3dc2e8ed423922466b2adcd87",
             "seed":request.sampling.seed, "sampling":sampling_parameters(&request.sampling,request.proposed),
             "prompt_ids_sha256":request.prompt_hash,"k":k,"tiled_prefill":self.tiled_prefill,
             "strict_q1":self.strict_q1,"direct_q1_pack":super::config::direct_q1_pins(self.strict_q1),
-            "ordered_prefill":self.ordered_prefill,"ordered_prefill_pack":super::config::ordered_prefill_pins(self.ordered_prefill),
             "arithmetic":self.arithmetic,"dfly2_arithmetic":self.draft_arithmetic,
+            "rope_phase_cache":rope_phase_identity(self.rope_phase_sha256.as_deref()),
             "verification_policy":verification.name(),
             "prefill_output_ids":[first],"prefill_proposal_count":request.prefill_proposal_count,
             "output_ids":request.outputs,"expert_scope":"request","rounds":request.rounds,
             "routing_capture_in_timing":self.experts,"timing_scope":"wall from prepare through commit and next proposal, including enabled capture",
             "nvtx_enabled":nvtx_enabled,"nvtx_clock":nvtx_enabled.then_some("profiler_capture"),
             "residency":{"clock":"monotonic_ns_since_trace_open","slot":request.slot,"prompt_tokens":request.prompt_tokens,"start_ns":start_ns,"end_ns":self.nanos()}});
+        self.ordered_prefill.record(&mut record);
         serde_json::to_writer(&mut self.file, &record).map_err(|e| e.to_string())?;
         self.file
             .write_all(b"\n")

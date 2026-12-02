@@ -41,9 +41,50 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(json.loads(out)["cases"], ["page_boundary"])
         self.assertTrue(json.loads(out)["dry_run"])
 
+    def test_trained_prefill_replay_defaults_to_dry_run(self):
+        cli = Path(__file__).resolve().parents[1] / "tools/test_hy4_mla_dense.py"
+        result = json.loads(subprocess.check_output([sys.executable, "-I", str(cli)], text=True))
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["cases"], ["chat_l0_m36", "chat_l1_m36", "cold_l0_m32"])
+
 
 @unittest.skipUnless(np is not None, "NumPy required for CPU parity fixtures")
 class Numerics(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("c++"), "requires C++ for the host attention controls")
+    def test_fp32_observer_preserves_original_host_outputs_and_sink_column(self):
+        from kernels.hy4_mla_cuda.dense_replay import Replay, compare
+        from tools._cuda_test_common import f32_to_bf16_bits_np
+
+        rows, heads = 2, 32
+        q = np.zeros((rows, heads, 256), "u2")
+        selected = np.full((rows, 512), -1, "i4")
+        selected[:, 0] = 0
+        mask = np.tri(rows, dtype=bool)
+        a = dict(q=q, kv=np.zeros((rows, 576), "u2"), w=np.zeros((heads, 448, 512), "u2"),
+                 sinks=np.zeros(heads, "f4"), gate=q, expected=q, selected=selected,
+                 pinned_mask=np.packbits(mask, axis=1, bitorder="little"))
+        mass = np.zeros((rows, heads, rows+1), "f4")
+        for r in range(rows):
+            p = np.float32(1) / np.float32(r+2)
+            mass[r, :, :r+1] = p
+            mass[r, :, -1] = p
+        scaled = np.zeros((rows, heads, rows), "u2")
+        truth = dict(expansion=np.zeros((rows, heads, 448), "u2"), scaled=scaled,
+                     probability=f32_to_bf16_bits_np(mass[..., :-1]), ungated=q,
+                     sigmoid=np.full_like(q, 0x3f00))
+        diag = dict(scaled=scaled, masked=np.where(mask[:, None, :], scaled, np.uint16(0xff80)),
+                    softmax_with_sink=mass)
+        direct = dict(**truth, gated=q, softmax_with_sink=mass,
+                      expansion_offsets=np.zeros(rows+1, "i4"), expansion_indices=np.empty(0, "i4"),
+                      expansion_words=np.empty(0, "u2"))
+        with tempfile.TemporaryDirectory() as tmp:
+            result = compare(Replay(tmp), a, truth, diag, direct)
+        for mode in ("scalar", "w8", "reuse", "strict_q1"):
+            with self.subTest(mode=mode):
+                self.assertTrue(result[mode]["bit_exact"])
+                observed = result[mode]["stages"]["fp32_probability_with_sink"]
+                self.assertEqual((observed["elements"], observed["bit_mismatches"]), (mass.size, 0))
+
     def test_in_place_host_kernel_cannot_mutate_the_frozen_upload_source(self):
         import ctypes
         from tools.test_hy4_mla_fidelity import Host

@@ -2,6 +2,8 @@
 // nvcc -ptx -arch=compute_80 -O3 --fmad=false ordered_hc.cu -o ordered_hc.ptx
 #include <cuda_bf16.h>
 #include <math.h>
+#include "../../../../kernels/hy4_moe_cuda/fidelity_router.cuh"
+#include "aten_scalar_exp.h"
 
 using bf16 = __nv_bfloat16;
 constexpr unsigned Warp = 0xffffffffu;
@@ -66,7 +68,11 @@ extern "C" __global__ void hy4_ordered_hc(
     float gain = 0;
     if (gate < gates) {
         const float logit = __fadd_rn(__fmul_rn(__fmul_rn(acc, inv), scale[gate / 4]), base[gate]);
-        const float p = __fdiv_rn(1.f, __fadd_rn(1.f, float(exp(-double(logit)))));
+        // ATen processes each contiguous [rows,4] gate tensor in 32-value blocks.
+        constexpr unsigned VectorRows = 32 / Streams;
+        const bool vector_gate = row < gridDim.x - gridDim.x % VectorRows;
+        const float p = vector_gate ? hy4_fidelity_router::sigmoid(logit)
+                                    : hy4_scalar_sigmoid_v1(logit);
         if (gate < Streams) gain = __fadd_rn(p, 1e-6f);
         else if (lane == 0) post[row * Streams + gate - Streams] = __fadd_rn(__fmul_rn(2.f, p), 1e-6f);
     }

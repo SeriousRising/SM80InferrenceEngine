@@ -4,6 +4,8 @@ use crate::serve::engine::{BatchEvent, BatchedEngine, GroupMember};
 use crate::serve::openai::{HY4_MODEL_CARD, SamplingPolicy};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+#[path = "capacity_tests.rs"]
+mod capacity_tests;
 #[path = "nvtx_tests.rs"]
 mod nvtx_tests;
 #[path = "serial_oracle_tests.rs"]
@@ -13,6 +15,30 @@ mod serial_tests;
 
 fn opts(args: &[&str]) -> Result<Options, String> {
     Options::parse(args.iter().map(|s| s.to_string()).collect())
+}
+
+#[test]
+fn reuse_kv_prefill_selects_ordered_resident_dispatch_and_preserves_strict_q1() {
+    let sha = "12".repeat(32);
+    for flags in [
+        &["--hy4-reuse-kv-prefill"][..],
+        &["--hy4-ordered-prefill", "--hy4-reuse-kv-prefill"],
+        &["--hy4-reuse-kv-prefill", "--hy4-ordered-prefill", "--hy4-strict-q1"],
+    ] {
+        let mut args = vec![
+            "--packs", "packs", "--rank0-package", "r0", "--rank0-manifest-sha256", &sha,
+            "--rank1-package", "r1", "--rank1-manifest-sha256", &sha,
+        ];
+        args.extend_from_slice(flags);
+        let opts = opts(&args).unwrap();
+        assert_eq!(opts.ordered_prefill, config::OrderedPrefill::ReuseKv);
+        assert_eq!(opts.arithmetic(), "ordered-fidelity");
+        let resident = opts.resident.unwrap();
+        assert!(resident.reuse_kv_prefill && resident.experimental_ordered_prefill && resident.fidelity);
+        assert!(!resident.experimental_prefill);
+        assert_eq!(resident.strict_q1, flags.contains(&"--hy4-strict-q1"));
+    }
+    assert!(opts(&["--hy4-tiled-prefill", "--hy4-reuse-kv-prefill"]).is_err());
 }
 
 #[test]
@@ -30,7 +56,7 @@ fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
         assert!(!o.execute);
         assert!(!o.nvtx);
         assert!(!o.tiled_prefill);
-        assert!(!o.ordered_prefill);
+        assert_eq!(o.ordered_prefill, config::OrderedPrefill::Off);
         assert!(!o.strict_q1);
         assert_eq!(o.arithmetic(), "native");
         assert!(o.serve.thinking);
@@ -62,7 +88,8 @@ fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
         &["--hy4-fidelity", "--hy4-ordered-prefill"],
     ] {
         let o = opts(flags).unwrap();
-        assert!(o.ordered_prefill && !o.tiled_prefill && !o.execute);
+        assert_eq!(o.ordered_prefill, config::OrderedPrefill::Faithful);
+        assert!(!o.tiled_prefill && !o.execute);
         assert_eq!(o.arithmetic(), "ordered-fidelity");
     }
     assert!(opts(&["--hy4-nvtx"]).unwrap().nvtx);
@@ -71,7 +98,8 @@ fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
         "ordered-fidelity"
     );
     let strict = opts(&["--hy4-strict-q1", "--hy4-ordered-prefill"]).unwrap();
-    assert!(strict.strict_q1 && strict.ordered_prefill && !strict.tiled_prefill);
+    assert_eq!(strict.ordered_prefill, config::OrderedPrefill::Faithful);
+    assert!(strict.strict_q1 && !strict.tiled_prefill);
     assert_eq!(
         opts(&["--hy4-strict-q1"]).unwrap().arithmetic(),
         "ordered-fidelity"
@@ -200,6 +228,7 @@ enum TestHead {
 #[derive(Default)]
 struct Audit {
     runs: Vec<(usize, usize, Vec<u32>)>,
+    first_prefill_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     restored: Vec<usize>,
     drafts: Vec<(usize, i32)>,
     pairs: Vec<(usize, usize)>,
@@ -418,6 +447,11 @@ impl TestTarget {
         independent_q1: bool,
     ) -> Result<Vec<f32>, String> {
         let ids: Vec<_> = plan.rows().iter().map(|r| r.token).collect();
+        let gate = self.audit.lock().unwrap().first_prefill_gate.take();
+        if let Some((started, release)) = gate {
+            let _ = started.send(());
+            release.recv().map_err(|e| e.to_string())?;
+        }
         let mut audit = self.audit.lock().unwrap();
         if independent_q1 {
             assert_eq!(head, HeadRows::All);
@@ -535,9 +569,20 @@ fn scheduler_with_policy<P: nvtx::Profiling>(
     trace: Option<trace::Trace>,
     profiling: P,
 ) -> (BatchedScheduler<Backend<TestTarget, P>>, Arc<Mutex<Audit>>) {
+    scheduler_with_chunk(name, prefixes, verification, trace, profiling, 32)
+}
+
+fn scheduler_with_chunk<P: nvtx::Profiling>(
+    name: &str,
+    prefixes: usize,
+    verification: config::VerificationPolicy,
+    trace: Option<trace::Trace>,
+    profiling: P,
+    chunk: usize,
+) -> (BatchedScheduler<Backend<TestTarget, P>>, Arc<Mutex<Audit>>) {
     let dfly = verification != config::VerificationPolicy::PlainQ1;
     let profile = opts(&["--profile", name]).unwrap().profile;
-    let layout = CacheLayout::new(profile.context, profile.slots, prefixes, 32).unwrap();
+    let layout = CacheLayout::new(profile.context, profile.slots, prefixes, chunk).unwrap();
     let bytes = layout.device_bytes();
     let audit = Arc::new(Mutex::new(Audit::default()));
     let target = TestTarget {
@@ -557,7 +602,7 @@ fn scheduler_with_policy<P: nvtx::Profiling>(
         profiling,
     );
     (
-        BatchedScheduler::new(backend, profile.batch, 32, profile.context, vec![EOS])
+        BatchedScheduler::new(backend, profile.batch, chunk, profile.context, vec![EOS])
             .with_resident_slots(profile.slots),
         audit,
     )
@@ -572,27 +617,60 @@ fn trace_file_with_math(
     dfly: bool,
     arithmetic: &'static str,
 ) -> (std::path::PathBuf, trace::Trace) {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "sm80-hy4-{label}-{}-{nonce}.jsonl",
-        std::process::id()
-    ));
+    let path = trace_path(label);
     let trace = trace::Trace::open(
         &path,
         label.to_owned(),
         false,
         false,
-        false,
+        config::OrderedPrefill::Off,
         false,
         arithmetic,
         dfly.then_some("ordered"),
+        None,
     )
     .unwrap();
     (path, trace)
+}
+
+fn trace_path(label: &str) -> std::path::PathBuf {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "sm80-hy4-{label}-{}-{nonce}.jsonl",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn normal_round_trace_identifies_the_admitted_rope_cache() {
+    let digest = "a".repeat(64);
+    for value in [None, Some(digest.clone())] {
+        let path = trace_path("rope-phase-cache");
+        let mut trace = trace::Trace::open(
+            &path,
+            "roi".into(),
+            false,
+            false,
+            config::OrderedPrefill::Off,
+            false,
+            "ordered-fidelity",
+            None,
+            value.clone(),
+        )
+        .unwrap();
+        let mut request = trace.begin(1, 0, &[42], Sampling::GREEDY);
+        request.prefilled(220, 0);
+        trace.finish(request, 0, config::VerificationPolicy::PlainQ1, false).unwrap();
+        let row: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(row["rope_phase_cache"], value.map_or(Value::Null, |sha256| {
+            json!({"sha256":sha256,"version":"hy4-text-rope-cache/v1"})
+        }));
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]

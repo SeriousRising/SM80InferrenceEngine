@@ -303,7 +303,7 @@ impl<'c> LayerScratch<'c> {
 pub(super) struct Graph<'c> {
     span: Range<usize>,
     engrams: BTreeMap<usize, Engram<'c>>,
-    attention: Attention<'c>,
+    pub(super) attention: Attention<'c>,
     routed: BTreeMap<usize, MoeLayer<'c>>,
     moe: MoeKernels<'c>,
     moe_workspace: MoeWorkspace<'c>,
