@@ -38,6 +38,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-ordered-expert-prefill DIR  use the W20 SM80 image for qualified ordered multirow routed projections
 --hy4-ordered-expert-prefill-w22 DIR  use the W20 image with the additional W22-qualified widths (32 and 48)
 --hy4-ordered-expert-pack32-v1 DIR     use the qualified SM80 Pack32 image for ordered singleton target decode (default off)
+--hy4-reuse-consume-packed DIR       trial the SM80 packed consumer on witnessed W12 prefill shapes (default off)
 --hy4-reuse-project-cyclic32 DIR      trial the SM80 cyclic32 projection on the bounded 14K indexed prefill geometry (default off)
 --hy4-reuse-kv-prefill        use experimental KV reuse for multirow ordered prefill (default off)
                               requires both pinned prefill packs under --packs, including for dry runs
@@ -220,6 +221,7 @@ pub(super) struct Options {
     pub ordered_expert_prefill: Option<crate::executor::hy4_resident::OrderedExpertPrefillSource>,
     pub pack32_expert: Option<crate::executor::hy4_resident::Pack32ExpertSource>,
     pub cyclic32: Option<crate::executor::hy4_resident::Cyclic32Source>,
+    pub packed_consumer: Option<crate::executor::hy4_resident::PackedConsumerSource>,
     pub strict_q1: bool,
     pub fidelity: bool,
     pub prefixes: usize,
@@ -332,6 +334,7 @@ impl Options {
         let mut pp_prefill = None;
         let mut reuse_kv_prefill = false;
         let mut cyclic32 = None;
+        let mut packed_consumer = None;
         let mut strict_q1 = false;
         let mut q1_expand = None;
         let mut ordered_expert_prefill = None;
@@ -438,6 +441,11 @@ impl Options {
                 }
                 "--hy4-dfly-correction-graph" => correction_graph = true,
                 "--hy4-reuse-kv-prefill" => reuse_kv_prefill = true,
+                "--hy4-reuse-consume-packed" => {
+                    if packed_consumer.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-reuse-consume-packed at most once".into());
+                    }
+                }
                 "--hy4-reuse-project-cyclic32" => {
                     if cyclic32.replace(PathBuf::from(value()?)).is_some() {
                         return Err("supply --hy4-reuse-project-cyclic32 at most once".into());
@@ -662,6 +670,13 @@ impl Options {
             Some(dir) if strict_q1 => Some(crate::executor::hy4_resident::Q1ExpandSource::open(&dir)?),
             Some(_) => return Err("--hy4-q1-expand-kv requires --hy4-strict-q1".into()),
         };
+        let packed_consumer = match packed_consumer {
+            None => None,
+            Some(dir) if reuse_kv_prefill && prefill_chunk == 64 => {
+                Some(crate::executor::hy4_resident::PackedConsumerSource::open(&dir)?)
+            }
+            Some(_) => return Err("--hy4-reuse-consume-packed requires --hy4-reuse-kv-prefill and a 64-row prefill chunk".into()),
+        };
         let cyclic32 = match cyclic32 {
             None => None,
             Some(dir) if reuse_kv_prefill && prefill_chunk == 64 => {
@@ -825,6 +840,7 @@ impl Options {
             ordered_expert_prefill,
             pack32_expert,
             cyclic32,
+            packed_consumer,
             strict_q1,
             fidelity,
             prefixes,

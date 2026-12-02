@@ -947,6 +947,8 @@ class RunnerTests(unittest.TestCase):
             self.assertTrue(direct["strict_q1"] and direct["fidelity"])
             b.validate_service(direct, 5)
             for field, (pins, filename, selector) in b.TARGET_SELECTIONS.items():
+                if field == b.PACKED_CONSUMER_FIELD:
+                    continue  # The W12 fixture below supplies both control packs.
                 with self.subTest(field=field), contextlib.ExitStack() as fixtures:
                     fixtures.enter_context(mock.patch.dict(
                         pins, manifest_sha256=b.sha(b"manifest"), cubin_sha256=b.sha(b"image")
@@ -1100,6 +1102,24 @@ class RunnerTests(unittest.TestCase):
                         b.validate_service({**new, "artifacts": {**new["artifacts"], key: "f"*64}}, 5)
                 with self.assertRaisesRegex(ValueError, "incompatible"):
                     b.validate_service({**new, "tiled_prefill": True}, 5)
+                field, flag = b.PACKED_CONSUMER_FIELD, b.PACKED_CONSUMER_FLAG
+                candidate = cwd / field
+                candidate.mkdir()
+                (candidate / "manifest.json").write_bytes(b"packed manifest")
+                image = candidate / "packed.cubin"
+                image.write_bytes(b"packed cubin")
+                with mock.patch.dict(b.PACKED_CONSUMER, manifest_sha256=b.sha(b"packed manifest"),
+                                     cubin_sha256=b.sha(b"packed cubin"),
+                                     control_manifest_sha256=b.REUSE_KV_PREFILL["manifest_sha256"],
+                                     control_cubin_sha256=reuse_image):
+                    selected, _ = snapshot("--hy4-reuse-kv-prefill", flag, field)
+                    b.validate_service(selected, 5)
+                    self.assertEqual(selected[field], {**b.PACKED_CONSUMER, "extra_tensor_workspace_bytes_per_rank": [0, 0]})
+                    with self.assertRaisesRegex(ValueError, "64-row"):
+                        snapshot("--hy4-reuse-kv-prefill", "--prefill-chunk", "48", flag, field)
+                    image.write_bytes(b"bad packed cubin")
+                    with self.assertRaisesRegex(ValueError, "pinned release"):
+                        snapshot("--hy4-reuse-kv-prefill", flag, field)
             cubin_path.write_bytes(b"other release")
             with self.assertRaisesRegex(ValueError, "wrong ordered prefill pack pins"):
                 b.validate_service(snapshot("--hy4-ordered-prefill")[0], 5)
@@ -1827,6 +1847,45 @@ class RunnerTests(unittest.TestCase):
         rows[0]["reuse_kv_prefill_pack"] = b.ORDERED_PREFILL
         with self.assertRaisesRegex(ValueError, "reuse_kv_prefill_pack"):
             analyze()
+
+    def test_packed_consumer_binds_the_release_to_actual_public_benchmark_tickets(self):
+        field, calls = b.PACKED_CONSUMER_FIELD, b.PACKED_CONSUMER_CALLS
+        identity = {**b.PACKED_CONSUMER, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+        service = self.server.frozen
+        service.update(verification_policy="batch", fidelity=True, ordered_prefill=True,
+                       reuse_kv_prefill=True, tiled_prefill=False)
+        service[field] = identity
+        service["artifacts"] = {
+            **b.pack_artifacts(b.ORDERED_PREFILL, "prefill"),
+            **b.pack_artifacts(b.REUSE_KV_PREFILL, "reuse-kv"),
+            f"{field}/manifest.json": identity["manifest_sha256"],
+            f"{field}/packed.cubin": identity["cubin_sha256"],
+        }
+        b.write_json(self.frozen, service)
+        with self.assertRaisesRegex(ValueError, "missing|disagrees"):
+            b.check_launch_target({}, service)
+        for cell, widths, total in (("cold-32", [32], [0, 0]),
+                                    ("needle-14000-50", [64] * 218 + [48], [228, 180])):
+            rc, run = self.collect(cell=cell, tag=f"packed-{cell}")
+            self.assertEqual(rc, 0)
+            self.assertIn("request-linked packed consumer launch counts", run["summary"][cell]["missing"])
+            forwards, past = [], 0
+            for index, width in enumerate(widths):
+                counts = {8128: [86, 70], 13952: [142, 110]}.get(past, [0, 0])
+                forwards.append(dict(ticket=index + 1, past=past, rows=width, **{calls: counts}))
+                past += width
+            sample = next(b.sample_iter(run))
+            row = {**trace_row(sample, run), **b.target_trace_contract(service), "prefill_forwards": forwards}
+            for step in row["rounds"]:
+                step.update(verification_policy="batch", target_forward_rows=[step["verify_rows"]])
+            self.assertEqual(b.decode_trace(row, sample, run)[1][calls], total)
+            with self.assertRaisesRegex(ValueError, "launch counts"):
+                b.decode_trace({**row, "prefill_forwards": [{**forwards[0], calls: [1, 0]}, *forwards[1:]]},
+                               sample, run)
+            with self.assertRaisesRegex(ValueError, "cover the prompt suffix"):
+                b.decode_trace({**row, "prefill_forwards": forwards[:-1]}, sample, run)
+            with self.assertRaisesRegex(ValueError, "differs from frozen"):
+                b.decode_trace({**row, field: {**identity, "handback_sha256": "0" * 64}}, sample, run)
 
     def test_independent_q1_has_one_physical_ticket_without_claiming_operator_passes(self):
         self.server.frozen.update(verification_policy="independent-q1", fidelity=True, strict_q1=False, tiled_prefill=False)

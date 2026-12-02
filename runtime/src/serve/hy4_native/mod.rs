@@ -123,8 +123,8 @@ impl Target for Device<'_> {
     fn last_score_dispatches(&self) -> [crate::executor::hy4_resident::ScoreDispatches; 2] {
         self.target.last_score_dispatches()
     }
-    fn last_cyclic32_dispatches(&self) -> [usize; 2] {
-        self.target.last_cyclic32_dispatches()
+    fn last_reuse_dispatches(&self) -> [crate::executor::hy4_resident::ReuseDispatches; 2] {
+        self.target.last_reuse_dispatches()
     }
 
     fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
@@ -301,6 +301,9 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         }
         if let Some(source) = &options.pack32_expert {
             identity["ordered_expert_pack32"] = source.identity();
+        }
+        if let Some(source) = &options.packed_consumer {
+            identity["reuse_consume_packed"] = source.identity();
         }
         if let Some(source) = &options.cyclic32 {
             identity["reuse_project_cyclic32"] = source.identity();
@@ -552,6 +555,7 @@ fn start(
     let expert_identity = options.ordered_expert_prefill.as_ref().map(|s| s.identity());
     let pack32_identity = options.pack32_expert.as_ref().map(|s| s.identity());
     let cyclic32_identity = options.cyclic32.as_ref().map(|s| s.identity());
+    let packed_identity = options.packed_consumer.as_ref().map(|s| s.identity());
     if let Some(identity) = &projection_identity {
         plan["ordered_projection_prefill"] = identity.clone();
     }
@@ -572,6 +576,9 @@ fn start(
     }
     if let Some(identity) = &pack32_identity {
         plan["ordered_expert_pack32"] = identity.clone();
+    }
+    if let Some(identity) = &packed_identity {
+        plan["reuse_consume_packed"] = identity.clone();
     }
     if let Some(identity) = &cyclic32_identity {
         plan["reuse_project_cyclic32"] = identity.clone();
@@ -630,6 +637,7 @@ fn start(
                 options.pp_prefill.as_ref(),
                 options.pack32_expert.as_ref(),
                 options.cyclic32.as_ref(),
+                options.packed_consumer.as_ref(),
             )
         })?;
         let draft = if let Some(draft) = options.draft {
@@ -687,7 +695,7 @@ fn start(
                     head_identity, ihc_identity,
                 ).with_dfly_proposal_head(proposal_head_identity).with_correction_graph(graph_state)
                     .with_index_scores(index_scores_identity).with_pack32_expert(pack32_identity)
-                    .with_cyclic32(cyclic32_identity))
+                    .with_reuse_selection(cyclic32_identity, packed_identity))
             })
             .transpose()?;
         if config.parallel_routed_upload || config.overlap_rank_host_verify {

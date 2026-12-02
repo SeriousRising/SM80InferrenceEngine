@@ -161,7 +161,23 @@ INDEX_SCORE_CONTROLS = {
     "mla_fidelity/fidelity.cubin": INDEX_SCORES["baseline_pool_cubin_sha256"],
     "prefill_faithful/prefill-d315dbef2bc46385.cubin": INDEX_SCORES["baseline_score_cubin_sha256"],
 }
+PACKED_CONSUMER_FLAG = "--hy4-reuse-consume-packed"
+PACKED_CONSUMER_FIELD = "reuse_consume_packed"
+PACKED_CONSUMER_CALLS = "packed_consumer_launches_by_rank"
+PACKED_CONSUMER_TICKETS = {(8128, 64): 8, (13952, 48): 16}
+PACKED_CONSUMER = {
+    "abi": "hy4-reuse-consume-packed/v1", "architecture": "sm_80",
+    "entry": "hy4_reuse_consume_packed", "scope": "ordinary_w12_prefill",
+    "manifest_sha256": "16e960b4c1e363599087a804a7e6d9be34721a643453b41c11117891349b087f",
+    "cubin_sha256": "c642a4f1add3e76af71ac5b907f2b2198abd0d1e1b00e5853ebd62c33be9572f",
+    "component_log_sha256": "729e9277a54e3a455034e32b3e0d0ec5f3a32ad7c35eacb2a0cac0216d13ee10",
+    "handback_sha256": "b1a2b50747e7bc8abfc87f9f99c9d2ef148f07a27428fef9600909418d1d2f97",
+    "control_manifest_sha256": REUSE_KV_PREFILL["manifest_sha256"],
+    "control_cubin_sha256": REUSE_KV_PREFILL["cubin_sha256"],
+    "geometry": [dict(past=past, rows=rows, heads=[32, 64]) for past, rows in PACKED_CONSUMER_TICKETS],
+}
 TARGET_SELECTIONS = {
+    PACKED_CONSUMER_FIELD: (PACKED_CONSUMER, "packed.cubin", None),
     INDEX_SCORE_FIELD: (INDEX_SCORES, "candidate.cubin", None),
     ORDERED_IHC_FIELD: (ORDERED_IHC, "candidate.cubin", None),
     ORDERED_EXPERT_FIELD: (ORDERED_EXPERT, "ordered.cubin", None),
@@ -179,6 +195,7 @@ CORRECTION_GRAPH = {"scope": "dfly2_hidden_correction", "rank": 1, "kernel_nodes
                     "dfly_cubin_sha256": PROPOSAL_HEAD["dfly_cubin_sha256"]}
 TRACE_SELECTIONS = (*TARGET_SELECTIONS, PROPOSAL_HEAD_FIELD, GRAPH_FIELD)
 TARGET_PACK_FLAGS = {
+    PACKED_CONSUMER_FIELD: (PACKED_CONSUMER_FLAG,),
     PACK32_FIELD: (PACK32_FLAG,),
     INDEX_SCORE_FIELD: (INDEX_SCORE_FLAG,),
     ORDERED_HEAD_FIELD: (ORDERED_HEAD_FLAG,),
@@ -596,6 +613,7 @@ def check_target_variant(service):
                     and any(name.startswith("moe/") and name.endswith(".cubin")
                             and pin == PACK32["w9_fidelity_cubin_sha256"] for name, pin in artifacts.items())))
                 and (field != "q1_expand_kv" or service.get("strict_q1") is True)
+                and (field != PACKED_CONSUMER_FIELD or service.get("reuse_kv_prefill") is True)
                 and (field != INDEX_SCORE_FIELD or (service.get("ordered_prefill") is True
                      and all(artifacts.get(name) == pin for name, pin in INDEX_SCORE_CONTROLS.items()))),
                 f"invalid frozen {field} identity")
@@ -687,6 +705,8 @@ def check_launch_target(options, service):
         selected = service.get(field) is not None
         for flag in flags:
             require((flag in options) == selected, f"frozen {field} selection disagrees with launch flag {flag}")
+    if PACKED_CONSUMER_FLAG in options:
+        require(int(options.get("--prefill-chunk", 64)) == 64, "packed consumer requires a 64-row prefill chunk")
     expert = launch_ordered_expert(options)
     selected = service.get(ORDERED_EXPERT_FIELD)
     require((expert is None and selected is None)
@@ -825,6 +845,11 @@ def process_info(pid, url, procfs=Path("/proc")):
         require(argv[1] == "hy4" and fidelity and not math_mode["tiled_prefill"],
                 "Pack32 requires an ordered native target")
         selected[PACK32_FIELD] = selected_target_pack(PACK32_FIELD, path(PACK32_FLAG), None, artifacts)
+    if PACKED_CONSUMER_FLAG in options:
+        require(argv[1] == "hy4" and reuse and int(flag("--prefill-chunk", 64)) == 64,
+                "packed consumer requires native W12 prefill and a 64-row chunk")
+        selected[PACKED_CONSUMER_FIELD] = selected_target_pack(
+            PACKED_CONSUMER_FIELD, path(PACKED_CONSUMER_FLAG), None, artifacts)
     if ORDERED_IHC_FLAG in options:
         require(argv[1] == "hy4" and fidelity and "--hy4-tiled-prefill" not in options,
                 "ordered iHC requires an ordered native target")
@@ -2102,6 +2127,42 @@ def checked_pack32_dispatches(row, service):
     return totals
 
 
+def packed_consumer_counts(past, rows, split):
+    dsa = PACKED_CONSUMER_TICKETS.get((past, rows), 0)
+    if not dsa:
+        return [0, 0]
+    left = sum(layer < split for layer in INDEX_SCORE_LAYERS)
+    return [2 * (layers - indexed) + dsa * indexed
+            for layers, indexed in ((split, left), (42 - split, len(INDEX_SCORE_LAYERS) - left))]
+
+
+def checked_packed_consumer_dispatches(row, service, sample):
+    selected = service.get(PACKED_CONSUMER_FIELD)
+    require(digest(row.get(PACKED_CONSUMER_FIELD)) == digest(selected),
+            "trace packed consumer selection differs from frozen launch")
+    forwards = row.get("prefill_forwards", [])
+    require(isinstance(forwards, list) and all(isinstance(step, dict) for step in forwards),
+            "invalid packed consumer tickets")
+    present = any(PACKED_CONSUMER_CALLS in step for step in forwards)
+    if selected is None and not present:
+        return None
+    split = service.get("pp_split", 22)
+    previous, end, total = 0, sample.get("cached_tokens"), [0, 0]
+    for step in forwards:
+        past, rows, ticket = (step.get(key) for key in ("past", "rows", "ticket"))
+        require(type(past) is int and past >= 0 and (end is None or past == end)
+                and type(rows) is int and 0 < rows <= (64 if selected else 1048576)
+                and type(ticket) is int and ticket > previous, "invalid packed consumer ticket geometry")
+        previous, end = ticket, past + rows
+        expected = packed_consumer_counts(past, rows, split) if selected else [0, 0]
+        require(digest(step.get(PACKED_CONSUMER_CALLS)) == digest(expected),
+                f"wrong packed consumer launch counts at {past}+{rows}")
+        total = [a + b for a, b in zip(total, expected)]
+    require(sample.get("input_tokens") is None or end == sample["input_tokens"],
+            "packed consumer tickets do not cover the prompt suffix")
+    return total
+
+
 def decode_trace(row, s, run):
     """Only the linear DFly2 verify path. Group-wide and process-wide counters cannot populate these fields."""
     require(row.get("schema") == "hy4-rounds-v1" and row.get("instance_id") == run["instance_id"]
@@ -2147,6 +2208,7 @@ def decode_trace(row, s, run):
                 "legacy batch executable disagrees with frozen verification policy")
     score_dispatches = checked_index_score_dispatches(row, service, s)
     pack32_dispatches = checked_pack32_dispatches(row, service)
+    packed_consumer_dispatches = checked_packed_consumer_dispatches(row, service, s)
     if row.get("rounds") is None:
         return ids, None
     prefix = token_ids(row["prefill_output_ids"])
@@ -2205,6 +2267,7 @@ def decode_trace(row, s, run):
     return ids, {"rounds": rounds, "verification_policy": policy, "prefill_output_tokens": len(prefix),
                  **({"index_scores_by_rank": score_dispatches} if score_dispatches is not None else {}),
                  **({PACK32_DISPATCHES: pack32_dispatches} if pack32_dispatches is not None else {}),
+                 **({PACKED_CONSUMER_CALLS: packed_consumer_dispatches} if packed_consumer_dispatches is not None else {}),
                  "source_bound_verification_build": LEGACY_BATCH_BUILD if source_bound else None,
                  "prefill_proposal_count": prefill_proposals,
                  "round_count": len(rounds), "mean_accepted_proposals": mean_field(rounds, "accepted"),
@@ -2722,6 +2785,8 @@ def summarize_run(run):
                         issues.add(str(exc))
                 elif service.get(PACK32_FIELD) is not None:
                     missing.add("request-linked Pack32 launch counts")
+                if service.get(PACKED_CONSUMER_FIELD) is not None and PACKED_CONSUMER_CALLS not in (s.get("trace") or {}):
+                    missing.add("request-linked packed consumer launch counts")
                 if target_contract and (s.get("target_mode_complete") is not True or not run.get("trace_sha256")
                         or s.get("target_mode_trace_sha256") != run["trace_sha256"]):
                     missing.add("request-linked verification policy, target arithmetic and enabled pack pins")
