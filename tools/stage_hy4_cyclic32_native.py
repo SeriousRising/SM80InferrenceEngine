@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "experiments/hy4"))
-from cyclic32_evidence import CANDIDATE, CONTROL_SHA, CUBIN_SHA, LOG_SHA, MANIFEST_SHA, SEAL, summarize
+from cyclic32_evidence import CANDIDATE, CONTROL_SHA, CUBIN_SHA, LOG_SHA, MANIFEST_SHA, PREFLIGHT_SHA, SEAL, summarize
 
 NATIVE = "8220b40817799500b814ac88e6aa0910fadfa20b212f0690b25b11478e90eed1"
 COMPONENT = "6be2e403d328037df6b17b4ae870a6f71cc11f8f9813398fcfac39c9325440ae"
@@ -121,6 +121,7 @@ def stage(controller, elf, repeat_elf, source, out):
         copy(src, campaign / f"provenance/{name}-rounds.jsonl", sha)
     copy(history / "sampled/14K-50/rounds.jsonl", campaign / "provenance/14K-trained-shapes.jsonl", SAMPLED)
     copy(raw, campaign / "provenance/cyclic32.log", LOG_SHA)
+    copy(raw.with_name("cyclic32-preflight.log"), campaign / "provenance/cyclic32-preflight.log", PREFLIGHT_SHA)
     write(campaign / "provenance/component-medians.json", evidence)
     write(campaign / "provenance/trained-geometry.json", trained)
     copy(payload / "cyclic32/candidate-manifest.json", campaign / "candidate/manifest.json", MANIFEST_SHA)

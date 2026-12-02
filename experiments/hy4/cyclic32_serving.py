@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -159,9 +160,14 @@ def run_arm(plan, name, folder, argv, trial):
                 post[request] = instance
                 save(folder / "post-request.json", post)
         finally:
+            request_error = sys.exc_info()[1]
             try:
                 if ready and proc.poll() is None:
                     native.idle_until(bench, monitor, time.monotonic() + http.DRAIN)
+            except Exception as drain_error:
+                if request_error is None:
+                    raise
+                request_error.add_note(f"Final idle check also failed: {drain_error}")
             finally:
                 try:
                     worker.stop_worker()
@@ -263,7 +269,7 @@ def replay_cyclic32_guard(archive):
         label = f"cyclic32-component-{arm}"
         run = archive / "run"
         check(read(run / f"{label}-exit.json")["returncode"] == 0, f"component flank failed: {arm}")
-        flanks[arm] = summarize(run / f"{label}.log")
+        flanks[arm] = summarize(run / f"{label}.log", ROOT / "provenance/cyclic32-preflight.log")
     return dict(handback=http.handback(archive), component_flanks=flanks)
 
 
