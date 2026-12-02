@@ -1,5 +1,6 @@
 """Run and replay an ordinary W22 DFly2 KV projection off/on/off comparison."""
 import argparse
+from math import ceil
 import os
 from pathlib import Path
 import signal
@@ -175,9 +176,13 @@ def live(plan, leg, argv):
                 out.mkdir()
                 deadline = time.monotonic() + WAVE_SECONDS
                 native.idle_until(BENCH, monitor, deadline)
+                before = time.monotonic_ns()
                 native.stage_run([sys.executable, "-B", __file__, "--client", str(leg),
                                   "--wave", workload, "--wave-out", str(out)],
                                  leg / f"{label}.log", deadline, monitor, cwd=ROOT)
+                observed = time.monotonic_ns()
+                save(out / "wave-clock.json", dict(instance=instance, wave=label, clock="CLOCK_MONOTONIC",
+                                                   before_client_ns=before, trace_observed_ns=observed))
                 native.idle_until(BENCH, monitor, time.monotonic() + 30)
         finally:
             try:
@@ -202,11 +207,19 @@ def checked_wave(plan, directory, workload, service, instance, owner_bounds):
               "C2 requests did not both reach the socket before either finished")
     saved = read(directory / "run.json")
     rows = {row["response_id"]: row for row in records(directory / "rounds.jsonl")}
-    launches = []
-    for sample, case in zip(saved["samples"], cases, strict=True):
-        check(owner_bounds[0] <= round(sample["send_monotonic_s"] * 1e9)
-              < round(sample["done_monotonic_s"] * 1e9) <= owner_bounds[1], "wave outside worker ownership")
+    launches, lanes = [], []
+    for i, (sample, case) in enumerate(zip(saved["samples"], cases, strict=True)):
+        submission = read(directory / f"lane-{i}/submission.json")
+        send, sent, done = (submission[key] for key in ("send_start_ns", "send_end_ns", "response_end_ns"))
+        check(all(type(t) is int for t in (send, sent, done))
+              and owner_bounds[0] <= send <= sent < done <= owner_bounds[1]
+              and sample["send_monotonic_s"] == send / 1e9 and sample["done_monotonic_s"] == done / 1e9,
+              "wave outside worker ownership or differs from socket timestamps")
         row = rows[sample["response_id"]]
+        resident = row["residency"]
+        check(resident["clock"] == "monotonic_ns_since_trace_open", "unknown native residency clock")
+        lanes.append(dict(send_ns=send, first_content_ns=ceil(sample["first_content_at"] * 1e9), done_ns=done,
+                          resident_start_ns=resident["start_ns"], resident_end_ns=resident["end_ns"]))
         _, decode = BENCH.decode_trace(
             row, sample | {"prompt_ids_sha256": case["prompt_ids_sha256"]}, {"service": service, **instance})
         if service.get(FIELD):
@@ -214,8 +227,25 @@ def checked_wave(plan, directory, workload, service, instance, owner_bounds):
             check([width for width, count in used if count] == ([] if workload == "c2" else [38, 39, 40]),
                   f"{workload} did not exercise its expected DFly2 projection dispatches")
             launches.append(used)
-    return dict(latency=report["latency"], residency=report["residency"], launches=launches,
+    return dict(latency=report["latency"], residency=report["residency"], launches=launches, lanes=lanes,
                 response_ids=[s["response_id"] for s in saved["samples"]])
+
+
+def wave_clock(mark, label, instance, previous_end, last_owned, lanes, origin):
+    begin, observed = mark["before_client_ns"], mark["trace_observed_ns"]
+    check(mark["clock"] == "CLOCK_MONOTONIC" and mark["instance"] == instance and mark["wave"] == label
+          and type(begin) is type(observed) is int and previous_end <= begin < observed <= last_owned
+          and observed - begin <= WAVE_SECONDS * 10**9, "HTTP waves overlap or lie outside worker ownership")
+    earliest, latest = origin
+    for lane in lanes:
+        check(begin <= lane["send_ns"] < lane["done_ns"] <= observed, "socket time lies outside its HTTP wave")
+        # Full-prompt residency starts after submission and before first content. The client
+        # reads the terminal native trace before it exits, including when SSE finishes earlier.
+        earliest = max(earliest, lane["send_ns"] - lane["resident_start_ns"])
+        latest = min(latest, lane["first_content_ns"] - lane["resident_start_ns"],
+                     observed - lane["resident_end_ns"])
+    check(earliest <= latest, "native residency cannot fit its worker and HTTP wave on the same clock")
+    return observed, (earliest, latest)
 
 
 def guard(run):
@@ -331,8 +361,11 @@ def replay(plan, archive):
         check(previous <= begin, "serving arms overlapped or were reordered")
         previous = release
         reports[arm] = {}
+        last_wave, origin = bounds[0], (begin, bounds[0])
         for label, workload in [("warmup-c1", "c1"), *schedule()]:
             result = checked_wave(plan, leg / label, workload, service, instance, bounds)
+            last_wave, origin = wave_clock(read(leg / label / "wave-clock.json"), label, instance, last_wave,
+                                           bounds[1], result["lanes"], origin)
             check(len(set(result["response_ids"])) == len(result["response_ids"])
                   and not ids.intersection(result["response_ids"]), "response ID was reused")
             ids.update(result["response_ids"])

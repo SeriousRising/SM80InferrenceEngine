@@ -13,7 +13,8 @@ SCRIPTS = ROOT / "experiments/hy4"
 sys.path.insert(0, str(SCRIPTS))
 from dfly_kv_archive import COMPONENT_INVENTORY, check, component, digest, read
 
-BASE = "9a4f6eeb62507da8be4d5adf497eb79c8cd381c8"
+RUNTIME_TREE = "5b1037489b1b5f74b881072f43afbd8a7301ae15"
+ELF_SHA256 = "9d18382c6f4a1ab672110b6ac8d958da58a36526203a25ed1313405344617363"
 GUARD_INVENTORY = "b4430e1a1a261ee8328c58c6e38eda9ac09dd10d4d8635677ae46c224876bdf5"
 LAUNCH = "50f63426747253b284f1b9b2cab5a74785676e288dd0e884ce3ffe1039c819b6"
 FLANKS_INVENTORY = "c69e5da424ed41b2eb9ad799695e927e0a056df4d5f38f004987faf87cafe94d"
@@ -53,8 +54,9 @@ def git(*args):
 
 def stage(controller, elf, repeat, out):
     revision = git("rev-parse", "HEAD")
-    check(git("rev-parse", "HEAD^") == BASE and not git("status", "--porcelain"), "expected clean selector commit")
-    check(not elf.samefile(repeat) and digest(elf) == digest(repeat) and elf.read_bytes()[:4] == b"\x7fELF",
+    check(git("rev-parse", "HEAD:runtime") == RUNTIME_TREE and not git("status", "--porcelain"),
+          "expected the clean, qualified DFly2 runtime")
+    check(not elf.samefile(repeat) and digest(elf) == digest(repeat) == ELF_SHA256 and elf.read_bytes()[:4] == b"\x7fELF",
           "independently built native ELFs differ")
     window = controller / ".local/window"
     original = window / "dfly-kv-backbone/payload"
@@ -93,6 +95,14 @@ def stage(controller, elf, repeat, out):
     write(payload / "jobs.json", {"schema": "hy4-w22-qualification/v1", "series": {
         SERIES: {"group": "serve", "min_pause": PAUSE, "rows": [JOB]}}})
     launcher = pinned(guard / "launch.py", LAUNCH).read_text()
+    launcher = replace_once(launcher, '    args = parser.parse_args()\n',
+                            '    parser.add_argument("--inventory-sha256", help="approved W22 inventory digest")\n'
+                            '    args = parser.parse_args()\n')
+    pin_line = '    pin = (ROOT / "inventory.sha256").read_text().split()[0]\n'
+    launcher = replace_once(launcher, pin_line, pin_line +
+                            '    if args.execute or args.inventory_sha256 is not None:\n'
+                            '        if args.inventory_sha256 != pin or pin != jobs.sha(PAYLOAD / "inventory.json"):\n'
+                            '            parser.error("approved inventory digest is missing or differs")\n')
     launcher = replace_once(launcher, '    if group == "trained":\n',
                             '    if group == "serve":\n'
                             '        command = [PAYLOAD / "serve/dfly_kv_serving.py", "--replay", run.parent]\n'
@@ -138,7 +148,8 @@ def stage(controller, elf, repeat, out):
     with archive.open("xb") as f:
         subprocess.run(["git", "-C", ROOT, "archive", "--format=tar", revision], stdout=f, check=True)
     write(serve / "release.json", {
-        "controller_base": BASE, "source_commit": revision, "source_tree": git("rev-parse", "HEAD^{tree}"),
+        "controller_base": git("rev-parse", "HEAD^"), "source_commit": revision, "source_tree": git("rev-parse", "HEAD^{tree}"),
+        "runtime_tree": RUNTIME_TREE,
         "source_tar_sha256": digest(archive), "elf_sha256": digest(elf),
         "reproduced_elf_sha256": digest(repeat), "cargo_lock_sha256": digest(ROOT / "runtime/Cargo.lock"),
         "cargo": subprocess.check_output(["cargo", "--version"], text=True).strip(),
