@@ -135,15 +135,33 @@ def assess(matrix_path, pin, run, reference_path=None):
     stages = matrix["selections"][selection["select"]]
     bench.require(selection["plan_sha256"] == pin and selection["stages"] == stages,
                   "run differs from the frozen selection")
-    reference = bench.read_json(reference_path) if reference_path else None
-    if reference:
-        bench.require(reference["schema"] == "hy4-greedy-reference-v1" and
+    reference = None
+    reference_digest = None
+    verified_replies = {}
+    if reference_path is not None:
+        raw = reference_path.read_bytes()
+        reference_digest = bench.sha(raw)
+        reference = json.loads(raw)
+        trusted = matrix["files"].get("reference.json")
+        bench.require(trusted is None or reference_digest == trusted,
+                      "CPU reference differs from the frozen matrix snapshot")
+        bench.require(reference["schema"] in ("hy4-greedy-reference-v1", "hy4-greedy-replies/v2") and
                       reference["checkpoint"] == [bench.MODEL, bench.REVISION] and
                       reference["tokenizer"] == [bench.TOKENIZER, bench.TOKENIZER_REV] and
                       reference["target_head"] == "native-bf16" and
                       reference["source"].startswith("cpu-bf16-production-hf-chunk64-terminal-q1-greedy-v1 ") and
                       reference["weight_evidence_sha256"] == RELEASE_SHARDS_SHA256,
                       "expected an independent normal-served CPU reference")
+        if reference["schema"] == "hy4-greedy-replies/v2":
+            bench.require(trusted == reference_digest, "verified reply snapshot must be pinned by the matrix")
+            verified_replies = reference["replies"]
+            seals = reference["case_receipts"]
+            bench.require(verified_replies.keys() == seals.keys() == reference["cases"].keys()
+                          and all(re.fullmatch(r"[0-9a-f]{64}", sha) for sha in seals.values())
+                          and all(reply["finish_reason"] in ("stop", "length")
+                                  and re.fullmatch(r"[0-9a-f]{64}", reply["utf8_sha256"])
+                                  for reply in verified_replies.values()),
+                          "incomplete independent CPU reply snapshot")
     records, epochs = [], set()
     for stage in stages:
         leg = run / stage["id"]
@@ -188,21 +206,29 @@ def assess(matrix_path, pin, run, reference_path=None):
                         seen.add(response_id)
                         temp = call["body"]["temperature"]
                         parity = None
+                        text_equal = None
+                        finish_equal = None
                         if name.startswith("decode-") and temp == 0 and reference:
                             key = bench.reference_key({"prompt_ids_sha256": call["prompt_ids_sha256"],
                                                        "parameters": call["body"]})
                             expected = reference["cases"].get(key)
                             if expected is not None:
                                 parity = bench.token_ids(expected) == result["output_ids"]
+                            if key in verified_replies:
+                                reply = verified_replies[key]
+                                text_equal = bench.sha(result["content"].encode("utf-8")) == reply["utf8_sha256"]
+                                finish_equal = result["finish_reason"] == reply["finish_reason"]
                         needs_reference = name.startswith("decode-") and temp == 0
                         records.append({"stage": stage["id"], "workload": name, "rep": rep, "lane": lane,
                                         "domain": call["answer_kind"], "temperature": temp,
                                         "response_id": response_id, "request_sha256": call["request_sha256"],
                                         "completion_tokens": result["completion_tokens"], "quality_passed": quality,
                                         "greedy_ids_equal": parity, "greedy_reference_required": needs_reference,
-                                        "passed": quality and (not needs_reference or parity is True)})
+                                        "greedy_text_equal": text_equal, "greedy_finish_equal": finish_equal,
+                                        "passed": quality and (not needs_reference or
+                                            (parity is True and text_equal is True and finish_equal is True))})
     return {"plan_sha256": pin, "selection": selection["select"],
-            "reference_sha256": bench.file_digest(reference_path) if reference_path else None,
+            "reference_sha256": reference_digest,
             "passed": bool(records) and all(row["passed"] for row in records), "samples": records}
 
 
