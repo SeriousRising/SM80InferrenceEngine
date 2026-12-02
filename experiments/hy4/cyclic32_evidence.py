@@ -1,6 +1,7 @@
 """Derive cyclic32 comparisons from the six raw orders on each physical card."""
 
 import argparse
+import hashlib
 import itertools
 import json
 import math
@@ -11,6 +12,7 @@ CONTROL = "hy4_reuse_project"
 SLAB32 = "hy4_reuse_project_slab32_v1"
 CANDIDATE = "hy4_reuse_project_cyclic32"
 LOG_SHA = "071e608e1b79fe153752d26f25c26c663370d65c7a8e0a457cdc91b62c8230bc"
+PREFLIGHT_SHA = "7c4efef714aaf510ce371b14b0f27849c80e9cfd687a6d32359f281fd181f87f"
 MANIFEST_SHA = "0e46577ff789982a68744eb426671bc99a6158e14b117d5e070f75c42b67f00e"
 CUBIN_SHA = "593c9f64761717fd3e4c2b3c0bf03bb2f28b38dbc234cf9b9759a75078686945"
 CONTROL_SHA = "ec13198315983a671b939939a1d4371bab30db42ffb9627e47956eeddf75db4d"
@@ -52,7 +54,10 @@ def scope(events, stripes):
                 stripe_pairs=stripes * 6, order=orders)
 
 
-def summarize(path):
+def summarize(path, preflight=None):
+    dry = (preflight or path.with_name("cyclic32-preflight.log")).read_bytes()
+    require(hashlib.sha256(dry).hexdigest() == PREFLIGHT_SHA, "component launch plan differs")
+    planned = {r["case"]: r for r in map(json.loads, dry.splitlines()) if "slabs" in r}
     records = [json.loads(line) for line in path.read_bytes().splitlines()]
     header = records[0]
     require(header["mode"] == "cuda" and header["inventory_sha256"] == SEAL
@@ -73,11 +78,16 @@ def summarize(path):
             continue
         card, name = row["ordinal"], row["case"]
         heads, rows, past = (row[k] for k in ("heads", "rows", "past"))
+        expected = planned.get(name)
+        require(expected is not None and (heads, rows, past) == (
+            expected["heads"], expected["rows"], expected["past"]), f"{name}: ticket differs from launch plan")
         require(name not in results[card] and row["strict_alias_words_per_arm"] == rows * heads * 256,
                 "strict consumer coverage differs")
         stripes = 0
         per_slab = []
-        for slab in row["slabs"]:
+        for slab, geometry in zip(row["slabs"], expected["slabs"], strict=True):
+            require(all(slab.get(key) == value for key, value in geometry.items()),
+                    f"{name}: slab layout or per-arm projection dispatch differs from launch plan")
             count = slab["count"]
             stripe_count = math.ceil(heads / slab["stripe"])
             words_per_arm = slab["union"] * heads * 448
@@ -97,7 +107,7 @@ def summarize(path):
                     f"14K component regressed on card {card}: {name}")
         results[card][name] = dict(past=past, rows=rows, heads=heads, slabs=per_slab,
                                    strict_alias_words=row["strict_alias_words_per_arm"], full=full)
-    require(set(results[0]) == set(results[1]) and len(results[0]) == 34
+    require(set(results[0]) == set(results[1]) == set(planned) and len(planned) == 34
             and INDEXED_14K <= results[0].keys()
             and {r["ordinal"] for r in records if r.get("case") == "w18-raw-adversarial"
                  and r["checked_words_per_arm"] == 90496} == {0, 1}, "incomplete raw/component coverage")
@@ -107,5 +117,6 @@ def summarize(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--preflight", type=Path, help="sealed component geometry, by default beside the log")
     args = parser.parse_args()
-    print(json.dumps(summarize(args.log), indent=2))
+    print(json.dumps(summarize(args.log, args.preflight), indent=2))

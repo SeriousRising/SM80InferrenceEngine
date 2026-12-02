@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -145,12 +146,19 @@ def run_arm(plan, name, folder, argv):
                 post[request] = instance
                 save(folder / "post-request.json", post)
         finally:
-            if ready and proc.poll() is None:
-                native.idle_until(bench, monitor, time.monotonic() + http.DRAIN)
+            request_error = sys.exc_info()[1]
             try:
-                worker.stop_worker()
+                if ready and proc.poll() is None:
+                    native.idle_until(bench, monitor, time.monotonic() + http.DRAIN)
+            except Exception as drain_error:
+                if request_error is None:
+                    raise
+                request_error.add_note(f"Final idle check also failed: {drain_error}")
             finally:
-                native.scoped_stop(proc)
+                try:
+                    worker.stop_worker()
+                finally:
+                    native.scoped_stop(proc)
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline and (native.listener() is not None or native.compute_owners()):
         time.sleep(.25)
@@ -257,7 +265,7 @@ def main():
         for arm in ("before", "after"):
             label = f"cyclic32-component-{arm}"
             check(read(run / f"{label}-exit.json")["returncode"] == 0, f"component flank failed: {arm}")
-            flanks[arm] = summarize(run / f"{label}.log")
+            flanks[arm] = summarize(run / f"{label}.log", ROOT / "provenance/cyclic32-preflight.log")
         print(json.dumps(dict(result, handback=http.handback(args.replay), component_flanks=flanks), indent=2))
         return
     root = args.run.resolve()
