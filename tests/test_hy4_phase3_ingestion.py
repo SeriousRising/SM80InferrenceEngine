@@ -207,7 +207,7 @@ class RetainedReplayTests(unittest.TestCase):
     def test_historical_seed_replays_byte_for_byte_and_w20_is_not_a_frozen_matrix_measurement(self):
         result = baseline.assemble(baseline.Archive(self.root))
         encoded = profile_b.encode(result)
-        self.assertEqual(encoded, Path("baselines/hy4-flash-baseline-cmp170hx.json").read_bytes())
+        self.assertEqual(bench.sha(encoded), "63d8b5399dcd5647e6a740c03eeed9dbf37188d7680ce5c52a7cbc21440945c3")
         self.assertEqual(result["counts"]["original_matrix_cells_with_frozen_metrics"], 0)
         self.assertIn("W20-routes-01-a-plain-q1-off/c1-short", result["observations"])
         self.assertEqual(result["processes"]["W20-routes-01-a-plain-q1-off"]["elf_sha256"], profile_b.ELF)

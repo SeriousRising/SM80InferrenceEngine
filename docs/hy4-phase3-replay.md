@@ -1,6 +1,8 @@
 # Replay the frozen Hy4 Phase 3 baseline
 
-`tools/assemble_hy4_baseline.py` replays the accepted W17 baseline and can add captures from an explicit list of authenticated controller windows. The archive stays read-only. Write the next baseline to a fresh private path, run the same command with `--check`, and review the diff against `baselines/hy4-flash-baseline-cmp170hx.json` before publishing. An invocation without new evidence options reproduces the accepted seed.
+`tools/assemble_hy4_baseline.py` reproduces the published W17 baseline from the historical seed and the pinned physical acquisitions. Use `--seed-only` to reproduce the original 159-request seed. Supplying acquisition arguments replays the exact list supplied. Include every acquisition intended for the next baseline, write to a fresh private path, rerun with `--check`, and review the diff before publishing.
+
+The first original Profile B C1 greedy k0 acquisition contributed six zero-cache requests. All 408 output IDs, response bytes and finish reasons matched their independent CPU references. Median time to first content was 10.387 s, median full response time was 57.094 s and median output rate after first content was 1.413 tokens/s. Native round timing, expert counts and calibrated bandwidth require a separate observation.
 
 ## Reuse the grouped v4 HTTP captures
 

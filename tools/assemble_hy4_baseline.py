@@ -36,6 +36,11 @@ GROUPED = "window/grouped-domains-v4"
 CPU = "w16-cpu-reference"
 W81 = "window/w21-long/physical-81k-from-calibration/receipts/physical-81k-from-calibration-ae6abe479fa0.nijx7G1F"
 FROZEN_ELF = "7292a227186d07c69d37c88e4549d1eb3530a4094102464dd883bf346a768418"
+# Acquisition directory, bundle and digest of the archive-relative source hashes used by the replay.
+PUBLISHED_PROFILE_B = {
+    "window/continued-qualification/frozen-b-clock-phase3-b-c1-greedy-k0/phase3-b-c1-greedy-k0-p78z6__9": (
+        "window/phase3-b-extended-clock", "122c091f04b55e8b72d83a804dd802c76a9778dc1978fa6dda2f9ae949453b8d"),
+}
 WINDOW_PINS = {
     "16": "99a50fb83b696ab1dcbe692c8224d8208771de5f82b4e5f7dda890fa07d5bdc7",
     "17": "8ecc282dc65adc8ec1bbcc55737742742f48094dcbfb0ff60f4e8b53222a421a",
@@ -921,6 +926,7 @@ def main(argv=None):
     parser.add_argument("--archive-root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--check", action="store_true", help="compare against the existing output without writing")
+    parser.add_argument("--seed-only", action="store_true", help="reproduce the original W17 archive seed")
     parser.add_argument("--phase3-evidence-root", type=Path, help="private root for additional campaign evidence")
     parser.add_argument("--grouped-run", type=Path, action="append", default=[],
                         help="retained grouped v4 desktop acquisition, in physical order")
@@ -940,13 +946,24 @@ def main(argv=None):
         parser.error("provide both --profile-b-cpu-attempt and --profile-b-cpu-attempt-sha256")
     if (args.profile_b_run or args.profile_b_cpu_attempt) and not args.profile_b_bundle:
         parser.error("provide --profile-b-bundle with any Profile B acquisition or CPU attempt")
+    explicit = bool(args.grouped_run or args.cpu_attempt or args.profile_b_bundle)
+    if explicit and args.seed_only:
+        parser.error("--seed-only cannot include additional acquisitions or CPU attempts")
+    published = not args.seed_only and not explicit
     try:
         archive = Archive(args.archive_root)
         report = assemble(archive)
+        if published:
+            args.profile_b_run = [archive.root / name for name in PUBLISHED_PROFILE_B]
+            args.profile_b_bundle = sorted({archive.root / b for b, _ in PUBLISHED_PROFILE_B.values()})
         if args.grouped_run or args.cpu_attempt or args.profile_b_bundle:
             from tools.ingest_hy4_phase3 import ingest
 
             ingest(report, archive, args)
+        if published:
+            for name, (_, pin) in PUBLISHED_PROFILE_B.items():
+                evidence = {path: digest for path, digest in archive.sources.items() if path.startswith(name + "/")}
+                bench.require(bench.digest(evidence) == pin, f"published acquisition evidence differs: {name}")
         encoded = (json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
         if args.check:
             bench.require(args.output.read_bytes() == encoded, "baseline differs from offline assembly")
