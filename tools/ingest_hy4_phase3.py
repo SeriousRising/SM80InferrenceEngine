@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
+import re
 import sys
 from uuid import UUID
 
@@ -24,6 +25,7 @@ CPU_ROOT = "window/real-domains"
 ORACLE_METHOD = "cpu-bf16-production-hf-chunk64-terminal-q1-greedy-v1"
 ORACLE_SOURCE = "088bd3ea6906c0ce6d394006ef4fd9d219cb27ab885c751d1eab1fc4d0a31321"
 HISTORICAL_ORACLE_SOURCE = "2f9b367af639f557e0984d168ba458961fbc1ff160bdeea824c1203f743529ef"
+COMPILED_PROFILE_B_ORACLE_SOURCE = "7542502e565208c1ec690bec338027fb7126949468ab2bbc244558d305b3c456"
 EXPECTED_RIG_COLUMNS = ("index,uuid,pci.bus_id,pci.device_id,compute_cap,memory.total,power.limit,"
                         "pcie.link.gen.max,pcie.link.width.max,driver_version")
 CARDS = (
@@ -180,13 +182,22 @@ def verify_cpu_steps(case, prompt, ids):
                 and step["absolute_logit_row"] == (None if token is None else past + len(query) - 1)
                 and step.get("full_logits_shape") == (None if token is None else [1, 1, bench.VOCAB]),
                 "CPU prefill or autoregressive Q1 steps differ from the sealed continuation")
+        signatures = [step.get("hidden_sha256_le_bf16")]
+        if token is not None:
+            signatures.append(step.get("last_row_sha256_le_f32"))
+        require(all(isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin) for pin in signatures),
+                "CPU continuation has an invalid per-step signature")
         past += len(query)
 
 
 def profile_b_replies(evidence, works, codec, attempt, attempt_pin, *, historical=False):
     planned = greedy_cases(works)
     raw = evidence.load(attempt, attempt_pin)
-    proof, identity = oracle_identity(raw, HISTORICAL_ORACLE_SOURCE if historical else ORACLE_SOURCE)
+    expected = HISTORICAL_ORACLE_SOURCE if historical else ORACLE_SOURCE
+    if not historical and raw["case_oracle_sha256"] == COMPILED_PROFILE_B_ORACLE_SOURCE:
+        require(raw.get("compiled_experts") is True, "compiled Profile B CPU receipt must select the compiled oracle")
+        expected = COMPILED_PROFILE_B_ORACLE_SOURCE
+    proof, identity = oracle_identity(raw, expected)
     rows = [row for row in raw["cases"] if row["profile"] == "B"] if historical else raw["cases"]
     keys = {row["reference_key"] for row in rows}
     require(len(keys) == len(rows) and keys <= planned.keys(), "CPU receipt contains unexpected Profile B requests")
@@ -197,16 +208,20 @@ def profile_b_replies(evidence, works, codec, attempt, attempt_pin, *, historica
         key = row["reference_key"]
         name, call = planned[key]
         pin = row["case_receipt"]["sha256"]
+        require(isinstance(pin, str), "Profile B CPU seal requires a detached SHA-256")
         seal = evidence.load(attempt.parent / "reference.cases" / f"{key}.json", pin)
         case = seal["case"]
         prepared = cpu_prepared(codec, works[name]["spec"], call, k=5 if historical else 0)
         prepared_file = f"B-{call['repetition']}.json" if historical else f"{key}.json"
-        require(evidence.load(attempt.parent / "prepared" / prepared_file, case["prepared"]["sha256"]) == prepared,
+        prepared_pin = case["prepared"]["sha256"]
+        require(isinstance(prepared_pin, str)
+                and evidence.load(attempt.parent / "prepared" / prepared_file, prepared_pin) == prepared,
                 "independent CPU prepared request differs from the frozen Profile B body")
         ids = bench.token_ids(case["generated_ids"])
         finish = case["finish_reason"]
         require(seal["method"] == ORACLE_METHOD and seal["case_oracle_sha256"] == identity
                 and seal["oracle"] == proof and all(row[k] == v for k, v in case.items())
+                and case["reference_key"] == key and case["status"] == "verified"
                 and case["profile"] == "B" and case["cell"] == name and case["lane"] == call["lane"]
                 and case["rep"] == call["repetition"] and case["input_tokens"] == call["input_tokens"]
                 and case["pinned_prompt_reproduced"] is True and case["prompt_ids_sha256"] == call["prompt_ids_sha256"]
@@ -882,12 +897,12 @@ def ingest(report, archive, args):
             require(snapshot["cases"].keys() == b_refs.keys()
                     and all(ref == (snapshot["cases"][key], snapshot["replies"][key], snapshot["case_receipts"][key])
                             for key, ref in b_refs.items()), "Profile B snapshot differs from authenticated CPU replies")
-        if args.profile_b_cpu_attempt:
+        for attempt, pin in zip(args.profile_b_cpu_attempt, args.profile_b_cpu_attempt_sha256, strict=True):
             require(extended is not None, "Profile B CPU replies require the pinned extended matrix")
-            more = profile_b_replies(evidence, extended[-1], codec, args.profile_b_cpu_attempt,
-                                     args.profile_b_cpu_attempt_sha256)
+            more = profile_b_replies(evidence, extended[-1], codec, attempt, pin)
             for key, ref in more.items():
-                require(b_refs.get(key, ref)[:2] == ref[:2], "independent CPU continuation changed a frozen reply")
+                require(b_refs.get(key, ref)[:2] == ref[:2],
+                        f"independent CPU continuation changed a frozen reply: {key}")
                 b_refs.setdefault(key, ref)
         for run in args.profile_b_run:
             pin = evidence.load(run / "locations.json")["manifest_sha256"]
@@ -907,8 +922,11 @@ def ingest(report, archive, args):
                                        independent_cpu_greedy_cases_checked=len(b_refs),
                                        independent_cpu_greedy_cases_missing=len(planned) - len(b_refs),
                                        independent_cpu_case_seals={key: ref[2] for key, ref in sorted(b_refs.items())})
-                if args.profile_b_cpu_attempt:
-                    campaign_report["independent_cpu_continuation"] = evidence.name(args.profile_b_cpu_attempt)
+                continuations = list(dict.fromkeys(evidence.name(attempt) for attempt in args.profile_b_cpu_attempt))
+                if len(continuations) == 1:
+                    campaign_report["independent_cpu_continuation"] = continuations[0]
+                elif continuations:
+                    campaign_report["independent_cpu_continuations"] = continuations
             report["profile_b_concurrency_campaign"] = campaign_report
         epochs = [arm["epoch"] for arm in grouped_arms + b_arms]
         require(len(epochs) == len(set(epochs)), "same process epoch appears in multiple physical captures")

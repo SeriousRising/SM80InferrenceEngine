@@ -239,24 +239,29 @@ class Checkpoint:
         data = self._bytes(info.shard, start, size) if size else b""
         return np.frombuffer(data, dtype=dtype).reshape(shape)
 
+    def nvfp4_parts(self, name: str, expert: int | None = None):
+        info = self.info(name)
+        if (info.dtype != "U8" or len(info.shape) != (2 if expert is None else 3)
+                or not name.endswith(".weight")):
+            raise ValueError(f"expected a single NVFP4 matrix for {name}")
+        scale, global_scale = name + "_scale", name + "_scale_2"
+        if self.info(scale).dtype != "F8_E4M3" or self.info(global_scale).dtype != "F32":
+            raise ValueError(f"invalid NVFP4 scale dtype for {name}")
+        if self.info(global_scale).shape != info.shape[:-2]:
+            raise ValueError(f"invalid NVFP4 global scale shape for {name}")
+        if expert is None:
+            gain = self.raw(global_scale).item()
+        else:
+            if global_scale not in self.expert_scales:
+                self.expert_scales[global_scale] = self.raw(global_scale)
+            gain = self.expert_scales[global_scale][expert]
+        return self.raw(name, expert), self.raw(scale, expert), gain
+
     def tensor(self, name: str, expert: int | None = None) -> np.ndarray:
         """Return a tensor in FP32 (I32 maps stay integers). An expert index slices axis zero."""
         info = self.info(name)
         if info.dtype == "U8":
-            if len(info.shape) != (2 if expert is None else 3) or not name.endswith(".weight"):
-                raise ValueError(f"expected a single NVFP4 matrix for {name}")
-            scale, global_scale = name + "_scale", name + "_scale_2"
-            if self.info(scale).dtype != "F8_E4M3" or self.info(global_scale).dtype != "F32":
-                raise ValueError(f"invalid NVFP4 scale dtype for {name}")
-            if self.info(global_scale).shape != info.shape[:-2]:
-                raise ValueError(f"invalid NVFP4 global scale shape for {name}")
-            if expert is None:
-                gain = self.raw(global_scale).item()
-            else:
-                if global_scale not in self.expert_scales:
-                    self.expert_scales[global_scale] = self.raw(global_scale)
-                gain = self.expert_scales[global_scale][expert]
-            return dequantize_nvfp4(self.raw(name, expert), self.raw(scale, expert), gain)
+            return dequantize_nvfp4(*self.nvfp4_parts(name, expert))
         if expert is not None:
             raise ValueError(f"unexpected expert index for {name}")
         if info.dtype == "F8_E4M3":

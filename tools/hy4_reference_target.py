@@ -85,16 +85,21 @@ def trace_projections(attention, prefix, outputs):
 class ExpertMatrix(nn.Module):
     """The upstream eager expert loop indexes just one expert's matrix at a time."""
 
-    def __init__(self, weights, prefix, projections, dtype):
+    def __init__(self, weights, prefix, projections, dtype, decode_expert=None):
         super().__init__()
         self.weights, self.prefix, self.projections = weights, prefix, projections
-        self.dtype = dtype
+        self.dtype, self.decode_expert = dtype, decode_expert
 
     def __getitem__(self, expert_id):
-        matrices = [
-            torch.from_numpy(self.weights.tensor(f"{self.prefix}.{p}.weight", int(expert_id))).to(self.dtype)
-            for p in self.projections
-        ]
+        matrices = []
+        for projection in self.projections:
+            name = f"{self.prefix}.{projection}.weight"
+            expert = int(expert_id)
+            if self.decode_expert is None:
+                matrix = torch.from_numpy(self.weights.tensor(name, expert)).to(self.dtype)
+            else:
+                matrix = self.decode_expert(*self.weights.nvfp4_parts(name, expert))
+            matrices.append(matrix)
         return torch.cat(matrices) if len(matrices) > 1 else matrices[0]
 
 
@@ -155,11 +160,14 @@ class TargetState:
 
 
 class Target:
-    def __init__(self, weights: Checkpoint, arithmetic="fp32", math_contract="production"):
+    def __init__(self, weights: Checkpoint, arithmetic="fp32", math_contract="production", *, decode_expert=None):
         for module, expected in SOURCE_DIGESTS.items():
             if hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest() != expected:
                 raise ValueError(f"install huggingface/transformers at {TRANSFORMERS_SHA} for this oracle")
         self.weights = weights
+        self.decode_expert = decode_expert
+        if decode_expert is not None and arithmetic != "bf16":
+            raise ValueError("the compiled expert decoder requires BF16")
         if math_contract not in MATH_VERSIONS:
             raise ValueError(f"unknown Hy4 math contract {math_contract}")
         self.math_contract = math_contract
@@ -193,8 +201,9 @@ class Target:
             experts = layer.mlp.experts
             source = prefix + "mlp.experts"
             del experts.gate_up_proj, experts.down_proj
-            experts.gate_up_proj = ExpertMatrix(self.weights, source, ("gate_proj", "up_proj"), self.dtype)
-            experts.down_proj = ExpertMatrix(self.weights, source, ("down_proj",), self.dtype)
+            experts.gate_up_proj = ExpertMatrix(self.weights, source, ("gate_proj", "up_proj"), self.dtype,
+                                               self.decode_expert)
+            experts.down_proj = ExpertMatrix(self.weights, source, ("down_proj",), self.dtype, self.decode_expert)
             if self.weights.fetch_missing:
                 experts.register_forward_pre_hook(
                     lambda mod, args: self.weights.prefetch_experts(source, args[1].numpy())

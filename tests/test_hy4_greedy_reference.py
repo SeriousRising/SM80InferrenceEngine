@@ -229,6 +229,21 @@ class GreedyReference(unittest.TestCase):
         self.assertEqual(reference["cases"], {p0["reference_key"]: self.ids, p1["reference_key"]: self.ids})
         self.assertEqual(reference["case_receipts"][p0["reference_key"]], b.sha(original))
 
+    def test_compiled_experts_require_normal_and_bind_distinct_resume_identity(self):
+        code, loads, _ = self.command("--compiled-experts", execute=False)
+        self.assertEqual((code, loads), (1, 0))
+        code, loads, report = self.command("--compiled-experts", normal=True, execute=False)
+        self.assertEqual((code, loads, report["compiled_experts"]), (0, 0, True))
+
+        code, _, result = self.command("--compiled-experts", normal=True)
+        self.assertEqual((code, result["verified_cases"]), (0, 1))
+        saved = b.read_json(self.receipt)
+        self.assertIn("tools/hy4_reference_expert_decode.py", saved["source_sha256"])
+        self.output.unlink()
+        code, _, result = self.command("--receipt", str(self.dir / "serial-receipt.json"), normal=True)
+        self.assertEqual((code, result["verified_cases"]), (1, 0))
+        self.assertFalse(self.output.exists())
+
     def test_stepwise_cap_and_nonfinite_query(self):
         calls = []
         logits = np.zeros((1, 1, b.VOCAB), dtype=np.float32)

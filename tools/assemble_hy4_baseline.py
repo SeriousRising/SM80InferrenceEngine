@@ -938,14 +938,17 @@ def main(argv=None):
                         help="pinned original Profile B bundle (repeat to include multiple versions)")
     parser.add_argument("--profile-b-run", type=Path, action="append", default=[],
                         help="retained original Profile B desktop acquisition")
-    parser.add_argument("--profile-b-cpu-attempt", type=Path,
-                        help="trusted Profile B CPU receipt beside its prepared and reference.cases directories")
-    parser.add_argument("--profile-b-cpu-attempt-sha256", help="detached digest of --profile-b-cpu-attempt")
+    parser.add_argument("--profile-b-cpu-attempt", type=Path, action="append", default=[],
+                        help="trusted Profile B CPU receipt beside prepared and reference.cases (repeatable)")
+    parser.add_argument("--profile-b-cpu-attempt-sha256", action="append", default=[],
+                        help="one detached digest per --profile-b-cpu-attempt, in the same order")
     args = parser.parse_args(argv)
     if bool(args.cpu_attempt) != bool(args.cpu_attempt_sha256):
         parser.error("provide both --cpu-attempt and --cpu-attempt-sha256")
-    if bool(args.profile_b_cpu_attempt) != bool(args.profile_b_cpu_attempt_sha256):
-        parser.error("provide both --profile-b-cpu-attempt and --profile-b-cpu-attempt-sha256")
+    if len(args.profile_b_cpu_attempt) != len(args.profile_b_cpu_attempt_sha256):
+        parser.error("provide one --profile-b-cpu-attempt-sha256 for each --profile-b-cpu-attempt")
+    if any(re.fullmatch(r"[0-9a-f]{64}", pin) is None for pin in args.profile_b_cpu_attempt_sha256):
+        parser.error("each --profile-b-cpu-attempt-sha256 must be a lowercase SHA-256 digest")
     if (args.profile_b_run or args.profile_b_cpu_attempt) and not args.profile_b_bundle:
         parser.error("provide --profile-b-bundle with any Profile B acquisition or CPU attempt")
     explicit = bool(args.grouped_run or args.cpu_attempt or args.profile_b_bundle)

@@ -27,6 +27,8 @@ its argmax afterwards. The final EOS or cap ends the chain.
 on the last chunk and each cached decode, and up to 512 cached inputs. Each
 completed case is sealed in OUTPUT-stem.cases. Resume with the same output and
 a fresh --receipt; completed cases are reused and unfinished cases replay.
+--compiled-experts uses a CPU Numba unpacker for the same BF16 expert weights
+under --normal-served. Keep its receipts separate from the serial oracle.
 
 Only complete agreeing cases enter the bench_hy4 --reference JSON. Per-case
 receipts include the observed IDs and all conditional argmax IDs, including on
@@ -175,7 +177,7 @@ def index_run(run):
 
 
 class CpuOracle:
-    def __init__(self, checkpoint, threads):
+    def __init__(self, checkpoint, threads, *, compiled_experts=False):
         os.environ["USE_HUB_KERNELS"] = "NO"
         os.environ["TORCH_COMPILE_DISABLE"] = "0"  # same production setup as reference_hy4.main
         import torch
@@ -183,10 +185,14 @@ class CpuOracle:
         from tools.hy4_reference_provenance import cpu_provenance
         from tools.hy4_reference_target import Target
 
+        decode_expert = None
+        if compiled_experts:
+            from tools.hy4_reference_expert_decode import decode_bf16, numba
+            decode_expert = decode_bf16
         torch.set_num_threads(threads)
         weights = oracle.Checkpoint(checkpoint, verify=True)
         with torch.device("cpu"):
-            self.target = Target(weights, "bf16", "production")
+            self.target = Target(weights, "bf16", "production", decode_expert=decode_expert)
         c = self.target.config
         require((c.num_hidden_layers, c.vocab_size, c.eos_token_id) == (42, bench.VOCAB, EOS), "wrong Hy4 target shape")
         self.proof = {"weight_provenance": weights.provenance, "checkpoint_revision": weights.revision,
@@ -195,6 +201,9 @@ class CpuOracle:
                       "math_version": oracle.MATH_VERSIONS["production"], "arithmetic": "bf16", "target_layers": 42,
                       "draft_layers": 0, "lm_head_compute_dtype": "float32",
                       "cpu_provenance": cpu_provenance("bf16", "production")}
+        if compiled_experts:
+            self.proof["expert_decode"] = {"implementation": "cpu-numba-group16-bf16-v1",
+                                          "numba_version": numba.__version__}
 
     def logits(self, tokens):
         import torch
@@ -434,7 +443,7 @@ def prepare_batch(args, report):
     return pending
 
 
-def verify_batch(args, pending, report, receipt):
+def verify_batch(args, pending, report, receipt, oracle_factory=CpuOracle):
     bench.write_json(receipt, report)
     require(args.checkpoint is not None, "execution requires --checkpoint")
     names = ["reference_hy4.py", "reference_layer0.py", "hy4_reference_target.py", "hy4_reference_weights.py",
@@ -443,6 +452,8 @@ def verify_batch(args, pending, report, receipt):
         from tools.hy4_reference_schedule import CACHE_SOURCES
         names.append("hy4_reference_schedule.py")
         report["transformers_schedule_source_sha256"] = CACHE_SOURCES
+    if args.compiled_experts:
+        names.append("hy4_reference_expert_decode.py")
     report["source_sha256"] = {str(p.relative_to(ROOT)): bench.file_digest(p) for p in
                                [Path(__file__).resolve(), Path(bench.__file__).resolve(), *(ROOT / "tools" / n for n in names)]}
     report["checkpoint_directory"] = str(args.checkpoint.resolve())
@@ -451,7 +462,7 @@ def verify_batch(args, pending, report, receipt):
         report["available_memory_bytes"] = memory_available()
         require(report["available_memory_bytes"] >= 4 * 1024**3, "normal inference requires 4 GiB of available host memory")
     bench.write_json(receipt, report)
-    oracle = CpuOracle(args.checkpoint, args.threads)
+    oracle = oracle_factory(args.checkpoint, args.threads, compiled_experts=args.compiled_experts)
     proof = report["oracle"] = oracle.proof
     require(proof["weight_provenance"] == FULL and proof["checkpoint_revision"] == bench.REVISION and
             proof["weight_evidence_sha256"] == RELEASE_SHARDS_SHA256 and proof["shard_count"] == 50,
@@ -501,7 +512,7 @@ def verify_batch(args, pending, report, receipt):
         bench.write_json(receipt, report)
 
 
-def execute(args):
+def execute(args, oracle_factory=None):
     dry = not args.execute
     stepwise = args.stepwise or args.normal_served
     report = {"schema": "hy4-greedy-verification-v1", "method": METHOD, "dry_run": dry, "status": "running",
@@ -516,6 +527,9 @@ def execute(args):
         from tools.hy4_reference_schedule import NORMAL_CHUNK, NORMAL_LIMIT
         report.update(method=NORMAL, prefill_chunk_size=NORMAL_CHUNK, max_cached_tokens=NORMAL_LIMIT,
                       lm_head_schedule="one FP32 row on the final prefill chunk and each cached decode")
+    require(not args.compiled_experts or args.normal_served, "--compiled-experts requires --normal-served")
+    if args.compiled_experts:
+        report["compiled_experts"] = True
     receipt = None
     if not dry:
         require(args.output is not None, "execution requires --output")
@@ -530,7 +544,7 @@ def execute(args):
     try:
         pending = prepare_batch(args, report)
         if pending:
-            verify_batch(args, pending, report, receipt)
+            verify_batch(args, pending, report, receipt, oracle_factory or CpuOracle)
     except ERRORS as err:
         report["errors"].append(str(err))
         for row in report["cases"]:
@@ -565,7 +579,7 @@ def execute(args):
     return int(failed)
 
 
-def main(argv=None):
+def main(argv=None, *, oracle_factory=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--prepared", type=Path, nargs="+", default=[], help="bench_hy4 --prepare JSON records")
     source = p.add_mutually_exclusive_group()
@@ -573,6 +587,7 @@ def main(argv=None):
     source.add_argument("--run", type=Path, help="bench_hy4 raw/enriched JSON with exact output IDs")
     source.add_argument("--stepwise", action="store_true", help="generate from the prepared prompt with independent cached Q1 decode")
     source.add_argument("--normal-served", action="store_true", help="generate with cold 64-row chunks and last-row-only FP32 heads")
+    p.add_argument("--compiled-experts", action="store_true", help="use the optional exact CPU Numba NVFP4 unpacker")
     p.add_argument("--checkpoint", type=Path, help="complete local 50-shard snapshot")
     p.add_argument("--tokenizer-dir", type=Path, help="pinned Tencent tokenizer and chat template")
     p.add_argument("--threads", type=int, default=3)
@@ -581,12 +596,12 @@ def main(argv=None):
     p.add_argument("--receipt", type=Path, help="new receipt file (default: OUTPUT stem + .receipt.json)")
     p.add_argument("--execute", action="store_true")
     args = p.parse_args(argv)
-    if not args.prepared and not args.execute and not args.run and not args.ids:
+    if not args.prepared and not args.execute and not args.run and not args.ids and not args.compiled_experts:
         method = NORMAL if args.normal_served else STEPWISE if args.stepwise else METHOD
         print(json.dumps({"dry_run": True, "method": method, "max_rows": args.max_rows, "cases": []}))
         return 0
     try:
-        return execute(args)
+        return execute(args, oracle_factory)
     except ERRORS as err:
         print(f"Hy4 greedy reference: {err}", file=sys.stderr)
         return 1
