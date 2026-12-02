@@ -15,6 +15,7 @@ class MemoryDriver:
     def __init__(self, slab, q_expected, corrupt=None):
         self.slab, self.q_expected, self.corrupt = slab, q_expected, corrupt
         self.mem, self.stream = {}, 0
+        self.pending_uploads = {}
         self.in_timed_graph = False
         self.graphs_built = 0
         self.timing_scope = None
@@ -26,7 +27,9 @@ class MemoryDriver:
 
     def allocate(self, scope, size, source=None):
         ptr = (len(self.mem)+1)*10_000_000
-        self.mem[ptr] = bytearray(size if source is None else source.tobytes())
+        self.mem[ptr] = bytearray(size)
+        if source is not None:
+            self.pending_uploads[ptr] = source.tobytes()
         return ptr
 
     def read(self, ptr, count, dtype):
@@ -38,9 +41,15 @@ class MemoryDriver:
     def sync(self):
         pass
 
-    def call(self, method, signature, dest, src, size, stream):
+    def call(self, method, signature, *args):
+        if method == "cuStreamSynchronize" and args[0].value is None:
+            for ptr, source in self.pending_uploads.items():
+                self.mem[ptr][:] = source
+            self.pending_uploads.clear()
+            return
         if method != "cuMemcpyDtoDAsync_v2":
             raise AssertionError(method)
+        dest, src, size, stream = args
         self.array(dest, size, "u1")[:] = self.array(src, size, "u1")
 
     def launch(self, symbol, grid, block, values):
@@ -87,6 +96,21 @@ class MemoryDriver:
 
 
 class CyclicProjection(unittest.TestCase):
+    def test_raw_fixture_finishes_default_stream_uploads_before_first_launch(self):
+        funcs = {symbol: symbol for symbol in gate.POINTERS}
+        dev = MemoryDriver(None, None)
+        with ExitStack() as scope, patch.object(dev, "launch", side_effect=StopIteration) as launch:
+            with self.assertRaises(StopIteration):
+                gate.raw_device(dev, scope, funcs)
+            self.assertEqual(launch.call_args.args[0], gate.W12)
+            self.assertFalse(dev.pending_uploads)
+
+        dev = MemoryDriver(None, None)
+        with ExitStack() as scope, patch.object(dev, "call"), patch.object(gate, "emit") as report:
+            with self.assertRaisesRegex(AssertionError, "raw/finite/input/old"):
+                gate.raw_device(dev, scope, funcs)
+            self.assertGreater(report.call_args.kwargs["differing_words"], 0)
+
     def test_tile_partition_and_fallback(self):
         for capacity, live in ((65536, 2076), (65536, 65440), (65536, 65536),
                                (57344, 57260), (543, 543), (64, 63), (64, 1)):

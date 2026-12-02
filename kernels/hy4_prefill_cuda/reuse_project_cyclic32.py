@@ -145,7 +145,11 @@ def w22_cases(root):
 
 
 def upload(dev, scope, data):
-    return dev.allocate(scope, data.nbytes, np.ascontiguousarray(data))
+    address = dev.allocate(scope, data.nbytes, np.ascontiguousarray(data))
+    # Pageable HtoD may return after host staging. The projection's nonblocking
+    # stream has no dependency on the default stream used by cuMemcpyHtoD_v2.
+    dev.call("cuStreamSynchronize", [Handle], Handle())
+    return address
 
 
 class Guarded:
@@ -431,6 +435,15 @@ def short_device(dev, scope, funcs, label, a, stages, past, selected, slabs):
                    a["q"], a["gate"], a["w"], a["sinks"], a["expected"], expansion)
 
 
+def check_raw_words(got, expected, label):
+    if not np.array_equal(got, expected):
+        differences = np.flatnonzero(got.ravel() != expected.ravel())
+        first = differences[:16]
+        emit(failed_comparison=label, differing_words=int(differences.size), offsets=first.tolist(),
+             actual=got.ravel()[first].tolist(), expected=expected.ravel()[first].tolist())
+        check_words(got, expected, label)
+
+
 def raw_device(dev, scope, funcs):
     kv, w, expected = probe_inputs()
     pages = upload(dev, scope, np.array([2], np.int32))
@@ -445,6 +458,10 @@ def raw_device(dev, scope, funcs):
         history = np.zeros((3*64, PACKED), np.uint16)
         history[2*64:] = kv[:PAST]
         old, staged, weights = (upload(dev, scope, a) for a in (history, kv[PAST:], w))
+        operands = (("old", old, history), ("staged", staged, kv[PAST:]), ("weights", weights, w))
+        for name, ptr, source in operands:
+            got = dev.read(ptr, source.size, source.dtype)
+            check_raw_words(got, source.ravel(), f"raw/{label}/input/{name}")
         for arm in ARMS:
             symbol, grid = projection(arm, CAPACITY, 1, CONTEXT)
             expanded.poison()
@@ -454,9 +471,9 @@ def raw_device(dev, scope, funcs):
             got = expanded.read().reshape(CAPACITY, CHANNELS)
             if arm == W12:
                 reference = got
-            check_words(got, reference, f"raw/{label}/{arm}/W12")
+            check_raw_words(got, reference, f"raw/{label}/{arm}/W12")
             if label == "finite":
-                check_words(got[:len(SLOTS)], expected, f"raw/{label}/{arm}/fixed")
+                check_raw_words(got[:len(SLOTS)], expected, f"raw/{label}/{arm}/fixed")
             if np.any(got[len(SLOTS):] != 0xffff):
                 raise ValueError(f"raw/{label}/{arm}/union padding changed")
     return dict(case="w18-raw-adversarial", checked_words_per_arm=2*CAPACITY*CHANNELS)
@@ -513,6 +530,7 @@ def main():
     emit(rig=roster["rig"]())
     if roster["owners"]():
         raise ValueError("exclusive execution requires both devices to be idle")
+    failed_raw = []
     for rank in (0, 1):
         with Driver(rank) as dev:
             identity = verify_device(dev, rank)
@@ -524,14 +542,21 @@ def main():
                 candidate["static_shared_bytes"], candidate["binary_version"]) != (0, 64, 12544, 80):
                 raise ValueError(f"wrong cyclic32 device resources: {candidate}")
             emit(ordinal=rank, device=identity, resources=resources)
-            with ExitStack() as scope:
-                emit(ordinal=rank, **raw_device(dev, scope, funcs))
+            try:
+                with ExitStack() as scope:
+                    emit(ordinal=rank, **raw_device(dev, scope, funcs))
+            except AssertionError:
+                emit(ordinal=rank, case="w18-raw-adversarial", passed=False)
+                failed_raw.append(rank)
+                continue
             for case in short_cases(root):
                 with ExitStack() as scope:
                     emit(ordinal=rank, **short_device(dev, scope, funcs, *case))
             for case in long_cases:
                 with ExitStack() as scope:
                     emit(ordinal=rank, **long_device(dev, scope, funcs, rank, *case))
+    if failed_raw:
+        raise ValueError(f"raw projection parity failed on ordinals {failed_raw}")
     emit(complete=True, device_executed=True)
 
 
