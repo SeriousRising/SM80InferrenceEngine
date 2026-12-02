@@ -1919,6 +1919,43 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual([s["trace"]["packed_consumer_coverage"]["state"] for s in b.sample_iter(report)],
                              [state] * (len(rows) - 1) + ["insufficient"])
 
+    def test_disabled_packed_trace_keeps_valid_requests_when_one_ticket_lacks_counters(self):
+        calls = b.PACKED_CONSUMER_CALLS
+        service = self.server.frozen
+        service.update(verification_policy="batch", fidelity=True, ordered_prefill=True,
+                       reuse_kv_prefill=True, tiled_prefill=False,
+                       artifacts={**b.pack_artifacts(b.ORDERED_PREFILL, "prefill"),
+                                  **b.pack_artifacts(b.REUSE_KV_PREFILL, "reuse-kv")})
+        b.write_json(self.frozen, service)
+        cell = "needle-14000-50"
+        rc, run = self.collect(cell=cell, tag="disabled-packed")
+        self.assertEqual(rc, 0)
+        rows = []
+        for sample in b.sample_iter(run):
+            row = trace_row(sample, run) | b.target_trace_contract(service)
+            row["prefill_forwards"] = [dict(ticket=i + 1, past=past, rows=min(64, 14000 - past), **{calls: [0, 0]})
+                                       for i, past in enumerate(range(0, 14000, 64))]
+            for step in row["rounds"]:
+                step.update(verification_policy="batch", target_forward_rows=[step["verify_rows"]])
+            sample["greedy_id_parity"] = True
+            rows.append(row)
+        raw = self.directory / "disabled-packed.json"
+        b.write_json(raw, run)
+        trace = self.directory / "disabled-trace.jsonl"
+        for damaged in (False, True):
+            if damaged:
+                del rows[-1]["prefill_forwards"][-1][calls]
+            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            output = self.directory / f"disabled-packed-analysis-{damaged}.json"
+            self.assertEqual(b.main(["--analyze", str(raw), "--trace", str(trace), "--output", str(output)]),
+                             int(damaged))
+            report = b.read_json(output)
+            summary = report["summary"][cell]
+            self.assertEqual(summary["measurement_qualified"], not damaged)
+            self.assertEqual(summary["packed_consumer_coverage"], {"baseline": 6 - int(damaged),
+                                                                  "insufficient": int(damaged)})
+            self.assertEqual(len([s for s in b.sample_iter(report) if s.get("trace") and s["output_ids"]]), 6)
+
     def test_independent_q1_has_one_physical_ticket_without_claiming_operator_passes(self):
         self.server.frozen.update(verification_policy="independent-q1", fidelity=True, strict_q1=False, tiled_prefill=False)
         b.write_json(self.frozen, self.server.frozen)

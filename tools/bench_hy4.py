@@ -2195,7 +2195,12 @@ def decode_trace(row, s, run, *, allow_incomplete_packed=False):
     reported_contract = target_trace_contract(service)
     for key in ("rope_phase_cache", *TRACE_SELECTIONS):
         reported_contract.setdefault(key, None)
-    packed_coverage = allow_incomplete_packed and service.get(PACKED_CONSUMER_FIELD) is not None
+    packed_selected = service.get(PACKED_CONSUMER_FIELD) is not None
+    tickets = row.get("prefill_forwards")
+    has_packed_counters = isinstance(tickets, list) and any(
+        isinstance(step, dict) and PACKED_CONSUMER_CALLS in step for step in tickets)
+    packed_coverage = allow_incomplete_packed and (
+        packed_selected or PACKED_CONSUMER_FIELD in row or has_packed_counters)
     for key, value in reported_contract.items():
         if packed_coverage and key == PACKED_CONSUMER_FIELD:
             continue
@@ -2228,8 +2233,10 @@ def decode_trace(row, s, run, *, allow_incomplete_packed=False):
         packed_consumer_dispatches = None
         coverage[PACKED_CONSUMER_COVERAGE] = {"state": "insufficient", "reason": str(exc)}
     else:
-        if packed_coverage:
-            state = "selected" if any(packed_consumer_dispatches) else "fallback"
+        if packed_coverage and packed_consumer_dispatches is not None:
+            state = "baseline"
+            if packed_selected:
+                state = "selected" if any(packed_consumer_dispatches) else "fallback"
             coverage[PACKED_CONSUMER_COVERAGE] = {"state": state, "launches_by_rank": packed_consumer_dispatches}
     if row.get("rounds") is None:
         return ids, None
@@ -2763,8 +2770,11 @@ def summarize_run(run):
         spec, waves = cell["spec"], cell["waves"]
         issues, missing = set(), set()
         service = run["service"]
-        packed = service.get(PACKED_CONSUMER_FIELD) is not None
-        packed_states = dict.fromkeys(("selected", "fallback", "insufficient"), 0)
+        packed_selected = service.get(PACKED_CONSUMER_FIELD) is not None
+        packed = packed_selected or any(PACKED_CONSUMER_COVERAGE in (s.get("trace") or {})
+                                        for w in waves for s in w["samples"])
+        packed_states = dict.fromkeys(("selected", "fallback", "insufficient") if packed_selected
+                                     else ("baseline", "insufficient"), 0)
         target_contract = target_trace_contract(service)
         sampled = spec["sampling"] != "greedy"
         sampling_states, target_ks, draft_ks = [], set(), set()
@@ -2906,11 +2916,10 @@ def summarize_run(run):
         agg = six([w["aggregate_end_to_end_tok_s"] for w in waves], reps)
         if agg is None:
             issues.add("incomplete aggregate measurements")
-        if packed and (packed_states["fallback"] or packed_states["insufficient"]
-                       or packed_states["selected"] != reps * spec["lanes"]):
+        if packed and packed_states["selected" if packed_selected else "baseline"] != reps * spec["lanes"]:
             if packed_states["insufficient"]:
                 missing.add("request-linked packed consumer launch counts")
-            if packed_states["fallback"]:
+            if packed_states.get("fallback"):
                 missing.add("selected packed consumer dispatch in every measured request")
             agg = None
             per_user = [dict.fromkeys(user_metrics) for _ in users]

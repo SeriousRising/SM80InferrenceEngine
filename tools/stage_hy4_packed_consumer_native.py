@@ -66,6 +66,30 @@ def stage_guard(payload):
     remote.write_text(text)
 
 
+def stage_stream_clocks(campaign):
+    client = campaign / "long21.py"
+    source = client.read_text()
+    changes = (
+        ("import native_campaign as native", "from phase3_clock import timestamp\nimport native_campaign as native"),
+        ("    submit = time.monotonic()\n", '    clocks = {"submitted": timestamp("utc")}\n'
+         '    submit_ns = clocks["submitted"]["clock"]["before_ns"]\n    submit = submit_ns / 1e9\n'),
+        ("submitted_at=bench.utc(),", 'stream_clocks=clocks, submitted_at=clocks["submitted"]["utc"],'),
+        ('        result.update(phase="streaming", ttft_seconds=time.monotonic()-submit)',
+         '        clocks["first_content"] = timestamp("utc")\n'
+         '        result.update(phase="streaming", ttft_seconds=(clocks["first_content"]["clock"]["before_ns"] - submit_ns) / 1e9)'),
+        ("    completed = time.monotonic()\n", '    clocks["completed"] = timestamp("utc")\n'
+         '    completed_ns = clocks["completed"]["clock"]["before_ns"]\n    completed = completed_ns / 1e9\n'),
+        ("client_wall_seconds=completed-submit", "client_wall_seconds=(completed_ns - submit_ns) / 1e9"),
+        ("completed_at=bench.utc(),", 'completed_at=clocks["completed"]["utc"],'),
+    )
+    for old, new in changes:
+        if source.count(old) != 1:
+            raise ValueError("unrecognized pinned HTTP acquisition client")
+        source = source.replace(old, new)
+    client.write_text(source)
+    copy(ROOT / "experiments/hy4/phase3_clock.py", campaign / "phase3_clock.py")
+
+
 def stage(controller, elf, repeat_elf, source, out):
     elf_sha = digest(elf)
     if elf.samefile(repeat_elf) or elf_sha != digest(repeat_elf) or elf.read_bytes()[:4] != b"\x7fELF":
@@ -122,6 +146,7 @@ def stage(controller, elf, repeat_elf, source, out):
                 "provenance/w17-cold32-rounds.jsonl", "workloads/cold32-request.json",
                 "workloads/cold32-independent.json", *(original["requests"][k] for k in ("14K-50", "81K-50"))}:
             copy(control / "trained" / name, campaign / name, sha)
+    stage_stream_clocks(campaign)
     copy(control / "trained/measure.py", campaign / "trained_kv_helpers.py", original["files"]["measure.py"])
     copy(ROOT / "tools/bench_hy4.py", campaign / "tools/bench_hy4.py")
     copy(ROOT / "tools/verify_hy4_packed_consumer.py", campaign / "tools/verify_hy4_packed_consumer.py")

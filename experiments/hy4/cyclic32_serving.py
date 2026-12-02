@@ -132,7 +132,13 @@ def run_arm(plan, name, folder, argv, trial):
         start_ns = time.monotonic_ns()
         start = start_ns / 1e9
         env = {**os.environ, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1"}
+        if trial.guard_execution:
+            spawn_clock = dict(ticks_per_second=os.sysconf("SC_CLK_TCK"),
+                               before_boot_ns=time.clock_gettime_ns(time.CLOCK_BOOTTIME))
         proc = subprocess.Popen(argv, cwd=ROOT, stdout=logs, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        if trial.guard_execution:
+            spawn_clock.update(after_boot_ns=time.clock_gettime_ns(time.CLOCK_BOOTTIME),
+                               after_monotonic_ns=time.monotonic_ns())
         worker = native.Worker(proc, argv, {c[1] for c in cards}, False, owners)
         monitor = lambda: worker.sample(require_ready=True)
         ready = False
@@ -156,7 +162,8 @@ def run_arm(plan, name, folder, argv, trial):
                            startup_health=health,
                            ordered_projection_prefill=projection)
             if trial.guard_execution:
-                process.update(launch_monotonic_ns=start_ns, first_health_monotonic_ns=ready_ns)
+                process.update(launch_monotonic_ns=start_ns, first_health_monotonic_ns=ready_ns,
+                               spawn_clock=spawn_clock)
             save(folder / "process.json", process)
             post, boundaries = {}, {}
             for request in (name, "cold32"):
@@ -245,29 +252,46 @@ def replay_request(plan, folder, process, name, identity, attached_trace, trial)
                 output_ids=response["output_ids"], content=response["content"], finish_reason=response["finish_reason"])
 
 
+RECEIPT_ERRORS = (ValueError, RuntimeError, OSError, KeyError, TypeError, IndexError)
+
+
 def compare(plan, root, name, trial, results=None):
     results = {} if results is None else results
     args, epochs, instances, hardware = [], set(), set(), set()
+    errors = []
     for arm in ARMS:
         folder = root / arm
-        process = read(folder / "process.json")
-        instance, frozen, argv = (process[k] for k in ("instance", "frozen", "argv"))
         identity = plan["selection"] if arm == "on" else None
-        startup = startup_selection(folder / "startup-trace.jsonl", identity, True, trial)
-        trial.verify_process(plan, argv, POLICY, w21.projection_identity(plan), frozen, instance, startup, process["pid"])
-        check(read(folder / "stopped.json")["owners_released"] is True, "compute owners did not release")
-        epochs.add(instance["process_epoch"])
-        instances.add(instance["instance_id"])
-        hardware.add(frozen["hardware_id"])
-        args.append(normalized(argv, arm == "on", trial))
-        post = read(folder / "post-request.json")
-        attached = (folder / "rounds.jsonl").read_bytes()
-        check(set(post) == {name, "cold32"} and all(x == instance for x in post.values())
-              and len(attached.splitlines()) == 2, "request continuity or trace coverage differs")
-        results[arm] = dict(process_epoch=instance["process_epoch"],
-                            startup_seconds=http.duration(process["startup_seconds"]),
-                            requests={key: replay_request(plan, folder, process, key, identity, attached, trial)
-                                      for key in (name, "cold32")})
+        try:
+            process = read(folder / "process.json")
+            instance, frozen, argv = (process[k] for k in ("instance", "frozen", "argv"))
+            startup = startup_selection(folder / "startup-trace.jsonl", identity, True, trial)
+            trial.verify_process(plan, argv, POLICY, w21.projection_identity(plan),
+                                 frozen, instance, startup, process["pid"])
+            check(read(folder / "stopped.json")["owners_released"] is True, "compute owners did not release")
+            epochs.add(instance["process_epoch"])
+            instances.add(instance["instance_id"])
+            hardware.add(frozen["hardware_id"])
+            args.append(normalized(argv, arm == "on", trial))
+            post = read(folder / "post-request.json")
+            attached = (folder / "rounds.jsonl").read_bytes()
+            startup_seconds = http.duration(process["startup_seconds"])
+        except RECEIPT_ERRORS as exc:
+            errors.append(f"{arm}: {exc}")
+            continue
+        if set(post) != {name, "cold32"} or len(attached.splitlines()) != 2:
+            errors.append(f"{arm}: request continuity or trace coverage differs")
+        requests = {}
+        for key in (name, "cold32"):
+            try:
+                check(post.get(key) == instance, "post-request worker identity differs")
+                requests[key] = replay_request(plan, folder, process, key, identity, attached, trial)
+            except RECEIPT_ERRORS as exc:
+                errors.append(f"{arm}/{key}: {exc}")
+        if requests:
+            results[arm] = dict(process_epoch=instance["process_epoch"], startup_seconds=startup_seconds,
+                                requests=requests)
+    check(not errors, "\n".join(errors))
     check(len(epochs) == len(instances) == 3 and len(hardware) == 1 and args[0] == args[1] == args[2],
           "same-ELF launch differs beyond the selector or processes are not fresh")
     for request in (name, "cold32"):

@@ -9,7 +9,7 @@ from packed_consumer_evidence import handback
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
-from packed_guard import MAX_GPU_MIB, guard_window, require_guard, telemetry_peaks, utc_ns
+from packed_guard import MAX_GPU_MIB, clock_stamp, guard_window, require_guard, telemetry_peaks
 
 FLAG = bench.PACKED_CONSUMER_FLAG
 FIELD = bench.PACKED_CONSUMER_FIELD
@@ -79,6 +79,15 @@ def arm_acquisition(plan, run, work, arm, boot, cards, bounds, offset, operator_
           and native.idle(process["startup_health"]) and stopped["owners_released"] is True
           and type(stopped["proc_exit"]) is int and stopped["proc_exit"] in (0, -15),
           "worker startup, readiness or release falls outside the guarded operator window")
+    spawn = process["spawn_clock"]
+    hz, boot_before, boot_after, spawned = (spawn[key] for key in (
+        "ticks_per_second", "before_boot_ns", "after_boot_ns", "after_monotonic_ns"))
+    # Linux exposes process start time as whole USER_HZ ticks since boot.
+    check(all(type(n) is int for n in (hz, boot_before, boot_after, spawned))
+          and hz == 100 and start <= boot_before <= boot_after and start <= spawned < ready
+          and boot_after - boot_before <= spawned - start
+          and int(ticks) * 10**9 <= boot_after * hz and boot_before * hz < (int(ticks) + 1) * 10**9,
+          "worker start tick disagrees with its observed process creation")
     first, last = http.startup_records(folder / "startup-trace.jsonl")
     native_start, native_ready, elapsed = first["unix_ns"], last["listener_ready_ns"], last["elapsed_ns"]
     check(first["schema"] == last["schema"] == "hy4-startup/v1" and first["event"] == "start"
@@ -120,15 +129,21 @@ def arm_acquisition(plan, run, work, arm, boot, cards, bounds, offset, operator_
     client_ids = set()
     for name, budget in (("14K-50", http.PCAPS["14K-50"]), ("cold32", http.COLD_LIMIT)):
         row = read(folder / name / "result.json")
-        submit = round(http.duration(row["submitted_monotonic"]) * 1e9)
-        done = submit + round(http.duration(row["client_wall_seconds"]) * 1e9)
-        wall_submit, wall_done = (utc_ns(row[k]) for k in ("submitted_at", "completed_at"))
+        clocks = row["stream_clocks"]
+        stamps = [clock_stamp(clocks[key], "utc", boot) for key in ("submitted", "first_content", "completed")]
+        submit, first, done = (before for before, _, _ in stamps)
+        offset = (max(offset[0], *(wall - after for before, after, wall in stamps)),
+                  min(offset[1], *(wall + 999 - before for before, after, wall in stamps)))
         boundary = post[name]
-        check(type(boundary) is int and previous <= submit < done <= min(last_full, boundary) < release
-              and boundary < release and done - submit <= budget * 10**9
-              and submit + offset[0] <= wall_submit + 999 <= boundary + offset[1] + 999
-              and done + offset[0] <= wall_done + 999 <= boundary + offset[1] + 999
-              and wall_submit <= wall_done and row["native_tokens_verified"] is True
+        check(type(boundary) is int and previous <= submit < first <= done
+              and stamps[0][1] <= first and stamps[1][1] <= done
+              and stamps[2][1] <= min(last_full, boundary) and boundary < release
+              and done - submit <= budget * 10**9 and offset[0] <= offset[1]
+              and row["submitted_at"] == clocks["submitted"]["utc"] and row["completed_at"] == clocks["completed"]["utc"]
+              and http.duration(row["submitted_monotonic"]) == submit / 1e9
+              and http.duration(row["ttft_seconds"]) == (first - submit) / 1e9
+              and http.duration(row["client_wall_seconds"]) == (done - submit) / 1e9
+              and row["native_tokens_verified"] is True
               and row["phase"] == "stream_complete" and re.fullmatch(r"[0-9a-f]{32}", row["client_id"]),
               f"request acquisition falls outside the owned worker or deadline: {name}")
         previous = boundary
