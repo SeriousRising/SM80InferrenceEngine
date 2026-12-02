@@ -2,9 +2,19 @@
 
 ## December 2 Hy4 Flash on VM131
 
-The plain decode portion of the two-card Pack32 HTTP comparison completed 72 requests across three fresh workers. In six matched repeats per workload, W9 before, Pack32 and W9 after measured 5.615 / 5.593 / 5.610 s for one four-token request, 16.566 / 16.402 / 16.536 s for two concurrent requests, and 17.177 / 16.842 / 17.161 s for cold32 through EOS. All output IDs and native dispatch counts checked out. Both prompts were resident together on distinct slots for at least 3.084 s in every concurrent wave. The individual routed expert chain measured 0.539–0.550 ms with W9 and 0.286–0.288 ms with Pack32. The full comparison also includes serial k5 and authenticated restoration.
+The two-card Pack32 comparison completed 144 HTTP requests on six fresh workers running executable `fdc74e73`. All output IDs, UTF-8 replies, finish reasons and native speculative decisions matched across the three arms of each policy. The routed expert computation fell from 0.539–0.550 ms to 0.286–0.288 ms on the isolated trained rows. Across the five combinations of workload and draft policy with six matched repeats, elapsed time declined by 0.12–1.86% relative to the faster control. The plain four-token request spent about 4.59 s before first content in all three arms. Pack32 beat both controls in all six cold32 repeats under each policy. On the four-token request it beat both in four of six plain repeats and two of six serial repeats.
 
-On the same two-card Hy4 release, adding strict single-query KV expansion to the 80-shape ordered prefill path cut median completion time on all four short workloads. Every arm used serial k5, the same executable, and zero prefix cache. Six waves per workload in three fresh processes produced 90 measured requests. Every reply matched its expected token IDs, UTF-8 bytes, finish reason and speculative decisions. Both requests held distinct full-prompt slots together in all 18 concurrent waves, for at least 1.587 s. Qwen passed authenticated model discovery and chat at 19:34:55 UTC.
+| Median HTTP wall time | W9 before | Pack32 | W9 after |
+|---|---:|---:|---:|
+| Plain, one four-token request | 5.615 s | 5.593 s | 5.610 s |
+| Plain, two concurrent requests | 16.566 s | 16.402 s | 16.536 s |
+| Plain, cold32 through EOS | 17.177 s | 16.842 s | 17.161 s |
+| Serial k5, one four-token request | 5.899 s | 5.890 s | 5.897 s |
+| Serial k5, cold32 through EOS | 18.584 s | 18.264 s | 18.553 s |
+
+All 18 plain two-client waves held both full prompts on separate slots together for at least 3.084 s. Six of the 18 serial k5 waves recorded zero overlap, two in each arm. Only one of six repetitions met the concurrency requirement in all three arms. The serial two-client median remains open. Qwen passed authenticated model discovery and chat at 21:03:54 UTC. The guarded queue then started the original W17 short-context run.
+
+On serving executable `e1406716`, adding strict single-query KV expansion to the 80-shape ordered prefill path cut median completion time on all four short workloads. Every arm used serial k5, the same executable, and zero prefix cache. Six waves per workload in three fresh processes produced 90 measured requests. Every reply matched its expected token IDs, UTF-8 bytes, finish reason and speculative decisions. Both requests held distinct full-prompt slots together in all 18 concurrent waves, for at least 1.587 s. Qwen passed authenticated model discovery and chat at 19:34:55 UTC.
 
 | Median HTTP wall time | Ordered prefill before | Ordered prefill and Q1 expansion | Ordered prefill after |
 |---|---:|---:|---:|
