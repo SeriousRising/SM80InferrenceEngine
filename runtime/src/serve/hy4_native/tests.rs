@@ -101,6 +101,20 @@ fn reuse_kv_prefill_selects_ordered_resident_dispatch_and_preserves_strict_q1() 
 }
 
 #[test]
+fn cyclic32_is_opt_in_and_requires_the_normal_reuse_prefill_chunk() {
+    let flag = "--hy4-reuse-project-cyclic32";
+    assert!(opts(&["--hy4-reuse-kv-prefill"]).unwrap().cyclic32.is_none());
+    for args in [
+        vec![flag, "missing"],
+        vec!["--hy4-reuse-kv-prefill", "--prefill-chunk", "48", flag, "missing"],
+    ] {
+        assert!(opts(&args).err().unwrap().contains("64-row prefill chunk"));
+    }
+    let err = opts(&["--hy4-reuse-kv-prefill", flag, "missing"]).err().unwrap();
+    assert!(err.contains("missing/manifest.json"), "{err}");
+}
+
+#[test]
 fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
     for (name, ctx, slots, batch) in [
         ("A", 262144, 5, 3),
@@ -413,6 +427,7 @@ impl Target for TestTarget {
             ordered_expert_dispatches: [[0; 2]; 2],
             pack32_expert_dispatches: [[0; 2]; 2],
             score_dispatches: Default::default(),
+            cyclic32_dispatches: [[0; 2]; 2],
             handoffs: [None; 2],
         })
     }

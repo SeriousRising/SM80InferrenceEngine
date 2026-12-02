@@ -1,7 +1,10 @@
 //! Bounded ordered multirow attention using the rank's normal MLA workspace.
 use super::{RankDevice, prefill};
-use crate::cuda::DeviceBuffer;
+use super::device::read_pinned;
+use crate::cuda::{Context, DeviceBuffer, Function, LaunchConfig};
 use crate::hy4_cache::{KV_BYTES, PAGE, Span, TargetPlan};
+use serde_json::{Value, json};
+use std::path::Path;
 
 pub const REUSE_PREFILL_MANIFEST_SHA256: &str =
     "1ace654eaab63b93b853e44ec9e7e39cb1ac87e709f47fc3958e7b137f530ff6";
@@ -13,6 +16,48 @@ pub(super) const ABI: &[(&str, &str)] = &[
     ("hy4_reuse_project", "old:*bf16 pages:*i32 staged:*bf16 weights:*bf16 map:*i32 expanded:*bf16 past:i32 context:i32 page_stride:i32 capacity:i32 head_start:i32"),
     ("hy4_reuse_consume", "query:*bf16 old:*bf16 pages:*i32 staged:*bf16 map:*i32 expanded:*bf16 sinks:*fp32 gate:*bf16 output:*bf16 past:i32 context:i32 page_stride:i32 capacity:i32 row_stride:i32 first_query:i32 head_start:i32 heads:i32"),
 ];
+
+const CYCLIC32: &str = "hy4_reuse_project_cyclic32";
+const CYCLIC32_MANIFEST: &str = "0e46577ff789982a68744eb426671bc99a6158e14b117d5e070f75c42b67f00e";
+const CYCLIC32_CUBIN: &str = "593c9f64761717fd3e4c2b3c0bf03bb2f28b38dbc234cf9b9759a75078686945";
+const CYCLIC32_COMPONENT_LOG: &str = "071e608e1b79fe153752d26f25c26c663370d65c7a8e0a457cdc91b62c8230bc";
+const CYCLIC32_GEOMETRY: [(usize, usize, usize); 2] = [(13952, 48, 32), (13952, 64, 32)];
+
+pub(crate) struct Cyclic32Source(Vec<u8>);
+
+impl Cyclic32Source {
+    pub(crate) fn open(dir: &Path) -> Result<Self, String> {
+        read_pinned(dir, "manifest.json", CYCLIC32_MANIFEST, "Hy4 cyclic32")?;
+        Ok(Self(read_pinned(dir, "cyclic32-593c9f64761717fd.cubin", CYCLIC32_CUBIN, "Hy4 cyclic32")?))
+    }
+
+    pub(crate) fn identity(&self) -> Value {
+        json!({
+            "abi": "hy4-reuse-project-cyclic32/v1", "architecture": "sm_80",
+            "entry": CYCLIC32, "scope": "ordinary_indexed_prefill",
+            "manifest_sha256": CYCLIC32_MANIFEST, "cubin_sha256": CYCLIC32_CUBIN,
+            "component_log_sha256": CYCLIC32_COMPONENT_LOG,
+            "control_manifest_sha256": REUSE_PREFILL_MANIFEST_SHA256,
+            "control_cubin_sha256": REUSE_PREFILL_CUBIN_SHA256,
+            "geometry": CYCLIC32_GEOMETRY.map(|(past, rows, heads)| json!({"past":past, "rows":rows, "heads":heads})),
+            "extra_tensor_workspace_bytes_per_rank": [0, 0],
+        })
+    }
+
+    pub(super) fn load<'c>(&self, ctx: &'c Context) -> Result<Function<'c>, String> {
+        let info = ctx.device_info();
+        if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
+            return Err(format!("Hy4 cyclic32 requires SM80 on device {}", info.ordinal));
+        }
+        let err = |e| format!("Hy4 cyclic32 on device {}: {e}", info.ordinal);
+        let function = ctx.load_module(&self.0).map_err(err)?.get_function(CYCLIC32).map_err(err)?;
+        let (sm, threads, shared, local, regs) = function.launch_attributes().map_err(err)?;
+        if threads < 128 || (sm, shared, local, regs) != (80, 12544, 0, 64) {
+            return Err(format!("Hy4 cyclic32 attributes differ on device {}", info.ordinal));
+        }
+        Ok(function)
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attention<'c>(
@@ -39,6 +84,8 @@ pub(super) fn attention<'c>(
         _ => return Err("KV reuse needs the ticket's layer and per-query selection".into()),
     };
     let staged = dev.cache_arg(plan.write_kv(layer).ok_or("missing staged Hy4 MLA rows")?)?;
+    // The map's live union length is device-owned. Gate on the complete ticket geometry.
+    let cyclic32 = dev.cyclic32.as_ref().filter(|_| CYCLIC32_GEOMETRY.contains(&(past, rows, heads)));
     for first in (0..rows).step_by(32) {
         let count = (rows - first).min(32);
         let end = past + first + count;
@@ -56,11 +103,19 @@ pub(super) fn attention<'c>(
         ])?;
         for h0 in (0..heads).step_by(head_batch) {
             let stripe = (heads - h0).min(head_batch) as u32;
-            dev.launch("hy4_reuse_project", [capacity.div_ceil(16) as u32, stripe, 7], &[
+            let args = [
                 old.clone(), pages.clone(), staged.clone(), weights.as_arg(), map.as_arg(), expanded.as_arg(),
                 (past as i32).into(), (context as i32).into(), page_stride.into(),
                 (capacity as i32).into(), (h0 as i32).into(),
-            ])?;
+            ];
+            if let Some(function) = cyclic32 {
+                let grid = [capacity.div_ceil(32).min(192) as u32, stripe, 7];
+                dev.stream.launch(function, LaunchConfig::new(grid, [128, 1, 1], 0), &args)
+                    .map_err(|e| format!("{CYCLIC32}: {e}"))?;
+                dev.cyclic32_dispatches.set(dev.cyclic32_dispatches.get() + 1);
+            } else {
+                dev.launch("hy4_reuse_project", [capacity.div_ceil(16) as u32, stripe, 7], &args)?;
+            }
             dev.launch("hy4_reuse_consume", [count as u32, stripe, 1], &[
                 q.as_arg(), old.clone(), pages.clone(), staged.clone(), map.as_arg(), expanded.as_arg(),
                 sinks.as_arg(), gate.as_arg(), q.as_arg(), (past as i32).into(), (context as i32).into(),

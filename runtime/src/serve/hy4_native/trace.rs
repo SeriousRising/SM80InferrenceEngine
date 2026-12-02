@@ -76,6 +76,7 @@ pub(super) struct Trace {
     q1_expand: Option<serde_json::Value>,
     ordered_expert: Option<serde_json::Value>,
     pack32_expert: Option<Value>,
+    cyclic32: Option<Value>,
     strict_q1: bool,
     arithmetic: &'static str,
     draft_arithmetic: Option<&'static str>,
@@ -111,6 +112,7 @@ pub(super) struct PrefillForward {
     pub elapsed_ns: u64,
     pub launches_by_rank: [usize; 2],
     pub index_scores_by_rank: [crate::executor::hy4_resident::ScoreDispatches; 2],
+    pub cyclic32_launches_by_rank: [usize; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pair: Option<PrefillPair>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,6 +182,7 @@ impl Trace {
             q1_expand: None,
             ordered_expert: None,
             pack32_expert: None,
+            cyclic32: None,
             strict_q1,
             arithmetic,
             draft_arithmetic,
@@ -223,6 +226,11 @@ impl Trace {
 
     pub fn with_pack32_expert(mut self, identity: Option<Value>) -> Self {
         self.pack32_expert = identity;
+        self
+    }
+
+    pub fn with_cyclic32(mut self, identity: Option<Value>) -> Self {
+        self.cyclic32 = identity;
         self
     }
 
@@ -307,6 +315,9 @@ impl Trace {
         if let Some(identity) = &self.pack32_expert {
             record["ordered_expert_pack32"] = identity.clone();
             record["ordered_expert_pack32_dispatches"] = json!(request.pack32_expert_dispatches);
+        }
+        if let Some(identity) = &self.cyclic32 {
+            record["reuse_project_cyclic32"] = identity.clone();
         }
         record["ordered_expert_prefill_dispatches"] = json!(request.ordered_expert_dispatches
             .into_iter().map(|(rows, counts)| json!({"rows": rows, "launches_by_rank": counts}))

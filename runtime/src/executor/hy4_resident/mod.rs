@@ -54,6 +54,7 @@ pub(crate) use ordered_expert_prefill::{OrderedExpertPrefillSource, OrderedExper
 pub(crate) use ordered_projection_prefill::{ProjectionPrefillSource, ProjectionQ1Source};
 pub(crate) use ordered_head_singleton::OrderedHeadSingletonSource;
 pub(crate) use q1_expand::Q1ExpandSource;
+pub(crate) use reuse_prefill::Cyclic32Source;
 pub(crate) use pp_prefill::{Handoff as PrefillHandoff, PpPrefillSource};
 use pp_prefill::{Allocation as PpAllocation, PrefillCodec};
 pub use prefill::{ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256};
@@ -182,6 +183,7 @@ pub(crate) struct PairedForward {
     pub ordered_expert_dispatches: [[usize; 2]; 2],
     pub pack32_expert_dispatches: [[usize; 2]; 2],
     pub score_dispatches: [[ScoreDispatches; 2]; 2],
+    pub cyclic32_dispatches: [[usize; 2]; 2],
     pub handoffs: [Option<PrefillHandoff>; 2],
 }
 
@@ -830,6 +832,7 @@ impl<'c> ResidentTarget<'c> {
         index_scores: Option<&IndexScoresSource>,
         pp_prefill: Option<&PpPrefillSource>,
         pack32_expert: Option<&Pack32ExpertSource>,
+        cyclic32: Option<&Cyclic32Source>,
     ) -> Result<Self, String> {
         if projection.is_none()
             && projection_q1.is_none()
@@ -840,6 +843,7 @@ impl<'c> ResidentTarget<'c> {
             && index_scores.is_none()
             && pp_prefill.is_none()
             && pack32_expert.is_none()
+            && cyclic32.is_none()
         {
             return Self::load_with_draft(ctx, config, layout, rank1_draft_bytes);
         }
@@ -849,6 +853,9 @@ impl<'c> ResidentTarget<'c> {
         }
         if q1_expand.is_some() && !mode.strict_q1() {
             return Err("Hy4 Q1 expansion requires strict Q1".into());
+        }
+        if cyclic32.is_some() && !mode.reuse_kv_prefill() {
+            return Err("Hy4 cyclic32 requires ordered KV-reuse prefill".into());
         }
         if ordered_expert.is_some() && !mode.ordered() {
             return Err("Hy4 ordered expert prefill requires ordered target arithmetic".into());
@@ -893,6 +900,13 @@ impl<'c> ResidentTarget<'c> {
                 Ok([source.load(ctx[0])?, source.load(ctx[1])?])
             })
         }).transpose()?;
+        let cyclic32 = cyclic32.map(|source| {
+            let load = |rank: usize, scope| {
+                let _scope = startup::scope(scope);
+                startup::timed("cyclic32_load", || source.load(ctx[rank]))
+            };
+            Ok::<_, String>([load(0, "rank0")?, load(1, "rank1")?])
+        }).transpose()?;
         let mut target = Self::load_resident(ctx, config, layout, rank1_draft_bytes, ordered_ihc.is_some(), pp_prefill)?;
         if let Some(source) = ordered_ihc {
             startup::timed("ordered_ihc_load", || -> Result<(), String> {
@@ -926,6 +940,11 @@ impl<'c> ResidentTarget<'c> {
                 rank.dev.q1_expand = Some(kernel);
             }
         }
+        if let Some(kernels) = cyclic32 {
+            for (rank, kernel) in target.ranks.iter_mut().zip(kernels) {
+                rank.dev.cyclic32 = Some(kernel);
+            }
+        }
         if let Some(kernels) = experts {
             for (rank, kernel) in target.ranks.iter_mut().zip(kernels) {
                 rank.graph.ordered_expert_prefill = Some(kernel);
@@ -944,6 +963,10 @@ impl<'c> ResidentTarget<'c> {
 
     pub(crate) fn last_score_dispatches(&self) -> [ScoreDispatches; 2] {
         self.ranks.each_ref().map(|rank| rank.dev.score_dispatches.get())
+    }
+
+    pub(crate) fn last_cyclic32_dispatches(&self) -> [usize; 2] {
+        self.ranks.each_ref().map(|rank| rank.dev.cyclic32_dispatches.get())
     }
 
     pub(crate) fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
@@ -1472,6 +1495,7 @@ impl<'c> ResidentTarget<'c> {
             let counts_a = self.last_ordered_expert_dispatches();
             let pack32_a = self.last_pack32_expert_dispatches();
             let scores_a = self.last_score_dispatches();
+            let cyclic32_a = self.last_cyclic32_dispatches();
             {
                 let _scope = enter(b.ticket(), 0);
                 self.rank_layers(0, b, |d, i, v| observe(b, d, i, v))?;
@@ -1491,6 +1515,7 @@ impl<'c> ResidentTarget<'c> {
                 ordered_expert_dispatches: [counts_a, self.last_ordered_expert_dispatches()],
                 pack32_expert_dispatches: [pack32_a, self.last_pack32_expert_dispatches()],
                 score_dispatches: [scores_a, self.last_score_dispatches()],
+                cyclic32_dispatches: [cyclic32_a, self.last_cyclic32_dispatches()],
                 handoffs: [handoff_a, handoff_b],
             })
         })();
