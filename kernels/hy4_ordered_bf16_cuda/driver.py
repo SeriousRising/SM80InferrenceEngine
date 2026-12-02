@@ -109,18 +109,29 @@ class Driver(ExitStack):
         self.call("cuLaunchKernel", [Handle] + [Uint] * 7 + [Handle, Handle, Handle],
                   function, *grid, block, 1, 1, 0, self.stream, pointers, None)
 
-    def timed_graph(self, scope, work):
-        signature = [HPtr, Uint]
-        events = [self.resource(scope, "cuEventCreate", "cuEventDestroy_v2", signature, 0)
+    def event_span(self, scope, work):
+        events = [self.resource(scope, "cuEventCreate", "cuEventDestroy_v2", [HPtr, Uint], 0)
                   for _ in range(2)]
+
+        def recorded():
+            self.call("cuEventRecordWithFlags", [Handle, Handle, Uint], events[0], self.stream, 1)
+            work()
+            self.call("cuEventRecordWithFlags", [Handle, Handle, Uint], events[1], self.stream, 1)
+
+        def elapsed():
+            value = ct.c_float()
+            self.call("cuEventElapsedTime", [ct.POINTER(ct.c_float), Handle, Handle],
+                      ct.byref(value), *events)
+            return value.value
+
+        return recorded, elapsed
+
+    def timed_graph(self, scope, work):
+        recorded, elapsed = self.event_span(scope, work)
         graph = Handle()
         self.call("cuStreamBeginCapture_v2", [Handle, Int], self.stream, 0)
-        record = lambda event: self.call("cuEventRecordWithFlags", [Handle, Handle, Uint],
-                                         event, self.stream, 1)
         try:
-            record(events[0])
-            work()
-            record(events[1])
+            recorded()
         finally:
             self.call("cuStreamEndCapture", [Handle, HPtr], self.stream, ct.byref(graph))
             if graph:
@@ -133,9 +144,6 @@ class Driver(ExitStack):
         def sample():
             self.call("cuGraphLaunch", [Handle, Handle], executable, self.stream)
             self.sync()
-            elapsed = ct.c_float()
-            self.call("cuEventElapsedTime", [ct.POINTER(ct.c_float), Handle, Handle],
-                      ct.byref(elapsed), *events)
-            return elapsed.value
+            return elapsed()
 
         return sample

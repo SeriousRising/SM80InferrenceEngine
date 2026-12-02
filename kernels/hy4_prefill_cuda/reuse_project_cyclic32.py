@@ -182,6 +182,41 @@ def sequence(ops):
     return run
 
 
+def checked_graph(dev, scope, expanded, stripes, label):
+    # Keep the serving scratch alias. Save a small slice of each live stripe before
+    # the next projection reuses it. The inner events exclude the poison and copy.
+    expected = np.stack([prefix for _, prefix in stripes])
+    stamps = Guarded(dev, scope, expected.size, np.uint16)
+    initial = upload(dev, scope, np.bitwise_not(expected))
+    steps, intervals = [], []
+
+    def copy(dest, source, count):
+        dev.call("cuMemcpyDtoDAsync_v2", [Ptr, Ptr, C.c_size_t, Handle],
+                 dest, source, count, dev.stream)
+
+    for index, (operations, prefix) in enumerate(stripes):
+        poison = 0 if prefix[0] == 0xffff else 255
+        size = prefix.nbytes
+        saved = stamps.ptr + index * size
+        work, elapsed = dev.event_span(scope, sequence(operations))
+        steps.extend((lambda poison=poison, size=size: dev.fill(expanded.ptr, size, poison),
+                      work,
+                      lambda saved=saved, size=size: copy(saved, expanded.ptr, size)))
+        intervals.append(elapsed)
+    graph = dev.timed_graph(scope, sequence(steps))
+
+    def sample():
+        copy(stamps.ptr, initial, expected.nbytes)
+        elapsed_graph = graph()
+        check_words(stamps.read().reshape(expected.shape), expected, label + " stripe readback")
+        elapsed_work = [elapsed() for elapsed in intervals]
+        if any(not np.isfinite(ms) or ms <= 0 for ms in [elapsed_graph, *elapsed_work]):
+            raise ValueError(f"invalid CUDA event time in {label}")
+        return elapsed_work, elapsed_graph
+
+    return sample
+
+
 def alternate(samples):
     # Rotate and reverse so every arm occupies every position twice.
     orders = ((0, 1, 2), (2, 1, 0), (1, 2, 0), (0, 2, 1), (2, 0, 1), (1, 0, 2))
@@ -192,13 +227,15 @@ def alternate(samples):
     for order in orders:
         for idx in order:
             arm = ARMS[idx]
-            ms = samples[arm]()
-            if not np.isfinite(ms) or ms <= 0:
-                raise ValueError(f"invalid CUDA event time in {arm}")
-            results[arm].append(ms)
-    return dict(order=[[ARMS[i] for i in pair] for pair in orders],
-                arms={key: dict(samples_ms=values, median_ms=statistics.median(values))
-                      for key, values in results.items()})
+            results[arm].append(samples[arm]())
+    arms = {}
+    for arm, pairs in results.items():
+        stripes, graphs = zip(*pairs, strict=True)
+        times = [sum(row) for row in stripes]
+        arms[arm] = dict(samples_ms=times, median_ms=statistics.median(times),
+                         stripe_intervals_ms=stripes, graph_including_diagnostics_ms=graphs)
+    return dict(order=[[ARMS[i] for i in pair] for pair in orders], arms=arms,
+                scope="sum of per-stripe CUDA intervals excluding diagnostic writes and copies")
 
 
 def check_words(got, expected, label):
@@ -249,7 +286,6 @@ def compare(dev, scope, funcs, label, past, selected, slabs, history,
             set_map()
             dev.sync()
             check_words(maps.read(), map_ref, f"{label}/{arm}/map")
-            whole[arm].append(set_map)
 
         projects = {arm: [] for arm in ARMS}
         expansion_words = 0
@@ -258,6 +294,7 @@ def compare(dev, scope, funcs, label, past, selected, slabs, history,
             h = slice(h0, h0+height)
             r = slice(slab.first, slab.first+slab.count)
             expansion_ref = expected_project(slab.slots, h)
+            prefix = expansion_ref[0, 0, :8].copy()
             aliased = original.copy()
             aliased[r, h] = expected[r, h]
             consume = launches(dev, funcs, CONSUME, (slab.count, height, 1),
@@ -268,8 +305,9 @@ def compare(dev, scope, funcs, label, past, selected, slabs, history,
                 symbol, grid = projection(arm, slab.cap, height, context)
                 project = launches(dev, funcs, symbol, grid, old, pages, staged, w, maps.ptr,
                                    expanded.ptr, past, context, pitch, slab.cap, h0)
-                projects[arm].append(project)
-                whole[arm].extend((project, consume))
+                projects[arm].append(((project,), prefix))
+                ops = (set_map, project, consume) if h0 == 0 else (project, consume)
+                whole[arm].append((ops, prefix))
                 stamp = f"{label}/{arm}/row{slab.first}/head{h0}"
                 restore()
                 expanded.poison()
@@ -282,10 +320,10 @@ def compare(dev, scope, funcs, label, past, selected, slabs, history,
                 expansion_words += expansion_ref.size
 
         check_words(maps.read(), map_ref, f"{label}/map after consume")
-        # The exact pass above reads every stripe before reuse. Scope timings
-        # contain no readbacks and verify the final stripe at the stop event.
         with ExitStack() as timers:
-            graphs = {arm: dev.timed_graph(timers, sequence(ops)) for arm, ops in projects.items()}
+            graphs = {arm: checked_graph(dev, timers, expanded, stripes,
+                                         f"{label}/{arm}/timed projection")
+                      for arm, stripes in projects.items()}
 
             def sample(arm):
                 set_map()
@@ -300,7 +338,9 @@ def compare(dev, scope, funcs, label, past, selected, slabs, history,
                             projection_events=timings))
 
     with ExitStack() as timers:
-        graphs = {arm: dev.timed_graph(timers, sequence(ops)) for arm, ops in whole.items()}
+        graphs = {arm: checked_graph(dev, timers, expanded, stripes,
+                                     f"{label}/{arm}/timed map through consume")
+                  for arm, stripes in whole.items()}
 
         def sample(arm):
             restore()

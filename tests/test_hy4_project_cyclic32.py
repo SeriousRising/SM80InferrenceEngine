@@ -16,6 +16,8 @@ class MemoryDriver:
         self.slab, self.q_expected, self.corrupt = slab, q_expected, corrupt
         self.mem, self.stream = {}, 0
         self.in_timed_graph = False
+        self.graphs_built = 0
+        self.timing_scope = None
 
     def array(self, ptr, count, dtype):
         ptr = int(ptr)
@@ -57,6 +59,8 @@ class MemoryDriver:
             if self.in_timed_graph and self.corrupt == (symbol, "skip-timed"):
                 return
             h0 = args[-1]
+            if self.in_timed_graph and self.corrupt == (symbol, self.timing_scope, h0):
+                return
             expanded = self.array(args[5], slab.expanded_words, "u2").reshape(
                 slab.stripe, slab.cap, gate.CHANNELS)
             expanded[:grid[1], :len(slab.slots)] = h0+1
@@ -65,14 +69,20 @@ class MemoryDriver:
             if self.corrupt == (symbol, "canary"):
                 self.array(args[5]-1, 1, "u1")[0] = 0
 
+    def event_span(self, scope, work):
+        return work, lambda: 1.0
+
     def timed_graph(self, scope, work):
+        timing_scope = "projection" if self.graphs_built < len(gate.ARMS) else "whole"
+        self.graphs_built += 1
         def sample():
             self.in_timed_graph = True
+            self.timing_scope = timing_scope
             try:
                 work()
             finally:
                 self.in_timed_graph = False
-            return 1.0
+            return 3.25
         return sample
 
 
@@ -100,7 +110,7 @@ class CyclicProjection(unittest.TestCase):
         self.assertEqual([int(s.slots[-1]) for s in slabs], [95, 127])
 
     def replay(self, corrupt=None):
-        orig = np.zeros((1, 3, gate.WIDTH), "u2")
+        orig = np.zeros((1, 5, gate.WIDTH), "u2")
         expected = np.arange(orig.size, dtype="u2").reshape(orig.shape)
         slab = gate.Slab(0, 1, 64, 3, 2, np.array([0, 1], "i4"),
                          np.array([[0, 1, -1]], "i4"))
@@ -108,7 +118,7 @@ class CyclicProjection(unittest.TestCase):
         with ExitStack() as scope:
             return gate.compare(dev, scope, {symbol: symbol for symbol in gate.POINTERS},
                 "mock", 63, None, [slab],
-                (0, 0, 0, 0), orig, orig, np.ones(1, "u2"), np.zeros(3, "f4"),
+                (0, 0, 0, 0), orig, orig, np.ones(1, "u2"), np.zeros(5, "f4"),
                 expected, lambda slots, h: np.full((h.stop-h.start, len(slots), gate.CHANNELS),
                                                    h.start+1, "u2"))
 
@@ -118,9 +128,11 @@ class CyclicProjection(unittest.TestCase):
         attention = report["map_to_consumer_events"]
         for result in (projection, attention):
             for arm in gate.ARMS:
-                self.assertEqual(result["arms"][arm]["samples_ms"], [1.0]*6)
+                self.assertEqual(result["arms"][arm]["samples_ms"], [3.0]*6)
+                self.assertEqual(list(result["arms"][arm]["graph_including_diagnostics_ms"]), [3.25]*6)
+                self.assertEqual(list(result["arms"][arm]["stripe_intervals_ms"]), [[1.0]*3]*6)
                 self.assertEqual([order.index(arm) for order in result["order"]].count(0), 2)
-        self.assertEqual(report["slabs"][0]["expansion_words_all_arms"], 3*3*2*448)
+        self.assertEqual(report["slabs"][0]["expansion_words_all_arms"], 3*5*2*448)
 
     def test_detects_candidate_drift_in_stripe_before_later_overwrite(self):
         with self.assertRaisesRegex(AssertionError, f"{gate.CYCLIC}/row0/head0"):
@@ -134,6 +146,12 @@ class CyclicProjection(unittest.TestCase):
         for arm in gate.ARMS:
             with self.subTest(arm=arm), self.assertRaisesRegex(AssertionError, f"{arm}/timed projection"):
                 self.replay(corrupt=(arm, "skip-timed"))
+
+    def test_timed_middle_stripe_must_write_before_next_head_reuses_scratch(self):
+        for arm in gate.ARMS:
+            for scope in ("projection", "whole"):
+                with self.subTest(arm=arm, scope=scope), self.assertRaisesRegex(AssertionError, "stripe readback"):
+                    self.replay(corrupt=(arm, scope, 2))
 
     def test_deep_workspace_fits_the_original_scratch(self):
         first, count, cap, stride, stripe = next(gate.batches(1_048_512, 64, 32))
