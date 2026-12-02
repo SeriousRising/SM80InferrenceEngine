@@ -9,18 +9,20 @@ import sys
 from uuid import UUID
 
 from experiments.hy4 import startup_trace
+from experiments.hy4.greedy_reference import ending
 from tools import bench_hy4 as bench, bench_hy4_domains as public
 from tools.assemble_hy4_baseline import Archive, distribution, observation, process_record
 from tools.hy4_reference_identity import FULL, RELEASE_SHARDS_SHA256
 from tools.package_hy4_phase3_b import (
-    B_INVENTORY, B_MATRIX, B_SELECTIONS, ELF, GROUPED, GROUPED_INVENTORY, GROUPED_MATRIX, ORIGINAL, ORIGINAL_MATRIX,
-    original_cells,
+    B_EXTENDED_MATRIX, B_PINS, ELF, GROUPED, GROUPED_INVENTORY, GROUPED_MATRIX, HISTORICAL_CPU_ATTEMPT,
+    HISTORICAL_CPU_PIN, ORIGINAL, ORIGINAL_MATRIX, cpu_prepared, greedy_cases, original_cells,
 )
 
 
 CPU_ROOT = "window/real-domains"
 ORACLE_METHOD = "cpu-bf16-production-hf-chunk64-terminal-q1-greedy-v1"
 ORACLE_SOURCE = "088bd3ea6906c0ce6d394006ef4fd9d219cb27ab885c751d1eab1fc4d0a31321"
+HISTORICAL_ORACLE_SOURCE = "2f9b367af639f557e0984d168ba458961fbc1ff160bdeea824c1203f743529ef"
 EXPECTED_RIG_COLUMNS = ("index,uuid,pci.bus_id,pci.device_id,compute_cap,memory.total,power.limit,"
                         "pcie.link.gen.max,pcie.link.width.max,driver_version")
 CARDS = (
@@ -104,6 +106,20 @@ def reference_key(call):
     return bench.reference_key({"prompt_ids_sha256": call["prompt_ids_sha256"], "parameters": call["body"]})
 
 
+def oracle_identity(raw, expected=ORACLE_SOURCE):
+    proof = raw["oracle"]
+    identity = bench.digest([ORACLE_METHOD, proof, raw["source_sha256"], raw["transformers_schedule_source_sha256"]])
+    require(raw["schema"] == "hy4-greedy-verification-v1" and raw["method"] == ORACLE_METHOD
+            and raw["case_oracle_sha256"] == identity == expected and raw["dry_run"] is False
+            and raw["prefill_chunk_size"] == 64 and proof["weight_provenance"] == FULL
+            and proof["weight_evidence_sha256"] == RELEASE_SHARDS_SHA256
+            and proof["checkpoint_revision"] == bench.REVISION and proof["shard_count"] == 50
+            and proof["cpu_provenance"]["device"] == "cpu" and proof["target_layers"] == 42
+            and proof["draft_layers"] == 0 and proof["lm_head_compute_dtype"] == "float32",
+            "CPU continuation is not from the pinned independent generation chain")
+    return proof, identity
+
+
 def independent_replies(evidence, domains, matrix, works, attempt=None, attempt_pin=None):
     snap = evidence.load(domains / "reference.json", matrix["files"]["reference.json"])
     reference = {key: (bench.token_ids(ids), snap["replies"][key], snap["case_receipts"][key])
@@ -114,16 +130,7 @@ def independent_replies(evidence, domains, matrix, works, attempt=None, attempt_
     if attempt is None:
         return reference
     raw = evidence.load(attempt, attempt_pin)
-    proof = raw["oracle"]
-    identity = bench.digest([ORACLE_METHOD, proof, raw["source_sha256"], raw["transformers_schedule_source_sha256"]])
-    require(raw["schema"] == "hy4-greedy-verification-v1" and raw["method"] == ORACLE_METHOD
-            and raw["case_oracle_sha256"] == identity == ORACLE_SOURCE and raw["dry_run"] is False
-            and raw["prefill_chunk_size"] == 64 and proof["weight_provenance"] == FULL
-            and proof["weight_evidence_sha256"] == RELEASE_SHARDS_SHA256
-            and proof["checkpoint_revision"] == bench.REVISION and proof["shard_count"] == 50
-            and proof["cpu_provenance"]["device"] == "cpu" and proof["target_layers"] == 42
-            and proof["draft_layers"] == 0 and proof["lm_head_compute_dtype"] == "float32",
-            "CPU continuation is not from the pinned independent generation chain")
+    proof, identity = oracle_identity(raw)
     require(len(raw["cases"]) == len(planned) and {row["reference_key"] for row in raw["cases"]} == planned.keys(),
             "CPU attempt does not enumerate the 24 exact original greedy requests")
     root = evidence.archive.root / CPU_ROOT
@@ -156,6 +163,60 @@ def independent_replies(evidence, domains, matrix, works, attempt=None, attempt_
         require(reference.get(key, (ids, reply, pin)) == (ids, reply, pin), "CPU continuation changed a frozen reply")
         reference[key] = ids, reply, pin
     return reference
+
+
+def verify_cpu_steps(case, prompt, ids):
+    chunks = [prompt[i:i + 64] for i in range(0, len(prompt), 64)]
+    queries = chunks + [[token] for token in ids[:-1]]
+    names = [f"prefill-{i}" for i in range(len(chunks))] + [f"decode-{i}" for i in range(1, len(ids))]
+    emitted = [None] * (len(chunks) - 1) + ids
+    past = 0
+    for step, name, query, token in zip(case["calls"], names, queries, emitted, strict=True):
+        require(step["name"] == name and step["query_ids"] == query
+                and step["query_rows"] == len(query) and step["query_ids_sha256"] == bench.ids_digest(query)
+                and step["past_tokens"] == past and step["head_rows"] == int(token is not None)
+                and step.get("argmax_id") == token
+                and step["absolute_logit_row"] == (None if token is None else past + len(query) - 1)
+                and step.get("full_logits_shape") == (None if token is None else [1, 1, bench.VOCAB]),
+                "CPU prefill or autoregressive Q1 steps differ from the sealed continuation")
+        past += len(query)
+
+
+def profile_b_replies(evidence, works, codec, attempt, attempt_pin, *, historical=False):
+    planned = greedy_cases(works)
+    raw = evidence.load(attempt, attempt_pin)
+    proof, identity = oracle_identity(raw, HISTORICAL_ORACLE_SOURCE if historical else ORACLE_SOURCE)
+    rows = [row for row in raw["cases"] if row["profile"] == "B"] if historical else raw["cases"]
+    keys = {row["reference_key"] for row in rows}
+    require(len(keys) == len(rows) and keys <= planned.keys(), "CPU receipt contains unexpected Profile B requests")
+    references = {}
+    for row in rows:
+        if row["status"] != "verified":
+            continue
+        key = row["reference_key"]
+        name, call = planned[key]
+        pin = row["case_receipt"]["sha256"]
+        seal = evidence.load(attempt.parent / "reference.cases" / f"{key}.json", pin)
+        case = seal["case"]
+        prepared = cpu_prepared(codec, works[name]["spec"], call, k=5 if historical else 0)
+        prepared_file = f"B-{call['repetition']}.json" if historical else f"{key}.json"
+        require(evidence.load(attempt.parent / "prepared" / prepared_file, case["prepared"]["sha256"]) == prepared,
+                "independent CPU prepared request differs from the frozen Profile B body")
+        ids = bench.token_ids(case["generated_ids"])
+        finish = case["finish_reason"]
+        require(seal["method"] == ORACLE_METHOD and seal["case_oracle_sha256"] == identity
+                and seal["oracle"] == proof and all(row[k] == v for k, v in case.items())
+                and case["profile"] == "B" and case["cell"] == name and case["lane"] == call["lane"]
+                and case["rep"] == call["repetition"] and case["input_tokens"] == call["input_tokens"]
+                and case["pinned_prompt_reproduced"] is True and case["prompt_ids_sha256"] == call["prompt_ids_sha256"]
+                and case["generation_seed"] == call["body"]["seed"] and case["max_tokens"] == call["max_tokens"]
+                and len(ids) == case["completion_tokens"] and case["output_ids_sha256"] == bench.ids_digest(ids)
+                and finish == ending(ids, call["max_tokens"]), "independent CPU seal differs from the Profile B wire")
+        verify_cpu_steps(case, prepared["prompt_ids"], ids)
+        reply = {"utf8_sha256": bench.sha(codec.bpe.decode(ids, skip_special_tokens=True).encode("utf-8")),
+                 "finish_reason": finish}
+        references[key] = ids, reply, pin
+    return references
 
 
 def utc(value):
@@ -517,12 +578,12 @@ def install_metrics(report, profile, name, k, ids, *, aba=False):
 
 
 def replay_capture(report, evidence, run, campaign, refs, codec):
-    from grouped import check_native_sampling
+    from grouped import check_native_sampling, sampling
 
     payload, domains, matrix, jobs, inventory_pin, matrix_pin, works = campaign
     series, jobs_rows, remote, rig, boot, complete, bounds = handback(evidence, run, payload, inventory_pin, jobs)
     grouped = matrix_pin == GROUPED_MATRIX
-    require(series.startswith("grouped-") if grouped else series in B_SELECTIONS, "unexpected Phase 3 series")
+    require(series.startswith("grouped-") if grouped else series in matrix["selections"], "unexpected Phase 3 series")
     job, = jobs_rows
     root = run / "run" / job["label"]
     remote_root = remote / "run" / job["label"]
@@ -629,6 +690,8 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
                     observed_responses.add(row["response_id"])
                     row["reference_key"] = reference_key(call)
                     row["independent_greedy"] = compare_reply(call, row, refs)
+                    if matrix_pin == B_EXTENDED_MATRIX:
+                        row["expected_effective_sampling"] = sampling(call, stage["k"])
                     if grouped_rows:
                         original = grouped_rows[row["request_sha256"]]
                         require(row["post_first_output_tokens_per_s"] == original["post_first_output_tokens_per_s"]
@@ -650,6 +713,8 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
                         cell["missing_reason"] = (
                             "The retained ordinary A/B/A or the independent greedy and semantic checks are incomplete."
                             if grouped else "The retained ordinary capture lacks six semantically valid, complete waves.")
+                        if not grouped and work.get("spec", {}).get("sampling") == "greedy":
+                            cell["missing_reason"] += " Each greedy request also needs a matching independent CPU reply."
         require(observed_waves == {path.relative_to(leg).as_posix() for path in leg.glob("*/*/wave.json")},
                 "unknown completed wave in the physical capture")
         if not grouped and observed_exit:
@@ -691,7 +756,7 @@ def ingest(report, archive, args):
     sys.dont_write_bytecode = True
     try:
         references = independent_replies(evidence, domains, matrix, works, args.cpu_attempt, args.cpu_attempt_sha256)
-        codec = bench.Codec(archive.root / "hy4-serve-language") if args.grouped_run or args.profile_b_run else None
+        codec = bench.Codec(archive.root / "hy4-serve-language") if args.grouped_run or args.profile_b_bundle else None
         grouped = (payload, domains, matrix, jobs, GROUPED_INVENTORY, GROUPED_MATRIX, works)
         grouped_captures, grouped_arms = [], []
         for run in args.grouped_run:
@@ -712,17 +777,52 @@ def ingest(report, archive, args):
             grouped_report["physical_captures"] = grouped_captures
 
         profile_b_captures, b_arms = [], []
-        if args.profile_b_run:
-            payload, b_domains, b_matrix, jobs = plan(evidence, args.profile_b_bundle, B_INVENTORY, B_MATRIX)
+        b_campaigns = {}
+        b_refs = {}
+        for bundle in args.profile_b_bundle:
+            inventory_pin = bench.sha(evidence.read(bundle / "payload/inventory.json"))
+            require(inventory_pin in B_PINS and inventory_pin not in b_campaigns,
+                    "unknown or duplicate Profile B inventory")
+            matrix_pin = B_PINS[inventory_pin]
+            payload, b_domains, b_matrix, jobs = plan(evidence, bundle, inventory_pin, matrix_pin)
             b_works = {name: evidence.load(b_domains / f"bodies/{name}.json", b_matrix["files"][f"bodies/{name}.json"])
                        for name in b_matrix["workloads"]}
-            b_campaign = (payload, b_domains, b_matrix, jobs, B_INVENTORY, B_MATRIX, b_works)
-            for run in args.profile_b_run:
-                capture, arms = replay_capture(report, evidence, run, b_campaign, {}, codec)
-                profile_b_captures.append(capture)
-                b_arms.extend(arms)
-            report["profile_b_concurrency_campaign"] = {"matrix": evidence.name(b_domains / "matrix.json"),
-                "original_matrix_sha256": ORIGINAL_MATRIX, "physical_captures": profile_b_captures}
+            b_campaigns[inventory_pin] = (payload, b_domains, b_matrix, jobs, inventory_pin, matrix_pin, b_works)
+        extended = next((c for c in b_campaigns.values() if c[5] == B_EXTENDED_MATRIX), None)
+        if extended:
+            b_refs = profile_b_replies(evidence, extended[-1], codec, archive.root / HISTORICAL_CPU_ATTEMPT,
+                                       HISTORICAL_CPU_PIN, historical=True)
+            snapshot = evidence.load(extended[1] / "reference.json", extended[2]["files"]["reference.json"])
+            require(snapshot["cases"].keys() == b_refs.keys()
+                    and all(ref == (snapshot["cases"][key], snapshot["replies"][key], snapshot["case_receipts"][key])
+                            for key, ref in b_refs.items()), "Profile B snapshot differs from authenticated CPU replies")
+        if args.profile_b_cpu_attempt:
+            require(extended is not None, "Profile B CPU replies require the pinned extended matrix")
+            more = profile_b_replies(evidence, extended[-1], codec, args.profile_b_cpu_attempt,
+                                     args.profile_b_cpu_attempt_sha256)
+            for key, ref in more.items():
+                require(b_refs.get(key, ref)[:2] == ref[:2], "independent CPU continuation changed a frozen reply")
+                b_refs.setdefault(key, ref)
+        for run in args.profile_b_run:
+            pin = evidence.load(run / "locations.json")["manifest_sha256"]
+            require(pin in b_campaigns, "Profile B acquisition has no matching pinned bundle")
+            campaign = b_campaigns[pin]
+            capture, arms = replay_capture(report, evidence, run, campaign, b_refs if campaign is extended else {}, codec)
+            profile_b_captures.append(capture)
+            b_arms.extend(arms)
+        if b_campaigns:
+            matrices = [evidence.name(c[1] / "matrix.json") for c in b_campaigns.values()]
+            campaign_report = {"matrix": matrices[0]} if len(matrices) == 1 else {"matrices": matrices}
+            campaign_report.update(original_matrix_sha256=ORIGINAL_MATRIX, physical_captures=profile_b_captures)
+            if extended:
+                planned = greedy_cases(extended[-1])
+                campaign_report.update(independent_cpu_greedy_cases_planned=len(planned),
+                                       independent_cpu_greedy_cases_checked=len(b_refs),
+                                       independent_cpu_greedy_cases_missing=len(planned) - len(b_refs),
+                                       independent_cpu_case_seals={key: ref[2] for key, ref in sorted(b_refs.items())})
+                if args.profile_b_cpu_attempt:
+                    campaign_report["independent_cpu_continuation"] = evidence.name(args.profile_b_cpu_attempt)
+            report["profile_b_concurrency_campaign"] = campaign_report
         epochs = [arm["epoch"] for arm in grouped_arms + b_arms]
         require(len(epochs) == len(set(epochs)), "same process epoch appears in multiple physical captures")
         windows = sorted(grouped_captures + profile_b_captures, key=lambda capture: capture["takeover_unix_ns"])

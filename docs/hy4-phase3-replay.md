@@ -37,8 +37,39 @@ LAUNCHER=$(jq -r .launcher "$P/profile-b/payload/provenance/w20-incumbent.json")
   --output "$P/profile-b-captures"
 ```
 
-Replay with `--profile-b-bundle "$P/profile-b"` and one `--profile-b-run` for each retained desktop acquisition. These options can be used together with grouped v4 evidence. Each Profile B process uses its guarded acquisition and leg path as its native instance ID. Replay checks the operator command and exit, native startup, and the journal that observed the listener and both GPUs under the recorded process epoch. The native startup and the HTTP wave clocks must fall within that guest's takeover and operator exit. A response ID or raw stream can count only once across acquisitions.
+Replay with `--profile-b-bundle "$P/profile-b"` and one `--profile-b-run` for each retained desktop acquisition. These options can be used together with grouped v4 evidence. The current temperature-0.6 package uses the guarded acquisition and leg path as its native instance ID. Replay also recognizes the earlier temperature-0.6 inventory and its pinned launch template. Replay checks the operator command and exit, native startup, and the journal that observed the listener and both GPUs under the recorded process epoch. The native startup and the HTTP wave clocks must fall within that guest's takeover and operator exit. A response ID or raw stream can count only once across acquisitions.
 
 Already completed waves survive a later abort. A Profile B cell can contribute metrics once all six waves have complete idle boundaries, valid replies, a recorded operator exit, and authenticated handback. A partial cell retains its completed observations. Client stream overlap and the leader's first-content boundary are measured from the saved clocks. Full native slot residency, effective sampler counters and device timings remain null for ordinary HTTP.
 
 Loopback and dry runs remain test evidence. Neither supplies a physical handback or fills a baseline cell.
+
+## Stage the original Profile B greedy and temperature 0.9 cells
+
+Pass `--extended` to stage all eight original cell definitions (four widths at each temperature). The generator uses the original benchmark bodies and six repetitions for each policy. C1 sends the JSON lane. The wider cells cycle through JSON, code, math and prose. C1-to-C4 releases its three followers after the JSON leader's first content. W17 uses a 192-token cap, no prefix cache, full-vocabulary temperature 0.9, and greedy argmax. The ordinary process has route and round observers disabled.
+
+```sh
+"$PY" -B tools/package_hy4_phase3_b.py --extended \
+  --archive-root "$C/.local" --output "$P/profile-b-extended"
+"$PY" -B "$P/profile-b-extended/launch.py" --list
+```
+
+Choose `phase3-b-<width>-<greedy|t09>-k<0|5>` for one cell and policy, using widths `c1`, `c1-to-c4`, `c8` and `c16`. The two-cell selections use `c1-c4` or `c8-c16` in that position. Omit the width to run all four cells at one temperature and policy. The launcher lists full pause caps of 9,765, 16,245 and 29,205 seconds respectively. A shorter approved pause can end an acquisition early. Retain the entire handback directory. Each guarded process binds its native instance to the acquisition's unique leg path.
+
+The package includes a matrix-pinned snapshot of the six historical C1 greedy CPU continuations. The independent CPU schedule reproduced the original prompt text and IDs before generating its own continuation through EOS. Those six cases apply to both policies. `cpu/inputs.json` lists all 174 original greedy prompt keys and the 168 still missing at staging. Its prepared records reproduce the exact request bodies.
+
+For later CPU generation, use the oracle code at `2662611f19099660425635cbe8d5f91af716e576` with the pinned desktop environment and the existing checkpoint lock. Run `experiments.hy4.greedy_reference --normal-served` on the missing prepared records. Use `cpu/reference.json` for the output and retain the resulting `cpu/reference.cases/` and the CPU receipt beside `cpu/prepared/`. Snapshot the receipt and calculate its SHA-256 before replay. Each supplemental seal must match the authenticated CPU oracle, original prepared body, prompt IDs, and its own prefill and cached Q1 argmax chain.
+
+Use the checked-out public analyzer on a sealed leg to replay its raw responses. Its matrix-pinned snapshot covers C1. The assembler also checks any supplemental CPU receipt and the physical acquisition that produced the HTTP replies.
+
+```sh
+MATRIX_SHA=$(cut -d ' ' -f1 "$EXT/payload/domains/matrix.sha256")
+"$PY" -B tools/bench_hy4_domains.py \
+  --matrix "$EXT/payload/domains/matrix.json" --plan-sha256 "$MATRIX_SHA" \
+  --reference "$EXT/payload/domains/reference.json" --run "$RUN/run/hy4-$SERIES" \
+  --output "$P/assessment.json"
+"$PY" -B tools/assemble_hy4_baseline.py --archive-root "$C/.local" \
+  --phase3-evidence-root "$P" --profile-b-bundle "$EXT" --profile-b-run "$RUN" \
+  --output "$P/baseline-extended.json"
+```
+
+Repeat `--profile-b-bundle` for any original temperature-0.6 package in use, and `--profile-b-run` for each corresponding acquisition. Replay chooses the pinned bundle using the handback manifest. Add `--profile-b-cpu-attempt` and `--profile-b-cpu-attempt-sha256` when the supplemental CPU receipt is available. Rerun assembly with `--check` against the same inputs. A greedy cell can publish ordinary HTTP metrics when every lane matches an authenticated independent reply in IDs, UTF-8 bytes and finish reason across all six waves. Missing replies leave qualification null. Native route, sampler, slot residency and hardware counters require separate observers.

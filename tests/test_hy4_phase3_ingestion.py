@@ -110,6 +110,39 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual([call["body"]["temperature"] for call in wave], [0.6] * 4)
             self.assertEqual([call["answer_kind"] for call in wave], list(bench.DOMAINS))
 
+    def test_extended_selections_preserve_six_original_waves_and_unique_greedy_cases(self):
+        from experiments.hy4.greedy_reference import Prepared
+
+        class Codec:
+            def render(self, text):
+                return text
+
+            def encode(self, text):
+                return list(text.encode())
+
+        codec = Codec()
+        selected = dict(profile_b.selections(("greedy", "t09")))
+        singleton = {(k, cells[0]) for k, cells in selected.values() if len(cells) == 1}
+        self.assertEqual(len(selected), 28)
+        self.assertEqual(len(singleton), 16)
+        works = {}
+        for k, name in sorted(singleton):
+            cell = profile_b.original_cells("B", k)[name]
+            work = works[name] = profile_b.exact_work(codec, "B", cell)
+            self.assertEqual(len(work["waves"]), 6)
+            self.assertEqual(work["transition"], name.startswith("c1-to-c4"))
+            for rep, (calls,) in enumerate(work["waves"]):
+                self.assertEqual(len(calls), cell.lanes)
+                for lane, call in enumerate(calls):
+                    body = call["body"]
+                    self.assertEqual((call["answer_kind"], body["seed"], body["temperature"]),
+                                     (bench.DOMAINS[lane % 4], 17 + rep * 16 + lane, bench.TEMPS[cell.sampling]))
+                    self.assertEqual(bench.sha(bench.wire_bytes(body)), call["request_sha256"])
+                    self.assertEqual(call["reserve_tokens"][str(k)], bench.verify_reserve(k, 192))
+                    if cell.sampling == "greedy":
+                        Prepared.parse(profile_b.cpu_prepared(codec, work["spec"], call)).reproduce(codec)
+        self.assertEqual(len(profile_b.greedy_cases(works)), 174)
+
 
 @unittest.skipUnless(ARCHIVE, "set HY4_PHASE3_TEST_ARCHIVE for retained controller receipts")
 class RetainedReplayTests(unittest.TestCase):
@@ -177,6 +210,28 @@ class RetainedReplayTests(unittest.TestCase):
         self.assertGreaterEqual(len(new), 6)
         self.assertEqual({key: new[key] for key in old}, old)
         self.assertEqual(bench.file_digest(domains / "matrix.json"), profile_b.GROUPED_MATRIX)
+
+    @unittest.skipUnless(CPU_ATTEMPT, "set HY4_PHASE3_TEST_CPU_ATTEMPT to a snapshot of the real CPU receipt")
+    def test_authentic_cpu_schedule_replay_rejects_a_changed_query(self):
+        from copy import deepcopy
+
+        evidence = ingestion.Evidence(baseline.Archive(self.root), Path(CPU_ATTEMPT).resolve().parent)
+        receipt = evidence.load(Path(CPU_ATTEMPT).resolve())
+        ingestion.oracle_identity(receipt)
+        for row in receipt["cases"]:
+            if row["status"] != "verified":
+                continue
+            root = self.root / ingestion.CPU_ROOT
+            seal = evidence.load(root / "full-greedy-reference.cases" / f"{row['reference_key']}.json",
+                                 row["case_receipt"]["sha256"])
+            case = seal["case"]
+            prepared = evidence.load(root / "frozen/prepared" / f"{case['cell'].split('-')[1]}-{case['rep']}.json",
+                                     case["prepared"]["sha256"])
+            ingestion.verify_cpu_steps(case, prepared["prompt_ids"], case["generated_ids"])
+            damaged = deepcopy(case)
+            damaged["calls"][0]["query_ids"][0] ^= 1
+            with self.assertRaisesRegex(ValueError, "steps differ"):
+                ingestion.verify_cpu_steps(damaged, prepared["prompt_ids"], case["generated_ids"])
 
     @unittest.skipUnless(BUNDLE, "set HY4_PHASE3_TEST_B_BUNDLE to the staged Profile B payload")
     def test_exact_b_transition_on_loopback_and_early_follower_rejection(self):

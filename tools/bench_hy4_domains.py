@@ -186,6 +186,9 @@ def assess(matrix_path, pin, run, reference_path=None, *, stage_ids=None):
             bench.require(bench.file_digest(path) == matrix["files"][file] == selection["workload_sha256"][name],
                           "workload bytes differ from the plan")
             work = bench.read_json(path)
+            original_b = (stage["profile"] == "B" and work.get("profiles") == ["B"]
+                          and any(name == cell.name and cell.kind in ("concurrent", "transition")
+                                  and work.get("spec") == asdict(cell) for cell in bench.matrix("B", stage["k"])))
             argv = process["argv"]
             bench.require(int(argv[argv.index("--prefix-cache") + 1]) == work["prefix_entries"],
                           "process cache settings differ from the workload")
@@ -211,7 +214,8 @@ def assess(matrix_path, pin, run, reference_path=None, *, stage_ids=None):
                         parity = None
                         text_equal = None
                         finish_equal = None
-                        if name.startswith("decode-") and temp == 0 and reference:
+                        needs_reference = temp == 0 and (name.startswith("decode-") or original_b)
+                        if needs_reference and reference:
                             key = bench.reference_key({"prompt_ids_sha256": call["prompt_ids_sha256"],
                                                        "parameters": call["body"]})
                             expected = reference["cases"].get(key)
@@ -221,7 +225,6 @@ def assess(matrix_path, pin, run, reference_path=None, *, stage_ids=None):
                                 reply = verified_replies[key]
                                 text_equal = bench.sha(result["content"].encode("utf-8")) == reply["utf8_sha256"]
                                 finish_equal = result["finish_reason"] == reply["finish_reason"]
-                        needs_reference = name.startswith("decode-") and temp == 0
                         records.append({"stage": stage["id"], "workload": name, "rep": rep, "lane": lane,
                                         "domain": call["answer_kind"], "temperature": temp,
                                         "response_id": response_id, "request_sha256": call["request_sha256"],

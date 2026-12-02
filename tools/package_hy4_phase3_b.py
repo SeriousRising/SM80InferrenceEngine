@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a fresh private W17 controller bundle for the original sampled Profile B cells."""
+"""Build a fresh private W17 controller bundle for original Profile B concurrency cells."""
 
 import argparse
 from dataclasses import asdict
@@ -26,13 +26,26 @@ ORIGINAL = "provenance/domains/phase3-original-matrix.json"
 ELF = "7292a227186d07c69d37c88e4549d1eb3530a4094102464dd883bf346a768418"
 LAUNCH = "b8ee5bc8ccf8c1b16f018ba5b9cc638fe9fab9f9b8480c22684e9041b008e096"
 SEED = 17
-MODE = "t06"
-B_CELLS = ("c1-t06", "c1-to-c4-t06", "c8-t06", "c16-t06")
-B_SELECTIONS = {
-    f"phase3-b{suffix}-t06-k{k}": (k, cells)
-    for k in (0, 5)
-    for suffix, cells in (("", B_CELLS), ("-c1-c4", B_CELLS[:2]), ("-c8-c16", B_CELLS[2:]))
-}
+B_EXTENDED_INVENTORY = "54b6ef33bf78866492f006fb787db18059c2363582738019f1e8429bee98b7ec"
+B_EXTENDED_MATRIX = "54a612f75e9b2ac47f3047774dfb1d315518adb6b87083ff671985d6bba0de96"
+B_LEGACY_INVENTORY = "e6674984903c8726e5b8d47ed41cc7cfe902d1494cd33a4f4e82ad331a603a1f"
+B_LEGACY_MATRIX = "c48c3514379b2ed5e27e3eab9bd01015ab25ca0ab79bbd8018107ca2902294b0"
+B_PINS = {B_INVENTORY: B_MATRIX, B_EXTENDED_INVENTORY: B_EXTENDED_MATRIX,
+          B_LEGACY_INVENTORY: B_LEGACY_MATRIX}
+B_WIDTHS = ("c1", "c1-to-c4", "c8", "c16")
+HISTORICAL_CPU_ATTEMPT = "w16-cpu-reference/attempt-02.receipt.json"
+HISTORICAL_CPU_PIN = "beec89fb2057c2f644ee620bc9a757405c1e57c3508d30043cf9589fc3a97be8"
+
+
+def selections(modes):
+    for mode in modes:
+        cells = tuple(f"{width}-{mode}" for width in B_WIDTHS)
+        groups = [("", cells), ("-c1-c4", cells[:2]), ("-c8-c16", cells[2:])]
+        if mode != "t06":
+            groups.extend((f"-{width}", (cell,)) for width, cell in zip(B_WIDTHS, cells, strict=True))
+        for k in (0, 5):
+            for suffix, selection in groups:
+                yield f"phase3-b{suffix}-{mode}-k{k}", (k, selection)
 
 
 def encode(data):
@@ -78,16 +91,91 @@ def exact_work(codec, profile, cell):
             "request_timeout": 900, "transition": cell.kind == "transition", "waves": waves}
 
 
-def build(root, codec, dest):
+def greedy_cases(works):
+    cases = {}
+    for name, work in works.items():
+        if work["spec"]["sampling"] != "greedy":
+            continue
+        for (calls,) in work["waves"]:
+            for call in calls:
+                key = bench.reference_key({"prompt_ids_sha256": call["prompt_ids_sha256"], "parameters": call["body"]})
+                bench.require(key not in cases, "duplicate original Profile B greedy prompt")
+                cases[key] = (name, call)
+    return cases
+
+
+def cpu_prepared(codec, spec, call, k=0):
+    params = {key: value for key, value in call["body"].items() if key not in ("model", "messages")}
+    text = call["body"]["messages"][0]["content"]
+    ids = codec.encode(codec.render(text))
+    digest = bench.ids_digest(ids)
+    bench.require(len(ids) == call["input_tokens"] and digest == call["prompt_ids_sha256"],
+                  "CPU preparation differs from the pinned wire tokenization")
+    return {"checkpoint": [bench.MODEL, bench.REVISION], "tokenizer": [bench.TOKENIZER, bench.TOKENIZER_REV],
+            "cell": spec, "rep": call["repetition"], "lane": call["lane"], "parameters": params,
+            "k": k, "verify_reserve_tokens": call["reserve_tokens"][str(k)],
+            "reference_key": bench.reference_key({"prompt_ids_sha256": digest, "parameters": params}),
+            "prompt_ids_sha256": digest, "input_tokens": len(ids), "prompt_ids": ids, "prompt": text,
+            "needle_token_index": call["needle_token_index"], "expected_cached_tokens": call["cached_tokens"]}
+
+
+def historical_snapshot(archive, codec, works):
+    historical = bench.read_json(checked(archive, HISTORICAL_CPU_ATTEMPT, HISTORICAL_CPU_PIN))
+    planned = greedy_cases(works)
+    cases, replies, pins = {}, {}, {}
+    for row in historical["cases"]:
+        key = row["reference_key"]
+        if key not in planned:
+            continue
+        name, call = planned[key]
+        pin = row["case_receipt"]["sha256"]
+        seal = bench.read_json(checked(archive, f"w16-cpu-reference/reference.cases/{key}.json", pin))
+        case = seal["case"]
+        prepared = checked(archive, f"w16-cpu-reference/prepared/B-{call['repetition']}.json",
+                           case["prepared"]["sha256"])
+        bench.require(bench.read_json(prepared) == cpu_prepared(codec, works[name]["spec"], call, k=5)
+                      and row["status"] == "verified" and all(row[k] == value for k, value in case.items()),
+                      "historical CPU generation differs from the original Profile B wire")
+        ids = cases[key] = bench.token_ids(case["generated_ids"])
+        replies[key] = {"utf8_sha256": bench.sha(codec.bpe.decode(ids, skip_special_tokens=True).encode("utf-8")),
+                        "finish_reason": case["finish_reason"]}
+        pins[key] = pin
+    return {"schema": "hy4-greedy-replies/v2", "checkpoint": [bench.MODEL, bench.REVISION],
+            "tokenizer": [bench.TOKENIZER, bench.TOKENIZER_REV], "target_head": "native-bf16",
+            "source": f"{historical['method']} (sealed cases from receipt SHA-256 {HISTORICAL_CPU_PIN})",
+            "receipt_sha256": HISTORICAL_CPU_PIN, "weight_evidence_sha256": historical["oracle"]["weight_evidence_sha256"],
+            "cases": cases, "replies": replies, "case_receipts": pins}
+
+
+def stage_cpu_inputs(dest, codec, works, matrix_pin, pins):
+    directory = dest / "cpu/prepared"
+    directory.mkdir(parents=True)
+    cases = {}
+    for key, (name, call) in greedy_cases(works).items():
+        path = directory / f"{key}.json"
+        write(path, cpu_prepared(codec, works[name]["spec"], call))
+        cases[key] = {"cell": name, "repetition": call["repetition"], "lane": call["lane"], "domain": call["answer_kind"],
+                      "request_sha256": call["request_sha256"], "prepared_sha256": bench.file_digest(path),
+                      "historical_case_sha256": pins.get(key)}
+    write(directory.parent / "inputs.json", {"matrix_sha256": matrix_pin, "policies": [0, 5], "cases": cases,
+                                            "historical_attempt_sha256": HISTORICAL_CPU_PIN,
+                                            "missing_reference_keys": sorted(cases.keys() - pins.keys())})
+
+
+def build(root, codec, dest, *, extended=False):
     inventory = grouped_inventory(root)
     payload = root / "payload"
     base = bench.read_json(checked(payload, "domains/matrix.json", GROUPED_MATRIX))
     original = bench.read_json(checked(payload, ORIGINAL, ORIGINAL_MATRIX))
     bench.require(original["elf_sha256"] == base["elf_sha256"] == ELF, "original Phase 3 ELF differs")
     launch = checked(root, "launch.py", LAUNCH)
+    modes = ("greedy", "t09") if extended else ("t06",)
+    selected = dict(selections(modes))
     works = {name: exact_work(codec, "B", cell) for name, cell in original_cells("B").items()
-             if cell.kind in ("concurrent", "transition") and cell.sampling == MODE}
-    bench.require(tuple(works) == B_CELLS, "original Profile B matrix changed")
+             if cell.kind in ("concurrent", "transition") and cell.sampling in modes}
+    bench.require(tuple(works) == tuple(f"{width}-{mode}" for width in B_WIDTHS for mode in modes)
+                  and all(original_cells("B", 5)[name] == original_cells("B")[name] for name in works),
+                  "original Profile B matrix changed")
     dest.mkdir(mode=0o700)
     shutil.copy2(launch, dest / "launch.py")
     to = dest / "payload"
@@ -96,22 +184,31 @@ def build(root, codec, dest):
     for name, entry in inventory.items():
         if entry["group"] not in ("common", "domains") or name in replaced or name.startswith("domains/bodies/"):
             continue
+        if extended and name == "domains/reference.json":
+            continue
         source = checked(payload, name, entry["sha256"])
         target = to / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
         members[name] = entry
 
-    files = {name: pin for name, pin in base["files"].items() if not name.startswith("bodies/")}
+    files = {name: pin for name, pin in base["files"].items()
+             if not name.startswith("bodies/") and not (extended and name == "reference.json")}
     for name, work in works.items():
         path = f"bodies/{name}.json"
         target = to / "domains" / path
         target.parent.mkdir(exist_ok=True)
         write(target, work)
         files[path] = bench.file_digest(target)
+    if extended:
+        snapshot = historical_snapshot(root.parents[1], codec, works)
+        target = to / "domains/reference.json"
+        write(target, snapshot)
+        files["reference.json"] = bench.file_digest(target)
+        replaced.add("domains/reference.json")
 
     stages = {}
-    for selection, (k, cells) in B_SELECTIONS.items():
+    for selection, (k, cells) in selected.items():
         policy = bench.launch_verification(k, "serial-q1" if k else None)
         stages[selection] = [{"id": f"01-b-{policy}-off", "profile": "B", "policy": policy,
                               "k": k, "mode": "off", "workloads": list(cells)}]
@@ -126,7 +223,7 @@ def build(root, codec, dest):
     jobs = bench.read_json(checked(payload, "jobs.json", inventory["jobs.json"]["sha256"]))
     template = jobs["series"]["normal-c1-to-c4-k0"]["rows"][0]
     series = {}
-    for select, (_, cells) in B_SELECTIONS.items():
+    for select, (_, cells) in selected.items():
         label = "hy4-" + select
         argv = ["--plan", "@BUNDLE@/domains/matrix.json", "--plan-sha256", matrix_pin,
                 "--select", select, "--run", "@RUN@/" + label]
@@ -140,9 +237,12 @@ def build(root, codec, dest):
                          "group": "common" if name == "jobs.json" else "domains"}
     write(to / "inventory.json", dict(sorted(members.items())))
     pin = bench.file_digest(to / "inventory.json")
-    bench.require(pin == B_INVENTORY and matrix_pin == B_MATRIX,
-                  "generated B wire, matrix or inventory differs from its approved pins")
+    expected = (B_EXTENDED_INVENTORY, B_EXTENDED_MATRIX) if extended else (B_INVENTORY, B_MATRIX)
+    bench.require((pin, matrix_pin) == expected,
+                  f"generated B wire, matrix or inventory differs from its approved pins: {pin}, {matrix_pin}")
     (dest / "inventory.sha256").write_text(pin + "  payload/inventory.json\n")
+    if extended:
+        stage_cpu_inputs(dest, codec, works, matrix_pin, snapshot["case_receipts"])
     return pin
 
 
@@ -150,11 +250,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--extended", action="store_true", help="stage original greedy and temperature 0.9 cells")
     args = parser.parse_args(argv)
     archive = args.archive_root.resolve()
     dest = args.output.resolve()
     os.umask(0o077)
-    pin = build(archive / GROUPED, bench.Codec(archive / "hy4-serve-language"), dest)
+    pin = build(archive / GROUPED, bench.Codec(archive / "hy4-serve-language"), dest, extended=args.extended)
     print(f"Profile B inventory SHA-256 {pin}")
     return subprocess.run([sys.executable, "-B", str(dest / "launch.py"), "--desktop-root", str(archive.parent)],
                           check=False).returncode

@@ -926,16 +926,24 @@ def main(argv=None):
                         help="retained grouped v4 desktop acquisition, in physical order")
     parser.add_argument("--cpu-attempt", type=Path, help="snapshot of the trusted independent CPU continuation receipt")
     parser.add_argument("--cpu-attempt-sha256", help="detached digest of --cpu-attempt")
-    parser.add_argument("--profile-b-bundle", type=Path, help="original sampled Profile B bundle")
+    parser.add_argument("--profile-b-bundle", type=Path, action="append", default=[],
+                        help="pinned original Profile B bundle (repeat to include multiple versions)")
     parser.add_argument("--profile-b-run", type=Path, action="append", default=[],
-                        help="retained original sampled Profile B desktop acquisition")
+                        help="retained original Profile B desktop acquisition")
+    parser.add_argument("--profile-b-cpu-attempt", type=Path,
+                        help="trusted Profile B CPU receipt beside its prepared and reference.cases directories")
+    parser.add_argument("--profile-b-cpu-attempt-sha256", help="detached digest of --profile-b-cpu-attempt")
     args = parser.parse_args(argv)
-    if bool(args.cpu_attempt) != bool(args.cpu_attempt_sha256) or bool(args.profile_b_bundle) != bool(args.profile_b_run):
-        parser.error("provide both --cpu-attempt and --cpu-attempt-sha256, or both Profile B options when applicable")
+    if bool(args.cpu_attempt) != bool(args.cpu_attempt_sha256):
+        parser.error("provide both --cpu-attempt and --cpu-attempt-sha256")
+    if bool(args.profile_b_cpu_attempt) != bool(args.profile_b_cpu_attempt_sha256):
+        parser.error("provide both --profile-b-cpu-attempt and --profile-b-cpu-attempt-sha256")
+    if (args.profile_b_run or args.profile_b_cpu_attempt) and not args.profile_b_bundle:
+        parser.error("provide --profile-b-bundle with any Profile B acquisition or CPU attempt")
     try:
         archive = Archive(args.archive_root)
         report = assemble(archive)
-        if args.grouped_run or args.cpu_attempt or args.profile_b_run:
+        if args.grouped_run or args.cpu_attempt or args.profile_b_bundle:
             from tools.ingest_hy4_phase3 import ingest
 
             ingest(report, archive, args)
