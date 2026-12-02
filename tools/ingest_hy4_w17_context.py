@@ -275,10 +275,11 @@ def process_window(evidence, leg, bundle, remote, takeover, rig, boot, stop, loo
         require(unix_ns(utc(start["utc"])) <= wall <= listener <= unix_ns(utc(ready["utc"])) + 999,
                 "native startup clock falls outside the worker stamps")
         record.update(native_start_unix_ns=wall, native_listener_ready_unix_ns=listener)
-        if stop:
-            owners = evidence.read(leg / "owned-process-samples.jsonl")
-            record["last_owned_sample_monotonic_ns"] = check_owners(
-                owners, argv, pid, ticks, rig, start["monotonic_ns"], ready["monotonic_ns"], stop["monotonic_ns"])
+    journal = leg / "owned-process-samples.jsonl"
+    if journal.is_file() or (stop and not loopback):
+        record["last_owned_sample_monotonic_ns"] = check_owners(
+            evidence.read(journal), argv, pid, ticks, rig, start["monotonic_ns"], ready["monotonic_ns"],
+            stop["monotonic_ns"] if stop else None)
     return process, record
 
 
@@ -294,7 +295,7 @@ def event_replay(raw, points, instance, *, partial=False):
     lines = []
     for line in io.BytesIO(raw):
         offset += len(line)
-        if line.startswith(b"data:") and line.endswith(b"\n"):
+        if line.startswith(b"data:"):
             lines.append((offset, line))
     require(len(points) <= len(lines) if partial else len(points) == len(lines),
             "context SSE event journal differs from raw bytes")
@@ -402,9 +403,9 @@ def replay_call(evidence, leg, bundle, call, row, process, last, stop, source_tr
     for key, observed in (("first_content", first), ("done", done), ("response_id", rid)):
         if finalized or key in row:
             require(row.get(key) == observed, "context SSE stamps or response ID differ from the journal")
-    ordered(process["start"], last, row["prepared"], before,
-            *(row[key] for key in ("tokenized", "submitted") if key in row), *points,
-            *(p for p in (row.get("finished"), after, stop) if p is not None))
+    observed = [row["prepared"], before, *(row[key] for key in ("tokenized", "submitted") if key in row),
+                *points, *(p for p in (row.get("finished"), after) if p is not None)]
+    ordered(process["start"], last, *observed, *([stop] if stop else []))
     attempt.update(response_id=rid, raw={name: {"sha256": bench.sha(data), "bytes": len(data)}
                                         for name, data in sorted(files.items())},
                    source=evidence.name(terminal if finalized else latest),
@@ -420,7 +421,7 @@ def replay_call(evidence, leg, bundle, call, row, process, last, stop, source_tr
             response.pop("first_content_at")
             require(response == row["response"], "failed context call changed its raw response")
             attempt.update(received_response=response)
-        return attempt, after or row.get("finished") or last
+        return attempt, observed[-1]
 
     require(prompt is not None and first is not None and done is not None and raw[done["byte_end"]:].strip() == b""
             and "finished" in row and "submitted" in row
@@ -519,16 +520,23 @@ def capture(evidence, path, bundle, references, loopback):
     stop = evidence.load(stop_path) if stop_path.is_file() else None
     process_path = leg / "process.json"
     record = process = None
-    covered, stamps = False, []
+    covered = False
+    stamps = (guard_clocks(evidence, path, job, boot, bool(exit_record), partial=not closed)
+              if "clock" in takeover else [])
+    observed_until = max(lower, upper or lower, operator_end if exit_record else lower)
+    if (raw / "cleanup.json").is_file():
+        cleanup_end = unix_ns(utc(evidence.load(raw / "cleanup.json")["finished_utc"]))
+        require(observed_until <= cleanup_end, "context guard cleanup predates its recorded activity")
+        observed_until = cleanup_end
     if process_path.is_file():
         require(admission is not None, "context worker has no sealed native preflight")
         process, record = process_window(evidence, leg, bundle, remote, takeover, rig, boot, stop, loopback)
         start, ready = (unix_ns(utc(process[key]["utc"])) for key in ("start", "ready"))
         released = unix_ns(utc(stop["utc"])) if stop else ready
+        observed_until = max(observed_until, released)
         require(lower <= start <= ready <= released and (bounds[1] is None or released <= bounds[1]),
                 "context worker UTC lies outside the guarded operator window")
         if stop and "native_start_unix_ns" in record:
-            stamps = guard_clocks(evidence, path, job, boot, bool(exit_record)) if closed and "clock" in takeover else []
             clock = WorkerClock.from_worker(record, stamps if exit_record else [])
             covered = bool(exit_record and (stamps or clock.legacy_guard_coverage(record, bounds)))
         for missing in (stop_path, report_path):
@@ -579,10 +587,22 @@ def capture(evidence, path, bundle, references, loopback):
         prime = attempt if call["phase"] == "prime" else None
         outcomes[name] = attempt
     if last:
+        observed_until = max(observed_until, unix_ns(utc(last["utc"])))
         require(bounds[1] is None or unix_ns(utc(last["utc"])) <= bounds[1],
                 "context request clock lies outside the guarded operator window")
-    if record and "last_owned_sample_monotonic_ns" in record:
-        require(all(row.get("done_monotonic_ns", 0) <= record["last_owned_sample_monotonic_ns"]
+    if record:
+        last_owned = record.get("last_owned_sample_monotonic_ns") or 0
+        witnessed = max(last["monotonic_ns"], last_owned, stop["monotonic_ns"] if stop else 0)
+        record["observed_until_monotonic_ns"] = witnessed
+        if last_owned and "native_listener_ready_unix_ns" in record:
+            observed_until = max(observed_until, last_owned + record["native_listener_ready_unix_ns"]
+                                 - record["first_health_monotonic_ns"])
+        if stamps:
+            require(stamps[0][1] <= record["launch_monotonic_ns"]
+                    and (len(stamps) == 1 or witnessed <= stamps[1][0]),
+                    "observed context worker lifetime falls outside its same-boot guard")
+    if record and stop and record.get("last_owned_sample_monotonic_ns") is not None:
+        require(all(row.get("done_monotonic_ns", 0) <= last_owned
                     for row in outcomes.values() if row.get("idle_boundary_complete")),
                 "context native ownership journal ends before an idle-bounded request")
     all_passed = all(a["outcome"] == "passed" for a in outcomes.values())
@@ -597,13 +617,18 @@ def capture(evidence, path, bundle, references, loopback):
                      and exit_record["returncode"] in (0, 2))
     result = {"source": evidence.name(path / "locations.json"), "work_id": remote.name, "series": series,
             "profile": plan["profile"], "k": plan["k"], "boot_id": boot, "takeover_unix_ns": lower,
-            "restored_unix_ns": upper, "operator_exit": exit_record, "missing_closure": absent,
+            "restored_unix_ns": upper, "observed_until_unix_ns": observed_until,
+            "operator_exit": exit_record, "missing_closure": absent,
             "guard_closed": closed, "guard_clock_covered": covered, "physical_qualification": qualified,
             "native_admission": admission, "error": report.get("error") if report else None,
             "evidence_class": "synthetic-loopback" if loopback else "guarded-w17-context",
             "attempts": outcomes}
     if stamps:
-        result.update(takeover_monotonic_ns=stamps[0][0], cleanup_monotonic_ns=stamps[-1][1])
+        result.update(takeover_monotonic_ns=stamps[0][0],
+                      observed_until_monotonic_ns=max(stamps[-1][1], record["observed_until_monotonic_ns"]
+                                                      if record else 0))
+        if (raw / "cleanup.json").is_file():
+            result["cleanup_monotonic_ns"] = stamps[-1][1]
     return result, record, set(trace_ids) | response_ids
 
 
@@ -788,18 +813,20 @@ def ingest(report, archive, args):
                 continue
             process_id = f"W17-context-{work_id}"
             report["processes"][process_id] = process
-            if process["owners_released_monotonic_ns"]:
-                lifetimes.append((process["boot_id"], process["launch_monotonic_ns"],
-                                  process["owners_released_monotonic_ns"]))
-            install(report, result, process_id, qualified, singles)
-            n = sum("output_ids" in a for a in result["attempts"].values())
+            lifetimes.append((process["boot_id"], process["launch_monotonic_ns"], process["observed_until_monotonic_ns"]))
+            owned_until = process.get("last_owned_sample_monotonic_ns") or 0
+            observed = {name: row for name, row in result["attempts"].items()
+                        if "output_ids" in row and row["done_monotonic_ns"] <= owned_until}
+            install(report, {**result, "attempts": observed}, process_id, qualified, singles)
+            n = len(observed)
             for key in ("http_requests", "http_requests_on_frozen_elf", "benchmark_requests_with_raw_sse"):
                 report["counts"][key] += n
     windows.sort(key=lambda window: window["takeover_unix_ns"])
-    require(all(a.get("restored_unix_ns") is None or a["restored_unix_ns"] <= b["takeover_unix_ns"]
+    require(all(a.get("observed_until_unix_ns", a["restored_unix_ns"]) <= b["takeover_unix_ns"]
                 for a, b in zip(windows, windows[1:])), "overlapping guarded W17 context acquisitions")
     exclusive_lifetimes(lifetimes)
-    exclusive_lifetimes((c["boot_id"], c["takeover_monotonic_ns"], c["cleanup_monotonic_ns"])
+    exclusive_lifetimes((c["boot_id"], c["takeover_monotonic_ns"],
+                         c.get("observed_until_monotonic_ns") or c["cleanup_monotonic_ns"])
                         for c in windows if "takeover_monotonic_ns" in c)
     install_medians(report, qualified)
     full_needles = [oid for name, cell in report["original_matrix"]["1M"].items()

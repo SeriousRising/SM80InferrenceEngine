@@ -324,11 +324,12 @@ def operator_window(evidence, run, remote, job, bounds, complete):
     return (bounds[0], finished), True
 
 
-def guard_clocks(evidence, run, job, boot, observed_exit):
+def guard_clocks(evidence, run, job, boot, observed_exit, *, partial=False):
     records = [("takeover.json", "started_utc")]
     if observed_exit:
         records.append((job["label"] + "-exit.json", "finished_utc"))
-    records.append(("cleanup.json", "finished_utc"))
+    if not partial or (run / "run/cleanup.json").is_file():
+        records.append(("cleanup.json", "finished_utc"))
     stamps = []
     for filename, field in records:
         row = evidence.load(run / "run" / filename)
@@ -392,7 +393,8 @@ def check_owners(raw, argv, pid, ticks, cards, launch, ready, release):
         stamp = row["monotonic_ns"]
         owners = row["gpu_owners"]
         assigned = {uuid for uuid, _ in owners}
-        require(type(stamp) is int and previous <= stamp < release and row["launcher_pid"] == pid
+        require(type(stamp) is int and previous <= stamp and (release is None or stamp < release)
+                and row["launcher_pid"] == pid
                 and row["listener_pid"] in (None, pid) and len(assigned) == len(owners)
                 and assigned <= expected_cards and all(owner == pid for _, owner in owners),
                 "foreign owner or clock in the serving ownership journal")
@@ -407,8 +409,9 @@ def check_owners(raw, argv, pid, ticks, cards, launch, ready, release):
             last_full = stamp
         elif first_full is not None:
             raise ValueError("serving process lost a card or its listener during the capture")
-    require(first_full is not None and first_full <= ready <= last_full,
-            "serving ownership journal does not cover both cards at readiness and during requests")
+    if first_full is None or not first_full <= ready <= last_full:
+        require(release is None, "serving ownership journal does not cover both cards at readiness and during requests")
+        return None
     return last_full
 
 

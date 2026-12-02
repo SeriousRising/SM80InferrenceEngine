@@ -64,3 +64,25 @@ class ContextQualificationTests(unittest.TestCase):
         points[0]["event_sha256"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "event digest"):
             context.event_replay(raw, points, instance, partial=True)
+
+    def test_truncated_stream_retains_journaled_final_event_without_a_newline(self):
+        instance = {"instance_id": "cut-stream"}
+        rid = f"chatcmpl-{context.bench.sha(b'cut-stream')[:24]}-2"
+        chunk = {"id": rid, "model": context.bench.SERVED_ID, "choices": []}
+        line = b"data: " + json.dumps(chunk).encode()
+        point = {"kind": "chunk", "byte_end": len(line), "event_sha256": context.bench.sha(line)}
+        self.assertEqual(context.event_replay(line, [point], instance, partial=True), (None, None, rid))
+        self.assertEqual(context.event_replay(b"data: {", [], instance, partial=True), (None, None, None))
+
+    def test_open_worker_still_validates_each_retained_owner(self):
+        cmd = ["/serve"]
+        cards = [[0, "a"], [1, "b"]]
+        worker = dict(pid=5, pgid=5, start_ticks=99, exe=cmd[0], argv=cmd)
+        row = dict(monotonic_ns=3, launcher_pid=5, listener_pid=5, worker=worker, gpu_owners=[["a", 5], ["b", 5]])
+        def check(rows):
+            raw = b"\n".join(json.dumps(r).encode() for r in rows)
+            return context.check_owners(raw, cmd, 5, 99, cards, 1, 4, None)
+        self.assertIsNone(check([row]))
+        self.assertEqual(check([row, {**row, "monotonic_ns": 7}]), 7)
+        with self.assertRaisesRegex(ValueError, "foreign owner"):
+            check([{**row, "gpu_owners": [["a", 6], ["b", 5]]}])
