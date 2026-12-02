@@ -52,12 +52,16 @@ def verify(root, pin):
 
 
 def exact(got, want, label):
-    if not np.array_equal(got, want):
-        if got.shape == want.shape:
-            loc = np.flatnonzero(got.ravel() != want.ravel())[:16]
-            emit(failed_comparison=label, offsets=loc.tolist(),
-                 got=got.ravel()[loc].tolist(), expected=want.ravel()[loc].tolist())
-        raise ValueError(f"raw mismatch at {label}: {got.shape} versus {want.shape}")
+    if (got.shape, got.dtype) != (want.shape, want.dtype):
+        raise ValueError(f"layout mismatch at {label}: {got.shape} {got.dtype} versus {want.shape} {want.dtype}")
+    word = np.dtype(f"u{want.itemsize}")
+    actual = got.ravel().view(word)
+    expected = want.ravel().view(word)
+    if not np.array_equal(actual, expected):
+        loc = np.flatnonzero(actual != expected)[:16]
+        emit(failed_comparison=label, offsets=loc.tolist(),
+             got=actual[loc].tolist(), expected=expected[loc].tolist())
+        raise ValueError(f"raw word mismatch at {label}")
 
 
 def bf16(x):
