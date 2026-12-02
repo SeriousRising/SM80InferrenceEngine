@@ -378,7 +378,6 @@ pub struct ResidentDfly<'ctx> {
     scratch: Scratch<'ctx>,
     embeddings: Embeddings<'ctx>,
     inverse: DeviceBuffer<'ctx, f32>,
-    #[cfg(test)]
     kv_projection: Option<kv_projection::Candidate<'ctx>>,
 }
 
@@ -402,20 +401,27 @@ impl<'c> ResidentDfly<'c> {
         pack: &DflyKernelPack,
         backend: Backend,
     ) -> Result<Self, String> {
-        Self::load_with_proposal_head(model, ctx, stream, pack, backend, None)
+        Self::load_with_projections(model, ctx, stream, pack, backend, None, None)
     }
 
-    pub(crate) fn load_with_proposal_head(
+    pub(crate) fn load_with_projections(
         model: &DflyModel,
         ctx: &'c Context,
         stream: &Stream<'c>,
         pack: &DflyKernelPack,
         backend: Backend,
         head: Option<&ProposalHeadSource>,
+        kv_projection: Option<&KvProjectionSource>,
     ) -> Result<Self, String> {
-        Self::load_embeddings(
+        if kv_projection.is_some() && backend != Backend::CudaOrdered {
+            return Err("DFly KV projection requires ordered projections".into());
+        }
+        let candidate = kv_projection.map(|source| source.bind(ctx)).transpose()?;
+        let mut resident = Self::load_embeddings(
             model, ctx, stream, pack, backend, None, 0, head.map(ProposalHeadSource::image),
-        )
+        )?;
+        resident.kv_projection = candidate;
+        Ok(resident)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -502,7 +508,6 @@ impl<'c> ResidentDfly<'c> {
             scratch: Scratch::new(ctx)?,
             embeddings,
             inverse: upload(ctx, stream, &inverse)?,
-            #[cfg(test)]
             kv_projection: None,
         })
     }
@@ -546,6 +551,10 @@ impl<'c> ResidentDfly<'c> {
 
     pub(crate) fn correction_graph_active(&self) -> bool {
         self.correction_graph.is_some()
+    }
+
+    pub(crate) fn kv_projection_active(&self) -> bool {
+        self.kv_projection.is_some()
     }
 
     /// `past` is the immutable view leased by CacheStore::begin_draft. Drain
@@ -699,17 +708,7 @@ impl<'c> DeviceRun<'_, 'c> {
         let name = format!("{key}.weight");
         let weights = &self.model.params;
         let w = match weights.get(&name) {
-            Some(Parameter::Bf16(w)) => {
-                #[cfg(test)]
-                if self.model.backend == Backend::CudaOrdered
-                    && let Some(candidate) = &self.model.kv_projection
-                    && let Some(layer) = key.strip_suffix(".self_attn.kv_b_proj")
-                    && kv_projection::eligible([m, n, k])
-                {
-                    return candidate.project(self, layer, x, w, out, m);
-                }
-                w
-            }
+            Some(Parameter::Bf16(w)) => w,
             Some(Parameter::Codes(codes)) => {
                 let dst = &self.model.scratch.dequant;
                 if dst.len() < n * k {
@@ -870,8 +869,9 @@ impl<'c> DeviceRun<'_, 'c> {
         &self,
         layer: usize,
         input: &Inputs<'_, 'c>,
+        sampling: Sampling,
         mut trace: Option<&mut Trace>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let s = &self.model.scratch;
         let key = format!("{layer}.self_attn");
         self.norm(
@@ -971,14 +971,33 @@ impl<'c> DeviceRun<'_, 'c> {
                 (upper as i32).into(),
             ],
         )?;
-        self.mul(
-            &format!("{key}.kv_b_proj"),
-            &s.latent,
-            &s.expanded,
-            rows,
-            HEADS * EXPANDED,
-            KV_RANK,
-        )?;
+        let projected = if let Some(candidate) = &self.model.kv_projection
+            && self.model.backend == Backend::CudaOrdered
+            && input.prefix.position == input.prefix.len
+            && kv_projection::eligible([rows, HEADS * EXPANDED, KV_RANK])
+            && kv_projection::qualified_sampler(sampling)
+        {
+            candidate.project(
+                self,
+                #[cfg(test)]
+                layer,
+                &s.latent,
+                self.model.bf(&format!("{key}.kv_b_proj.weight"))?,
+                &s.expanded,
+                rows,
+            )?;
+            true
+        } else {
+            self.mul(
+                &format!("{key}.kv_b_proj"),
+                &s.latent,
+                &s.expanded,
+                rows,
+                HEADS * EXPANDED,
+                KV_RANK,
+            )?;
+            false
+        };
         self.mul(
             &format!("{key}.linear_gate"),
             &s.norm,
@@ -1032,7 +1051,8 @@ impl<'c> DeviceRun<'_, 'c> {
             BLOCK,
             HIDDEN,
         )?;
-        self.add(&s.hidden, &s.delta, None, BLOCK * HIDDEN)
+        self.add(&s.hidden, &s.delta, None, BLOCK * HIDDEN)?;
+        Ok(projected)
     }
 
     fn trace_projection(
@@ -1205,8 +1225,9 @@ impl<'c> DeviceRun<'_, 'c> {
                 1i32.into(),
             ],
         )?;
+        let mut kv_launches = 0;
         for layer in 0..SLOTS {
-            self.attention(layer, input, trace.as_deref_mut())?;
+            kv_launches += usize::from(self.attention(layer, input, sampling, trace.as_deref_mut())?);
             self.norm(
                 "dfly_eager_norm",
                 &format!("{layer}.post_attention_layernorm"),
@@ -1338,13 +1359,16 @@ impl<'c> DeviceRun<'_, 'c> {
             anchor_position: at,
             sampling,
             proposals,
+            kv_projection_launches: self.model.kv_projection.as_ref().map(|_| {
+                [input.prefix.len.min(MAX_SELECTED) + BLOCK, kv_launches]
+            }),
         })
     }
 }
 
-#[cfg(test)]
 #[path = "kv_projection.rs"]
 mod kv_projection;
+pub(crate) use kv_projection::KvProjectionSource;
 
 fn wide_ends(header: &[u64], k: usize) -> Result<[usize; SLOTS], String> {
     let mut ends = [0usize; SLOTS];

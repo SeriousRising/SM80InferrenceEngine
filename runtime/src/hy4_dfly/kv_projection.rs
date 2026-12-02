@@ -1,15 +1,21 @@
-//! Isolated qualification route for the trained DFly2 KV expansion.
+//! Qualified ordered projection of contiguous BF16 draft latent rows.
 use super::*;
 use crate::execution_package::sha256;
+use serde_json::Value;
+#[cfg(test)]
 use serde_json::json;
+#[cfg(test)]
 use std::cell::Cell;
 
 pub(super) const ENTRY: &str = "dfly_kv_b_ordered_v1";
 pub(super) const N: usize = HEADS * EXPANDED;
 const TILE_ROWS: usize = 4;
 const THREADS: u32 = 32;
+#[cfg(test)]
 const GUARD: usize = 32;
+#[cfg(test)]
 const CANARY: u16 = 0x7ac3;
+#[cfg(test)]
 const REPEAT: usize = 8;
 const IMAGE: &str = "ca1660ce14089689c9838daa9250aba54883b5792909c891ec0f1ef5393fd9bc";
 
@@ -17,19 +23,72 @@ pub(super) fn eligible([m, n, k]: [usize; 3]) -> bool {
     matches!(m, 7 | 38..=40) && n == N && k == KV_RANK
 }
 
+pub(super) fn qualified_sampler(sampling: Sampling) -> bool {
+    !sampling.uses_history()
+        && match (sampling.temperature, sampling.top_k, sampling.top_p) {
+            (0.0, k, 1.0) if k == VOCAB as u32 => true,
+            (0.8, 20, 0.95) => sampling.seed == 6,
+            (0.9, k, 1.0) if k == VOCAB as u32 => sampling.seed == 713,
+            _ => false,
+        }
+}
+
+pub(crate) struct KvProjectionSource {
+    image: Vec<u8>,
+    identity: Value,
+}
+
+impl KvProjectionSource {
+    pub(crate) fn open(dir: &Path) -> Result<Self, String> {
+        let identity: Value =
+            serde_json::from_str(include_str!("../package/hy4_dfly_kv_v1.json")).map_err(err)?;
+        let mut image = Vec::new();
+        for (file, pin) in [
+            ("component-verdict.json", "component_verdict_sha256"),
+            ("handoff.json", "authenticated_handoff_sha256"),
+            ("project.cubin", "cubin_sha256"),
+        ] {
+            let path = dir.join(file);
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("DFly KV projection {}: {e}", path.display()))?;
+            if identity[pin] != sha256(&bytes).hex() {
+                return Err(format!("DFly KV projection {file} differs from the qualified pin"));
+            }
+            if file == "project.cubin" {
+                image = bytes;
+            }
+        }
+        Ok(Self { image, identity })
+    }
+
+    pub(crate) fn identity(&self) -> Value {
+        self.identity.clone()
+    }
+
+    pub(super) fn bind<'c>(&self, ctx: &'c Context) -> Result<Candidate<'c>, String> {
+        Candidate::bind_image(ctx, &self.image, true)
+    }
+}
+
 pub(super) struct Candidate<'c> {
     function: Function<'c>,
+    #[cfg(test)]
     pub(super) measure: Cell<bool>,
 }
 
 impl<'c> Candidate<'c> {
+    #[cfg(test)]
     pub(super) fn bind(ctx: &'c Context, path: &Path, physical: bool) -> Result<Self, String> {
         let image = std::fs::read(path).map_err(err)?;
-        if sha256(&image).hex() != IMAGE {
+        Self::bind_image(ctx, &image, physical)
+    }
+
+    fn bind_image(ctx: &'c Context, image: &[u8], physical: bool) -> Result<Self, String> {
+        if sha256(image).hex() != IMAGE {
             return Err("DFly KV projection image differs from its offline pin".into());
         }
         let function = ctx
-            .load_module(&image)
+            .load_module(image)
             .map_err(err)?
             .get_function(ENTRY)
             .map_err(err)?;
@@ -43,6 +102,7 @@ impl<'c> Candidate<'c> {
         }
         Ok(Self {
             function,
+            #[cfg(test)]
             measure: Cell::new(false),
         })
     }
@@ -50,7 +110,7 @@ impl<'c> Candidate<'c> {
     pub(super) fn project(
         &self,
         run: &DeviceRun<'_, 'c>,
-        layer: &str,
+        #[cfg(test)] layer: usize,
         x: &DeviceBuffer<'c, u16>,
         w: &DeviceBuffer<'c, u16>,
         out: &DeviceBuffer<'c, u16>,
@@ -73,6 +133,7 @@ impl<'c> Candidate<'c> {
                 )
                 .map_err(err)
         };
+        #[cfg(test)]
         if self.measure.get() {
             let incumbent = || {
                 run.launch(
@@ -166,7 +227,7 @@ impl<'c> Candidate<'c> {
             println!(
                 "DFLY_KV_EVENTS {}",
                 json!({
-                    "draft_layer": layer.parse::<usize>().map_err(err)?, "m": m, "n": N, "k": KV_RANK,
+                    "draft_layer": layer, "m": m, "n": N, "k": KV_RANK,
                     "raw_words": words, "guard_words": 2 * GUARD, "warmup_pairs": 2,
                     "arms": ["incumbent", "candidate"], "pairs_ms": samples,
                     "cubin_sha256": IMAGE,
@@ -174,5 +235,24 @@ impl<'c> Candidate<'c> {
             );
         }
         launch(out.as_arg())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serving_uses_qualified_widths_and_sampler_parameters() {
+        assert!([7, 38, 39, 40].iter().all(|&m| eligible([m, N, KV_RANK])));
+        assert!([6, 8, 37, 41, 51].iter().all(|&m| !eligible([m, N, KV_RANK])));
+        assert!(!eligible([38, N, KV_RANK * 2]));
+        let greedy = Sampling { top_k: VOCAB as u32, ..Sampling::GREEDY };
+        let shortlist = Sampling { temperature: 0.8, top_k: 20, top_p: 0.95, seed: 6, ..greedy };
+        let wide = Sampling { temperature: 0.9, seed: 713, ..greedy };
+        assert!([greedy, shortlist, wide].into_iter().all(qualified_sampler));
+        assert!(!qualified_sampler(Sampling { seed: 7, ..shortlist }));
+        assert!(!qualified_sampler(Sampling { frequency_penalty: 0.5, ..wide }));
+        assert!(!qualified_sampler(Sampling::GREEDY));
     }
 }

@@ -294,6 +294,8 @@ fn dfly_kv_full_five_trained_mock() {
             let (our, b) = run_mock(&draft, &stream, &input, anchor, case);
             candidate = draft.kv_projection.take();
             check_result(&control, &our, at);
+            assert_eq!(control.0.kv_projection_launches(), None);
+            assert_eq!(our.0.kv_projection_launches(), Some([at + BLOCK, SLOTS]));
             if at == 1 {
                 check_bos(&our, case);
             }

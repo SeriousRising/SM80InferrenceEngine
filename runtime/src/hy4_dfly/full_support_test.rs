@@ -46,6 +46,7 @@ fn uniform_full_vocab_plain_draft_and_finite_q_residual() {
             anchor: 17,
             proposals: std::array::from_fn(|_| q.clone()),
             sampling: s,
+            kv_projection_launches: None,
         };
         let result = block
             .verify(std::slice::from_ref(&row), &sampler, |_| false)
@@ -242,6 +243,7 @@ fn equal_full_laws_accept_all_and_draw_a_plain_bonus() {
         anchor_position: 13,
         sampling: s,
         proposals: std::array::from_fn(|i| rows[i].propose(&s, 14 + i as u64)),
+        kv_projection_launches: None,
     };
     let verified = block.verify(&rows, &sampler, |_| false).unwrap();
     let mut expected: Vec<_> = block.proposals().iter().map(|q| q.token).collect();

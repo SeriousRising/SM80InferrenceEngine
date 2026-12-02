@@ -70,6 +70,7 @@ pub(super) struct Trace {
     projection_q1: Option<serde_json::Value>,
     ordered_head: Option<serde_json::Value>,
     dfly_proposal_head: Option<serde_json::Value>,
+    draft_kv_projection: Option<Value>,
     correction_graph: Option<(Value, bool)>,
     ordered_ihc: Option<serde_json::Value>,
     index_scores: Option<serde_json::Value>,
@@ -99,6 +100,7 @@ pub(super) struct RequestTrace {
     ordered_expert_dispatches: std::collections::BTreeMap<usize, [usize; 2]>,
     pack32_expert_dispatches: Option<[usize; 2]>,
     pub prefill_proposal_count: usize,
+    pub draft_kv_launches: Vec<[usize; 2]>,
     rounds: Vec<Value>,
     outputs: Vec<i32>,
 }
@@ -178,6 +180,7 @@ impl Trace {
             projection_q1: None,
             ordered_head: None,
             dfly_proposal_head: None,
+            draft_kv_projection: None,
             correction_graph: None,
             ordered_ihc: None,
             index_scores: None,
@@ -222,6 +225,11 @@ impl Trace {
         self
     }
 
+    pub fn with_draft_kv_projection(mut self, identity: Option<Value>) -> Self {
+        self.draft_kv_projection = identity;
+        self
+    }
+
     pub fn with_index_scores(mut self, identity: Option<Value>) -> Self {
         self.index_scores = identity;
         self
@@ -257,6 +265,7 @@ impl Trace {
             ordered_expert_dispatches: Default::default(),
             pack32_expert_dispatches: self.pack32_expert.as_ref().map(|_| [0; 2]),
             prefill_proposal_count: 0,
+            draft_kv_launches: vec![],
             rounds: vec![],
             outputs: vec![],
         }
@@ -305,6 +314,10 @@ impl Trace {
         }
         if let Some(identity) = &self.dfly_proposal_head {
             record["dfly_proposal_head"] = identity.clone();
+        }
+        if let Some(identity) = &self.draft_kv_projection {
+            record["dfly_kv_projection"] = identity.clone();
+            record["dfly_kv_launches"] = json!(request.draft_kv_launches);
         }
         if let Some((identity, active)) = &self.correction_graph {
             record["dfly_correction_graph"] = identity.clone();

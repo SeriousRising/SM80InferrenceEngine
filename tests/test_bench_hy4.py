@@ -42,6 +42,67 @@ class FixtureCodec:
                     if m.start() <= char_offset < m.end())
 
 
+class DflyKvReceiptTests(unittest.TestCase):
+    def test_launch_flag_and_exact_files_bind_the_native_receipt(self):
+        field, identity = b.DFLY_KV_FIELD, b.DFLY_KV
+        package = Path(__file__).resolve().parents[1] / "runtime/src/package/hy4_dfly_kv_v1.json"
+        self.assertEqual(identity, json.loads(package.read_bytes()))
+        service = dict(k=5, verification_policy="serial-q1", strict_q1=True, fidelity=True,
+                       dfly2_arithmetic="ordered", tiled_prefill=False, max_batch=3,
+                       manifests={"dfly2": identity["dfly_manifest_sha256"]},
+                       artifacts={**b.direct_q1_artifacts(), "dfly2_cubin": identity["dfly_cubin_sha256"],
+                                  **{f"{field}/{k}": v for k, v in b.DFLY_KV_FILES.items()}},
+                       **{field: identity})
+        launch = {b.DFLY_KV_FLAG: "/qualified", "--dfly2-manifest-sha256": identity["dfly_manifest_sha256"],
+                  "--dfly2-cubin-sha256": identity["dfly_cubin_sha256"]}
+        b.check_target_variant(service)
+        b.check_dfly_kv_launch(launch, service)
+        proposal_pin = "a" * 64
+        combined = {
+            **service, b.GRAPH_FIELD: b.CORRECTION_GRAPH,
+            b.PROPOSAL_HEAD_FIELD: {**b.PROPOSAL_HEAD, "qualification_sha256": proposal_pin},
+            "artifacts": {
+                **service["artifacts"],
+                f"{b.PROPOSAL_HEAD_FIELD}/manifest.json": b.PROPOSAL_HEAD["manifest_sha256"],
+                f"{b.PROPOSAL_HEAD_FIELD}/head.cubin": b.PROPOSAL_HEAD["cubin_sha256"],
+                f"{b.PROPOSAL_HEAD_FIELD}/{b.PROPOSAL_PROOF_FILE}": proposal_pin,
+            },
+        }
+        contract = b.target_trace_contract(combined)
+        self.assertEqual(contract[field], identity)
+        self.assertEqual(contract[b.PROPOSAL_HEAD_FIELD]["scope"], "dfly2_proposal")
+        self.assertIs(contract[b.GRAPH_ACTIVE], True)
+        with self.assertRaisesRegex(ValueError, "disagrees with launch"):
+            b.check_dfly_kv_launch({}, service)
+        with self.assertRaisesRegex(ValueError, "cold strict serial"):
+            b.check_dfly_kv_launch({**launch, "--prefix-cache": "1"}, service)
+        with self.assertRaisesRegex(ValueError, "projection or draft pins"):
+            b.check_target_variant({**service, field: {**identity, "qualified_rows": [7, 38, 39, 40, 51]}})
+        del service["artifacts"][f"{field}/handoff.json"]
+        with self.assertRaisesRegex(ValueError, "projection or draft pins"):
+            b.check_target_variant(service)
+
+    def test_public_decode_counts_only_exercised_draft_blocks(self):
+        field, count = b.DFLY_KV_FIELD, b.DFLY_KV_LAUNCHES
+        options = dict(temperature=0, top_k_resolved=b.VOCAB, top_p=1, seed=17,
+                       repetition_penalty=1, presence_penalty=0, frequency_penalty=0)
+        steps = [dict(emitted_ids=[42], next_proposal_count=5), dict(emitted_ids=[43], next_proposal_count=0)]
+        selected = {field: b.DFLY_KV}
+        row = dict(**selected, sampling=options, prefill_proposal_count=5, rounds=steps)
+        for prompt, expected in ((32, [[38, 5], [39, 5]]), (45, [[51, 0], [52, 0]])):
+            sample = dict(prompt_tokens=prompt, cached_tokens=0)
+            row[count] = expected
+            self.assertEqual(b.checked_dfly_kv_launches(row, selected, sample), expected)
+            with self.assertRaisesRegex(ValueError, "differ from the qualified"):
+                b.checked_dfly_kv_launches({**row, count: [[expected[0][0], 4]]}, selected, sample)
+        sample = dict(input_tokens=32, cached_tokens=0)
+        row[count] = [[38, 0], [39, 0]]
+        row["sampling"] = {**options, "temperature": 0.5}
+        self.assertEqual(b.checked_dfly_kv_launches(row, selected, sample), row[count])
+        with self.assertRaisesRegex(ValueError, "unexpected DFly2"):
+            b.checked_dfly_kv_launches({count: []}, {}, sample)
+
+
 def event(value):
     return ("data: " + (value if isinstance(value, str) else json.dumps(value)) + "\n\n").encode()
 

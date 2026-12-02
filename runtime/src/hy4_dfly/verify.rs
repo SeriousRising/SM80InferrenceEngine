@@ -149,6 +149,7 @@ pub struct DraftBlock {
     pub(super) anchor: i32,
     pub(super) proposals: [Proposal; SLOTS],
     pub(super) sampling: Sampling,
+    pub(super) kv_projection_launches: Option<[usize; 2]>,
 }
 
 pub struct Verified {
@@ -161,6 +162,10 @@ pub struct Verified {
 }
 
 impl DraftBlock {
+    pub(crate) fn kv_projection_launches(&self) -> Option<[usize; 2]> {
+        self.kv_projection_launches
+    }
+
     #[cfg(test)]
     pub(crate) fn test_greedy(anchor_position: usize, anchor: i32, tokens: [i32; SLOTS]) -> Self {
         Self::test_point_mass(anchor_position, anchor, tokens, Sampling::GREEDY)
@@ -193,6 +198,7 @@ impl DraftBlock {
             anchor,
             proposals,
             sampling,
+            kv_projection_launches: None,
         }
     }
 

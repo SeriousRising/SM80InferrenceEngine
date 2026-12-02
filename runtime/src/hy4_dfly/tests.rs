@@ -214,6 +214,7 @@ fn sampled_partial_overlap_draws_residual_and_preserves_target_mass() {
             anchor_position: 17,
             anchor: 2,
             sampling: params,
+            kv_projection_launches: None,
             proposals: std::array::from_fn(|i| q.propose(&params, 18 + i as u64)),
         };
         let result = block
@@ -248,6 +249,7 @@ fn retry_reuses_positions_and_rejected_suffix_never_affects_penalties() {
         anchor: 2,
         anchor_position: 7,
         sampling: s,
+        kv_projection_launches: None,
         proposals: std::array::from_fn(|i| Proposal {
             position: 8 + i as u64,
             token: if i == 0 { 1 } else { 7 },

@@ -629,10 +629,13 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         let block = block.map_err(internal)?;
         let tokens = block.proposals().iter().map(|p| p.token).collect();
         let session = self.session_mut(slot);
-        session.draft = Some(block);
         if let Some(record) = session.trace.as_mut() {
             record.proposed = true;
+            if let Some(launches) = block.kv_projection_launches() {
+                record.draft_kv_launches.push(launches);
+            }
         }
+        session.draft = Some(block);
         Ok(tokens)
     }
 

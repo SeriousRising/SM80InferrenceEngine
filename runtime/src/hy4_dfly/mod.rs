@@ -20,7 +20,7 @@ mod verify;
 mod weights;
 pub use pack::DflyKernelPack;
 pub use resident::{DflyMemoryPlan, EMBEDDING_BYTES, ResidentCapture, ResidentDfly};
-pub(crate) use resident::CORRECTION_GRAPH_NODES;
+pub(crate) use resident::{CORRECTION_GRAPH_NODES, KvProjectionSource};
 pub use verify::{DraftBlock, HeadCandidates, Verified, sampling_widths};
 
 pub const SLOTS: usize = 5;

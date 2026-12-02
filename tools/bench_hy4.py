@@ -151,6 +151,27 @@ PROPOSAL_HEAD = {
     "dfly_cubin_sha256": "be85d3dda8664f2990dc6d6807f9f6d43669da7bf18d574f757d4c04cbdc6ad0",
     "extra_tensor_workspace_bytes_per_rank": [0, 0],
 }
+DFLY_KV_FIELD = "dfly_kv_projection"
+DFLY_KV_FLAG = "--hy4-dfly-kv-v1"
+DFLY_KV_LAUNCHES = "dfly_kv_launches"
+DFLY_KV = {
+    "abi": "hy4-dfly-kv/v1", "architecture": "sm_80", "entry": "dfly_kv_b_ordered_v1",
+    "scope": "dfly2_kv_b_proj", "phase": "dfly_backbone", "rank": 1,
+    "draft_layers": [0, 1, 2, 3, 4], "target_layers": [25, 29, 33, 37, 41],
+    "dtype": "bf16", "layout": "contiguous_row_major", "qualified_rows": [7, 38, 39, 40],
+    "n": 14336, "k": 512, "sampler_modes": ["greedy", "seeded_shortlist", "seeded_wide"],
+    "extra_tensor_workspace_bytes_per_rank": [0, 0],
+    "cubin_sha256": "ca1660ce14089689c9838daa9250aba54883b5792909c891ec0f1ef5393fd9bc",
+    "component_verdict_sha256": "952cadd9e23aea012a3dcaac3dafdfefb93d415583313e34eadfd4a1f75e9b5f",
+    "authenticated_handoff_sha256": "f618babd47af01afab060b55432171f93be4cba897522e571756ed0ccd196606",
+    "dfly_manifest_sha256": PROPOSAL_HEAD["dfly_manifest_sha256"],
+    "dfly_cubin_sha256": PROPOSAL_HEAD["dfly_cubin_sha256"],
+}
+DFLY_KV_FILES = {
+    "project.cubin": DFLY_KV["cubin_sha256"],
+    "component-verdict.json": DFLY_KV["component_verdict_sha256"],
+    "handoff.json": DFLY_KV["authenticated_handoff_sha256"],
+}
 SINGLETON_SELECTIONS = (ORDERED_HEAD_FIELD, ORDERED_IHC_FIELD, PROPOSAL_HEAD_FIELD, PACK32_FIELD)
 INDEX_SCORE_FIELD = "index_scores_v1"
 INDEX_SCORE_FLAG = "--hy4-index-scores-v1"
@@ -194,7 +215,7 @@ GRAPH_ACTIVE = "dfly_correction_graph_active"
 CORRECTION_GRAPH = {"scope": "dfly2_hidden_correction", "rank": 1, "kernel_nodes": 11,
                     "dfly_manifest_sha256": PROPOSAL_HEAD["dfly_manifest_sha256"],
                     "dfly_cubin_sha256": PROPOSAL_HEAD["dfly_cubin_sha256"]}
-TRACE_SELECTIONS = (*TARGET_SELECTIONS, PROPOSAL_HEAD_FIELD, GRAPH_FIELD)
+TRACE_SELECTIONS = (*TARGET_SELECTIONS, PROPOSAL_HEAD_FIELD, GRAPH_FIELD, DFLY_KV_FIELD)
 TARGET_PACK_FLAGS = {
     PACKED_CONSUMER_FIELD: (PACKED_CONSUMER_FLAG,),
     PACK32_FIELD: (PACK32_FLAG,),
@@ -221,7 +242,7 @@ NATIVE_VALUE_FLAGS = frozenset("""
     --tokenizer-dir --validate-request --listen --model --temperature --top-p --top-k
     --default-max-tokens --max-queued --thinking --hy4-rope-cache --hy4-rope-cache-sha256 --backend
 """.split()).union(ORDERED_EXPERT_FLAGS, (flag for flags in TARGET_PACK_FLAGS.values() for flag in flags),
-                   (PROPOSAL_HEAD_FLAG, PROPOSAL_PROOF_FLAG))
+                   (PROPOSAL_HEAD_FLAG, PROPOSAL_PROOF_FLAG, DFLY_KV_FLAG))
 TOKENIZER_PINS = {
     "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
     "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
@@ -564,6 +585,20 @@ def check_proposal_head(service):
 def check_target_variant(service):
     check_proposal_head(service)
     artifacts = service.get("artifacts", {})
+    kv = service.get(DFLY_KV_FIELD)
+    kv_files = {k.removeprefix(DFLY_KV_FIELD + "/"): v for k, v in artifacts.items()
+                if k.startswith(DFLY_KV_FIELD + "/")}
+    if kv is None:
+        require(not kv_files, "frozen service has DFly2 KV files without selection")
+    else:
+        require(digest(kv) == digest(DFLY_KV) and kv_files == DFLY_KV_FILES
+                and service.get("k") == 5 and service.get("verification_policy") == "serial-q1"
+                and service.get("strict_q1") is True and service.get("fidelity") is True
+                and service.get("tiled_prefill") is False
+                and service.get("dfly2_arithmetic") == "ordered"
+                and service.get("manifests", {}).get("dfly2") == DFLY_KV["dfly_manifest_sha256"]
+                and artifacts.get("dfly2_cubin") == DFLY_KV["dfly_cubin_sha256"],
+                "invalid frozen DFly2 KV projection or draft pins")
     if service.get(GRAPH_FIELD) is not None:
         require(digest(service[GRAPH_FIELD]) == digest(CORRECTION_GRAPH) and service.get("k") == 5
                 and service.get("verification_policy") == "serial-q1" and service.get("strict_q1") is True
@@ -702,6 +737,7 @@ def check_launch_target(options, service):
                 and options.get("--dfly2-manifest-sha256", "").lower() == proposal["dfly_manifest_sha256"]
                 and options.get("--dfly2-cubin-sha256", "").lower() == proposal["dfly_cubin_sha256"],
                 "frozen DFly2 proposal head proof or draft differs from the launch digest")
+    check_dfly_kv_launch(options, service)
     for field, flags in TARGET_PACK_FLAGS.items():
         selected = service.get(field) is not None
         for flag in flags:
@@ -730,6 +766,17 @@ def check_launch_target(options, service):
     if "dfly2_arithmetic" in service or "--dfly2-arithmetic" in options:
         expected = options.get("--dfly2-arithmetic", "ordered" if service["k"] else None)
         require(service.get("dfly2_arithmetic") == expected, "frozen DFly2 arithmetic disagrees with the native launch")
+
+
+def check_dfly_kv_launch(options, service):
+    selected = service.get(DFLY_KV_FIELD) is not None
+    require((DFLY_KV_FLAG in options) == selected, "frozen DFly2 KV projection disagrees with launch")
+    if selected:
+        require("--pp-overlap-prefill" not in options
+                and int(options.get("--prefix-cache", 0)) == 0
+                and options.get("--dfly2-manifest-sha256") == DFLY_KV["dfly_manifest_sha256"]
+                and options.get("--dfly2-cubin-sha256") == DFLY_KV["dfly_cubin_sha256"],
+                "DFly2 KV projection requires the qualified cold strict serial draft launch")
 
 
 def launch_ordered_expert(options):
@@ -813,6 +860,14 @@ def process_info(pid, url, procfs=Path("/proc")):
         require(argv[1] == "hy4" and PROPOSAL_HEAD_FLAG in options and PROPOSAL_PROOF_FLAG in options,
                 "native DFly2 proposal head requires its directory and detached qualification digest")
         selected[PROPOSAL_HEAD_FIELD] = selected_proposal_head(path(PROPOSAL_HEAD_FLAG), flag(PROPOSAL_PROOF_FLAG), artifacts)
+    if DFLY_KV_FLAG in options:
+        require(argv[1] == "hy4", "DFly2 KV projection requires native Hy4 serving")
+        directory = path(DFLY_KV_FLAG)
+        for name, expected in DFLY_KV_FILES.items():
+            actual = file_digest(directory / name)
+            require(actual == expected, f"DFly2 KV projection {name} differs from the qualified pin")
+            artifacts[f"{DFLY_KV_FIELD}/{name}"] = actual
+        selected[DFLY_KV_FIELD] = DFLY_KV.copy()
     if "--hy4-ordered-projection-prefill" in options or "--hy4-ordered-projection-allowlist" in options:
         selected["ordered_projection_prefill"] = selected_target_pack(
             "ordered_projection_prefill", path("--hy4-ordered-projection-prefill"),
@@ -961,6 +1016,7 @@ def process_info(pid, url, procfs=Path("/proc")):
     if needs_ordered_expert_forwards(frozen):
         frozen["ordered_expert_prefill_chunk"] = int(flag("--prefill-chunk", 64))
     check_target_variant(frozen)
+    check_dfly_kv_launch(options, frozen)
     dequant_cache = int(flag("--prefill-dequant-cache-mib", 0))
     require(dequant_cache >= 0, "negative prefill dequant cache budget")
     if dequant_cache:
@@ -2171,6 +2227,45 @@ def checked_packed_consumer_dispatches(row, service, sample):
     return total
 
 
+def checked_dfly_kv_launches(row, service, sample):
+    selected = service.get(DFLY_KV_FIELD)
+    require(digest(row.get(DFLY_KV_FIELD)) == digest(selected),
+            "trace DFly2 KV projection differs from frozen launch")
+    if selected is None:
+        require(DFLY_KV_LAUNCHES not in row, "unexpected DFly2 KV launches without selection")
+        return None
+    prompt = sample.get("input_tokens", sample.get("prompt_tokens"))
+    sampling = row.get("sampling")
+    first = row.get("prefill_proposal_count")
+    require(type(prompt) is int and prompt > 0 and sample.get("cached_tokens") == 0
+            and isinstance(sampling, dict) and type(first) is int and first in (0, 5)
+            and isinstance(row.get("rounds"), list), "missing DFly2 KV proposal geometry or sampling")
+    temperature, top_k, top_p, seed = (sampling.get(key) for key in
+                                       ("temperature", "top_k_resolved", "top_p", "seed"))
+    presence, frequency = sampling.get("presence_penalty"), sampling.get("frequency_penalty")
+    require(all(type(value) in (int, float) for value in
+                (temperature, top_p, presence, frequency, sampling.get("repetition_penalty")))
+            and type(top_k) is int and type(seed) is int, "invalid DFly2 KV sampler evidence")
+    qualified = (sampling["repetition_penalty"] == 1 and presence == frequency == 0
+                 and (math.copysign(1, presence) > 0 or math.copysign(1, frequency) > 0)
+                 and ((temperature, top_k, top_p) == (0, VOCAB, 1)
+                      or (temperature, top_k, top_p, seed) in (
+                          (0.800000011920929, 20, 0.949999988079071, 6),
+                          (0.8999999761581421, VOCAB, 1, 713))))
+    positions = [prompt] if first else []
+    for step in row["rounds"]:
+        prompt += len(step["emitted_ids"])
+        count = step.get("next_proposal_count")
+        require(type(count) is int and count in (0, 5), "missing DFly2 KV continuation geometry")
+        if count:
+            positions.append(prompt)
+    widths = [min(position, 2048) + 6 for position in positions]
+    expected = [[width, 5 if qualified and width in DFLY_KV["qualified_rows"] else 0] for width in widths]
+    require(digest(row.get(DFLY_KV_LAUNCHES)) == digest(expected),
+            "DFly2 KV dispatches differ from the qualified proposal geometry")
+    return expected
+
+
 def decode_trace(row, s, run, *, allow_incomplete_packed=False):
     """Only the linear DFly2 verify path. Group-wide and process-wide counters cannot populate these fields."""
     require(row.get("schema") == "hy4-rounds-v1" and row.get("instance_id") == run["instance_id"]
@@ -2224,6 +2319,7 @@ def decode_trace(row, s, run, *, allow_incomplete_packed=False):
                 "legacy batch executable disagrees with frozen verification policy")
     score_dispatches = checked_index_score_dispatches(row, service, s)
     pack32_dispatches = checked_pack32_dispatches(row, service)
+    dfly_kv_launches = checked_dfly_kv_launches(row, service, s)
     coverage = {}
     try:
         packed_consumer_dispatches = checked_packed_consumer_dispatches(row, service, s)
@@ -2294,6 +2390,7 @@ def decode_trace(row, s, run, *, allow_incomplete_packed=False):
         emitted.extend(committed)
     require(emitted == ids, "rounds do not account for the complete emitted ID sequence")
     return ids, {"rounds": rounds, "verification_policy": policy, "prefill_output_tokens": len(prefix), **coverage,
+                 **({DFLY_KV_LAUNCHES: dfly_kv_launches} if dfly_kv_launches is not None else {}),
                  **({"index_scores_by_rank": score_dispatches} if score_dispatches is not None else {}),
                  **({PACK32_DISPATCHES: pack32_dispatches} if pack32_dispatches is not None else {}),
                  **({PACKED_CONSUMER_CALLS: packed_consumer_dispatches} if packed_consumer_dispatches is not None else {}),

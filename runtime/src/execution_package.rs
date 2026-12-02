@@ -20,7 +20,6 @@ impl Sha256 {
         Self(bytes)
     }
 
-    #[cfg(test)]
     pub(crate) fn hex(self) -> String {
         self.0.iter().map(|byte| format!("{byte:02x}")).collect()
     }

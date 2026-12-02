@@ -35,6 +35,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-dfly-proposal-head-v1 DIR          use the qualified SM80 FP32 image for ordered k5 proposals (default off)
 --hy4-dfly-correction-graph             capture the fixed SM80 correction stage for ordered k5 (default off)
 --hy4-dfly-proposal-head-qualification-sha256 HEX
+--hy4-dfly-kv-v1 DIR                    use the qualified BF16 rank-1 DFly2 KV projection (default off)
 --hy4-ordered-expert-prefill DIR  use the W20 SM80 image for qualified ordered multirow routed projections
 --hy4-ordered-expert-prefill-w22 DIR  use the W20 image with the additional W22-qualified widths (32 and 48)
 --hy4-ordered-expert-pack32-v1 DIR     use the qualified SM80 Pack32 image for ordered singleton target decode (default off)
@@ -253,6 +254,7 @@ pub(super) struct DraftConfig {
     pub cubin: PathBuf,
     pub cubin_sha256: String,
     pub proposal_head: Option<crate::hy4_dfly::proposal_head::ProposalHeadSource>,
+    pub kv_projection: Option<crate::hy4_dfly::KvProjectionSource>,
     pub correction_graph: bool,
     tensor_core: bool,
 }
@@ -328,6 +330,7 @@ impl Options {
         let mut ordered_head = None;
         let mut proposal_head = None;
         let mut proposal_head_digest = None;
+        let mut dfly_kv_projection = None;
         let mut correction_graph = false;
         let mut ordered_ihc = None;
         let mut index_scores = None;
@@ -440,6 +443,11 @@ impl Options {
                     }
                 }
                 "--hy4-dfly-correction-graph" => correction_graph = true,
+                "--hy4-dfly-kv-v1" => {
+                    if dfly_kv_projection.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-dfly-kv-v1 at most once".into());
+                    }
+                }
                 "--hy4-reuse-kv-prefill" => reuse_kv_prefill = true,
                 "--hy4-reuse-consume-packed" => {
                     if packed_consumer.replace(PathBuf::from(value()?)).is_some() {
@@ -716,7 +724,7 @@ impl Options {
             (Some(package), Some(manifest_sha256), Some(cubin), Some(cubin_sha256))
                 if draft_count.is_none_or(|n| n == crate::hy4_dfly::SLOTS)
                     && is_sha256(&manifest_sha256) && is_sha256(&cubin_sha256) =>
-                Some(DraftConfig { source: RankSource { package, manifest_sha256 }, cubin, cubin_sha256: cubin_sha256.to_ascii_lowercase(), tensor_core: draft_tensor_core.unwrap_or(false), proposal_head: None, correction_graph }),
+                Some(DraftConfig { source: RankSource { package, manifest_sha256 }, cubin, cubin_sha256: cubin_sha256.to_ascii_lowercase(), tensor_core: draft_tensor_core.unwrap_or(false), proposal_head: None, kv_projection: None, correction_graph }),
             _ => return Err("DFly2 requires its package, --dfly2-manifest-sha256, SM80 cubin and --dfly2-cubin-sha256, with --dfly-k 5 if specified".into()),
         };
         let verification = match (draft.is_some(), verification) {
@@ -729,6 +737,17 @@ impl Options {
                 || !draft.as_ref().is_some_and(DraftConfig::pinned_ordered))
         {
             return Err("--hy4-dfly-correction-graph requires the pinned ordered k5 package and cubin with strict serial-q1 verification".into());
+        }
+        if let Some(dir) = dfly_kv_projection {
+            let Some(draft) = draft.as_mut().filter(|d| d.pinned_ordered()) else {
+                return Err("--hy4-dfly-kv-v1 requires the qualified ordered k5 package and cubin".into());
+            };
+            if !strict_q1 || !fidelity || verification != VerificationPolicy::SerialQ1
+                || overlap_prefill || prefixes != 0
+            {
+                return Err("--hy4-dfly-kv-v1 requires cold ordered strict serial-q1 serving without prefill overlap".into());
+            }
+            draft.kv_projection = Some(crate::hy4_dfly::KvProjectionSource::open(&dir)?);
         }
         if let Some(path) = &coarse_phases {
             if path.as_os_str().is_empty() || trace.as_ref() == Some(path)

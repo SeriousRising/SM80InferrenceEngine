@@ -144,7 +144,7 @@ impl Target for Device<'_> {
     ) -> Result<DraftBlock, String> {
         let draft = self.draft.as_ref().ok_or("DFly2 is disabled")?;
         match draft.propose(&self.target, past, anchor, sampling) {
-            Err(error) if draft.correction_graph_active() => {
+            Err(error) if draft.correction_graph_active() || draft.kv_projection_active() => {
                 // Use the target's retirement path before the cache draft lease is released.
                 let drained = self.target.drain();
                 Err(match drained {
@@ -292,6 +292,9 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         }
         if let Some(source) = options.draft.as_ref().and_then(|d| d.proposal_head.as_ref()) {
             identity["dfly_proposal_head"] = source.identity();
+        }
+        if let Some(source) = options.draft.as_ref().and_then(|d| d.kv_projection.as_ref()) {
+            identity["dfly_kv_projection"] = source.identity();
         }
         if let Some(graph) = options.draft.as_ref().and_then(config::DraftConfig::correction_graph_identity) {
             identity["dfly_correction_graph"] = graph;
@@ -550,6 +553,8 @@ fn start(
     let head_identity = options.ordered_head.as_ref().map(|s| s.identity());
     let proposal_head_identity = options.draft.as_ref()
         .and_then(|d| d.proposal_head.as_ref()).map(|s| s.identity());
+    let draft_kv_identity = options.draft.as_ref()
+        .and_then(|d| d.kv_projection.as_ref()).map(|s| s.identity());
     let graph_identity = options.draft.as_ref().and_then(config::DraftConfig::correction_graph_identity);
     let expansion_identity = options.q1_expand.as_ref().map(|s| s.identity());
     let expert_identity = options.ordered_expert_prefill.as_ref().map(|s| s.identity());
@@ -567,6 +572,9 @@ fn start(
     }
     if let Some(identity) = &proposal_head_identity {
         plan["dfly_proposal_head"] = identity.clone();
+    }
+    if let Some(identity) = &draft_kv_identity {
+        plan["dfly_kv_projection"] = identity.clone();
     }
     if let Some(graph) = &graph_identity {
         plan["dfly_correction_graph"] = graph.clone();
@@ -618,6 +626,7 @@ fn start(
                         ("q1_expand_kv", expansion_identity.as_ref()),
                         ("ordered_head_singleton", head_identity.as_ref()),
                         ("dfly_proposal_head", proposal_head_identity.as_ref()),
+                        ("dfly_kv_projection", draft_kv_identity.as_ref()),
                         ("dfly_correction_graph", graph_identity.as_ref()),
                         ("ordered_ihc", ihc_identity.as_ref()),
                         ("index_scores_v1", index_scores_identity.as_ref()),
@@ -649,7 +658,7 @@ fn start(
             })?;
             let (ctx1, stream, _, _, _) = target.rank1_device();
             let mut resident = startup::timed("dfly_resident_load", || {
-                ResidentDfly::load_with_proposal_head(
+                ResidentDfly::load_with_projections(
                     &model,
                     ctx1,
                     stream,
@@ -658,6 +667,7 @@ fn start(
                         .ok_or("missing verified DFly2 kernel pack")?,
                     draft.backend(),
                     draft.proposal_head.as_ref(),
+                    draft.kv_projection.as_ref(),
                 )
             })?;
             if draft.correction_graph {
@@ -693,7 +703,8 @@ fn start(
                 ).map(|trace| trace.with_experiment_packs(
                     projection_identity, projection_q1_identity, expansion_identity, expert_identity,
                     head_identity, ihc_identity,
-                ).with_dfly_proposal_head(proposal_head_identity).with_correction_graph(graph_state)
+                ).with_dfly_proposal_head(proposal_head_identity).with_draft_kv_projection(draft_kv_identity)
+                    .with_correction_graph(graph_state)
                     .with_index_scores(index_scores_identity).with_pack32_expert(pack32_identity)
                     .with_reuse_selection(cyclic32_identity, packed_identity))
             })

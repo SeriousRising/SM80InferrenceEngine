@@ -423,6 +423,7 @@ impl Run<'_, '_> {
                 anchor_position: at,
                 sampling,
                 proposals: proposals.try_into().unwrap(),
+                kv_projection_launches: None,
             },
             outputs,
         ))
