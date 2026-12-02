@@ -42,6 +42,18 @@ fn with_rank_pair(
     layout: CacheLayout,
     run: impl FnOnce(ResidentTarget<'_>, CacheStore) -> Result<(), String>,
 ) -> Result<(), String> {
+    mock::reset();
+    cublaslt::mock::reset();
+    let a = Context::with_driver(mock::driver(), 0).map_err(err)?;
+    let b = Context::with_driver(mock::driver(), 1).map_err(err)?;
+    let (target, store) = mock_rank_pair([&a, &b], layout)?;
+    run(target, store)
+}
+
+pub(crate) fn mock_rank_pair<'c>(
+    [a, b]: [&'c Context; 2],
+    layout: CacheLayout,
+) -> Result<(ResidentTarget<'c>, CacheStore), String> {
     let last_file = MappedFile::open(Path::new(&env_string("LAST_SLICE")?)).map_err(err)?;
     let last = ReferencePackage::open(
         last_file.bytes(),
@@ -56,36 +68,32 @@ fn with_rank_pair(
         );
     }
     with_slice(|first, packs, layers| {
-        mock::reset();
-        cublaslt::mock::reset();
-        let a = Context::with_driver(mock::driver(), 0).map_err(err)?;
-        let b = Context::with_driver(mock::driver(), 1).map_err(err)?;
         let rows = layout.max_stage_rows();
         let mode = checkpoint_gate::mode()?;
         let r0 = Rank::from_source(
-            &a,
+            a,
             0,
             &layout,
             0..layers,
             first,
             packs,
             mode,
-            Blas::with_library(&a, cublaslt::mock::library()).map_err(err)?,
+            Blas::with_library(a, cublaslt::mock::library()).map_err(err)?,
         )?;
         let r1 = Rank::from_source(
-            &b,
+            b,
             1,
             &layout,
             41..42,
             &last,
             packs,
             mode,
-            Blas::with_library(&b, cublaslt::mock::library()).map_err(err)?,
+            Blas::with_library(b, cublaslt::mock::library()).map_err(err)?,
         )?;
-        let target = ResidentTarget {
+        let mut target = ResidentTarget {
             startup_sources: None,
             head: Head::new(&r1, rows)?,
-            input: Input::new(&a, first.host_tensors().clone(), rows)?,
+            input: Input::new(a, first.host_tensors().clone(), rows)?,
             ranks: [r0, r1],
             transfer: Transfer::Peer,
             pending: None,
@@ -93,9 +101,23 @@ fn with_rank_pair(
             routing: HashMap::new(),
             retired: None,
         };
+        if let Some(path) = env::var_os("HY4_RESIDENT_MOCK_ORDERED_EXPERT") {
+            let source = OrderedExpertPrefillSource::open(Path::new(&path))?;
+            for rank in &mut target.ranks {
+                rank.graph.ordered_expert_prefill = Some(source.load(rank.dev.ctx)?);
+            }
+        }
         let store = CacheStore::new(layout, target.cache_bytes()).map_err(err)?;
-        run(target, store)
+        Ok((target, store))
     })
+}
+
+pub(crate) fn mock_head_scores(target: &ResidentTarget<'_>, tokens: &[usize]) {
+    for &token in tokens {
+        let mut scores = vec![0; 4 * VOCAB];
+        scores[4 * token..4 * token + 4].copy_from_slice(&1.0f32.to_le_bytes());
+        mock::queue_download_contents(target.head.logits.raw_address(), scores);
+    }
 }
 
 #[test]

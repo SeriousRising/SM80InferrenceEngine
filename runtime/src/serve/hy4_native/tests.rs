@@ -396,35 +396,21 @@ impl Target for TestTarget {
         b: &TargetPlan<'_>,
         head: HeadRows,
         independent_q1: bool,
-        mut enter: impl FnMut(Ticket, usize) -> G,
+        enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<[Vec<f32>; 2], String> {
-        assert_ne!(a.slot_index(), b.slot_index());
-        let mut audit = self.audit.lock().unwrap();
-        audit.pairs.push((a.slot_index(), b.slot_index()));
-        if audit.fail_second_commit_bank == Some(b.slot_index())
-            && audit
-                .fail_on_pair_number
-                .is_none_or(|n| n == audit.pairs.len())
-        {
-            audit.fail_second_commit_bank = None;
-            audit.copies_until_failure = Some(1);
-        }
-        if let Some(cancel) = audit.cancel_during_pair.take() {
-            cancel.store(true, std::sync::atomic::Ordering::Release);
-        }
-        drop(audit);
-        for (plan, rank) in [(a, 0), (a, 1), (b, 0)] {
-            let _range = enter(plan.ticket(), rank);
-            nvtx_tests::submission("layers", rank, Some(plan.slot_index()));
-        }
-        let left = {
-            let _range = enter(a.ticket(), 1);
-            nvtx_tests::submission("head", 1, Some(a.slot_index()));
-            self.rows(a, head, independent_q1)?
-        };
-        let _range = enter(b.ticket(), 1);
-        nvtx_tests::submission("layers", 1, Some(b.slot_index()));
-        Ok([left, self.rows(b, head, independent_q1)?])
+        self.pair(a, b, [head; 2], independent_q1, enter)
+    }
+    fn forward_prefill_pair<G>(
+        &mut self,
+        a: &TargetPlan<'_>,
+        b: &TargetPlan<'_>,
+        heads: [HeadRows; 2],
+        enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<PairedForward, String> {
+        Ok(PairedForward {
+            logits: self.pair(a, b, heads, false, enter)?,
+            ordered_expert_dispatches: [[0; 2]; 2],
+        })
     }
     fn forward<G>(
         &mut self,
@@ -500,6 +486,44 @@ impl Target for TestTarget {
 }
 
 impl TestTarget {
+    fn pair<G>(
+        &mut self,
+        a: &TargetPlan<'_>,
+        b: &TargetPlan<'_>,
+        heads: [HeadRows; 2],
+        independent_q1: bool,
+        mut enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<[Vec<f32>; 2], String> {
+        assert_ne!(a.slot_index(), b.slot_index());
+        let mut audit = self.audit.lock().unwrap();
+        audit.pairs.push((a.slot_index(), b.slot_index()));
+        if audit.fail_second_commit_bank == Some(b.slot_index())
+            && audit
+                .fail_on_pair_number
+                .is_none_or(|n| n == audit.pairs.len())
+        {
+            audit.fail_second_commit_bank = None;
+            audit.copies_until_failure = Some(1);
+        }
+        if let Some(cancel) = audit.cancel_during_pair.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        drop(audit);
+        for (plan, rank) in [(a, 0), (a, 1), (b, 0)] {
+            let _range = enter(plan.ticket(), rank);
+            nvtx_tests::submission("layers", rank, Some(plan.slot_index()));
+        }
+        let left = if heads[0] == HeadRows::None {
+            self.rows(a, heads[0], independent_q1)?
+        } else {
+            let _range = enter(a.ticket(), 1);
+            nvtx_tests::submission("head", 1, Some(a.slot_index()));
+            self.rows(a, heads[0], independent_q1)?
+        };
+        let _range = enter(b.ticket(), 1);
+        nvtx_tests::submission("layers", 1, Some(b.slot_index()));
+        Ok([left, self.rows(b, heads[1], independent_q1)?])
+    }
     fn rows(
         &mut self,
         plan: &TargetPlan<'_>,
@@ -640,6 +664,18 @@ fn scheduler_with_chunk<P: nvtx::Profiling>(
     profiling: P,
     chunk: usize,
 ) -> (BatchedScheduler<Backend<TestTarget, P>>, Arc<Mutex<Audit>>) {
+    scheduler_with_prefill_dispatch(name, prefixes, verification, trace, profiling, chunk, false)
+}
+
+fn scheduler_with_prefill_dispatch<P: nvtx::Profiling>(
+    name: &str,
+    prefixes: usize,
+    verification: config::VerificationPolicy,
+    trace: Option<trace::Trace>,
+    profiling: P,
+    chunk: usize,
+    overlap: bool,
+) -> (BatchedScheduler<Backend<TestTarget, P>>, Arc<Mutex<Audit>>) {
     let dfly = verification != config::VerificationPolicy::PlainQ1;
     let profile = opts(&["--profile", name]).unwrap().profile;
     let layout = CacheLayout::new(profile.context, profile.slots, prefixes, chunk).unwrap();
@@ -660,12 +696,74 @@ fn scheduler_with_chunk<P: nvtx::Profiling>(
         verification,
         trace,
         profiling,
-    );
+    ).with_overlap_prefill(overlap);
     (
         BatchedScheduler::new(backend, profile.batch, chunk, profile.context, vec![EOS])
             .with_resident_slots(profile.slots),
         audit,
     )
+}
+
+#[test]
+fn prefill_overlap_is_opt_in_and_independent_of_decode_pipeline() {
+    assert!(!opts(&[]).unwrap().overlap_prefill);
+    let on = opts(&["--pp-overlap-prefill", "--no-pp-pipeline"]).unwrap();
+    assert!(on.overlap_prefill);
+    assert!(!on.pipeline);
+    let lone = opts(&["--profile", "1M", "--pp-overlap-prefill"]).unwrap();
+    assert!(lone.overlap_prefill);
+    assert_eq!(lone.profile.batch, 1);
+}
+
+#[test]
+fn prefill_overlap_respects_interior_retention_and_preserves_draft_decisions() {
+    let run = |overlap| {
+        let (path, trace) = trace_file(if overlap { "prefill-cuts-on" } else { "prefill-cuts-off" }, true);
+        let (mut scheduler, audit) = scheduler_with_prefill_dispatch(
+            "B", 2, config::VerificationPolicy::SerialQ1, Some(trace), (), 32, overlap,
+        );
+        let requests = [vec![120000, 3717, 120001, 12, 31, 43], vec![77; 8], vec![94; 10]];
+        for (i, ids) in requests.into_iter().enumerate() {
+            scheduler.submit(i as u64, ids, 5).unwrap();
+        }
+        while !scheduler.is_idle() {
+            scheduler.step(&mut Vec::new()).unwrap();
+        }
+        let mut rows: Vec<Value> = std::fs::read_to_string(&path).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        std::fs::remove_file(path).unwrap();
+        rows.sort_by_key(|row| row["residency"]["slot"].as_u64());
+        let draft_counts = audit.lock().unwrap().drafts.clone();
+        (rows, draft_counts)
+    };
+    let (off, off_drafts) = run(false);
+    let (on, on_drafts) = run(true);
+    assert_eq!(off_drafts, on_drafts);
+    assert!(!on_drafts.is_empty());
+    assert_eq!(on[0]["prefill_step_rows"], json!([6]));
+    for (idx, (a, b)) in off.iter().zip(&on).enumerate() {
+        for key in ["prefill_output_ids", "prefill_proposal_count", "output_ids"] {
+            assert_eq!(a[key], b[key]);
+        }
+        let bounds = |row: &Value| -> Vec<_> {
+            row["prefill_forwards"].as_array().unwrap().iter()
+                .map(|f| (f["past"].as_u64(), f["rows"].as_u64(), f["head"].as_str().unwrap().to_owned()))
+                .collect()
+        };
+        assert_eq!(bounds(a), bounds(b));
+        let pair = &b["prefill_forwards"][0]["pair"];
+        if idx == 0 {
+            assert_eq!(bounds(b), [(Some(0), Some(4), "none".into()), (Some(4), Some(2), "last".into())]);
+            assert!(b["prefill_forwards"].as_array().unwrap().iter().all(|f| f.get("pair").is_none()));
+        } else {
+            assert_eq!(pair["lane"], idx - 1);
+        }
+        for (ar, br) in a["rounds"].as_array().unwrap().iter().zip(b["rounds"].as_array().unwrap()) {
+            for key in ["proposed_ids", "emitted_ids", "accepted", "target_forward_rows", "next_proposal_count"] {
+                assert_eq!(ar[key], br[key]);
+            }
+        }
+    }
 }
 
 fn trace_file(label: &str, dfly: bool) -> (std::path::PathBuf, trace::Trace) {
@@ -1120,24 +1218,30 @@ fn second_commit_copy_failure_retires_the_whole_step_until_a_clean_restart() {
 
 #[test]
 fn failed_second_prefill_commit_retires_the_first_unpublished_slot() {
-    let (mut s, audit) = scheduler(0, false);
-    s.submit(1, vec![51], 2).unwrap();
-    s.submit(2, vec![71], 2).unwrap();
-    audit.lock().unwrap().copies_until_failure = Some(1);
-    let mut events = vec![];
-    let error = s.step(&mut events).unwrap_err();
-    assert!(
-        error
-            .message
-            .contains("injected second slot commit copy failure")
-    );
-    assert!(error.message.contains("restart sm80-serve"));
-    assert!(events.is_empty());
-    assert_eq!(audit.lock().unwrap().completed_after_arm, 1);
-    assert_eq!(s.capacity(), 0);
-    s.cancel(1).unwrap();
-    s.cancel(2).unwrap();
-    assert!(s.is_idle());
+    for overlap in [false, true] {
+        let (mut s, audit) = scheduler_with_prefill_dispatch(
+            "B", 0, config::VerificationPolicy::PlainQ1, None, (), 32, overlap,
+        );
+        s.submit(1, vec![51], 2).unwrap();
+        s.submit(2, vec![71], 2).unwrap();
+        audit.lock().unwrap().copies_until_failure = Some(1);
+        let mut events = vec![];
+        let error = s.step(&mut events).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("injected second slot commit copy failure")
+        );
+        assert!(error.message.contains("restart sm80-serve"));
+        assert!(events.is_empty());
+        let audit = audit.lock().unwrap();
+        assert_eq!(audit.completed_after_arm, 1);
+        assert_eq!(audit.pairs.len(), usize::from(overlap));
+        assert_eq!(s.capacity(), 0);
+        s.cancel(1).unwrap();
+        s.cancel(2).unwrap();
+        assert!(s.is_idle());
+    }
 }
 
 #[test]

@@ -2,10 +2,10 @@ use super::super::engine::{BatchBackend, BatchPrefillInput, BatchPrefillOutcome,
 use super::super::openai::ApiError;
 use super::config::VerificationPolicy;
 use super::nvtx::{Phase, Profiling, RankRanges};
-use super::trace::{RequestTrace, Trace};
+use super::trace::{PrefillForward, PrefillPair, RequestTrace, Trace, group_id};
 use crate::executor::generate::MtpDraftStop;
 use crate::executor::hy4::{EOS, VOCAB};
-use crate::executor::hy4_resident::HeadRows;
+use crate::executor::hy4_resident::{HeadRows, PairedForward};
 use crate::executor::mtp::{ForcedRows, forced_rows_of};
 use crate::executor::sample::{Sampling, SlotSampler};
 use crate::hy4_cache::{
@@ -13,6 +13,9 @@ use crate::hy4_cache::{
     TargetPlan, Ticket,
 };
 use crate::hy4_dfly::{DraftBlock, HeadCandidates, SLOTS};
+#[cfg(test)]
+#[path = "prefill_overlap_tests.rs"]
+mod prefill_overlap_tests;
 #[path = "verification.rs"]
 mod verification;
 
@@ -33,6 +36,13 @@ pub(super) trait Target: CacheIo {
         independent_q1: bool,
         enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<[Vec<f32>; 2], String>;
+    fn forward_prefill_pair<G>(
+        &mut self,
+        a: &TargetPlan<'_>,
+        b: &TargetPlan<'_>,
+        heads: [HeadRows; 2],
+        enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<PairedForward, String>;
     fn copy_scoped<G>(
         &mut self,
         ops: &[CopyOp],
@@ -81,6 +91,38 @@ struct Input<'a> {
     drafts: Option<(&'a [i32], usize)>,
 }
 
+struct PrefillTicket<'a, W> {
+    ticket: Ticket,
+    past: usize,
+    rows: usize,
+    next: Option<i64>,
+    started: Option<u64>,
+    work: &'a W,
+}
+
+impl<W: RankRanges> PrefillTicket<'_, W> {
+    fn head(&self) -> HeadRows {
+        if self.next.is_some() {
+            HeadRows::None
+        } else {
+            HeadRows::Last
+        }
+    }
+
+    fn enter(&self, rank: usize) -> W::Guard {
+        self.work.enter_prefill(rank, self.rows, self.past)
+    }
+
+    fn sample(&self, logits: &[f32], sampler: &SlotSampler) -> Result<i32, String> {
+        match self.next {
+            // Intermediate chunks already know their next input.
+            Some(id) if logits.is_empty() => Ok(id as i32),
+            Some(_) => Err("unexpected vocabulary scores for intermediate prefill".into()),
+            None => Ok(head(logits)?.sample(sampler, (self.past + self.rows) as u64, &[])),
+        }
+    }
+}
+
 pub(super) struct Backend<T, P = ()> {
     target: T,
     cache: CacheStore,
@@ -90,6 +132,7 @@ pub(super) struct Backend<T, P = ()> {
     profiling: P,
     group: u64,
     pipeline: bool,
+    overlap_prefill: bool,
     verification: VerificationPolicy,
     commit_attempts: u64,
     poisoned: bool,
@@ -141,10 +184,16 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             profiling,
             group: 0,
             pipeline,
+            overlap_prefill: false,
             verification,
             commit_attempts: 0,
             poisoned: false,
         }
+    }
+
+    pub fn with_overlap_prefill(mut self, enabled: bool) -> Self {
+        self.overlap_prefill = enabled;
+        self
     }
 
     fn open(&mut self, prompt: &[u32]) -> Result<(Slot, usize), ApiError> {
@@ -263,6 +312,59 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         }
     }
 
+    fn begin_prefill<'a>(
+        &mut self,
+        slot: Slot,
+        ids: &[u32],
+        next: Option<i64>,
+        work: &'a P::Work,
+    ) -> Result<PrefillTicket<'a, P::Work>, ApiError> {
+        let started = self.trace.as_ref().map(Trace::nanos);
+        let past = self.cache.committed(slot).map_err(internal)?.len();
+        let ticket = self
+            .cache
+            .begin_prefill(&mut ScopedCopies(&mut self.target, work), slot, ids)
+            .map_err(internal)?;
+        Ok(PrefillTicket {
+            ticket,
+            past,
+            rows: ids.len(),
+            next,
+            started,
+            work,
+        })
+    }
+
+    fn finish_prefill(
+        &mut self,
+        step: PrefillTicket<'_, P::Work>,
+        token: Result<i32, String>,
+        counts: [usize; 2],
+        pair: Option<PrefillPair>,
+    ) -> Result<i32, ApiError> {
+        let token = self.settle(
+            step.ticket,
+            token.map(|t| (Decision::Prefill, t)),
+            step.work,
+        )?;
+        if let (Some(start_ns), Some(trace)) = (step.started, self.trace.as_ref()) {
+            let elapsed_ns = trace.nanos() - start_ns;
+            if let Some(record) = self.session_mut(step.ticket.slot()).trace.as_mut() {
+                record.prefill_forward(PrefillForward {
+                    ticket: step.ticket.serial(),
+                    past: step.past,
+                    rows: step.rows,
+                    head: if step.next.is_some() { "none" } else { "last" },
+                    start_ns,
+                    elapsed_ns,
+                    launches_by_rank: counts,
+                    pair,
+                });
+            }
+        }
+        Ok(token)
+    }
+
     fn prefill_rows(
         &mut self,
         slot: Slot,
@@ -270,55 +372,42 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         next: Option<i64>,
         work: &P::Work,
     ) -> Result<i32, ApiError> {
-        let started = self.session(slot).trace.as_ref().map(|_| std::time::Instant::now());
-        let ticket = self
-            .cache
-            .begin_prefill(&mut ScopedCopies(&mut self.target, work), slot, ids)
-            .map_err(internal)?;
+        let step = self.begin_prefill(slot, ids, next, work)?;
         let result = (|| {
-            let plan = self.cache.target(ticket).map_err(|e| e.to_string())?;
-            let rows = if next.is_some() {
-                HeadRows::None
-            } else {
-                HeadRows::Last
-            };
-            let logits = self.target.forward(&plan, rows, false, |_, rank| {
-                work.enter_prefill(rank, plan.rows().len(), plan.past().len())
-            })?;
-            let token = match next {
-                // The scheduler discards the intermediate prediction. The next input is known.
-                Some(id) => id as i32,
-                None => {
-                    let position = (plan.past().len() + ids.len()) as u64;
-                    head(&logits)?.sample(&self.session(slot).sampler, position, &[])
-                }
-            };
-            Ok((Decision::Prefill, (token, plan.past().len())))
+            let plan = self.cache.target(step.ticket).map_err(|e| e.to_string())?;
+            let logits = self
+                .target
+                .forward(&plan, step.head(), false, |_, rank| step.enter(rank))?;
+            step.sample(&logits, &self.session(slot).sampler)
         })();
-        let (token, past) = self.settle(ticket, result, work)?;
-        if let Some(started) = started {
-            let elapsed_ns = started.elapsed().as_nanos() as u64;
-            let counts = self.target.last_ordered_expert_dispatches();
-            if let Some(record) = self.session_mut(slot).trace.as_mut() {
-                record.prefill_forward(past, ids.len(), elapsed_ns);
-                record.record_ordered_expert_dispatches(ids.len(), counts);
-            }
-        }
-        Ok(token)
+        let counts = self.target.last_ordered_expert_dispatches();
+        self.finish_prefill(step, result, counts, None)
     }
 
     fn prefill(&mut self, slot: Slot, ids: &[i64], next: Option<i64>) -> Result<i32, ApiError> {
         let token = self.prefill_target(slot, ids, next)?;
+        self.record_prefill_step(slot, ids.len(), next, token);
+        Ok(token)
+    }
+
+    fn record_prefill_step(&mut self, slot: Slot, rows: usize, next: Option<i64>, token: i32) {
         if let Some(trace) = &self.trace {
             let time = next.is_none().then(|| trace.nanos());
             if let Some(record) = self.session_mut(slot).trace.as_mut() {
-                record.prefill_step(ids.len());
+                record.prefill_step(rows);
                 if let Some(time) = time {
                     record.prefilled(token, time);
                 }
             }
         }
-        Ok(token)
+    }
+
+    fn retain_prefill_cut(&mut self, slot: Slot, work: &P::Work) -> Result<(), ApiError> {
+        self.cache
+            .retain(&mut ScopedCopies(&mut self.target, work), slot)
+            .map_err(internal)?;
+        self.session_mut(slot).retain_at.pop();
+        Ok(())
     }
 
     fn prefill_target(
@@ -364,16 +453,122 @@ impl<T: Target, P: Profiling> Backend<T, P> {
                 ids.get(mark).copied().or(next),
                 &work,
             )?;
-            self.cache
-                .retain(&mut ScopedCopies(&mut self.target, &work), slot)
-                .map_err(internal)?;
-            self.session_mut(slot).retain_at.pop();
+            self.retain_prefill_cut(slot, &work)?;
             if mark == ids.len() {
                 return Ok(token);
             }
             consumed = mark;
         }
         self.prefill_rows(slot, &tokens[consumed..], next, &work)
+    }
+
+    fn single_prefill_ticket(&self, input: &BatchPrefillInput<'_, Slot>) -> Result<bool, ApiError> {
+        let end = self.cache.committed(input.slot).map_err(internal)?.len() + input.token_ids.len();
+        Ok(!input.token_ids.is_empty()
+            && self
+                .session(input.slot)
+                .retain_at
+                .last()
+                .is_none_or(|&cut| cut >= end))
+    }
+
+    fn prefill_pair(
+        &mut self,
+        inputs: [&BatchPrefillInput<'_, Slot>; 2],
+    ) -> Result<[i32; 2], ApiError> {
+        let group = (P::Work::ENABLED || self.trace.is_some()).then(|| {
+            self.group += 1;
+            self.group
+        });
+        let [a, b] = inputs;
+        let left_work = self
+            .profiling
+            .work(a.slot, Phase::Prefill, group)
+            .map_err(internal)?;
+        let right_work = self
+            .profiling
+            .work(b.slot, Phase::Prefill, group)
+            .map_err(internal)?;
+        let [left_ids, right_ids] = inputs.map(|input| {
+            input
+                .token_ids
+                .iter()
+                .map(|&id| id as u32)
+                .collect::<Vec<_>>()
+        });
+        let left = self.begin_prefill(a.slot, &left_ids, a.next_first, &left_work)?;
+        let right = match self.begin_prefill(b.slot, &right_ids, b.next_first, &right_work) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.cache.discard(left.ticket).map_err(internal)?;
+                return Err(error);
+            }
+        };
+        let trace = self.trace.as_ref();
+        let dispatch_start_ns = trace.map(Trace::nanos);
+        let mut submission_ns = [[None; 2]; 2];
+        let result = (|| {
+            let a = self.cache.target(left.ticket).map_err(|e| e.to_string())?;
+            let b = self.cache.target(right.ticket).map_err(|e| e.to_string())?;
+            self.target
+                .forward_prefill_pair(&a, &b, [left.head(), right.head()], |ticket, rank| {
+                    let (lane, step) = if ticket == left.ticket {
+                        (0, &left)
+                    } else {
+                        debug_assert_eq!(ticket, right.ticket);
+                        (1, &right)
+                    };
+                    if let Some(trace) = trace {
+                        submission_ns[lane][rank].get_or_insert_with(|| trace.nanos());
+                    }
+                    step.enter(rank)
+                })
+        })();
+        let dispatch_end_ns = trace.map(Trace::nanos);
+        let sample = result.and_then(|forward| {
+            let l = left.sample(&forward.logits[0], &self.session(a.slot).sampler)?;
+            let r = right.sample(&forward.logits[1], &self.session(b.slot).sampler)?;
+            Ok(([l, r], forward.ordered_expert_dispatches))
+        });
+        let (tokens, counts) = match sample {
+            Ok(output) => output,
+            Err(error) => {
+                let l = self.cache.discard(left.ticket);
+                let r = self.cache.discard(right.ticket);
+                l.and(r).map_err(internal)?;
+                return Err(internal(error));
+            }
+        };
+        let timing = |lane| {
+            trace.map(|trace| PrefillPair {
+                group_id: group_id(&trace.instance, group.expect("traced pair has a group")),
+                lane,
+                dispatch_start_ns: dispatch_start_ns.unwrap(),
+                dispatch_end_ns: dispatch_end_ns.unwrap(),
+                first_rank_submission_ns_by_lane: submission_ns
+                    .map(|ranks| ranks.map(Option::unwrap)),
+            })
+        };
+        let pairs = [timing(0), timing(1)];
+        for (lane, ((step, input), timing)) in
+            [left, right].into_iter().zip(inputs).zip(pairs).enumerate()
+        {
+            let end = step.past + step.rows;
+            let work = step.work;
+            self.finish_prefill(step, Ok(tokens[lane]), counts[lane], timing)?;
+            if self.session(input.slot).retain_at.last() == Some(&end) {
+                self.retain_prefill_cut(input.slot, work)?;
+            }
+            self.record_prefill_step(
+                input.slot,
+                input.token_ids.len(),
+                input.next_first,
+                tokens[lane],
+            );
+        }
+        // batch() handles a failed settlement or retain after any commit attempt,
+        // including discarding a second ticket that has already drained.
+        Ok(tokens)
     }
 
     fn propose(
@@ -413,6 +608,16 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         want_drafts: bool,
     ) -> Result<(i32, Vec<i32>), ApiError> {
         let anchor = self.prefill(slot, ids, next)?;
+        self.prefill_proposal(slot, anchor, next, want_drafts)
+    }
+
+    fn prefill_proposal(
+        &mut self,
+        slot: Slot,
+        anchor: i32,
+        next: Option<i64>,
+        want_drafts: bool,
+    ) -> Result<(i32, Vec<i32>), ApiError> {
         let drafts = if want_drafts && i64::from(anchor) != EOS {
             self.propose(slot, anchor, Phase::FirstProposal, None)?
         } else {
@@ -533,18 +738,38 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
     ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
         let mtp = self.target.has_drafter();
         self.batch(inputs.iter().map(|i| i.slot), |backend| {
-            inputs
-                .iter()
-                .map(|input| {
+            let mut pending = inputs.iter().peekable();
+            let mut outcomes = Vec::with_capacity(inputs.len());
+            while let Some(input) = pending.next() {
+                if backend.overlap_prefill
+                    && let Some(other) = pending.peek()
+                    && input.slot.index() != other.slot.index()
+                    && backend.single_prefill_ticket(input)?
+                    && backend.single_prefill_ticket(other)?
+                {
+                    let other = pending.next().unwrap();
+                    let pair = [input, other];
+                    let tokens = backend.prefill_pair(pair)?;
+                    for (input, token) in pair.into_iter().zip(tokens) {
+                        let (next_token, drafts) = backend.prefill_proposal(
+                            input.slot,
+                            token,
+                            input.next_first,
+                            mtp && input.want_drafts,
+                        )?;
+                        outcomes.push(BatchPrefillOutcome { next_token, drafts });
+                    }
+                } else {
                     let (next_token, drafts) = backend.prefill_and_propose(
                         input.slot,
                         input.token_ids,
                         input.next_first,
                         mtp && input.want_drafts,
                     )?;
-                    Ok(BatchPrefillOutcome { next_token, drafts })
-                })
-                .collect()
+                    outcomes.push(BatchPrefillOutcome { next_token, drafts });
+                }
+            }
+            Ok(outcomes)
         })
     }
     fn decode_step(

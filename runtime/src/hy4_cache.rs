@@ -513,6 +513,10 @@ impl Ticket {
     pub fn slot(self) -> Slot {
         self.slot
     }
+
+    pub(crate) fn serial(self) -> u64 {
+        self.serial
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

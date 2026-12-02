@@ -2328,6 +2328,16 @@ pub struct EngineContexts {
 }
 
 impl EngineContexts {
+    #[cfg(test)]
+    pub(super) fn mock_sm80_pair(&mut self) -> Result<[&Context; 2], String> {
+        use crate::cuda::{cublaslt, ffi::mock};
+        mock::reset();
+        cublaslt::mock::reset();
+        let a = self.rank0.insert(Context::with_driver(mock::driver(), 0).map_err(|e| e.to_string())?);
+        let b = self.rank1.insert(Context::with_driver(mock::driver(), 1).map_err(|e| e.to_string())?);
+        Ok([a, b])
+    }
+
     pub(super) fn sm80_pair(&mut self, ordinals: [i32; 2]) -> Result<[&Context; 2], String> {
         let [left, right] = ordinals;
         let rank0 = self

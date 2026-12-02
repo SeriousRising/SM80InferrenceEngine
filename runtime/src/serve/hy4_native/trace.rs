@@ -87,10 +87,25 @@ pub(super) struct RequestTrace {
 }
 
 #[derive(Serialize)]
-struct PrefillForward {
-    past: usize,
-    rows: usize,
-    elapsed_ns: u64,
+pub(super) struct PrefillForward {
+    pub ticket: u64,
+    pub past: usize,
+    pub rows: usize,
+    pub head: &'static str,
+    pub start_ns: u64,
+    pub elapsed_ns: u64,
+    pub launches_by_rank: [usize; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair: Option<PrefillPair>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct PrefillPair {
+    pub group_id: String,
+    pub lane: usize,
+    pub dispatch_start_ns: u64,
+    pub dispatch_end_ns: u64,
+    pub first_rank_submission_ns_by_lane: [[u64; 2]; 2],
 }
 
 // Serialize the growing per-request arrays directly to the file.
@@ -212,6 +227,8 @@ impl Trace {
             "rope_phase_cache":rope_phase_identity(self.rope_phase_sha256.as_deref()),
             "verification_policy":verification.name(),
             "prefill_timing_scope":"wall from ticket preparation through successful commit",
+            "prefill_clock":"monotonic_ns_since_trace_open",
+            "prefill_pair_timing_scope":"host dispatch and rank submission timestamps, with dispatch end after both rank fences",
             "prefill_output_ids":[first],"prefill_proposal_count":request.prefill_proposal_count,
             "expert_scope":"request",
             "routing_capture_in_timing":self.experts,"timing_scope":"wall from prepare through commit and next proposal, including enabled capture",
@@ -262,8 +279,9 @@ impl RequestTrace {
         self.prefill_step_rows.push(rows);
     }
 
-    pub fn prefill_forward(&mut self, past: usize, rows: usize, elapsed_ns: u64) {
-        self.prefill_forwards.push(PrefillForward { past, rows, elapsed_ns });
+    pub fn prefill_forward(&mut self, forward: PrefillForward) {
+        self.record_ordered_expert_dispatches(forward.rows, forward.launches_by_rank);
+        self.prefill_forwards.push(forward);
     }
 
     pub fn prefilled(&mut self, token: i32, ns: u64) {

@@ -24,7 +24,7 @@ pub(super) fn stage_mode() -> Result<MathMode, String> {
 }
 
 #[path = "submission_scopes.rs"]
-mod submission_scopes;
+pub(super) mod submission_scopes;
 
 #[path = "split_tests.rs"]
 mod split_tests;

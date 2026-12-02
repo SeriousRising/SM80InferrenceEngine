@@ -15,7 +15,7 @@ use super::openai::parse_chat_request_with_format;
 use super::{Hy4Tokenizer, Server, Tokenizer};
 use crate::execution_package::hy4::ReferencePackage;
 use crate::executor::hy4::{EOS, RopePhaseCache};
-use crate::executor::hy4_resident::{HeadRows, ResidentTarget};
+use crate::executor::hy4_resident::{HeadRows, PairedForward, ResidentTarget};
 use crate::executor::sample::Sampling;
 use crate::host_tensors::MappedFile;
 use crate::hy4_cache::{CacheIo, CacheLayout, CacheStore, Committed, CopyOp, TargetPlan, Ticket};
@@ -83,6 +83,15 @@ impl Target for Device<'_> {
             return self.target.forward_independent_q1_pair_scoped(a, b, head, enter);
         }
         self.target.forward_pair_scoped(a, b, head, enter)
+    }
+    fn forward_prefill_pair<G>(
+        &mut self,
+        a: &TargetPlan<'_>,
+        b: &TargetPlan<'_>,
+        heads: [HeadRows; 2],
+        enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<PairedForward, String> {
+        self.target.forward_prefill_pair_scoped(a, b, heads, enter)
     }
     fn copy_scoped<G>(
         &mut self,
@@ -213,6 +222,7 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
             "nvtx":options.nvtx, "round_trace":options.trace.is_some(), "trace_experts":options.experts,
             "strict_q1":options.strict_q1, "direct_q1_pack":config::direct_q1_pins(options.strict_q1),
             "prefix_cache_entries":options.prefixes, "pipeline":options.pipeline,
+            "pp_overlap_prefill":options.overlap_prefill,
             "checkpoint_dir":options.resident.as_ref().map(|c| &c.checkpoint),
             "rope_phase_cache":trace::rope_phase_identity(
                 options.resident.as_ref().and_then(|c| c.rope_phase_cache.as_ref()).map(|source| source.sha256.as_str())),
@@ -418,6 +428,8 @@ fn start(
         "nvtx_requested":options.nvtx, "nvtx_library_checked":nvtx.is_some(),
         "paired_decode_dispatch":options.pipeline,"fused_multi_request_batch":false,"hardware_qualification":"unverified"
     });
+    plan["pp_overlap_prefill"] = json!(options.overlap_prefill);
+    plan["paired_prefill_dispatch"] = json!(options.overlap_prefill && p.batch > 1);
     plan["rank_layer_spans"] = json!(rank_layer_spans);
     plan["host_allocation_plan"] = json!(host_memory);
     if options.parallel_routed_upload {
@@ -568,7 +580,7 @@ fn start(
                 options.verification,
                 trace,
                 ranges,
-            );
+            ).with_overlap_prefill(options.overlap_prefill);
             scheduler(backend, p, options.prefill_chunk)
         } else {
             let backend = Backend::new(
@@ -579,7 +591,7 @@ fn start(
                 options.verification,
                 trace,
                 (),
-            );
+            ).with_overlap_prefill(options.overlap_prefill);
             scheduler(backend, p, options.prefill_chunk)
         };
         Ok((engine, Box::new(tokenizer.clone()), Box::new(tokenizer)))

@@ -17,6 +17,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --pp-split 21|22|23            first layer on rank 1 (default 22)
 --pp-pipeline                 overlap rank 0 of request B with rank 1 of A during decode/verify
                               (default for A and B); --no-pp-pipeline dispatches each slot serially
+--pp-overlap-prefill          overlap prefill chunks from adjacent requests on distinct slots (default off)
 --prefill-chunk N             maximum input rows per prefill step (default 64)
 --prefill-dequant-cache-mib N retain up to N MiB per rank of expanded FP8 attention weights
                               for multirow prefill (default 0, requires both rank manifests)
@@ -204,6 +205,7 @@ pub(super) struct Options {
     pub fidelity: bool,
     pub prefixes: usize,
     pub pipeline: bool,
+    pub overlap_prefill: bool,
     pub devices: [i32; 2],
     pub resident: Option<ResidentConfig>,
     pub packs: Option<PathBuf>,
@@ -287,6 +289,7 @@ impl Options {
         let mut fidelity = false;
         let mut prefixes = 0;
         let mut pipeline = None;
+        let mut overlap_prefill = false;
         let mut devices = [0, 1];
         let mut sources: [Package; 2] = Default::default();
         let (mut draft, mut draft_cubin, mut draft_count) = (Package::default(), None, None);
@@ -472,6 +475,7 @@ impl Options {
                     pipeline = Some(true)
                 }
                 "--no-pp-pipeline" => pipeline = Some(false),
+                "--pp-overlap-prefill" => overlap_prefill = true,
                 _ => return Err(format!("unknown Hy4 option {flag}; use --help")),
             }
         }
@@ -645,6 +649,7 @@ impl Options {
             fidelity,
             prefixes,
             pipeline,
+            overlap_prefill,
             devices,
             resident,
             packs,

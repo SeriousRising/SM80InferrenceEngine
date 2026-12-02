@@ -167,6 +167,14 @@ pub enum HeadRows {
     All,
 }
 
+pub(crate) struct PairedForward {
+    pub logits: [Vec<f32>; 2],
+    pub ordered_expert_dispatches: [[usize; 2]; 2],
+}
+
+#[cfg(test)]
+pub(crate) use tests::submission_scopes::{mock_head_scores, mock_rank_pair};
+
 fn weights_for_rank(manifest: &Manifest, rank: usize, split: ResidentSplit) -> Result<u64, String> {
     let span = split.span(rank);
     if !matches!(manifest.shape, ExecutionShape::Hy4Flash(s)
@@ -1161,6 +1169,33 @@ impl<'c> ResidentTarget<'c> {
         a: &TargetPlan<'_>,
         b: &TargetPlan<'_>,
         which: HeadRows,
+        enter: impl FnMut(Ticket, usize) -> G,
+        observe: impl FnMut(
+            &TargetPlan<'_>,
+            &RankDevice<'c>,
+            usize,
+            &DeviceBuffer<'c, u16>,
+        ) -> Result<(), String>,
+    ) -> Result<[Vec<f32>; 2], String> {
+        self.forward_pair_lanes::<CHECK_FINITE, _>(a, b, [which; 2], enter, observe)
+            .map(|forward| forward.logits)
+    }
+
+    pub(crate) fn forward_prefill_pair_scoped<G>(
+        &mut self,
+        a: &TargetPlan<'_>,
+        b: &TargetPlan<'_>,
+        heads: [HeadRows; 2],
+        enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<PairedForward, String> {
+        self.forward_pair_lanes::<true, _>(a, b, heads, enter, |_, _, _, _| Ok(()))
+    }
+
+    fn forward_pair_lanes<const CHECK_FINITE: bool, G>(
+        &mut self,
+        a: &TargetPlan<'_>,
+        b: &TargetPlan<'_>,
+        heads: [HeadRows; 2],
         mut enter: impl FnMut(Ticket, usize) -> G,
         mut observe: impl FnMut(
             &TargetPlan<'_>,
@@ -1168,7 +1203,7 @@ impl<'c> ResidentTarget<'c> {
             usize,
             &DeviceBuffer<'c, u16>,
         ) -> Result<(), String>,
-    ) -> Result<[Vec<f32>; 2], String> {
+    ) -> Result<PairedForward, String> {
         self.validate(a)?;
         self.validate(b)?;
         if self.pending.is_some()
@@ -1188,20 +1223,26 @@ impl<'c> ResidentTarget<'c> {
                 let _scope = enter(a.ticket(), 1);
                 self.rank_layers(1, a, |d, i, v| observe(a, d, i, v))?;
             }
+            // Each rank resets this counter when it starts the next ticket.
+            let counts_a = self.last_ordered_expert_dispatches();
             {
                 let _scope = enter(b.ticket(), 0);
                 self.rank_layers(0, b, |d, i, v| observe(b, d, i, v))?;
             }
-            let out_a = if which == HeadRows::None {
+            let out_a = if heads[0] == HeadRows::None {
                 Vec::new()
             } else {
                 let _scope = enter(a.ticket(), 1);
-                self.logits::<CHECK_FINITE>(a, which)?
+                self.logits::<CHECK_FINITE>(a, heads[0])?
             };
             self.transfer(b.rows().len())?;
             let _scope = enter(b.ticket(), 1);
             self.rank_layers(1, b, |d, i, v| observe(b, d, i, v))?;
-            Ok([out_a, self.logits::<CHECK_FINITE>(b, which)?])
+            let out_b = self.logits::<CHECK_FINITE>(b, heads[1])?;
+            Ok(PairedForward {
+                logits: [out_a, out_b],
+                ordered_expert_dispatches: [counts_a, self.last_ordered_expert_dispatches()],
+            })
         })();
         self.drained(result)
     }
