@@ -356,8 +356,11 @@ class WorkerClock:
                                  record["owners_released_monotonic_ns"])
         # Process launch precedes native startup. Listener readiness precedes the external health response.
         clock = cls(record["native_listener_ready_unix_ns"] - ready, record["native_start_unix_ns"] - start, ready)
+        require(clock.minimum <= clock.maximum, "inconsistent native startup and health clock chronology")
         if stamps:
-            require(stamps[0][1] <= start <= ready < release <= stamps[1][0],
+            end = release if release is not None else record["observed_until_monotonic_ns"]
+            require(stamps[0][1] <= start <= ready <= end and (release is None or ready < release)
+                    and (len(stamps) == 1 or end <= stamps[1][0]),
                     "worker lifetime falls outside the same-boot guarded operator window")
         for before, after, wall in stamps:
             clock.constrain(before, after, wall)
@@ -371,10 +374,12 @@ class WorkerClock:
 
     def legacy_guard_coverage(self, record, bounds):
         launch, release = record["launch_monotonic_ns"], record["owners_released_monotonic_ns"]
+        end = release if release is not None else record["observed_until_monotonic_ns"]
         possible_min = max(self.minimum, bounds[0] - launch)
-        possible_max = min(self.maximum, bounds[1] + 999 - release)
+        possible_max = self.maximum if bounds[1] is None else min(self.maximum, bounds[1] + 999 - end)
         require(possible_min <= possible_max, "worker lifetime falls outside the guarded operator window")
-        return bounds[0] + 999 <= launch + self.minimum and release + self.maximum <= bounds[1]
+        return (release is not None and bounds[1] is not None and bounds[0] + 999 <= launch + self.minimum
+                and release + self.maximum <= bounds[1])
 
 
 def exclusive_lifetimes(intervals):
@@ -384,9 +389,9 @@ def exclusive_lifetimes(intervals):
             "same-boot exclusive GPU lifetimes overlap")
 
 
-def check_owners(raw, argv, pid, ticks, cards, launch, ready, release):
+def ownership_coverage(raw, argv, pid, ticks, cards, launch, ready, release):
     previous = launch
-    first_full = last_full = None
+    first_full = last_full = last_seen = None
     expected_cards = {card[1] for card in cards}
     for line in raw.splitlines():
         row = json.loads(line)
@@ -403,6 +408,7 @@ def check_owners(raw, argv, pid, ticks, cards, launch, ready, release):
             worker = row["worker"]
             require(worker["pid"] == worker["pgid"] == pid and worker["start_ticks"] == ticks
                     and worker["exe"] == argv[0] and worker["argv"] == argv, "worker epoch or command changed")
+            last_seen = stamp
         if assigned == expected_cards and row["listener_pid"] == pid:
             if first_full is None:
                 first_full = stamp
@@ -411,8 +417,13 @@ def check_owners(raw, argv, pid, ticks, cards, launch, ready, release):
             raise ValueError("serving process lost a card or its listener during the capture")
     if first_full is None or not first_full <= ready <= last_full:
         require(release is None, "serving ownership journal does not cover both cards at readiness and during requests")
-        return None
-    return last_full
+        return last_seen, None
+    return last_seen, last_full
+
+
+def check_owners(raw, argv, pid, ticks, cards, launch, ready, release):
+    _, covered = ownership_coverage(raw, argv, pid, ticks, cards, launch, ready, release)
+    return covered
 
 
 def process_window(evidence, leg, stage, matrix, remote_domains, remote_leg, rig, boot, bounds):

@@ -12,8 +12,8 @@ from experiments.hy4 import route_matrix, startup_trace
 from tools import bench_hy4 as bench
 from tools.assemble_hy4_baseline import FROZEN_ELF as ELF, Window, distribution, observation, process_record, request_metrics
 from tools.ingest_hy4_phase3 import (
-    ABSENT_METRICS, Evidence, SERVING_PACKS, WorkerClock, check_owners, exclusive_lifetimes, guard_clocks,
-    handback, operator_window, require, unix_ns, utc, verify_rig,
+    ABSENT_METRICS, Evidence, SERVING_PACKS, WorkerClock, exclusive_lifetimes, guard_clocks,
+    handback, operator_window, ownership_coverage, require, unix_ns, utc, verify_rig,
 )
 from tools.package_hy4_phase3_b import GROUPED, GROUPED_INVENTORY, ORIGINAL, ORIGINAL_MATRIX
 
@@ -277,9 +277,11 @@ def process_window(evidence, leg, bundle, remote, takeover, rig, boot, stop, loo
         record.update(native_start_unix_ns=wall, native_listener_ready_unix_ns=listener)
     journal = leg / "owned-process-samples.jsonl"
     if journal.is_file() or (stop and not loopback):
-        record["last_owned_sample_monotonic_ns"] = check_owners(
+        seen, covered = ownership_coverage(
             evidence.read(journal), argv, pid, ticks, rig, start["monotonic_ns"], ready["monotonic_ns"],
             stop["monotonic_ns"] if stop else None)
+        record["last_worker_sample_monotonic_ns"] = seen
+        record["last_owned_sample_monotonic_ns"] = covered
     return process, record
 
 
@@ -536,9 +538,6 @@ def capture(evidence, path, bundle, references, loopback):
         observed_until = max(observed_until, released)
         require(lower <= start <= ready <= released and (bounds[1] is None or released <= bounds[1]),
                 "context worker UTC lies outside the guarded operator window")
-        if stop and "native_start_unix_ns" in record:
-            clock = WorkerClock.from_worker(record, stamps if exit_record else [])
-            covered = bool(exit_record and (stamps or clock.legacy_guard_coverage(record, bounds)))
         for missing in (stop_path, report_path):
             if not missing.is_file():
                 absent.append(evidence.name(missing))
@@ -592,15 +591,17 @@ def capture(evidence, path, bundle, references, loopback):
                 "context request clock lies outside the guarded operator window")
     if record:
         last_owned = record.get("last_owned_sample_monotonic_ns") or 0
-        witnessed = max(last["monotonic_ns"], last_owned, stop["monotonic_ns"] if stop else 0)
+        witnessed = max(last["monotonic_ns"], record.get("last_worker_sample_monotonic_ns") or 0,
+                        stop["monotonic_ns"] if stop else 0)
         record["observed_until_monotonic_ns"] = witnessed
-        if last_owned and "native_listener_ready_unix_ns" in record:
-            observed_until = max(observed_until, last_owned + record["native_listener_ready_unix_ns"]
-                                 - record["first_health_monotonic_ns"])
-        if stamps:
-            require(stamps[0][1] <= record["launch_monotonic_ns"]
-                    and (len(stamps) == 1 or witnessed <= stamps[1][0]),
-                    "observed context worker lifetime falls outside its same-boot guard")
+        if "native_start_unix_ns" in record:
+            clock = WorkerClock.from_worker(record, stamps)
+            if stamps:
+                covered = bool(stop and exit_record)
+            else:
+                interval_covered = clock.legacy_guard_coverage(record, bounds)
+                covered = bool(exit_record and interval_covered)
+            observed_until = max(observed_until, witnessed + clock.minimum)
     if record and stop and record.get("last_owned_sample_monotonic_ns") is not None:
         require(all(row.get("done_monotonic_ns", 0) <= last_owned
                     for row in outcomes.values() if row.get("idle_boundary_complete")),

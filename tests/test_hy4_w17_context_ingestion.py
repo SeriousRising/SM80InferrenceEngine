@@ -81,8 +81,9 @@ class ContextQualificationTests(unittest.TestCase):
         row = dict(monotonic_ns=3, launcher_pid=5, listener_pid=5, worker=worker, gpu_owners=[["a", 5], ["b", 5]])
         def check(rows):
             raw = b"\n".join(json.dumps(r).encode() for r in rows)
-            return context.check_owners(raw, cmd, 5, 99, cards, 1, 4, None)
-        self.assertIsNone(check([row]))
-        self.assertEqual(check([row, {**row, "monotonic_ns": 7}]), 7)
+            return context.ownership_coverage(raw, cmd, 5, 99, cards, 1, 4, None)
+        self.assertEqual(check([row]), (3, None))
+        self.assertEqual(check([{**row, "monotonic_ns": 7}]), (7, None))
+        self.assertEqual(check([row, {**row, "monotonic_ns": 7}]), (7, 7))
         with self.assertRaisesRegex(ValueError, "foreign owner"):
             check([{**row, "gpu_owners": [["a", 6], ["b", 5]]}])
