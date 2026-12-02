@@ -264,6 +264,28 @@ def stage_components(base, plan, out):
                                           "--bundle", str(component), "--seal", seal, "--series", series])
         preflights[series] = bench.sha(stdout)
     write(payload / "wide-preflight-sha256.json", preflights)
+    jobs = payload / "jobs.py"
+    old_dry = '''        with (run / (row["label"] + "-preflight.log")).open("xb") as log:
+            result = subprocess.run(argv, cwd=bundle, stdout=log, stderr=subprocess.STDOUT,
+                                    timeout=PREFLIGHT_SECONDS, env=env)
+        require(result.returncode == 0, f"CPU preflight failed: {log.name} under {run}")'''
+    new_dry = '''        stdout = run / (row["label"] + "-preflight.log")
+        with stdout.open("xb") as log, stdout.with_suffix(".stderr").open("xb") as err:
+            result = subprocess.run(argv, cwd=bundle, stdout=log, stderr=err, timeout=PREFLIGHT_SECONDS, env=env)
+        require(result.returncode == 0, f"CPU preflight failed: {stdout} under {run}")
+        require(sha(stdout) == read(bundle / "wide-preflight-sha256.json")[series],
+                "CPU preflight stdout differs from the sealed series")'''
+    remote = payload / "remote.py"
+    old_live = '''    with (root / (row["label"] + ".log")).open("xb") as log:
+        proc = subprocess.Popen(argv, cwd=bundle, stdout=log, stderr=subprocess.STDOUT,'''
+    new_live = '''    stdout = root / (row["label"] + ".log")
+    with stdout.open("xb") as log, stdout.with_suffix(".stderr").open("xb") as err:
+        proc = subprocess.Popen(argv, cwd=bundle, stdout=log, stderr=err,'''
+    for script, old, new in ((jobs, old_dry, new_dry), (remote, old_live, new_live)):
+        original = script.read_text()
+        if original.count(old) != 1:
+            raise ValueError(f"unrecognized W22 output capture in {script.name}")
+        script.write_text(original.replace(old, new))
     write(payload / "jobs.json", dict(schema="hy4-w22-qualification/v1", series={
         series: dict(group="cuts", rows=[job_for(series, wide_seal=seal)], min_pause=WIDE_CAP + RESTORE)
         for series in plan["selections"]}))
