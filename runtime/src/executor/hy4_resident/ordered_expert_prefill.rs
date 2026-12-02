@@ -1,6 +1,6 @@
+use super::device::read_pinned;
 use crate::cuda::{Context, Function};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub(super) const ENTRY: &str = "hy4_ordered_expert_n64_v1";
@@ -21,19 +21,6 @@ pub(super) const PACK32_CONTROL: &str = "dbce8f8abfb6ead37538328f5390380493734b2
 pub(super) struct ExpertProjection<'a, 'c> {
     pub function: &'a Function<'c>,
     pub tile: usize,
-}
-
-fn read_pinned(dir: &Path, name: &str, expected: &str, label: &str) -> Result<Vec<u8>, String> {
-    let path = dir.join(name);
-    let bytes = std::fs::read(&path).map_err(|e| format!("{label} {}: {e}", path.display()))?;
-    let actual: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    if actual != expected {
-        return Err(format!("{label} {name} must match {expected}"));
-    }
-    Ok(bytes)
 }
 
 fn load_pinned<'c>(

@@ -297,6 +297,76 @@ fn pack32_trained_pair_preserves_router_operands_and_dispatch_scope() -> Result<
 }
 
 #[test]
+#[ignore = "requires authenticated rank slices, W12 and cyclic32 packs, and the frozen 81K prompt IDs; uses the CUDA mock"]
+fn cyclic32_replaces_only_the_measured_indexed_prefill_projections() -> Result<(), String> {
+    use mock::Operation::{CopyDeviceToHost, EventSynchronize, StreamSynchronize};
+
+    let waits_and_reads = || mock::calls().into_iter()
+        .filter(|op| matches!(op, CopyDeviceToHost | EventSynchronize | StreamSynchronize))
+        .collect::<Vec<_>>();
+    let source = Cyclic32Source::open(Path::new(&env_string("CYCLIC32")?))?;
+    assert!(checkpoint_gate::mode()?.reuse_kv_prefill());
+    with_rank_pair(CacheLayout::new(1_048_576, 1, 0, 64).map_err(err)?, |mut target, mut store| {
+        let [left, right] = target.ranks.each_ref().map(|r| source.load(r.dev.ctx));
+        let mut kernels = [Some(left?), Some(right?)];
+        for (input, depth) in [("PREFILL_14K_IDS", 14_000), ("PREFILL_81K_IDS", 81_000)] {
+            let raw = fs::read(env_string(input)?).map_err(err)?;
+            assert_eq!(raw.len(), depth * 4);
+            let prompt: Vec<_> = raw.chunks_exact(4)
+                .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+                .collect();
+            let (slot, _) = store.open(&mut target, 0, &prompt).map_err(err)?;
+            for (i, rows) in prompt.chunks(64).enumerate() {
+                let past = i * 64;
+                let ticket = store.begin_prefill(&mut target, slot, rows).map_err(err)?;
+                if matches!(past, 13888 | 13952 | 14016 | 80960) {
+                    let plan = store.target(ticket).map_err(err)?;
+                    let head = if past + rows.len() == depth { HeadRows::Last } else { HeadRows::None };
+                    mock::clear_launches();
+                    mock::clear_calls();
+                    target.forward(&plan, head)?;
+                    let control = mock::launches();
+                    let calls = waits_and_reads();
+                    for (rank, kernel) in target.ranks.iter_mut().zip(&mut kernels) {
+                        rank.dev.cyclic32 = kernel.take();
+                    }
+                    mock::clear_calls();
+                    mock::clear_launches();
+                    target.forward(&plan, head)?;
+                    for (rank, kernel) in target.ranks.iter_mut().zip(&mut kernels) {
+                        *kernel = rank.dev.cyclic32.take();
+                    }
+                    let mut candidate = mock::launches();
+                    let mut replaced = 0usize;
+                    for (a, b) in control.iter().zip(&mut candidate) {
+                        if b.name == "hy4_reuse_project_cyclic32" {
+                            assert_eq!(past, 13952);
+                            assert_ne!(b.arguments[1], 0);
+                            assert_eq!(b.grid, [192, 4, 7]);
+                            assert_eq!(a.name, "hy4_reuse_project");
+                            assert_eq!(b.arguments[6..8], [13952, (past + rows.len()) as u64]);
+                            assert!(b.arguments[9] == 13984 || b.arguments[9] == (past + rows.len()) as u64);
+                            b.name = a.name.clone();
+                            b.grid = a.grid;
+                            replaced += 1;
+                        }
+                    }
+                    assert_eq!(candidate, control);
+                    assert_eq!(waits_and_reads(), calls);
+                    let counts = if past == 13952 { [32, 16] } else { [0, 0] };
+                    assert_eq!(replaced, counts.iter().sum::<usize>());
+                    assert_eq!(target.last_cyclic32_dispatches(), counts);
+                }
+                store.finish(&mut target, ticket, Decision::Prefill).map_err(err)?;
+                mock::clear_calls();
+            }
+            assert_eq!(store.cancel(slot).map_err(err)?, crate::hy4_cache::Cancellation::Released);
+        }
+        target.drain()
+    })
+}
+
+#[test]
 #[ignore = "requires authenticated L0..2/L41 slices, pinned reuse packs, and the frozen 14K prompt IDs; uses the CUDA mock"]
 fn large_prefill_submits_the_full_ticket_on_both_trained_rank_slices() -> Result<(), String> {
     let raw = fs::read(env_string("PREFILL_PROMPT_IDS")?).map_err(err)?;

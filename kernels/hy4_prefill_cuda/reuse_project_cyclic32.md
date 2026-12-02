@@ -1,6 +1,6 @@
 # Cyclic 32-position Hy4 KV projection
 
-The standalone SM80 candidate projects 32 union positions per tile and stages 32 latent terms at a time. Its grid is capped at 192 CTAs per head and channel tile. Each CTA advances through the live tiles by the grid width. The replay compares W12, W18 K-slab32 and cyclic32 on both physical card identities. Cyclic32 assembly and host preflight are verified. Device parity and latency are pending.
+The standalone SM80 candidate projects 32 union positions per tile and stages 32 latent terms at a time. Its grid is capped at 192 CTAs per head and channel tile. Each CTA advances through the live tiles by the grid width. The guarded replay checked raw parity and six measured orders against W12 and W18 K-slab32 on both physical cards. The [native prefill trial](../../experiments/hy4/cyclic32-serving.md) records the indexed 14K geometries and the remaining HTTP comparison.
 
 ## Frozen path
 

@@ -6,7 +6,7 @@ use super::index_scores::{IndexScores, IndexScoresSource, ScoreDispatches};
 use super::ordered_ihc::OrderedIhc;
 use super::ordered_projection_prefill::{ProjectionPrefill, ProjectionQ1};
 use super::q1_expand::Q1Expand;
-use crate::cuda::{Blas, Context, DeviceBuffer, Element, KernelArg, Stream};
+use crate::cuda::{Blas, Context, DeviceBuffer, Element, Function, KernelArg, Stream};
 use crate::execution_package::{DType, hy4::ReferencePackage};
 use crate::executor::hy4::OrderedDevice;
 use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
@@ -15,6 +15,7 @@ use crate::hy4_startup as startup;
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, collections::HashMap};
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 
 pub(super) const BLAS_BYTES: usize = 8 << 20;
 #[cfg(test)]
@@ -28,6 +29,19 @@ pub(super) const DEQUANT_ELEMENTS: usize = 64 * 256 * 3072;
 
 pub(super) fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+pub(super) fn read_pinned(dir: &Path, name: &str, expected: &str, label: &str) -> Result<Vec<u8>, String> {
+    let path = dir.join(name);
+    let bytes = std::fs::read(&path).map_err(|e| format!("{label} {}: {e}", path.display()))?;
+    let actual: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if actual != expected {
+        return Err(format!("{label} {name} must match {expected}"));
+    }
+    Ok(bytes)
 }
 
 pub(super) fn alloc<'c, T: Element>(
@@ -198,6 +212,8 @@ pub(super) struct RankDevice<'ctx> {
     pub(super) projection_prefill: Option<ProjectionPrefill<'ctx>>,
     pub(super) projection_q1: Option<ProjectionQ1<'ctx>>,
     pub(super) q1_expand: Option<Q1Expand<'ctx>>,
+    pub(super) cyclic32: Option<Function<'ctx>>,
+    pub(super) cyclic32_dispatches: Cell<usize>,
     pub(super) index_scores: Option<IndexScores<'ctx>>,
     pub(super) score_dispatches: Cell<ScoreDispatches>,
     // Set by the checked single-ticket verification scope on this CUDA thread.
@@ -261,6 +277,8 @@ impl<'c> RankDevice<'c> {
             projection_prefill: None,
             projection_q1: None,
             q1_expand: None,
+            cyclic32: None,
+            cyclic32_dispatches: Cell::default(),
             index_scores: None,
             score_dispatches: Cell::default(),
             independent_q1: false,
