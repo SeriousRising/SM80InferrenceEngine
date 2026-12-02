@@ -1905,7 +1905,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(b.main(["--analyze", str(raw_path), "--trace", str(trace_path),
                                          "--output", str(report_path)]), expected_exit)
                 report = b.read_json(report_path)
-                self.assertTrue(all(s["trace"]["rounds"] for s in b.sample_iter(report)))
+                self.assertTrue(all(s.get("trace") and s["output_ids"] for s in b.sample_iter(report)))
                 return report["summary"][cell]["packed_consumer_coverage"], report
 
             state = "selected" if any(total) else "fallback"

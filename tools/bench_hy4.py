@@ -164,6 +164,7 @@ INDEX_SCORE_CONTROLS = {
 PACKED_CONSUMER_FLAG = "--hy4-reuse-consume-packed"
 PACKED_CONSUMER_FIELD = "reuse_consume_packed"
 PACKED_CONSUMER_CALLS = "packed_consumer_launches_by_rank"
+PACKED_CONSUMER_COVERAGE = "packed_consumer_coverage"
 PACKED_CONSUMER_TICKETS = {(8128, 64): 8, (13952, 48): 16}
 PACKED_CONSUMER = {
     "abi": "hy4-reuse-consume-packed/v1", "architecture": "sm_80",
@@ -2148,6 +2149,10 @@ def checked_packed_consumer_dispatches(row, service, sample):
         return None
     split = service.get("pp_split", 22)
     previous, end, total = 0, sample.get("cached_tokens"), [0, 0]
+    if selected is not None:
+        require("prefill_forwards" in row and type(end) is int and end >= 0
+                and (sample.get("input_tokens") is None or end <= sample["input_tokens"]),
+                "missing packed consumer prompt suffix evidence")
     for step in forwards:
         past, rows, ticket = (step.get(key) for key in ("past", "rows", "ticket"))
         require(type(past) is int and past >= 0 and (end is None or past == end)
@@ -2160,10 +2165,13 @@ def checked_packed_consumer_dispatches(row, service, sample):
         total = [a + b for a, b in zip(total, expected)]
     require(sample.get("input_tokens") is None or end == sample["input_tokens"],
             "packed consumer tickets do not cover the prompt suffix")
+    if selected is not None and "prefill_step_rows" in row:
+        require(row["prefill_step_rows"] == [step["rows"] for step in forwards],
+                "packed consumer tickets differ from request step widths")
     return total
 
 
-def decode_trace(row, s, run):
+def decode_trace(row, s, run, *, allow_incomplete_packed=False):
     """Only the linear DFly2 verify path. Group-wide and process-wide counters cannot populate these fields."""
     require(row.get("schema") == "hy4-rounds-v1" and row.get("instance_id") == run["instance_id"]
             and row.get("response_id") == s["response_id"] and row.get("prompt_ids_sha256") == s["prompt_ids_sha256"]
@@ -2187,7 +2195,10 @@ def decode_trace(row, s, run):
     reported_contract = target_trace_contract(service)
     for key in ("rope_phase_cache", *TRACE_SELECTIONS):
         reported_contract.setdefault(key, None)
+    packed_coverage = allow_incomplete_packed and service.get(PACKED_CONSUMER_FIELD) is not None
     for key, value in reported_contract.items():
+        if packed_coverage and key == PACKED_CONSUMER_FIELD:
+            continue
         if key == GRAPH_ACTIVE and key in row:
             require(type(row[key]) is bool, "trace correction graph activation must be boolean")
         elif key in row:
@@ -2208,7 +2219,18 @@ def decode_trace(row, s, run):
                 "legacy batch executable disagrees with frozen verification policy")
     score_dispatches = checked_index_score_dispatches(row, service, s)
     pack32_dispatches = checked_pack32_dispatches(row, service)
-    packed_consumer_dispatches = checked_packed_consumer_dispatches(row, service, s)
+    coverage = {}
+    try:
+        packed_consumer_dispatches = checked_packed_consumer_dispatches(row, service, s)
+    except ValueError as exc:
+        if not packed_coverage:
+            raise
+        packed_consumer_dispatches = None
+        coverage[PACKED_CONSUMER_COVERAGE] = {"state": "insufficient", "reason": str(exc)}
+    else:
+        if packed_coverage:
+            state = "selected" if any(packed_consumer_dispatches) else "fallback"
+            coverage[PACKED_CONSUMER_COVERAGE] = {"state": state, "launches_by_rank": packed_consumer_dispatches}
     if row.get("rounds") is None:
         return ids, None
     prefix = token_ids(row["prefill_output_ids"])
@@ -2264,7 +2286,7 @@ def decode_trace(row, s, run):
                        "E_eff": statistics.mean(unions) if unions is not None else None})
         emitted.extend(committed)
     require(emitted == ids, "rounds do not account for the complete emitted ID sequence")
-    return ids, {"rounds": rounds, "verification_policy": policy, "prefill_output_tokens": len(prefix),
+    return ids, {"rounds": rounds, "verification_policy": policy, "prefill_output_tokens": len(prefix), **coverage,
                  **({"index_scores_by_rank": score_dispatches} if score_dispatches is not None else {}),
                  **({PACK32_DISPATCHES: pack32_dispatches} if pack32_dispatches is not None else {}),
                  **({PACKED_CONSUMER_CALLS: packed_consumer_dispatches} if packed_consumer_dispatches is not None else {}),
@@ -2420,7 +2442,7 @@ def enrich(run, trace_path, reference_path):
                 require(rid not in seen, "duplicate response ID in trace")
                 s = by_id[rid]
                 record_singleton_selections(row, run["service"], s)
-                ids, summary = decode_trace(row, s, run)
+                ids, summary = decode_trace(row, s, run, allow_incomplete_packed=True)
                 dispatches = checked_ordered_expert_dispatches(row, s, run["service"])
                 if dispatches is not None:
                     s[ORDERED_EXPERT_DISPATCHES] = dispatches
@@ -2741,6 +2763,8 @@ def summarize_run(run):
         spec, waves = cell["spec"], cell["waves"]
         issues, missing = set(), set()
         service = run["service"]
+        packed = service.get(PACKED_CONSUMER_FIELD) is not None
+        packed_states = dict.fromkeys(("selected", "fallback", "insufficient"), 0)
         target_contract = target_trace_contract(service)
         sampled = spec["sampling"] != "greedy"
         sampling_states, target_ks, draft_ks = [], set(), set()
@@ -2785,8 +2809,11 @@ def summarize_run(run):
                         issues.add(str(exc))
                 elif service.get(PACK32_FIELD) is not None:
                     missing.add("request-linked Pack32 launch counts")
-                if service.get(PACKED_CONSUMER_FIELD) is not None and PACKED_CONSUMER_CALLS not in (s.get("trace") or {}):
-                    missing.add("request-linked packed consumer launch counts")
+                if packed:
+                    coverage = (s.get("trace") or {}).get(PACKED_CONSUMER_COVERAGE) or {
+                        "state": "insufficient", "reason": "missing request-linked packed consumer evidence"}
+                    s[PACKED_CONSUMER_COVERAGE] = coverage
+                    packed_states[coverage["state"]] += 1
                 if target_contract and (s.get("target_mode_complete") is not True or not run.get("trace_sha256")
                         or s.get("target_mode_trace_sha256") != run["trace_sha256"]):
                     missing.add("request-linked verification policy, target arithmetic and enabled pack pins")
@@ -2879,7 +2906,16 @@ def summarize_run(run):
         agg = six([w["aggregate_end_to_end_tok_s"] for w in waves], reps)
         if agg is None:
             issues.add("incomplete aggregate measurements")
+        if packed and (packed_states["fallback"] or packed_states["insufficient"]
+                       or packed_states["selected"] != reps * spec["lanes"]):
+            if packed_states["insufficient"]:
+                missing.add("request-linked packed consumer launch counts")
+            if packed_states["fallback"]:
+                missing.add("selected packed consumer dispatch in every measured request")
+            agg = None
+            per_user = [dict.fromkeys(user_metrics) for _ in users]
         summary[spec["name"]] = {"scheduled_waves": reps, "observed_waves": len(waves),
+                                 **({PACKED_CONSUMER_COVERAGE: packed_states} if packed else {}),
                                  "workload_sha256": workload_digest(run, spec["name"]),
                                  "observed_verify_groups": len(cell_group_ids),
                                  "observed_verification_policies": sorted(policies),
