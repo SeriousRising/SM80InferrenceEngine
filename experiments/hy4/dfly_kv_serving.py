@@ -230,6 +230,7 @@ def checked_wave(plan, directory, workload, service, instance, owner_bounds):
                   and [(t["past"], t["rows"], t["head"]) for t in tickets] == [(0, tokens, "last")],
                   "native prefill tickets differ from the frozen cold prompt")
             lane["prefill_start_ns"] = tickets[0]["start_ns"]
+            lane["prefill_commit_ns"] = tickets[0]["start_ns"] + tickets[0]["elapsed_ns"]
         lanes.append(lane)
         _, decode = BENCH.decode_trace(
             row, sample | {"prompt_ids_sha256": case["prompt_ids_sha256"]}, {"service": service, **instance})
@@ -238,6 +239,10 @@ def checked_wave(plan, directory, workload, service, instance, owner_bounds):
             check([width for width, count in used if count] == ([] if workload == "c2" else [38, 39, 40]),
                   f"{workload} did not exercise its expected DFly2 projection dispatches")
             launches.append(used)
+    if workload == "c2" and service["binary_sha256"] == plan["elf_sha256"]:
+        first, second = sorted(lanes, key=lambda lane: lane["prefill_start_ns"])
+        check(first["prefill_commit_ns"] <= second["prefill_start_ns"],
+              "serial C2 prefill tickets overlap")
     return dict(latency=report["latency"], residency=report["residency"], launches=launches, lanes=lanes,
                 response_ids=[s["response_id"] for s in saved["samples"]])
 
