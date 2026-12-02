@@ -37,6 +37,7 @@ class Trial:
     verify_process: object = w21.verify_process
     extra_dry_cases: tuple = ()
     guard_execution: object = None
+    check_request_time: object = None
 
 
 def load_plan(pin, trial):
@@ -120,6 +121,22 @@ def rig():
     return cards
 
 
+def stop_arm(worker, proc, cards, folder, trial):
+    try:
+        worker.stop_worker()
+    finally:
+        native.scoped_stop(proc)
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline and (native.listener() is not None or native.compute_owners()):
+        time.sleep(.25)
+    native.no_owner()
+    check([c[:2] for c in rig()] == [c[:2] for c in cards], "card identity changed during the arm")
+    stopped = dict(proc_exit=proc.returncode, owners_released=True)
+    if trial.guard_execution:
+        stopped["owners_released_monotonic_ns"] = time.monotonic_ns()
+    save(folder / "stopped.json", stopped)
+
+
 def run_arm(plan, name, folder, argv, trial):
     on = folder.name == "on"
     native.no_owner()
@@ -179,26 +196,15 @@ def run_arm(plan, name, folder, argv, trial):
         finally:
             request_error = sys.exc_info()[1]
             try:
-                if ready and proc.poll() is None:
-                    native.idle_until(bench, monitor, time.monotonic() + http.DRAIN)
-            except Exception as drain_error:
+                try:
+                    if ready and proc.poll() is None:
+                        native.idle_until(bench, monitor, time.monotonic() + http.DRAIN)
+                finally:
+                    stop_arm(worker, proc, cards, folder, trial)
+            except Exception as cleanup_error:
                 if request_error is None:
                     raise
-                request_error.add_note(f"Final idle check also failed: {drain_error}")
-            finally:
-                try:
-                    worker.stop_worker()
-                finally:
-                    native.scoped_stop(proc)
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline and (native.listener() is not None or native.compute_owners()):
-        time.sleep(.25)
-    native.no_owner()
-    check([c[:2] for c in rig()] == [c[:2] for c in cards], "card identity changed during the arm")
-    stopped = dict(proc_exit=proc.returncode, owners_released=True)
-    if trial.guard_execution:
-        stopped["owners_released_monotonic_ns"] = time.monotonic_ns()
-    save(folder / "stopped.json", stopped)
+                request_error.add_note(f"Worker cleanup also failed: {cleanup_error}")
 
 
 def witness(trace, tokens, identity):
@@ -247,6 +253,8 @@ def replay_request(plan, folder, process, name, identity, attached_trace, trial)
               "response differs from the original physical stream")
     first, wall = (http.duration(row[key]) for key in ("ttft_seconds", "client_wall_seconds"))
     check(first <= wall, "first content arrived after completion")
+    if trial.check_request_time:
+        trial.check_request_time(trace, first)
     return dict(trial.witness(trace, case["input_tokens"], identity), ttft_seconds=first, wall_seconds=wall,
                 rounds_sha256=row["trace_sha256"], response_id=row["response_id"], sse_sha256=row["sse_sha256"],
                 output_ids=response["output_ids"], content=response["content"], finish_reason=response["finish_reason"])
@@ -268,7 +276,6 @@ def compare(plan, root, name, trial, results=None):
             startup = startup_selection(folder / "startup-trace.jsonl", identity, True, trial)
             trial.verify_process(plan, argv, POLICY, w21.projection_identity(plan),
                                  frozen, instance, startup, process["pid"])
-            check(read(folder / "stopped.json")["owners_released"] is True, "compute owners did not release")
             epochs.add(instance["process_epoch"])
             instances.add(instance["instance_id"])
             hardware.add(frozen["hardware_id"])
@@ -279,6 +286,10 @@ def compare(plan, root, name, trial, results=None):
         except RECEIPT_ERRORS as exc:
             errors.append(f"{arm}: {exc}")
             continue
+        try:
+            check(read(folder / "stopped.json")["owners_released"] is True, "compute owners did not release")
+        except RECEIPT_ERRORS as exc:
+            errors.append(f"{arm}: {exc}")
         if set(post) != {name, "cold32"} or len(attached.splitlines()) != 2:
             errors.append(f"{arm}: request continuity or trace coverage differs")
         requests = {}
@@ -383,6 +394,10 @@ def main(trial=CYCLIC32):
         save(root / "comparison.json", compare(plan, root, args.case, trial, recovered))
     except (Exception, KeyboardInterrupt) as exc:
         if trial.guard_execution:
+            try:
+                compare(plan, root, args.case, trial, recovered)
+            except RECEIPT_ERRORS as replay_error:
+                exc.add_note(f"Incomplete acquisition replay: {replay_error}")
             save(root / "comparison-incomplete.json", dict(
                 http_triplets=0, error=str(exc), stopped_arms=[arm for arm in ARMS if (root / arm / "stopped.json").exists()],
                 replayed_arms=recovered))

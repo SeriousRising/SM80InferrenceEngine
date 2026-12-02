@@ -28,6 +28,38 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def check_prefill_time(trace, first_content_seconds):
+    """Every committed ticket of this cold serial request precedes its first streamed token."""
+    clock = "monotonic_ns_since_trace_open"
+    require(trace["prefill_clock"] == trace["residency"]["clock"] == clock,
+            "native prefill and residency use different clocks")
+    tickets = trace["prefill_forwards"]
+    require(tickets, "missing committed prefill tickets")
+    first_start = tickets[0]["start_ns"]
+    end = 0
+    for ticket in tickets:
+        start, elapsed = ticket["start_ns"], ticket["elapsed_ns"]
+        require(type(start) is int and type(elapsed) is int and end <= start and elapsed > 0
+                and ticket.get("pair") is None, "invalid serial prefill interval")
+        end = start + elapsed
+    committed = trace["residency"]["start_ns"]
+    require(type(committed) is int and end <= committed
+            and (committed - first_start) / 1e9 <= first_content_seconds,
+            "time to first content is shorter than the joined native prefill")
+
+
+def check_worker_order(workers):
+    previous_release = 0
+    minimum_boot_offset = 0
+    for start, release, boot_before, boot_after, spawned in workers:
+        require(previous_release <= start, "owned arm lifetimes overlap or are reordered")
+        # The BOOTTIME reads are inside the MONOTONIC bracket for Popen. Suspend
+        # can increase the difference between these clocks on a boot.
+        require(minimum_boot_offset <= boot_before - start, "same-boot clock offset regressed between workers")
+        minimum_boot_offset = max(minimum_boot_offset, boot_after - spawned)
+        previous_release = release
+
+
 def read(path):
     return json.loads(path.read_bytes())
 

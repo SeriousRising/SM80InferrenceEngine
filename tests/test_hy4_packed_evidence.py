@@ -17,6 +17,28 @@ def save(path, value):
     path.write_text(json.dumps(value))
 
 
+class PackedTimingTests(unittest.TestCase):
+    def test_first_content_encloses_every_serial_prefill_ticket_and_the_intervening_gaps(self):
+        clock = "monotonic_ns_since_trace_open"
+        trace = {"prefill_clock": clock, "residency": {"clock": clock, "start_ns": 120},
+                 "prefill_forwards": [{"start_ns": 20, "elapsed_ns": 30}, {"start_ns": 90, "elapsed_ns": 29}]}
+        guard.check_prefill_time(trace, 100 / 1e9)
+        with self.assertRaisesRegex(ValueError, "shorter"):
+            guard.check_prefill_time(trace, 99 / 1e9)
+        trace["prefill_forwards"][1]["start_ns"] = 49
+        with self.assertRaisesRegex(ValueError, "serial prefill interval"):
+            guard.check_prefill_time(trace, 100 / 1e9)
+
+    def test_suspend_can_increase_the_boot_offset_but_cannot_undo_it_on_the_same_boot(self):
+        first = (100, 200, 111, 114, 105)
+        second = (210, 255, 271, 274, 215)
+        guard.check_worker_order([first, second, (260, 310, 321, 324, 265)])
+        with self.assertRaisesRegex(ValueError, "offset regressed"):
+            guard.check_worker_order([first, second, (260, 310, 271, 274, 265)])
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            guard.check_worker_order([first, (199, 255, 210, 213, 204)])
+
+
 class GuardedAcquisitionTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

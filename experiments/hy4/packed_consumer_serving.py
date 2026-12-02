@@ -9,7 +9,9 @@ from packed_consumer_evidence import handback
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
-from packed_guard import MAX_GPU_MIB, clock_stamp, guard_window, require_guard, telemetry_peaks
+from packed_guard import (
+    MAX_GPU_MIB, check_prefill_time, check_worker_order, clock_stamp, guard_window, require_guard, telemetry_peaks,
+)
 
 FLAG = bench.PACKED_CONSUMER_FLAG
 FIELD = bench.PACKED_CONSUMER_FIELD
@@ -149,7 +151,7 @@ def arm_acquisition(plan, run, work, arm, boot, cards, bounds, offset, operator_
         previous = boundary
         client_ids.add(row["client_id"])
     check(len(client_ids) == 2, "reused request acquisition ID")
-    return start, release
+    return start, release, boot_before, boot_after, spawned
 
 
 def replay_guard(archive):
@@ -157,8 +159,7 @@ def replay_guard(archive):
     receipt = handback(archive, read(ROOT.parent / "provenance/w20-incumbent.json"), "trained-kv")
     run = archive / "run"
     plan = read(ROOT / "campaign.json")
-    lifetimes = [arm_acquisition(plan, run, work, arm, boot, rig, bounds, offset, operator_pid) for arm in ARMS]
-    check(all(a[1] <= b[0] for a, b in zip(lifetimes, lifetimes[1:])), "owned arm lifetimes overlap or are reordered")
+    check_worker_order(arm_acquisition(plan, run, work, arm, boot, rig, bounds, offset, operator_pid) for arm in ARMS)
     synthetic = (archive / "SYNTHETIC-CPU-FIXTURE").is_file()
     return dict(handback=receipt, window_peak_gpu_mib=telemetry_peaks(run, MAX_GPU_MIB),
                 guard_boot_id=boot, evidence_scope="synthetic CPU replay" if synthetic else "guarded physical HTTP receipt",
@@ -166,7 +167,7 @@ def replay_guard(archive):
 
 
 TRIAL = Trial("hy4-packed-consumer-http/v1", FLAG, FIELD, "packed_consumer_load",
-              witness, replay_guard, verify_process, ("81K-50",), require_guard)
+              witness, replay_guard, verify_process, ("81K-50",), require_guard, check_prefill_time)
 
 
 if __name__ == "__main__":
