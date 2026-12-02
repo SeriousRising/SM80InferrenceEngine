@@ -8,7 +8,8 @@ use super::{
     MAX_POSITIONS, MAX_SELECTED, ROPE, SLOTS, TARGET_LAYERS, VOCAB,
 };
 use crate::cuda::{
-    Blas, Context, DeviceBuffer, Element, Function, KernelArg, LaunchConfig, Stream,
+    Blas, CaptureMode, CaptureStatus, Context, DeviceBuffer, Element, Function, GraphExec,
+    KernelArg, LaunchConfig, Stream,
 };
 use crate::execution_package::DType;
 use crate::executor::e1::f32_to_bf16;
@@ -24,6 +25,7 @@ const HEADS: usize = 32;
 const QK: usize = 256;
 const EXPANDED: usize = 448;
 const INNER: usize = 9216;
+pub(crate) const CORRECTION_GRAPH_NODES: usize = 11;
 pub(super) fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -366,6 +368,8 @@ impl<'c> DeviceSampler<'_, 'c> {
 }
 
 pub struct ResidentDfly<'ctx> {
+    // The graph only references allocations and kernels owned by this model.
+    correction_graph: Option<GraphExec<'ctx>>,
     ctx: &'ctx Context,
     params: BTreeMap<String, Parameter<'ctx>>,
     kernels: Kernels<'ctx>,
@@ -487,6 +491,7 @@ impl<'c> ResidentDfly<'c> {
             .flat_map(|u| u.to_le_bytes())
             .collect::<Vec<_>>();
         Ok(Self {
+            correction_graph: None,
             ctx,
             params,
             kernels,
@@ -496,6 +501,47 @@ impl<'c> ResidentDfly<'c> {
             embeddings,
             inverse: upload(ctx, stream, &inverse)?,
         })
+    }
+
+    pub(crate) fn prepare_correction_graph(&mut self, stream: &Stream<'c>) -> Result<bool, String> {
+        if self.correction_graph.is_some() {
+            return Ok(true);
+        }
+        if self.backend != Backend::CudaOrdered {
+            return Err("DFly correction graph requires ordered projections".into());
+        }
+        let run = DeviceRun {
+            model: self,
+            stream,
+            blas: None,
+        };
+        let captured = (|| {
+            stream.begin_capture(CaptureMode::ThreadLocal).map_err(err)?;
+            let submitted = run.correct_eager();
+            let graph = stream.end_capture().map_err(err);
+            let graph = submitted.and(graph)?;
+            if graph.node_count().map_err(err)? != CORRECTION_GRAPH_NODES {
+                return Err("unexpected DFly correction graph node count".into());
+            }
+            graph.instantiate().map_err(err)
+        })();
+        match captured {
+            Ok(exec) => {
+                self.correction_graph = Some(exec);
+                Ok(true)
+            }
+            Err(error) if matches!(stream.capture_status(), Ok(CaptureStatus::None)) => {
+                eprintln!("DFly correction graph unavailable; using eager correction: {error}");
+                Ok(false)
+            }
+            Err(error) => Err(format!(
+                "DFly correction capture left rank 1 stream unusable: {error}"
+            )),
+        }
+    }
+
+    pub(crate) fn correction_graph_active(&self) -> bool {
+        self.correction_graph.is_some()
     }
 
     /// `past` is the immutable view leased by CacheStore::begin_draft. Drain
@@ -509,12 +555,7 @@ impl<'c> ResidentDfly<'c> {
     ) -> Result<DraftBlock, String> {
         super::verify::check_sampling(&sampling)?;
         target.check_draft(past)?;
-        let at = past.origin() as usize + past.len();
-        if past.is_empty()
-            || at > MAX_POSITIONS - BLOCK
-            || !(0..VOCAB as i32).contains(&anchor)
-            || past.pending_anchor().is_some_and(|a| a != anchor as u32)
-        {
+        if past.pending_anchor().is_some_and(|a| a != anchor as u32) {
             return Err("invalid committed DFly prefix or pending anchor".into());
         }
         let (ctx, stream, blas, workspace, cache) = target.rank1_device();
@@ -567,6 +608,9 @@ struct DevicePrefix {
 
 impl DevicePrefix {
     fn committed(past: &Committed<'_>) -> Result<Self, String> {
+        let position = (past.origin() as usize)
+            .checked_add(past.len())
+            .ok_or("committed DFly position overflow")?;
         let mut pages = vec![0; past.len().div_ceil(PAGE)];
         past.page_ids(0, &mut pages).map_err(err)?;
         let mut layers = Vec::with_capacity(SLOTS);
@@ -587,7 +631,7 @@ impl DevicePrefix {
         }
         Ok(Self {
             len: past.len(),
-            position: past.origin() as usize + past.len(),
+            position,
             hidden: past.hidden().ok_or("missing committed target hidden")?,
             layers: layers.try_into().map_err(|_| "missing DFly layers")?,
             pages,
@@ -595,6 +639,7 @@ impl DevicePrefix {
     }
 }
 
+#[cfg_attr(test, derive(Clone, Copy))]
 struct Inputs<'a, 'c> {
     prefix: &'a DevicePrefix,
     cache: &'a DeviceBuffer<'c, u8>,
@@ -1007,6 +1052,49 @@ impl<'c> DeviceRun<'_, 'c> {
         Ok(Array::F32(vec![1, rows, width], values))
     }
 
+    fn correct_eager(&self) -> Result<(), String> {
+        let s = &self.model.scratch;
+        self.norm(
+            "dfly_eager_norm",
+            "hidden_correction.hidden_norm",
+            s.norm.as_arg(),
+            s.features.as_arg(),
+            1,
+            HIDDEN,
+        )?;
+        self.norm(
+            "dfly_eager_norm",
+            "hidden_correction.embed_norm",
+            s.token.as_arg(),
+            s.features.as_arg_at(HIDDEN).map_err(err)?,
+            1,
+            HIDDEN,
+        )?;
+        self.mlp("hidden_correction", &s.features, 1, 2 * HIDDEN, HIDDEN)?;
+        self.add(&s.norm, &s.delta, None, HIDDEN)?;
+        self.launch(
+            "dfly_widen",
+            [(HIDDEN / 128) as u32, 1, 1],
+            &[s.norm.as_arg(), s.head_input.as_arg(), (HIDDEN as i32).into()],
+        )
+    }
+
+    fn correct(&self, row: usize) -> Result<(), String> {
+        let s = &self.model.scratch;
+        self.stream
+            .copy_device_range(&s.hidden, row * HIDDEN, &s.norm, 0, HIDDEN)
+            .map_err(err)?;
+        // Current hidden and predecessor rows have been written on this stream.
+        self.dispatch_correction()
+    }
+
+    fn dispatch_correction(&self) -> Result<(), String> {
+        match &self.model.correction_graph {
+            Some(exec) => self.stream.launch_graph(exec).map_err(err),
+            None => self.correct_eager(),
+        }
+    }
+
     fn propose(
         &self,
         input: &Inputs<'_, 'c>,
@@ -1017,6 +1105,13 @@ impl<'c> DeviceRun<'_, 'c> {
     ) -> Result<DraftBlock, String> {
         let s = &self.model.scratch;
         let at = input.prefix.position;
+        if input.prefix.len == 0
+            || at < input.prefix.len
+            || at > MAX_POSITIONS - BLOCK
+            || !(0..VOCAB as i32).contains(&anchor)
+        {
+            return Err("invalid committed DFly prefix or pending anchor".into());
+        }
         let mut pages = self
             .model
             .ctx
@@ -1125,36 +1220,7 @@ impl<'c> DeviceRun<'_, 'c> {
             if i != 0 {
                 self.embedding(teacher.map(|tokens| tokens[i - 1]), i - 1, i)?;
             }
-            self.stream
-                .copy_device_range(&s.hidden, (i + 1) * HIDDEN, &s.norm, 0, HIDDEN)
-                .map_err(err)?;
-            self.norm(
-                "dfly_eager_norm",
-                "hidden_correction.hidden_norm",
-                s.norm.as_arg(),
-                s.features.as_arg(),
-                1,
-                HIDDEN,
-            )?;
-            self.norm(
-                "dfly_eager_norm",
-                "hidden_correction.embed_norm",
-                s.token.as_arg(),
-                s.features.as_arg_at(HIDDEN).map_err(err)?,
-                1,
-                HIDDEN,
-            )?;
-            self.mlp("hidden_correction", &s.features, 1, 2 * HIDDEN, HIDDEN)?;
-            self.add(&s.norm, &s.delta, None, HIDDEN)?;
-            self.launch(
-                "dfly_widen",
-                [(HIDDEN / 128) as u32, 1, 1],
-                &[
-                    s.norm.as_arg(),
-                    s.head_input.as_arg(),
-                    (HIDDEN as i32).into(),
-                ],
-            )?;
+            self.correct(i + 1)?;
             self.model
                 .ordered_head
                 .launch(self.stream, &s.head_input, input.head, &s.logits)?;

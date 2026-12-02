@@ -134,7 +134,15 @@ impl DflyModel {
         state: &mut Boundary,
         capture: ResidentCapture<'_>,
     ) -> Result<DraftBlock, String> {
-        self.capture_resident_with_head(state, capture, None)
+        self.capture_resident_with_head(
+            state,
+            capture,
+            None,
+            #[cfg(test)]
+            false,
+            #[cfg(test)]
+            |_| {},
+        )
     }
 
     pub(super) fn capture_resident_with_head(
@@ -142,6 +150,8 @@ impl DflyModel {
         state: &mut Boundary,
         capture: ResidentCapture<'_>,
         proposal_head: Option<&crate::executor::hy4_resident::OrderedHeadSingletonSource>,
+        #[cfg(test)] correction_graph: bool,
+        #[cfg(test)] configure: impl FnOnce(&ResidentDfly<'_>),
     ) -> Result<DraftBlock, String> {
         let ResidentCapture {
             device,
@@ -181,6 +191,15 @@ impl DflyModel {
             additional,
             proposal_head,
         )?;
+        #[cfg(test)]
+        let model = {
+            let mut model = model;
+            if correction_graph && !model.prepare_correction_graph(&stream)? {
+                return Err("requested proposal parity graph is inactive".into());
+            }
+            configure(&model);
+            model
+        };
         let cache = upload::<u8>(device, &stream, &bytes)?;
         let head = upload::<u16>(device, &stream, self.weights.head_bytes())?;
         let blas = if backend == Backend::Cuda {

@@ -32,6 +32,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-ordered-projection-q1-v1 DIR       use the sealed W18 M1 image for qualified ordered decode and serial Q1
 --hy4-ordered-head-singleton-v1 DIR      use the sealed SM80 FP32 singleton image for the ordered target head
 --hy4-dfly-proposal-head-v1 DIR          use the qualified SM80 FP32 image for ordered k5 proposals (default off)
+--hy4-dfly-correction-graph             capture the fixed SM80 correction stage for ordered k5 (default off)
 --hy4-dfly-proposal-head-qualification-sha256 HEX
 --hy4-ordered-expert-prefill DIR  use the W20 SM80 image for qualified ordered multirow routed projections
 --hy4-ordered-expert-prefill-w22 DIR  use the W20 image with the additional W22-qualified widths (32 and 48)
@@ -242,10 +243,27 @@ pub(super) struct DraftConfig {
     pub cubin: PathBuf,
     pub cubin_sha256: String,
     pub proposal_head: Option<crate::hy4_dfly::proposal_head::ProposalHeadSource>,
+    pub correction_graph: bool,
     tensor_core: bool,
 }
 
 impl DraftConfig {
+    fn pinned_ordered(&self) -> bool {
+        use crate::hy4_dfly::proposal_head::{DRAFT_CUBIN, DRAFT_MANIFEST};
+        !self.tensor_core && self.cubin_sha256 == DRAFT_CUBIN
+            && self.source.manifest_sha256.eq_ignore_ascii_case(DRAFT_MANIFEST)
+    }
+
+    pub fn correction_graph_identity(&self) -> Option<serde_json::Value> {
+        self.correction_graph.then(|| serde_json::json!({
+            "scope": "dfly2_hidden_correction",
+            "rank": 1,
+            "kernel_nodes": crate::hy4_dfly::CORRECTION_GRAPH_NODES,
+            "dfly_manifest_sha256": self.source.manifest_sha256.to_ascii_lowercase(),
+            "dfly_cubin_sha256": self.cubin_sha256,
+        }))
+    }
+
     pub fn arithmetic(&self) -> &'static str {
         if self.tensor_core {
             "tensor-core"
@@ -299,6 +317,7 @@ impl Options {
         let mut ordered_head = None;
         let mut proposal_head = None;
         let mut proposal_head_digest = None;
+        let mut correction_graph = false;
         let mut ordered_ihc = None;
         let mut index_scores = None;
         let mut reuse_kv_prefill = false;
@@ -395,6 +414,7 @@ impl Options {
                         return Err("supply --hy4-dfly-proposal-head-qualification-sha256 at most once".into());
                     }
                 }
+                "--hy4-dfly-correction-graph" => correction_graph = true,
                 "--hy4-reuse-kv-prefill" => reuse_kv_prefill = true,
                 "--hy4-strict-q1" => strict_q1 = true,
                 "--hy4-q1-expand-kv" => {
@@ -646,7 +666,7 @@ impl Options {
             (Some(package), Some(manifest_sha256), Some(cubin), Some(cubin_sha256))
                 if draft_count.is_none_or(|n| n == crate::hy4_dfly::SLOTS)
                     && is_sha256(&manifest_sha256) && is_sha256(&cubin_sha256) =>
-                Some(DraftConfig { source: RankSource { package, manifest_sha256 }, cubin, cubin_sha256: cubin_sha256.to_ascii_lowercase(), tensor_core: draft_tensor_core.unwrap_or(false), proposal_head: None }),
+                Some(DraftConfig { source: RankSource { package, manifest_sha256 }, cubin, cubin_sha256: cubin_sha256.to_ascii_lowercase(), tensor_core: draft_tensor_core.unwrap_or(false), proposal_head: None, correction_graph }),
             _ => return Err("DFly2 requires its package, --dfly2-manifest-sha256, SM80 cubin and --dfly2-cubin-sha256, with --dfly-k 5 if specified".into()),
         };
         let verification = match (draft.is_some(), verification) {
@@ -654,14 +674,17 @@ impl Options {
             (false, None) => VerificationPolicy::PlainQ1,
             (false, Some(_)) => return Err("--hy4-verify requires the k5 DFly2 proposer".into()),
         };
+        if correction_graph
+            && (!strict_q1 || verification != VerificationPolicy::SerialQ1
+                || !draft.as_ref().is_some_and(DraftConfig::pinned_ordered))
+        {
+            return Err("--hy4-dfly-correction-graph requires the pinned ordered k5 package and cubin with strict serial-q1 verification".into());
+        }
         match (proposal_head, proposal_head_digest) {
             (None, None) => {}
             (Some(dir), Some(sha)) if is_sha256(&sha) => {
-                use crate::hy4_dfly::proposal_head::{DRAFT_CUBIN, DRAFT_MANIFEST, ProposalHeadSource};
-                let Some(draft) = draft.as_mut().filter(|d| {
-                    !d.tensor_core && d.cubin_sha256 == DRAFT_CUBIN
-                        && d.source.manifest_sha256.eq_ignore_ascii_case(DRAFT_MANIFEST)
-                }) else {
+                use crate::hy4_dfly::proposal_head::ProposalHeadSource;
+                let Some(draft) = draft.as_mut().filter(|d| d.pinned_ordered()) else {
                     return Err("--hy4-dfly-proposal-head-v1 requires ordinary ordered k5 and the qualified DFly2 package and cubin".into());
                 };
                 if !strict_q1 || !fidelity || verification != VerificationPolicy::SerialQ1 {
@@ -771,6 +794,32 @@ impl Options {
 #[cfg(test)]
 mod dfly_proposal_head_tests {
     use super::Options;
+
+    #[test]
+    fn correction_graph_requires_pinned_ordered_strict_serial_k5() {
+        use crate::hy4_dfly::proposal_head::{DRAFT_CUBIN, DRAFT_MANIFEST};
+        let parse = |args: &[&str]| Options::parse(args.iter().map(|s| (*s).into()).collect());
+        let base = [
+            "--dfly2-package", "dfly2.ref.qep", "--dfly2-manifest-sha256", DRAFT_MANIFEST,
+            "--dfly2-cubin", "dfly-serving-v1.cubin", "--dfly2-cubin-sha256", DRAFT_CUBIN,
+            "--hy4-strict-q1", "--hy4-verify", "serial-q1",
+        ];
+        let graph = "--hy4-dfly-correction-graph";
+        let args = |extra: &[&str]| base.into_iter().chain(extra.iter().copied()).map(str::to_owned).collect();
+        let off = parse(&base).unwrap();
+        assert!(!off.execute);
+        assert!(off.draft.unwrap().correction_graph_identity().is_none());
+        let on = Options::parse(args(&[graph])).unwrap();
+        assert!(!on.execute);
+        assert_eq!(on.draft.as_ref().unwrap().correction_graph_identity().unwrap()["kernel_nodes"], 11);
+        for extra in [&[graph, "--dfly2-arithmetic", "tensor-core"][..],
+            &[graph, "--dfly2-cubin-sha256", &"a".repeat(64)],
+            &[graph, "--hy4-verify", "batch"],
+        ] {
+            assert!(Options::parse(args(extra)).is_err());
+        }
+        assert!(parse(&[graph]).is_err());
+    }
 
     #[test]
     fn proposal_head_selector_requires_its_own_qualification_and_k5() {

@@ -1392,6 +1392,36 @@ class RunnerTests(unittest.TestCase):
                 run["service"] = service
                 enrich()
 
+    def test_correction_graph_trace_distinguishes_fallback_from_replay(self):
+        field, active = b.GRAPH_FIELD, b.GRAPH_ACTIVE
+        graph = b.CORRECTION_GRAPH
+        service = dict(k=5, verification_policy="serial-q1", fidelity=True, tiled_prefill=False, strict_q1=True,
+                       dfly2_arithmetic="ordered", manifests={"dfly2": graph["dfly_manifest_sha256"]},
+                       artifacts={**b.direct_q1_artifacts(), "dfly2_cubin": graph["dfly_cubin_sha256"]},
+                       **{field: graph})
+        sample = dict(response_id="stream", prompt_ids_sha256=b.sha(b"prompt"), completion_tokens=1, output_ids=[40])
+        run = {"instance_id": "worker", "service": service, "cells": [{"waves": [{"samples": [sample]}]}]}
+        row = dict(schema="hy4-rounds-v1", instance_id="worker", k=5, rounds=None,
+                   **sample, **b.target_trace_contract(service))
+        trace = self.directory / "correction.jsonl"
+        for mode in (True, False, None):
+            if mode is None:
+                del row[active]
+            else:
+                row[active] = mode
+            trace.write_text(json.dumps(row) + "\n")
+            b.enrich(run, trace, None)
+            self.assertIs(sample["target_mode_complete"], mode is True)
+        row[active] = True
+        service.pop(field)
+        with self.assertRaisesRegex(ValueError, field):
+            b.decode_trace(row, sample, run)
+        del row[field]
+        with self.assertRaisesRegex(ValueError, "unexpected active"):
+            b.decode_trace(row, sample, run)
+        with self.assertRaisesRegex(ValueError, "selection disagrees with launch"):
+            b.check_launch_target({b.GRAPH_FLAG: True}, service)
+
     def test_raw_collection_accepts_selected_experts_before_trace_join(self):
         field = b.ORDERED_EXPERT_FIELD
         service = self.server.frozen

@@ -125,12 +125,18 @@ impl Target for Device<'_> {
         anchor: i32,
         sampling: Sampling,
     ) -> Result<DraftBlock, String> {
-        self.draft.as_ref().ok_or("DFly2 is disabled")?.propose(
-            &self.target,
-            past,
-            anchor,
-            sampling,
-        )
+        let draft = self.draft.as_ref().ok_or("DFly2 is disabled")?;
+        match draft.propose(&self.target, past, anchor, sampling) {
+            Err(error) if draft.correction_graph_active() => {
+                // Use the target's retirement path before the cache draft lease is released.
+                let drained = self.target.drain();
+                Err(match drained {
+                    Ok(()) => error,
+                    Err(fault) => format!("{error}; {fault}"),
+                })
+            }
+            result => result,
+        }
     }
 }
 
@@ -263,6 +269,9 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         }
         if let Some(source) = options.draft.as_ref().and_then(|d| d.proposal_head.as_ref()) {
             identity["dfly_proposal_head"] = source.identity();
+        }
+        if let Some(graph) = options.draft.as_ref().and_then(config::DraftConfig::correction_graph_identity) {
+            identity["dfly_correction_graph"] = graph;
         }
         if let Some(source) = &options.ordered_expert_prefill {
             identity["ordered_expert_prefill"] = source.identity();
@@ -499,6 +508,7 @@ fn start(
     let head_identity = options.ordered_head.as_ref().map(|s| s.identity());
     let proposal_head_identity = options.draft.as_ref()
         .and_then(|d| d.proposal_head.as_ref()).map(|s| s.identity());
+    let graph_identity = options.draft.as_ref().and_then(config::DraftConfig::correction_graph_identity);
     let expansion_identity = options.q1_expand.as_ref().map(|s| s.identity());
     let expert_identity = options.ordered_expert_prefill.as_ref().map(|s| s.identity());
     if let Some(identity) = &projection_identity {
@@ -512,6 +522,9 @@ fn start(
     }
     if let Some(identity) = &proposal_head_identity {
         plan["dfly_proposal_head"] = identity.clone();
+    }
+    if let Some(graph) = &graph_identity {
+        plan["dfly_correction_graph"] = graph.clone();
     }
     if let Some(identity) = &expert_identity {
         plan["ordered_expert_prefill"] = identity.clone();
@@ -549,6 +562,7 @@ fn start(
                         ("q1_expand_kv", expansion_identity.as_ref()),
                         ("ordered_head_singleton", head_identity.as_ref()),
                         ("dfly_proposal_head", proposal_head_identity.as_ref()),
+                        ("dfly_correction_graph", graph_identity.as_ref()),
                         ("ordered_ihc", ihc_identity.as_ref()),
                         ("index_scores_v1", index_scores_identity.as_ref()),
                     ],
@@ -573,7 +587,7 @@ fn start(
                 DflyModel::load(&source.package, &source.manifest_sha256, &config.checkpoint)
             })?;
             let (ctx1, stream, _, _, _) = target.rank1_device();
-            Some(startup::timed("dfly_resident_load", || {
+            let mut resident = startup::timed("dfly_resident_load", || {
                 ResidentDfly::load_with_proposal_head(
                     &model,
                     ctx1,
@@ -584,12 +598,22 @@ fn start(
                     draft.backend(),
                     draft.proposal_head.as_ref(),
                 )
-            })?)
+            })?;
+            if draft.correction_graph {
+                let active = startup::timed("dfly_correction_graph_prepare", || {
+                    resident.prepare_correction_graph(stream)
+                })?;
+                eprintln!("Hy4 DFly correction graph active={active}");
+            }
+            Some(resident)
         } else {
             None
         };
         let available = target.cache_bytes();
         let cache = CacheStore::new(layout, available).map_err(|e| e.to_string())?;
+        let graph_state = graph_identity.map(|id| {
+            (id, draft.as_ref().is_some_and(|model| model.correction_graph_active()))
+        });
         let trace = options
             .trace
             .as_deref()
@@ -608,7 +632,8 @@ fn start(
                 ).map(|trace| trace.with_experiment_packs(
                     projection_identity, projection_q1_identity, expansion_identity, expert_identity,
                     head_identity, ihc_identity,
-                ).with_dfly_proposal_head(proposal_head_identity).with_index_scores(index_scores_identity))
+                ).with_dfly_proposal_head(proposal_head_identity).with_correction_graph(graph_state)
+                    .with_index_scores(index_scores_identity))
             })
             .transpose()?;
         if config.parallel_routed_upload || config.overlap_rank_host_verify {

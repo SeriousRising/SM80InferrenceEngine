@@ -10,6 +10,9 @@ use super::super::super::proposal_head::{DRAFT_CUBIN, DRAFT_MANIFEST};
 const INPUT_PIN: &str = "6fe7c3f00e4ff24e1a6f71c76adb77e3b6732e6853db8dee597c4bd6b1bec6ad";
 const ANCHOR: i32 = 220;
 
+#[path = "correction_graph_test.rs"]
+mod correction_graph_test;
+
 fn path(name: &str) -> std::path::PathBuf {
     std::env::var_os(name)
         .unwrap_or_else(|| panic!("set {name}"))
@@ -39,15 +42,18 @@ fn bos() -> Boundary {
     Boundary::restore(&file).unwrap()
 }
 
-fn q_digest(proposals: &[Proposal; SLOTS]) -> String {
-    let raw: Vec<u8> = proposals
+fn q_bytes(proposals: &[Proposal; SLOTS]) -> Vec<u8> {
+    proposals
         .iter()
         .flat_map(|p| {
             p.q.iter()
                 .flat_map(|&(id, prob)| id.to_le_bytes().into_iter().chain(prob.to_le_bytes()))
         })
-        .collect();
-    sha256(&raw).hex()
+        .collect()
+}
+
+fn q_digest(proposals: &[Proposal; SLOTS]) -> String {
+    sha256(&q_bytes(proposals)).hex()
 }
 
 fn checked_cases() -> Value {
@@ -67,26 +73,32 @@ fn sampling(case: &Value) -> Sampling {
     }
 }
 
+fn reference_proposals(expected: &Capture, sampling: Sampling) -> [Proposal; SLOTS] {
+    let scores: Vec<_> = expected
+        .field("dfly.logits", "F32", &[1, SLOTS, VOCAB])
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&bytes| f32::from_le_bytes(bytes))
+        .collect();
+    std::array::from_fn(|i| {
+        HeadCandidates::from_dense(&scores[i * VOCAB..(i + 1) * VOCAB])
+            .unwrap()
+            .propose(&sampling, (2 + i) as u64)
+    })
+}
+
 #[test]
-#[ignore = "requires native DFly checkpoint, retained proposal captures and the original SM80 pack; CPU only"]
+#[ignore = "requires the pinned proposal captures; CPU only"]
 fn proposal_head_captured_proposal_laws() {
     for case in checked_cases()["cases"].as_array().unwrap() {
-        let expected = archived(case);
-        let scores: Vec<_> = expected
-            .field("dfly.logits", "F32", &[1, SLOTS, VOCAB])
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&bytes| f32::from_le_bytes(bytes))
-            .collect();
-        let sampling = sampling(case);
-        let proposals = std::array::from_fn(|i| {
-            HeadCandidates::from_dense(&scores[i * VOCAB..(i + 1) * VOCAB])
-                .unwrap()
-                .propose(&sampling, (2 + i) as u64)
-        });
+        let proposals = reference_proposals(&archived(case), sampling(case));
         assert_eq!(json!(proposals.each_ref().map(|p| p.token)), case["draws"]);
         assert_eq!(q_digest(&proposals), case["q_sha256"]);
+        println!(
+            "DFLY_PROPOSAL_REFERENCE {}",
+            json!({"mode": case["mode"], "q_bytes": q_bytes(&proposals).len()})
+        );
     }
 }
 
@@ -318,18 +330,46 @@ fn proposal_head_dispatches_every_autoregressive_slot() {
 #[test]
 #[ignore = "operator gate requiring an SM80 device, real checkpoint and pinned trained proposal captures"]
 fn proposal_head_full_five_physical() {
+    full_five_physical(false);
+}
+
+#[test]
+#[ignore = "operator gate requiring SM80, the checkpoint and pinned trained proposal captures"]
+fn proposal_correction_graph_full_five_physical() {
+    full_five_physical(true);
+}
+
+fn full_five_physical(compare_graph: bool) {
+    full_five(compare_graph, false);
+}
+
+#[test]
+#[ignore = "requires the pinned trained proposal fixtures; uses the driver mock"]
+fn proposal_correction_graph_full_five_mock() {
+    full_five(true, true);
+}
+
+fn full_five(compare_graph: bool, with_mock: bool) {
     let (model, pack, head, _) = inputs();
     let ordinal: i32 = std::env::var("HY4_DFLY_GATE_DEVICE")
         .unwrap()
         .parse()
         .unwrap();
-    let device = Context::new(ordinal).unwrap();
+    let device = if with_mock {
+        mock::reset();
+        Context::with_driver(mock::driver(), ordinal).unwrap()
+    } else {
+        Context::new(ordinal).unwrap()
+    };
     for case in checked_cases()["cases"].as_array().unwrap() {
         let expected = archived(case);
         let native_previous = expected.ids("dfly.previous_ids");
         let rows = compact_rows(&model, native_previous.iter().map(|&v| v as i32));
-        let run = |image| {
+        let reference = reference_proposals(&expected, sampling(case));
+        assert_eq!(q_digest(&reference), case["q_sha256"]);
+        let run = |image, graph| {
             let mut capture_state = bos();
+            let mut expected_downloads = Vec::new();
             let block = model
                 .capture_resident_with_head(
                     &mut capture_state,
@@ -344,8 +384,45 @@ fn proposal_head_full_five_physical() {
                         embedding_rows: Some(&rows),
                     },
                     image,
+                    graph,
+                    |draft| {
+                        if with_mock {
+                            mock::clear_uploads();
+                            mock::clear_launches();
+                            mock::clear_graph_launches();
+                            expected_downloads = queue_proposal_trace(
+                                &draft.scratch,
+                                &expected,
+                                &reference,
+                                sampling(case),
+                            );
+                        }
+                    },
                 )
                 .unwrap();
+            if with_mock {
+                assert_eq!(mock::downloads(), expected_downloads);
+                assert_eq!(mock::graph_launch_count(), if graph { SLOTS } else { 0 });
+                let launches = mock::launches();
+                assert_eq!(
+                    launches.iter().filter(|r| r.name == "dfly_widen").count(),
+                    if graph { 0 } else { SLOTS }
+                );
+                assert_eq!(
+                    launches
+                        .iter()
+                        .filter(|r| r.name.starts_with("hy4_ordered_fp32_head"))
+                        .count(),
+                    SLOTS
+                );
+                assert_eq!(
+                    launches
+                        .iter()
+                        .filter(|r| matches!(r.name.as_str(), "dfly_choose" | "dfly_wide_choose"))
+                        .count(),
+                    SLOTS
+                );
+            }
             let (shape, corrected) = capture_state.output_f32("dfly.corrected").unwrap();
             assert_eq!(shape, [1, SLOTS, HIDDEN]);
             let raw = expected.field("dfly.corrected", "BF16", shape);
@@ -388,12 +465,47 @@ fn proposal_head_full_five_physical() {
                 block.proposals().each_ref().map(|p| p.position),
                 [2, 3, 4, 5, 6]
             );
-            assert_eq!(q_digest(block.proposals()), case["q_sha256"]);
-            block
+            assert_eq!(q_bytes(block.proposals()), q_bytes(&reference));
+            let digests: Vec<_> = corrected
+                .chunks_exact(HIDDEN)
+                .map(|row| {
+                    let bf16: Vec<_> = row.iter()
+                        .flat_map(|word| ((word.to_bits() >> 16) as u16).to_le_bytes())
+                        .collect();
+                    let widened: Vec<_> = row.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    json!({"bf16_sha256": sha256(&bf16).hex(), "widened_sha256": sha256(&widened).hex()})
+                })
+                .collect();
+            (block, digests)
         };
-        let original = run(None);
-        let candidate = run(Some(&head));
+        let (original, digests) = run(None, false);
+        let (candidate, candidate_digests) = run(Some(&head), false);
         assert_eq!(original.proposals(), candidate.proposals());
+        assert_eq!(digests, candidate_digests);
+        if compare_graph {
+            for image in [None, Some(&head)] {
+                let (graph, graph_digests) = run(image, true);
+                assert_eq!(original.proposals(), graph.proposals());
+                assert_eq!(q_bytes(original.proposals()), q_bytes(graph.proposals()));
+                assert_eq!(digests, graph_digests);
+            }
+            println!(
+                "{} {}",
+                if with_mock {
+                    "DFLY_CORRECTION_PROPOSAL_MOCK"
+                } else {
+                    "DFLY_CORRECTION_PROPOSAL_CASE"
+                },
+                json!({
+                    "ordinal": ordinal, "mode": case["mode"], "capture_sha256": case["capture_sha256"],
+                    "arms": ["eager_incumbent", "eager_singleton", "graph_incumbent", "graph_singleton"],
+                    "graph_nodes": CORRECTION_GRAPH_NODES, "corrected_digests": digests,
+                    "raw_logits_each_arm": SLOTS * VOCAB, "raw_corrected_each_arm": SLOTS * HIDDEN,
+                    "draws": case["draws"], "q_sha256": q_digest(original.proposals()),
+                    "q_bytes": q_bytes(original.proposals()).len(), "positions": [2, 3, 4, 5, 6],
+                })
+            );
+        }
         println!(
             "DFLY_PROPOSAL_CASE {}",
             json!({
@@ -403,4 +515,100 @@ fn proposal_head_full_five_physical() {
             })
         );
     }
+}
+
+fn queue_proposal_trace(
+    scratch: &Scratch<'_>,
+    expected: &Capture,
+    proposals: &[Proposal; SLOTS],
+    sampling: Sampling,
+) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    let mut queue = |address, bytes: &[u8]| {
+        sizes.push(bytes.len());
+        mock::queue_download_contents(address, bytes.to_vec());
+    };
+    for layer in 0..SLOTS {
+        for (name, source, width) in [
+            ("q_b_proj.last_input", &scratch.qa, 1024),
+            ("q_b_proj.last_output", &scratch.q, HEADS * QK),
+            ("linear_gate.last_input", &scratch.norm, HIDDEN),
+            ("linear_gate.last_output", &scratch.gate, HEADS * QK),
+            ("o_proj.last_input", &scratch.up, HEADS * QK),
+            ("o_proj.last_output", &scratch.delta, HIDDEN),
+        ] {
+            queue(
+                source.raw_address() + ((BLOCK - 1) * width * 2) as u64,
+                expected.field(
+                    &format!("dfly.layer.{layer}.{name}"),
+                    "BF16",
+                    &[1, 1, width],
+                ),
+            );
+        }
+        queue(
+            scratch.hidden.raw_address(),
+            expected.field(
+                &format!("dfly.layer.{layer}.hidden"),
+                "BF16",
+                &[1, BLOCK, HIDDEN],
+            ),
+        );
+    }
+    queue(
+        scratch.hidden.raw_address(),
+        expected.field("dfly.hidden", "BF16", &[1, BLOCK, HIDDEN]),
+    );
+    let corrected = expected.field("dfly.corrected", "BF16", &[1, SLOTS, HIDDEN]);
+    let logits = expected.field("dfly.logits", "F32", &[1, SLOTS, VOCAB]);
+    for (row, scores) in corrected
+        .chunks_exact(HIDDEN * 2)
+        .zip(logits.chunks_exact(VOCAB * 4))
+    {
+        queue(scratch.norm.raw_address(), row);
+        queue(scratch.logits.raw_address(), scores);
+    }
+
+    let mut header: Vec<_> = proposals.iter().map(|p| p.token as u64).collect();
+    let mut payload = Vec::new();
+    if !sampling.is_greedy() {
+        header.extend(
+            expected
+                .ids("dfly.greedy_ids")
+                .into_iter()
+                .map(|id| id as u64),
+        );
+        for proposal in proposals {
+            let words = proposal
+                .q
+                .iter()
+                .flat_map(|&(id, prob)| [id as u64, prob.to_bits()]);
+            if sampling.top_k as usize > TOP_K_MAX {
+                payload.extend(words);
+                header.push((payload.len() / 2) as u64);
+            } else {
+                header.push(proposal.q.len() as u64);
+                header.extend(words);
+                header.extend(std::iter::repeat_n(0, 2 * (TOP_K_MAX - proposal.q.len())));
+            }
+        }
+    }
+    let bytes = |words: Vec<u64>| {
+        words
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    queue(scratch.proposal.raw_address(), &bytes(header));
+    if !payload.is_empty() {
+        queue(
+            scratch.proposal.raw_address() + (WIDE_HEADER * 8) as u64,
+            &bytes(payload),
+        );
+    }
+    queue(
+        scratch.confidence.raw_address(),
+        expected.field("dfly.confidence_logits", "F32", &[1, SLOTS]),
+    );
+    sizes
 }

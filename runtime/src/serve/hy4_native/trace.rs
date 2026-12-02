@@ -62,6 +62,7 @@ pub(super) struct Trace {
     projection_q1: Option<serde_json::Value>,
     ordered_head: Option<serde_json::Value>,
     dfly_proposal_head: Option<serde_json::Value>,
+    correction_graph: Option<(Value, bool)>,
     ordered_ihc: Option<serde_json::Value>,
     index_scores: Option<serde_json::Value>,
     q1_expand: Option<serde_json::Value>,
@@ -160,6 +161,7 @@ impl Trace {
             projection_q1: None,
             ordered_head: None,
             dfly_proposal_head: None,
+            correction_graph: None,
             ordered_ihc: None,
             index_scores: None,
             q1_expand: None,
@@ -202,6 +204,11 @@ impl Trace {
 
     pub fn with_index_scores(mut self, identity: Option<Value>) -> Self {
         self.index_scores = identity;
+        self
+    }
+
+    pub fn with_correction_graph(mut self, state: Option<(Value, bool)>) -> Self {
+        self.correction_graph = state;
         self
     }
 
@@ -275,6 +282,10 @@ impl Trace {
         }
         if let Some(identity) = &self.dfly_proposal_head {
             record["dfly_proposal_head"] = identity.clone();
+        }
+        if let Some((identity, active)) = &self.correction_graph {
+            record["dfly_correction_graph"] = identity.clone();
+            record["dfly_correction_graph_active"] = json!(active);
         }
         if let Some(identity) = &self.q1_expand {
             record["q1_expand_kv"] = identity.clone();

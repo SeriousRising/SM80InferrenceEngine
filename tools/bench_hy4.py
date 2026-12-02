@@ -158,7 +158,13 @@ TARGET_SELECTIONS = {
     "q1_expand_kv": (Q1_EXPANSION, "project.cubin", "selection_sha256"),
     "ordered_projection_q1": (ORDERED_Q1_PROJECTION, "projection.cubin", "selection_sha256"),
 }
-TRACE_SELECTIONS = (*TARGET_SELECTIONS, PROPOSAL_HEAD_FIELD)
+GRAPH_FLAG = "--hy4-dfly-correction-graph"
+GRAPH_FIELD = "dfly_correction_graph"
+GRAPH_ACTIVE = "dfly_correction_graph_active"
+CORRECTION_GRAPH = {"scope": "dfly2_hidden_correction", "rank": 1, "kernel_nodes": 11,
+                    "dfly_manifest_sha256": PROPOSAL_HEAD["dfly_manifest_sha256"],
+                    "dfly_cubin_sha256": PROPOSAL_HEAD["dfly_cubin_sha256"]}
+TRACE_SELECTIONS = (*TARGET_SELECTIONS, PROPOSAL_HEAD_FIELD, GRAPH_FIELD)
 TARGET_PACK_FLAGS = {
     INDEX_SCORE_FIELD: (INDEX_SCORE_FLAG,),
     ORDERED_HEAD_FIELD: (ORDERED_HEAD_FLAG,),
@@ -170,7 +176,7 @@ TARGET_PACK_FLAGS = {
 NATIVE_SWITCHES = frozenset("""
     --execute --dry-run --hy4-tiled-prefill --hy4-ordered-prefill --hy4-reuse-kv-prefill
     --hy4-strict-q1 --hy4-fidelity --hy4-parallel-routed-upload --hy4-overlap-rank-host-verify
-    --hy4-offset-routed-readers
+    --hy4-offset-routed-readers --hy4-dfly-correction-graph
     --hy4-nvtx --trace-experts --model-card-sampling --pp-pipeline --pp-pipeline-decode
     --pp-pipeline-mtp --no-pp-pipeline --pp-overlap-prefill
 """.split())
@@ -526,6 +532,13 @@ def check_proposal_head(service):
 def check_target_variant(service):
     check_proposal_head(service)
     artifacts = service.get("artifacts", {})
+    if service.get(GRAPH_FIELD) is not None:
+        require(digest(service[GRAPH_FIELD]) == digest(CORRECTION_GRAPH) and service.get("k") == 5
+                and service.get("verification_policy") == "serial-q1" and service.get("strict_q1") is True
+                and service.get("dfly2_arithmetic") == "ordered"
+                and service.get("manifests", {}).get("dfly2") == CORRECTION_GRAPH["dfly_manifest_sha256"]
+                and artifacts.get("dfly2_cubin") == CORRECTION_GRAPH["dfly_cubin_sha256"],
+                "invalid correction graph or ordered DFly2 draft identity")
     for field, (pins, image, selector) in TARGET_SELECTIONS.items():
         variant = service.get(field)
         if variant is None:
@@ -597,6 +610,8 @@ def check_target_variant(service):
 def target_trace_contract(service):
     check_target_variant(service)
     required = {field: service[field] for field in TRACE_SELECTIONS if service.get(field) is not None}
+    if GRAPH_FIELD in required:
+        required[GRAPH_ACTIVE] = True
     if service.get("rope_phase_cache"):
         required["rope_phase_cache"] = service["rope_phase_cache"]
     if service.get(INDEX_SCORE_FIELD) is not None:
@@ -617,6 +632,7 @@ def target_trace_contract(service):
 
 def trace_has_contract(record, contract):
     return (record.get("rope_phase_cache") == contract.get("rope_phase_cache")
+            and (GRAPH_ACTIVE in contract or record.get(GRAPH_ACTIVE, False) is False)
             and all(record.get(field) == contract.get(field) for field in TRACE_SELECTIONS)
             and type(record.get("pp_split", 22)) is int
             and record.get("pp_split", 22) == contract.get("pp_split", 22)
@@ -640,6 +656,8 @@ def launch_target_math(options):
 
 
 def check_launch_target(options, service):
+    require((GRAPH_FLAG in options) == (service.get(GRAPH_FIELD) is not None),
+            "frozen correction graph selection disagrees with launch")
     proposal = service.get(PROPOSAL_HEAD_FIELD)
     require((PROPOSAL_HEAD_FLAG in options) == (PROPOSAL_PROOF_FLAG in options) == (proposal is not None),
             "frozen DFly2 proposal head disagrees with the native launch")
@@ -751,6 +769,8 @@ def process_info(pid, url, procfs=Path("/proc")):
     ordered, reuse, fidelity = (math_mode[k] for k in ("ordered_prefill", "reuse_kv_prefill", "fidelity"))
     artifacts = {}
     selected = {}
+    if GRAPH_FLAG in options:
+        selected[GRAPH_FIELD] = CORRECTION_GRAPH.copy()
     if PROPOSAL_HEAD_FLAG in options or PROPOSAL_PROOF_FLAG in options:
         require(argv[1] == "hy4" and PROPOSAL_HEAD_FLAG in options and PROPOSAL_PROOF_FLAG in options,
                 "native DFly2 proposal head requires its directory and detached qualification digest")
@@ -891,9 +911,9 @@ def process_info(pid, url, procfs=Path("/proc")):
     if split != 22:
         frozen["pp_split"] = split
     frozen.update(selected)
-    check_proposal_head(frozen)
     if needs_ordered_expert_forwards(frozen):
         frozen["ordered_expert_prefill_chunk"] = int(flag("--prefill-chunk", 64))
+    check_target_variant(frozen)
     dequant_cache = int(flag("--prefill-dequant-cache-mib", 0))
     require(dequant_cache >= 0, "negative prefill dequant cache budget")
     if dequant_cache:
@@ -2056,8 +2076,12 @@ def decode_trace(row, s, run):
     for key in ("rope_phase_cache", *TRACE_SELECTIONS):
         reported_contract.setdefault(key, None)
     for key, value in reported_contract.items():
-        if key in row:
+        if key == GRAPH_ACTIVE and key in row:
+            require(type(row[key]) is bool, "trace correction graph activation must be boolean")
+        elif key in row:
             require(digest(row[key]) == digest(value), f"trace {key} differs from frozen target mode")
+    require(GRAPH_FIELD in service or row.get(GRAPH_ACTIVE, False) is False,
+            "unexpected active correction graph in an eager trace")
     if (service.get("q1_expand_kv") or {}).get("component_receipt_sha256"):
         require("q1_expand_kv" in row, "trace is missing the measured Q1 expansion selection")
     source_bound = (re.fullmatch(r"[^/]+/[1-9][0-9]*/[0-9]+", str(run.get("process_epoch", "")))
@@ -2307,7 +2331,7 @@ def enrich(run, trace_path, reference_path):
                                                    "arithmetic", "tiled_prefill", "ordered_prefill", "ordered_prefill_pack",
                                                    "reuse_kv_prefill", "reuse_kv_prefill_pack", "strict_q1", "direct_q1_pack",
                                                    "dfly2_arithmetic", "nvtx_enabled", "verification_policy",
-                                                   "rope_phase_cache", "pp_split", *TRACE_SELECTIONS) if k in row}
+                                                   "rope_phase_cache", "pp_split", GRAPH_ACTIVE, *TRACE_SELECTIONS) if k in row}
                 if "strict_q1" in conditions or "direct_q1_pack" in conditions:
                     strict = run["service"].get("strict_q1", False)
                     require(("strict_q1" not in conditions or conditions["strict_q1"] is strict)
