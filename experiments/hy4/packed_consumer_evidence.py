@@ -8,11 +8,18 @@ from statistics import median
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(path) for path in (HERE / "tools", HERE, HERE.parent, HERE.parents[1] / "tools")]
+from packed_guard import CUT_MIB, CUT_PREFLIGHT, CUT_SEAL, guard_window, telemetry_peaks
 from verify_hy4_packed_consumer import ARMS, digest, read_rows, require, timing, verify
 
 CARDS = ("a8100439634227fcdd1af8dddf7e07c2", "f03b4a7910cd4acf47debe6a4d056cd8")
 AUTH = b"authenticated models OK\nauthenticated chat arithmetic OK 4\n"
+HISTORICAL_SEAL = "16e960b4c1e363599087a804a7e6d9be34721a643453b41c11117891349b087f"
+CUTS = {f"cut-{past}-p64-{pattern}" for past, patterns in (
+    (0, ("common", "swa")), (960, ("common", "swa")),
+    (4032, ("common", "spread", "swa")), (8192, ("common", "spread")),
+) for pattern in patterns}
 
 
 def read(path):
@@ -70,10 +77,32 @@ def same_words(a, b):
             "physical output words differ")
 
 
-def replay(archive, incumbent):
+def extension_cases(dry, physical, preflight_sha):
+    require(dry[0]["inventory_sha256"] == physical[0]["inventory_sha256"] == CUT_SEAL
+            and preflight_sha == CUT_PREFLIGHT and physical[0] == (dry[0] | {"mode": "cuda"}),
+            "packed-cuts requires its sealed extension inventory and dry geometry")
+    planned = [row["case"] for row in dry[1:-1]]
+    cases = [row for row in physical if row.get("checked") is True]
+    require(len(planned) == len(CUTS) and set(planned) == CUTS and len(cases) == 2 * len(CUTS)
+            and {(row["ordinal"], row["case"]) for row in cases} == {(i, case) for i in (0, 1) for case in CUTS}
+            and all(row["map_through_consume_events"] is not None for row in cases),
+            "packed-cuts requires every timed extension case on both ordinals")
+
+
+def replay(archive, incumbent, *, extension_payload=None):
     run = archive / "run"
-    proof = verify(run)
     raw = read_rows(run / "packed-consumer.log")
+    if extension_payload is not None:
+        dry = run / "packed-consumer-preflight.log"
+        extension_cases(read_rows(dry), raw, digest(dry))
+        _, _, rig, *_ = guard_window(archive, extension_payload, "packed-cuts")
+        require([r["rig"] for r in raw if "rig" in r] == [rig], "component rig differs from the window guard")
+        peaks = telemetry_peaks(run, CUT_MIB)
+    else:
+        require(raw[0]["inventory_sha256"] == HISTORICAL_SEAL, "expected the historical W22 component inventory")
+    proof = verify(run)
+    if extension_payload is None:
+        require(proof["raw_files"] == 444, "historical W22 raw file count differs")
     devices = [row for row in raw if "device" in row]
     require(tuple(r["device"]["uuid"] for r in devices) == CARDS
             and all(r["resources"][ARMS[1]] == dict(binary_version=80, local_bytes_per_thread=0,
@@ -98,6 +127,8 @@ def replay(archive, incumbent):
                 for field in a.files:
                     same_words(a[field], b[field])
                 output = a["aliased_output"]
+                require(output.shape == (row["rows"], row["heads"], 256) and output.dtype == np.dtype("uint16"),
+                        "aliased stripe geometry differs")
                 if full is None:
                     for arm in ARMS:
                         with np.load(base / f"{stem}{arm}-release.npz") as release:
@@ -113,20 +144,39 @@ def replay(archive, incumbent):
         if full is not None:
             a, b = (np.load(base / f"whole-{arm}.npy") for arm in ARMS)
             same_words(a, b)
+            require(a.shape == (row["rows"], row["heads"], 256) and a.dtype == np.dtype("uint16"),
+                    "aliased whole ticket geometry differs")
             require({x["output_sha256"] for x in timing(full)} == {sha256(a.tobytes()).hexdigest()},
                     "timed full output differs from archived alias")
             case["consumer_summed"] = paired(sums)
             case["map_through_consume"] = paired(orders(full["samples"]))
         cases.append(case)
+    extension = {}
+    if extension_payload is not None:
+        extension = dict(evidence_scope="guarded physical cut extension", extension_cases_per_ordinal=len(CUTS),
+                         window_peak_gpu_mib=peaks)
+        if (archive / "SYNTHETIC-CPU-FIXTURE").is_file():
+            extension.update(evidence_scope="synthetic CPU cut replay", extension_cases_per_ordinal=0,
+                             synthetic_extension_cases_per_ordinal=len(CUTS))
     return dict(schema="hy4-packed-consumer-orders/v1", inventory_sha256=proof["inventory_sha256"],
                 raw_files=proof["raw_files"], raw_log_sha256=proof["raw_log_sha256"],
                 handback_sha256=digest(archive / "handoff.json"),
-                handback=handback(archive, incumbent, "packed-consumer"), cases=cases)
+                handback=handback(archive, incumbent, "packed-consumer"), cases=cases, **extension)
 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("incumbent", type=Path)
+    parser.add_argument("--extension", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(replay(args.archive, read(args.incumbent)), indent=2, allow_nan=False))
+    try:
+        payload = Path(__file__).resolve().parents[1] if args.extension else None
+        report = replay(args.archive, read(args.incumbent), extension_payload=payload)
+    except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
+        if not args.extension:
+            raise
+        print(json.dumps(dict(evidence_scope="incomplete cut extension", extension_cases_per_ordinal=0,
+                              archive=str(args.archive), error=str(exc)), indent=2))
+        parser.exit(1, f"{exc}\n")
+    print(json.dumps(report, indent=2, allow_nan=False))

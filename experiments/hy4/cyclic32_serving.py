@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+from shutil import copyfile
 import subprocess
 import sys
 import time
@@ -35,6 +36,7 @@ class Trial:
     replay_guard: object
     verify_process: object = w21.verify_process
     extra_dry_cases: tuple = ()
+    guard_execution: object = None
 
 
 def load_plan(pin, trial):
@@ -127,7 +129,8 @@ def run_arm(plan, name, folder, argv, trial):
           "free VRAM is below the native startup allocation")
     save(folder / "rig.json", dict(gpus=cards, minimum_peak_bytes=allocation))
     with (folder / "server.log").open("xb") as logs, (folder / "owners.jsonl").open("x") as owners:
-        start = time.monotonic()
+        start_ns = time.monotonic_ns()
+        start = start_ns / 1e9
         env = {**os.environ, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1"}
         proc = subprocess.Popen(argv, cwd=ROOT, stdout=logs, stderr=subprocess.STDOUT, start_new_session=True, env=env)
         worker = native.Worker(proc, argv, {c[1] for c in cards}, False, owners)
@@ -141,6 +144,7 @@ def run_arm(plan, name, folder, argv, trial):
                 time.sleep(.25)
             check(ready, "native worker missed the startup deadline")
             monitor()
+            ready_ns = time.monotonic_ns()
             frozen, instance = bench.process_info(worker.pid, native.URL)
             startup = startup_selection(folder / "startup-trace.jsonl", plan["selection"] if on else None, True, trial)
             projection = w21.projection_identity(plan)
@@ -148,10 +152,13 @@ def run_arm(plan, name, folder, argv, trial):
             check(bench.attest(frozen, worker.pid, 5, require_http_instance=True)[1] == instance,
                   "startup process identity changed")
             process = dict(frozen=frozen, instance=instance, argv=argv, pid=worker.pid,
-                           startup_seconds=time.monotonic() - start, startup_health=health,
+                           startup_seconds=(ready_ns - start_ns) / 1e9 if trial.guard_execution else time.monotonic()-start,
+                           startup_health=health,
                            ordered_projection_prefill=projection)
+            if trial.guard_execution:
+                process.update(launch_monotonic_ns=start_ns, first_health_monotonic_ns=ready_ns)
             save(folder / "process.json", process)
-            post = {}
+            post, boundaries = {}, {}
             for request in (name, "cold32"):
                 http.invoke_request(plan, request, folder, worker, process)
                 native.idle_until(bench, monitor, time.monotonic() + http.DRAIN)
@@ -159,6 +166,9 @@ def run_arm(plan, name, folder, argv, trial):
                       "request process identity changed")
                 post[request] = instance
                 save(folder / "post-request.json", post)
+                if trial.guard_execution:
+                    boundaries[request] = time.monotonic_ns()
+                    save(folder / "request-boundaries.json", boundaries)
         finally:
             request_error = sys.exc_info()[1]
             try:
@@ -178,7 +188,10 @@ def run_arm(plan, name, folder, argv, trial):
         time.sleep(.25)
     native.no_owner()
     check([c[:2] for c in rig()] == [c[:2] for c in cards], "card identity changed during the arm")
-    save(folder / "stopped.json", dict(proc_exit=proc.returncode, owners_released=True))
+    stopped = dict(proc_exit=proc.returncode, owners_released=True)
+    if trial.guard_execution:
+        stopped["owners_released_monotonic_ns"] = time.monotonic_ns()
+    save(folder / "stopped.json", stopped)
 
 
 def witness(trace, tokens, identity):
@@ -232,8 +245,9 @@ def replay_request(plan, folder, process, name, identity, attached_trace, trial)
                 output_ids=response["output_ids"], content=response["content"], finish_reason=response["finish_reason"])
 
 
-def compare(plan, root, name, trial):
-    results, args, epochs, hardware = {}, [], set(), set()
+def compare(plan, root, name, trial, results=None):
+    results = {} if results is None else results
+    args, epochs, instances, hardware = [], set(), set(), set()
     for arm in ARMS:
         folder = root / arm
         process = read(folder / "process.json")
@@ -243,6 +257,7 @@ def compare(plan, root, name, trial):
         trial.verify_process(plan, argv, POLICY, w21.projection_identity(plan), frozen, instance, startup, process["pid"])
         check(read(folder / "stopped.json")["owners_released"] is True, "compute owners did not release")
         epochs.add(instance["process_epoch"])
+        instances.add(instance["instance_id"])
         hardware.add(frozen["hardware_id"])
         args.append(normalized(argv, arm == "on", trial))
         post = read(folder / "post-request.json")
@@ -253,7 +268,7 @@ def compare(plan, root, name, trial):
                             startup_seconds=http.duration(process["startup_seconds"]),
                             requests={key: replay_request(plan, folder, process, key, identity, attached, trial)
                                       for key in (name, "cold32")})
-    check(len(epochs) == 3 and len(hardware) == 1 and args[0] == args[1] == args[2],
+    check(len(epochs) == len(instances) == 3 and len(hardware) == 1 and args[0] == args[1] == args[2],
           "same-ELF launch differs beyond the selector or processes are not fresh")
     for request in (name, "cold32"):
         replies = [results[arm]["requests"][request] for arm in ARMS]
@@ -293,27 +308,61 @@ def main(trial=CYCLIC32):
     if args.replay:
         check(not args.execute and not args.preflight and args.desktop_root is None, "replay is CPU-only")
         run = args.replay / "run"
-        result = compare(plan, run / "trained", args.case, trial)
-        check(result == read(run / "trained/comparison.json"), "stored HTTP comparison differs")
-        print(json.dumps(dict(result, **trial.replay_guard(args.replay)), indent=2))
+        recovered = {}
+        try:
+            result = compare(plan, run / "trained", args.case, trial, recovered)
+            check(result == read(run / "trained/comparison.json"), "stored HTTP comparison differs")
+            guard = trial.replay_guard(args.replay)
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError, IndexError) as exc:
+            if not trial.guard_execution:
+                raise
+            print(json.dumps(dict(evidence_scope="incomplete guarded receipt", http_triplets=0,
+                                  replayed_arms=recovered, error=str(exc)), indent=2))
+            parser.exit(1, f"{exc}\n")
+        print(json.dumps(dict(result, **guard), indent=2, allow_nan=False))
         return
     root = args.run.resolve()
     if args.execute:
-        check(args.desktop_root is None and root.name == "trained"
-              and (root.parent / "takeover.json").is_file()
-              and os.fsencode(ROOT.parent / "remote.py") in Path(f"/proc/{os.getppid()}/cmdline").read_bytes(),
-              "execution requires the W22 window guard")
+        check(args.desktop_root is None and root.name == "trained", "execution requires the W22 window guard")
+        if trial.guard_execution:
+            trial.guard_execution(ROOT.parent, root.parent, args.case)
+        else:
+            check((root.parent / "takeover.json").is_file()
+                  and os.fsencode(ROOT.parent / "remote.py") in Path(f"/proc/{os.getppid()}/cmdline").read_bytes(),
+                  "execution requires the W22 window guard")
     root.mkdir(mode=0o700)
-    commands = preflight(plan, root, args.case, args.desktop_root, trial)
+    if args.execute and trial.guard_execution:
+        commands = {}
+        for arm in ARMS:
+            folder = root / arm
+            folder.mkdir(mode=0o700)
+            flags = [trial.flag, "@BUNDLE@/candidate"] if arm == "on" else []
+            argv = w21.launch(plan | {"argv": [*plan["argv"], *flags]}, folder,
+                             SimpleNamespace(policy=POLICY, desktop_repo=None))
+            dry = root.with_name("trained-preflight") / arm
+            check(bench.comparable_argv(argv) == bench.comparable_argv(read(dry / "service-argv.json")),
+                  "native launch differs from guarded CPU preflight")
+            copyfile(dry / f"{args.case}-dry.json", folder / f"{args.case}-dry.json")
+            commands[arm] = argv
+    else:
+        commands = preflight(plan, root, args.case, args.desktop_root, trial)
     if not args.execute:
         return
     def interrupt(sig, _):
         raise KeyboardInterrupt(signal.Signals(sig).name)
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, interrupt)
-    for arm in ARMS:
-        run_arm(plan, args.case, root / arm, commands[arm], trial)
-    save(root / "comparison.json", compare(plan, root, args.case, trial))
+    recovered = {}
+    try:
+        for arm in ARMS:
+            run_arm(plan, args.case, root / arm, commands[arm], trial)
+        save(root / "comparison.json", compare(plan, root, args.case, trial, recovered))
+    except (Exception, KeyboardInterrupt) as exc:
+        if trial.guard_execution:
+            save(root / "comparison-incomplete.json", dict(
+                http_triplets=0, error=str(exc), stopped_arms=[arm for arm in ARMS if (root / arm / "stopped.json").exists()],
+                replayed_arms=recovered))
+        raise
 
 
 if __name__ == "__main__":

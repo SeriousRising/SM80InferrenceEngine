@@ -45,4 +45,10 @@ python3 -B launch.py --series all --desktop-root "$controller_worktree"
 
 Each HTTP arm starts a fresh process on the same ELF, with the original 80-shape prefill pack, strict Q1, serial k5, split 22 and zero prefix cache. It runs the original 14K and cold32 wires. The runner checks the raw stream, exact prompt and output IDs, finish reason, speculative decisions, per-ticket launches, process ownership and two-card handback. The normal arms collect no CUDA-stage diagnostics. The desktop dry run also validates the original 81K input on all three configurations.
 
+HTTP replay joins each native worker's PID, boot, launch arguments and two-card owner journal to the guarded operator interval. Missing evidence leaves an incomplete report with zero qualified triplets and any replayed arms. The cut-extension replay requires its own inventory and all nine timed cases on each card. The original 444-file archive remains available through the historical replay mode.
+
+Public `bench_hy4.py --analyze` reports selected, fallback and insufficient packed coverage per request and cell when the selector is enabled. A cell needs a verified packed launch on every measured request to qualify its aggregate. The report keeps individual request results and timings.
+
 The HTTP job cap is 19,350 seconds and 61,440 MiB per GPU. The component job cap is 600 seconds and 2,048 MiB per GPU. The W22 guard adds 765 seconds for restoration to either reservation, requires the pinned incumbent and both 175 W cards, and restores authenticated Qwen before it replays the run. The two job reservations are 20,115 and 1,365 seconds, respectively. Select `14K-50` or `packed-cuts` in an approved window using the pinned incumbent launcher. [Shared-rig execution handoff](../../docs/execution.md)
+
+The guard gives CPU admission a separate 450-second preflight before takeover. Each HTTP arm reuses that admission and has 2,400 seconds for startup, 3,600 seconds for the 14K request and 180 seconds for cold32. The HTTP job cap leaves 810 seconds across the three arms for the idle checks, worker release and receipt work.

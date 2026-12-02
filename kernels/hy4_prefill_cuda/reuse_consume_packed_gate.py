@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import runpy
 from statistics import median
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -430,6 +431,10 @@ def main():
         parser.error("--execute requires a fresh --raw directory outside the sealed replay")
     if args.execute and (not __debug__ or os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID"):
         parser.error("execution requires enabled assertions and CUDA_DEVICE_ORDER=PCI_BUS_ID")
+    if args.execute and (args.cut_extension or (root.parent / "packed_guard.py").is_file()):
+        sys.path.insert(0, str(root.parent))
+        from packed_guard import require_guard
+        require_guard(root.parent, raw.parent, "packed-cuts")
     pin = verify(root, args.seal)
     assembly = json.loads((root / "assembly.json").read_text())
     host = json.loads((root / "host-oracle.json").read_text())

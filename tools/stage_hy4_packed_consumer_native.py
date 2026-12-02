@@ -9,6 +9,7 @@ from stage_hy4_cyclic32_native import LAUNCH, NATIVE, ROOT, W19_PLAN, copy, dige
 import bench_hy4 as bench
 from audit_hy4_consume import NORMAL, SAMPLED, SUMMARY
 from packed_consumer_evidence import replay
+from packed_guard import CUT_CAP, CUT_SEAL, HTTP_CAP, RESTORE, job_for
 
 R2 = "38e1b32eabf13647527338f5d224b041c8d01773249279349c6e069319b1f8b0"
 COLD_TRACE = "6bd5c54c5a0e2ce36bfda699d7bc01c680d6187e942ee21dfa680d0891a1c221"
@@ -18,11 +19,6 @@ ORIGINAL = {
     "cold32": (COLD_TRACE, "ced4b4b92827ee250a434b81295b7c6b958b70f44737e9a1a62b42841c23eed1",
                "c418b5810c4dae99bd60dfa6cea33b3b3a50af169dad40937f0d672530b36e38"),
 }
-RESTORE = 765
-HTTP_CAP = 19_350
-COMPONENT_CAP = 600
-
-
 def stage_cuts(r2, payload):
     original = r2 / "packed-consumer"
     inventory = read(pinned(original / "inventory.json", bench.PACKED_CONSUMER["manifest_sha256"]))
@@ -37,10 +33,37 @@ def stage_cuts(r2, payload):
     copy(r2 / "run_packed_consumer.py", payload / "run_packed_consumer.py")
     files = {p.relative_to(out).as_posix(): digest(p) for p in sorted(out.rglob("*")) if p.is_file()}
     write(out / "inventory.json", files)
-    return dict(kind="operator", label="packed-consumer", binary="run_packed_consumer.py",
-                arguments=["--bundle", "@BUNDLE@/packed-consumer", "--seal", digest(out / "inventory.json"),
-                           "--raw", "@RUN@/packed-consumer-raw", "--cut-extension"],
-                timeout_seconds=COMPONENT_CAP, max_mib=2048)
+    pinned(out / "inventory.json", CUT_SEAL)
+    return job_for("packed-cuts")
+
+
+def stage_guard(payload):
+    copy(ROOT / "experiments/hy4/packed_guard.py", payload / "packed_guard.py")
+    copy(ROOT / "experiments/hy4/phase3_clock.py", payload / "phase3_clock.py")
+    remote = payload / "remote.py"
+    text = remote.read_text()
+    patches = (
+        ("import roster\n", "import roster\nfrom phase3_clock import timestamp\n"),
+        ('"started_utc": guard.utc(), "snapshot_sha256"', '**timestamp("started_utc"), "snapshot_sha256"'),
+        ('"finished_utc": guard.utc()', '**timestamp("finished_utc")'),
+        ('"snapshot-pin.json", {"sha256": jobs.sha(run / "predecessor.json")}',
+         '"snapshot-pin.json", {"sha256": jobs.sha(run / "predecessor.json"), **timestamp("captured_utc")}'),
+        ('    deadline = time.monotonic() + available\n',
+         '    deadline = time.monotonic() + available\n'
+         '    started = timestamp("started_utc")\n'),
+        ('                                start_new_session=True, env=jobs.env_for(args.base, True, args.python))\n'
+         '        try:\n',
+         '                                start_new_session=True, env=jobs.env_for(args.base, True, args.python))\n'
+         '        try:\n'
+         '            jobs.write(root / (row["label"] + "-operator-start.json"), started | {"pid": proc.pid})\n'),
+        ('\n    jobs.write(root / (row["label"] + "-exit.json"),',
+         '\n            jobs.write(root / (row["label"] + "-exit.json"),'),
+    )
+    for old, new in patches:
+        if old not in text:
+            raise ValueError("unrecognized W22 guard acquisition writer")
+        text = text.replace(old, new)
+    remote.write_text(text)
 
 
 def stage(controller, elf, repeat_elf, source, out):
@@ -85,13 +108,14 @@ def stage(controller, elf, repeat_elf, source, out):
         raise ValueError("unrecognized W22 controller launcher")
     launcher = launcher.replace(branch, '''    elif group == "cuts":
         command = [PAYLOAD / "trained/packed_consumer_evidence.py", run.parent,
-                   PAYLOAD / "provenance/w20-incumbent.json"]
+                   PAYLOAD / "provenance/w20-incumbent.json", "--extension"]
 ''' + branch)
     (out / "launch.py").write_text(launcher)
     (out / "launch.py").chmod(0o700)
     for name, member in ni.items():
         if member["group"] == "common" and name != "jobs.json":
             copy(control / name, payload / name, member["sha256"])
+    stage_guard(payload)
     for name, sha in original["files"].items():
         if name.startswith(("packs/", "projection/", "dfly/", "tools/", "runtime/")) or name in {
                 "allowlist.json", "long21.py", "native_campaign.py", "native_window.py",
@@ -138,13 +162,11 @@ def stage(controller, elf, repeat_elf, source, out):
         release={"source_tar_sha256": digest(source), "identical_elf_builds": 2, "w19_plan_sha256": W19_PLAN},
     ))
     pin = digest(campaign / "campaign.json")
-    job = dict(kind="operator", label="trained-kv", binary="trained/measure.py",
-               arguments=["--case", "14K-50", "--plan-sha256", pin, "--run", "@RUN@/trained"],
-               preflight_args=["--preflight"], timeout_seconds=HTTP_CAP, max_mib=61_440)
+    job = job_for("14K-50", pin)
     cut = stage_cuts(r2, payload)
     write(payload / "jobs.json", dict(schema="hy4-w22-qualification/v1", series={
         "14K-50": dict(group="trained", plan_sha256=pin, rows=[job], min_pause=HTTP_CAP + RESTORE),
-        "packed-cuts": dict(group="cuts", rows=[cut], min_pause=COMPONENT_CAP + RESTORE),
+        "packed-cuts": dict(group="cuts", rows=[cut], min_pause=CUT_CAP + RESTORE),
     }))
     files = {}
     for path in sorted(payload.rglob("*")):
