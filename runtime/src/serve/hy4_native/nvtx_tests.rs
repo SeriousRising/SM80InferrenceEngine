@@ -84,6 +84,7 @@ fn reuse_kv_prefill_identifies_both_packs_on_request_and_prefill_ranges() {
         opts.arithmetic(),
         Some("ordered"),
         None,
+        opts.split,
     )
     .unwrap();
     let ranges = nvtx::RequestRanges::new(

@@ -1,5 +1,5 @@
 use super::super::{ReplyFormat, ServeConfig};
-use crate::executor::hy4::{DEFAULT_SPLIT, RopePhaseSource};
+use crate::executor::hy4::{DEFAULT_SPLIT, ResidentSplit, RopePhaseSource};
 use crate::executor::hy4_resident::{RankSource, ResidentConfig};
 use crate::executor::sample::Sampling;
 use crate::serve::openai::{HY4_MODEL_CARD, hy4_top_k};
@@ -14,7 +14,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
                               1M: 1048576 context, 1 slot, batch 1
                               B: 16384 context, 16 slots, batch 16
 --max-context N --slots N --max-batch N   select or check a profile by its geometry
---pp-split N                  first layer on rank 1 (22)
+--pp-split 21|22|23            first layer on rank 1 (default 22)
 --pp-pipeline                 overlap rank 0 of request B with rank 1 of A during decode/verify
                               (default for A and B); --no-pp-pipeline dispatches each slot serially
 --prefill-chunk N             maximum input rows per prefill step (default 64)
@@ -49,6 +49,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --round-trace FILE            create a request-linked JSONL trace at a new path
 --startup-trace FILE          create a JSONL receipt for startup host timings and authenticated file passes
 --hy4-parallel-routed-upload  verify and stage routed NVFP4 planes in parallel (default off)
+--hy4-overlap-rank-host-verify  authenticate rank 1 host files during rank 0 loading (default off)
 --hy4-nvtx                    emit per-request CUDA launch ranges for Nsight (requires libnvToolsExt.so.1)
 --hy4-cuda-profile FILE       create a native CUDA event profile at a new path (default off)
 --hy4-cuda-profile-every N    select about one in N dispatches for event timing (default 16)
@@ -186,6 +187,7 @@ impl OrderedPrefill {
 
 pub(super) struct Options {
     pub profile: Profile,
+    pub split: ResidentSplit,
     pub prefill_chunk: usize,
     pub tiled_prefill: bool,
     pub ordered_prefill: OrderedPrefill,
@@ -206,6 +208,7 @@ pub(super) struct Options {
     pub trace: Option<PathBuf>,
     pub startup_trace: Option<PathBuf>,
     pub parallel_routed_upload: bool,
+    pub overlap_rank_host_verify: bool,
     pub nvtx: bool,
     pub cuda_profile: Option<(PathBuf, NonZeroU32)>,
     pub experts: bool,
@@ -255,11 +258,12 @@ impl Options {
         let mut trace = None;
         let mut startup_trace = None;
         let mut parallel_routed_upload = false;
+        let mut overlap_rank_host_verify = false;
         let mut nvtx = false;
         let (mut cuda_profile, mut cuda_profile_every) = (None, None);
         let mut experts = false;
         let (mut context, mut slots, mut batch) = (None, None, None);
-        let mut split = DEFAULT_SPLIT;
+        let mut split = None;
         let mut prefill_chunk = 64;
         let mut prefill_dequant_cache_mib: u64 = 0;
         let mut tiled_prefill = false;
@@ -321,7 +325,11 @@ impl Options {
                 "--max-context" => context = Some(number(value()?)?),
                 "--slots" => slots = Some(number(value()?)?),
                 "--max-batch" => batch = Some(number(value()?)?),
-                "--pp-split" => split = number(value()?)?,
+                "--pp-split" => {
+                    if split.replace(number(value()?)?).is_some() {
+                        return Err("supply --pp-split at most once".into());
+                    }
+                }
                 "--prefill-chunk" => prefill_chunk = number(value()?)?,
                 "--prefill-dequant-cache-mib" => {
                     prefill_dequant_cache_mib = value()?.parse()
@@ -357,6 +365,7 @@ impl Options {
                 "--round-trace" => trace = Some(PathBuf::from(value()?)),
                 "--startup-trace" => startup_trace = Some(PathBuf::from(value()?)),
                 "--hy4-parallel-routed-upload" => parallel_routed_upload = true,
+                "--hy4-overlap-rank-host-verify" => overlap_rank_host_verify = true,
                 "--hy4-nvtx" => nvtx = true,
                 "--hy4-cuda-profile" => cuda_profile = Some(PathBuf::from(value()?)),
                 "--hy4-cuda-profile-every" => {
@@ -438,11 +447,7 @@ impl Options {
                 && slots.is_none_or(|n| n == p.slots)
                 && batch.is_none_or(|n| n == p.batch)
         }).ok_or("Hy4 geometry must match profile A (262144x5, batch 3), 1M (1048576x1, batch 1), or B (16384x16, batch 16)")?;
-        if split != DEFAULT_SPLIT {
-            return Err(format!(
-                "the resident Hy4 rank and cache layout requires --pp-split {DEFAULT_SPLIT}"
-            ));
-        }
+        let split = ResidentSplit::new(split.unwrap_or(DEFAULT_SPLIT))?;
         let pipeline = pipeline.unwrap_or(profile.batch > 1);
         if reuse_kv_prefill && tiled_prefill {
             return Err("--hy4-reuse-kv-prefill conflicts with --hy4-tiled-prefill".into());
@@ -535,10 +540,12 @@ impl Options {
         let resident = match (left.source(0)?, right.source(1)?) {
             (Some(left), Some(right)) => Some(ResidentConfig {
                 ranks: [left, right],
+                split,
                 checkpoint: checkpoint.unwrap_or_default(),
                 packs: packs.clone().unwrap_or_default(),
                 cublaslt,
                 parallel_routed_upload,
+                overlap_rank_host_verify,
                 experimental_prefill: tiled_prefill,
                 experimental_ordered_prefill: ordered_prefill.enabled(),
                 reuse_kv_prefill,
@@ -559,6 +566,7 @@ impl Options {
         serve.max_context = profile.context;
         Ok(Self {
             profile,
+            split,
             prefill_chunk,
             tiled_prefill,
             ordered_prefill,
@@ -579,6 +587,7 @@ impl Options {
             trace,
             startup_trace,
             parallel_routed_upload,
+            overlap_rank_host_verify,
             nvtx,
             cuda_profile,
             experts,

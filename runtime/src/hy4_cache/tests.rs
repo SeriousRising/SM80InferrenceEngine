@@ -3,9 +3,54 @@ use crate::hy4_engram::PAD;
 use std::collections::BTreeMap;
 
 fn store(context: usize, slots: usize, retained: usize, chunk: usize) -> CacheStore {
-    let layout = CacheLayout::build(context, slots, retained, chunk).unwrap();
+    let layout = CacheLayout::build(context, slots, retained, chunk, ResidentSplit::DEFAULT).unwrap();
     let bytes = layout.device_bytes();
     CacheStore::new(layout, bytes).unwrap()
+}
+
+#[test]
+fn alternate_splits_keep_draft_snapshots_and_restore_both_rank_tails_after_a_failed_commit() {
+    for split in [21, 22, 23] {
+        let split = ResidentSplit::new(split).unwrap();
+        let layout = CacheLayout::build(128, 3, 1, 64, split).unwrap();
+        let mut cache = CacheStore::new(layout.clone(), layout.device_bytes()).unwrap();
+        let mut io = Cpu::default();
+        let ids = inputs(63, 12);
+        let (a, _) = cache.open(&mut io, 0, &ids).unwrap();
+        prefill(&mut cache, &mut io, a, &ids);
+        cache.retain(&mut io, a).unwrap();
+        let (b, hit) = cache.open(&mut io, 0, &ids).unwrap();
+        assert_eq!(hit, ids.len());
+        let tokens = [70, 71, 72, 73, 74, 75];
+        let t = cache.begin_verify(&mut io, a, tokens[0], &tokens[1..]).unwrap();
+        let u = cache.begin_verify(&mut io, b, tokens[0], &tokens[1..]).unwrap();
+        for ticket in [t, u] {
+            let plan = cache.target(ticket).unwrap();
+            for layer in 0..LAYERS {
+                assert_eq!(plan.write_kv(layer).unwrap().rank, usize::from(layer >= split.layer()));
+            }
+            let l21 = plan.write_selection(21).unwrap();
+            let scratch = layout.span(l21.rank, IndexSelection, 0, 0, 0, VERIFY_ROWS).unwrap();
+            assert_eq!(l21, scratch);
+            for (i, layer) in DFLY_LAYERS.into_iter().enumerate() {
+                assert_eq!(plan.write_selection(layer),
+                           layout.span(1, StageSelection, plan.slot_index(), i, 0, VERIFY_ROWS));
+                assert_eq!(plan.past().draft_kv(i, 1).unwrap().rank, 1);
+                assert_eq!(layout.indexed_pages(layer).unwrap().pooled.rank, 1);
+            }
+            execute_target(&cache, &mut io, ticket);
+        }
+        let decision = Decision::Verify { accepted_drafts: 4, next_anchor: 90 };
+        io.fail_after = Some(50);
+        assert!(matches!(cache.finish(&mut io, t, decision), Err(CacheError::Copy(_))));
+        assert!(cache.committed(a).is_err());
+        cache.finish(&mut io, u, decision).unwrap();
+        let expected: Vec<_> = ids.iter().copied().chain(tokens[..5].iter().copied()).collect();
+        check_slot(&cache, &io, b, 0, &expected);
+        let (restored, hit) = cache.open(&mut io, 0, &ids).unwrap();
+        assert_eq!(hit, ids.len());
+        check_slot(&cache, &io, restored, 0, &ids);
+    }
 }
 
 // A sparse CPU allocation per rank. Mark both ends of each tensor row so copying the

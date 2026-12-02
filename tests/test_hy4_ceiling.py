@@ -143,6 +143,19 @@ class ArithmeticTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "context"):
             t.target_cache(1048575, 2)
 
+    def test_alternate_splits_conserve_work_and_cannot_use_the_split22_physical_model(self):
+        counts = [16] * 41
+        weights = [t.target_source(self.inv, counts, 2047, 2, split=s) for s in (21, 22, 23)]
+        cache = [t.target_cache(2047, 2, split=s) for s in (21, 22, 23)]
+        for partitions in (weights, cache):
+            for key in partitions[0][0]:
+                self.assertEqual(len({a[key] + b[key] for a, b in partitions}), 1, key)
+        self.assertEqual([r[0]["index_token_key_write"] for r in cache], [6*2*256, 7*2*256, 7*2*256])
+        self.assertEqual([r[0]["latent_kv_write"] for r in cache], [s*2*1152 for s in (21, 22, 23)])
+        for split in (21, 23):
+            with self.assertRaisesRegex(ValueError, "calibrated for split 22"):
+                c.derive({"service": {"pp_split": split}}, self.inv, {}, {})
+
     def test_five_head_draft_attribution_respects_the_measured_boundary(self):
         draft = t.draft_source(self.inv, 5, 33)
         self.assertEqual(

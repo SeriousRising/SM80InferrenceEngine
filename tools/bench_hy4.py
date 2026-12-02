@@ -260,12 +260,23 @@ def target_trace_contract(service):
     if required:
         required.update(target_math="hy4-serving-v1", arithmetic="ordered-fidelity", tiled_prefill=False,
                         verification_policy=service.get("verification_policy"))
+    if service.get("pp_split", 22) != 22:
+        required["pp_split"] = service["pp_split"]
     return required
 
 
 def trace_has_contract(record, contract):
     return (record.get("rope_phase_cache") == contract.get("rope_phase_cache")
+            and type(record.get("pp_split", 22)) is int
+            and record.get("pp_split", 22) == contract.get("pp_split", 22)
             and all(key in record and type(record[key]) is type(v) and record[key] == v for key, v in contract.items()))
+
+
+def launch_split(argv):
+    values = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--pp-split"]
+    require(argv[-1:] != ["--pp-split"] and len(values) <= 1
+            and all(re.fullmatch(r"\+?0*2[123]", v) for v in values), "invalid native Hy4 pipeline split")
+    return int(values[0]) if values else 22
 
 
 def comparable_argv(argv):
@@ -358,6 +369,8 @@ def process_info(pid, url, procfs=Path("/proc")):
     verification_policy = launch_verification(k, flag("--hy4-verify"))
     devices = [int(flag("--device0", 0)), int(flag("--device1", 1))]
     require(min(devices) >= 0 and len(set(devices)) == 2, "invalid native CUDA device mapping")
+    split = launch_split(argv[2:])
+    spans = {"rank0": f"0-{split - 1}", "rank1": f"{split}-41", "dfly2": "0-4"}
     parts = ("rank0", "rank1", "dfly2") if k else ("rank0", "rank1")
     manifests = {}
     for part in parts:
@@ -373,7 +386,9 @@ def process_info(pid, url, procfs=Path("/proc")):
             for line in f:
                 header.update(line)
                 model_ok |= line == f"model {MODEL}@{REVISION}\n".encode()
-                shape_ok |= line.startswith(f"shape hy4_flash {part} ".encode())
+                shape_line = f"shape hy4_flash {part} {spans[part]}".encode()
+                shape_ok |= line == shape_line + b" native\n" or (
+                    part == "rank1" and line == shape_line + b" native+w8-head\n")
                 if line == b"end\n":
                     break
             else:
@@ -406,6 +421,8 @@ def process_info(pid, url, procfs=Path("/proc")):
         frozen["rope_phase_cache"] = phase_cache
     if "--hy4-parallel-routed-upload" in argv:
         frozen["parallel_routed_upload"] = True
+    if split != 22:
+        frozen["pp_split"] = split
     return frozen, instance
 
 
@@ -417,6 +434,8 @@ def validate_service(frozen, k):
             "frozen checkpoint or tokenizer revision differs")
     require(type(k) is int and k in (0, 5) and type(frozen["k"]) is int and frozen["k"] == k,
             "requested k differs from the frozen service")
+    split = frozen.get("pp_split", 22)
+    require(type(split) is int and split in (21, 22, 23), "invalid frozen Hy4 pipeline split")
     parts = {"rank0", "rank1"} | ({"dfly2"} if k else set())
     require(set(frozen["manifests"]) == parts, "frozen manifest set differs from requested k")
     for v in [frozen[key] for key in ("binary_sha256", "argv_sha256", "hardware_id")] + list(frozen["manifests"].values()):
@@ -852,6 +871,7 @@ def residency_overlap(intervals, requested):
 def phase2_identity(plan, process, expected_policy):
     service, instance, argv = process["frozen"], process["instance"], process["argv"]
     validate_service(service, plan["k"])
+    require(launch_split(argv[2:]) == service.get("pp_split", 22), "frozen pipeline split differs from argv")
     require(plan.get("schema") == "hy4-phase2-plan-v1" and plan["case"] in PHASE2_CASES
             and PHASE2_CASES[plan["case"]] == plan["profile"] and plan["dry_run"] is True
             and plan["checkpoint"] == service["checkpoint"] and plan["tokenizer"] == service["tokenizer"],
@@ -1477,6 +1497,9 @@ def decode_trace(row, s, run):
         require(run["service"].get("verification_policy", policy) == policy,
                 "trace verification policy differs from frozen launch")
     service = run["service"]
+    observed_split = row.get("pp_split", 22)
+    require(type(observed_split) is int and observed_split == service.get("pp_split", 22),
+            "trace pipeline split differs from frozen launch")
     if policy == "independent-q1":
         require(service.get("verification_policy") == policy, "independent-q1 needs a matching frozen verifier")
     for key, value in target_trace_contract(service).items():
@@ -1661,7 +1684,7 @@ def enrich(run, trace_path, reference_path):
                                                    "arithmetic", "tiled_prefill", "ordered_prefill", "ordered_prefill_pack",
                                                    "reuse_kv_prefill", "reuse_kv_prefill_pack", "strict_q1", "direct_q1_pack",
                                                    "dfly2_arithmetic", "nvtx_enabled", "verification_policy",
-                                                   "rope_phase_cache") if k in row}
+                                                   "rope_phase_cache", "pp_split") if k in row}
                 if "rope_phase_cache" in conditions:
                     require(conditions["rope_phase_cache"] == run["service"].get("rope_phase_cache"),
                             "trace rope_phase_cache differs from frozen target mode")

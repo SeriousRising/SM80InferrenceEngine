@@ -1,4 +1,5 @@
 use super::config::{OrderedPrefill, VerificationPolicy};
+use crate::executor::hy4::ResidentSplit;
 use crate::executor::hy4::ROPE_PHASE_CACHE_VERSION;
 use crate::executor::hy4_resident::MATH_VERSION;
 use crate::executor::sample::Sampling;
@@ -60,6 +61,7 @@ pub(super) struct Trace {
     arithmetic: &'static str,
     draft_arithmetic: Option<&'static str>,
     rope_phase_sha256: Option<String>,
+    split: ResidentSplit,
     start: Instant,
 }
 
@@ -98,6 +100,7 @@ impl Trace {
         arithmetic: &'static str,
         draft_arithmetic: Option<&'static str>,
         rope_phase_sha256: Option<String>,
+        split: ResidentSplit,
     ) -> Result<Self, String> {
         let file = File::create_new(path)
             .map_err(|e| format!("cannot create new trace {}: {e}", path.display()))?;
@@ -111,6 +114,7 @@ impl Trace {
             arithmetic,
             draft_arithmetic,
             rope_phase_sha256,
+            split,
             start: Instant::now(),
         })
     }
@@ -152,6 +156,7 @@ impl Trace {
     ) -> Result<(), String> {
         let (first, start_ns) = request.prefill.ok_or("missing trace prefill boundary")?;
         let mut record = json!({"schema":"hy4-rounds-v1","instance_id":self.instance,"response_id":request.response_id,
+            "pp_split":self.split.layer(),
             "target_math":MATH_VERSION,"checkpoint_revision":"f9eac06cf022cfd3dc2e8ed423922466b2adcd87",
             "seed":request.sampling.seed, "sampling":sampling_parameters(&request.sampling,request.proposed),
             "prompt_ids_sha256":request.prompt_hash,"k":k,"tiled_prefill":self.tiled_prefill,

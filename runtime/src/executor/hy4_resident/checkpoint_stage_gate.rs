@@ -9,7 +9,7 @@ use crate::executor::hy4_resident::{
 };
 use crate::executor::{
     e1::{bf16_to_f32, f32_to_bf16},
-    hy4::{CaptureTrust, CheckedCapture},
+    hy4::{CaptureTrust, CheckedCapture, ResidentSplit},
 };
 use crate::hy4_cache::{CacheIo, CacheLayout, CacheStore, CopyOp, DSA_LAYERS, Decision, WINDOW};
 use serde_json::{Value, json};
@@ -342,7 +342,7 @@ fn replay(mocked: bool) -> Result<(), String> {
         )
     }
     .map_err(err)?;
-    let rank_index = usize::from(i >= super::super::DEFAULT_SPLIT);
+    let rank_index = usize::from(i >= ResidentSplit::DEFAULT.layer());
     let layout = CacheLayout::new(16384, 16, 0, rows.max(past).max(6)).map_err(err)?;
     let mut rank = Rank::from_source(
         &ctx,

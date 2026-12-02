@@ -1,6 +1,7 @@
 //! The default checks use the pinned checkpoint headers or the CUDA driver mock.
 //! The opt-in replay in checkpoint_gate.rs uses the serving executor on two physical devices.
 use super::*;
+use crate::executor::hy4::DEFAULT_SPLIT;
 use crate::cuda::{cublaslt, ffi::mock};
 use crate::executor::cuda_pack_test::TempDir;
 use crate::hy4_cache::{CacheStore, Decision};
@@ -25,6 +26,9 @@ pub(super) fn stage_mode() -> Result<MathMode, String> {
 #[path = "submission_scopes.rs"]
 mod submission_scopes;
 
+#[path = "split_tests.rs"]
+mod split_tests;
+
 #[test]
 fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
     let temp = TempDir::new("hy4-resident-headers");
@@ -41,6 +45,7 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
         String::from_utf8_lossy(&export.stderr)
     );
     let mut config = ResidentConfig {
+        split: ResidentSplit::DEFAULT,
         ranks: [0, 1].map(|rank| RankSource {
             package: temp.0.join(format!("rank{rank}.ref.qep")),
             manifest_sha256: fs::read_to_string(
@@ -54,6 +59,7 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
         packs: temp.0.join("unused-kernels"),
         cublaslt: None,
         parallel_routed_upload: false,
+        overlap_rank_host_verify: false,
         prefill_dequant_cache_mib: 0,
         experimental_prefill: false,
         experimental_ordered_prefill: false,

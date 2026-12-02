@@ -731,8 +731,8 @@ class RunnerTests(unittest.TestCase):
             d.mkdir(parents=True)
             (d/"manifest.json").write_bytes(b"{}")
             (d/"kernel.cubin").write_bytes(pack.encode())
-        for part in ("rank0", "rank1", "dfly2"):
-            header = f"sm80-exec/v2\nmodel {b.MODEL}@{b.REVISION}\nshape hy4_flash {part} 0-4 native\nend\n".encode()
+        for part, span in (("rank0", "0-21"), ("rank1", "22-41"), ("dfly2", "0-4")):
+            header = f"sm80-exec/v2\nmodel {b.MODEL}@{b.REVISION}\nshape hy4_flash {part} {span} native\nend\n".encode()
             (cwd/part).write_bytes(header)
             args.extend([f"--{part}-package", part, f"--{part}-manifest-sha256", b.sha(header)])
         url = "http://127.0.0.1:18431/v1"

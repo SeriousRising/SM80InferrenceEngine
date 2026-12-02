@@ -28,6 +28,30 @@ use weights::RankWeights;
 
 pub const LAYERS: usize = 42;
 pub const DEFAULT_SPLIT: usize = 22;
+
+/// The resident target keeps every DFly2 reuse layer on rank 1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentSplit(usize);
+
+impl ResidentSplit {
+    pub const DEFAULT: Self = Self(DEFAULT_SPLIT);
+
+    pub fn new(layer: usize) -> Result<Self, String> {
+        if !matches!(layer, 21..=23) {
+            return Err("Hy4 --pp-split must be 21, 22, or 23".into());
+        }
+        Ok(Self(layer))
+    }
+
+    pub fn layer(self) -> usize {
+        self.0
+    }
+
+    pub fn span(self, rank: usize) -> Range<usize> {
+        [0..self.0, self.0..LAYERS][rank].clone()
+    }
+}
+
 pub const MAX_PREFIX: usize = 128;
 const CHECKPOINT_CONTEXT: usize = 1_048_576;
 pub const HIDDEN: usize = 3072;

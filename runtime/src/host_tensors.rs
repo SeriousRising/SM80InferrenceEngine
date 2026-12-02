@@ -208,6 +208,42 @@ impl MappedFile {
     pub fn bytes(&self) -> &[u8] {
         self.0.bytes()
     }
+
+    pub(crate) fn open_tracked(path: &Path) -> std::io::Result<(Self, OpenedFileIdentity)> {
+        let (mapping, file) = Mapping::open(path)?;
+        let identity = FileIdentity::from_open_file(path, &file)?;
+        if mapping.length as u64 != identity.len {
+            return Err(std::io::Error::other("package size changed while mapping"));
+        }
+        mapping.advise(MADV_SEQUENTIAL);
+        Ok((
+            Self(mapping),
+            OpenedFileIdentity {
+                path: path.to_owned(),
+                file,
+                identity,
+            },
+        ))
+    }
+}
+
+pub(crate) struct OpenedFileIdentity {
+    path: PathBuf,
+    file: File,
+    identity: FileIdentity,
+}
+
+impl OpenedFileIdentity {
+    pub(crate) fn verify(&self) -> std::io::Result<()> {
+        if self.identity.matches_open_path(&self.path, &self.file)? {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "{}: package file changed during startup",
+                self.path.display()
+            )))
+        }
+    }
 }
 
 pub struct DeviceRangeSource<'a> {
@@ -328,6 +364,12 @@ pub struct FileIdentity {
 impl FileIdentity {
     pub fn from_open_file(path: &Path, file: &File) -> std::io::Result<Self> {
         Ok(Self::from_metadata(path, file.metadata()?))
+    }
+
+    fn matches_open_path(&self, path: &Path, file: &File) -> std::io::Result<bool> {
+        let open = Self::from_open_file(path, file)?;
+        let named = Self::from_metadata(path, path.metadata()?);
+        Ok(open == *self && named == *self)
     }
 
     fn from_metadata(path: &Path, metadata: std::fs::Metadata) -> Self {
@@ -1457,9 +1499,7 @@ impl HostTensors {
                     path: path.clone(),
                     source,
                 };
-                let open = FileIdentity::from_open_file(path, file).map_err(io)?;
-                let named = FileIdentity::from_metadata(path, path.metadata().map_err(io)?);
-                if open != *expected || named != *expected {
+                if !expected.matches_open_path(path, file).map_err(io)? {
                     return Err(io(std::io::Error::other(
                         "checkpoint file changed during startup",
                     )));

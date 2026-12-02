@@ -1,7 +1,6 @@
 //! Project the authenticated rank manifest onto exactly the groups the forward will read.
 //! Checkpoint files must remain immutable while their verified mappings are in use.
 use super::{HIDDEN, LAYERS, VOCAB};
-use crate::execution_package::hy4::Part;
 use crate::execution_package::{DType, ExecutionPackage, ExecutionShape, HostTensorDescriptor};
 use crate::host_tensors::{HostTensors, MappedFile};
 use crate::hy4_engram::EngramHost;
@@ -37,13 +36,12 @@ impl WeightLayout {
             .and_then(ExecutionPackage::validate)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let m = checked.manifest();
-        let (part, span) = match rank {
-            0 => (Part::Rank0, 0..split),
-            1 => (Part::Rank1, split..LAYERS),
+        let span = match rank {
+            0 => 0..split,
+            1 => split..LAYERS,
             _ => return Err(format!("invalid Hy4 rank {rank}")),
         };
-        if !matches!(m.shape, ExecutionShape::Hy4Flash(s) if s.part == part
-            && s.first_layer as usize == span.start && s.last_layer as usize + 1 == span.end)
+        if !matches!(m.shape, ExecutionShape::Hy4Flash(s) if s.matches_target_rank(rank, span.clone()))
             || layers.is_empty()
             || layers.start < span.start
             || layers.end > span.end

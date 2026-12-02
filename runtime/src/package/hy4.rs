@@ -79,6 +79,11 @@ impl Shape {
         groups.extend((self.first_layer..=self.last_layer).map(|i| format!("layer.{i}")));
         groups
     }
+    pub(crate) fn matches_target_rank(self, rank: usize, span: std::ops::Range<usize>) -> bool {
+        Some(&self.part) == [Part::Rank0, Part::Rank1].get(rank)
+            && self.first_layer as usize == span.start
+            && self.last_layer as usize + 1 == span.end
+    }
 }
 
 /// Checkpoint-native encodings and the two optional derived W8 head tensors.
@@ -385,6 +390,37 @@ pub struct ReferencePackage<'a> {
     parallel_routed_upload: bool,
 }
 
+pub(crate) struct HostVerifiedPackage<'a, 'p> {
+    source: ReferencePackage<'a>,
+    checkpoint: &'p Path,
+}
+
+impl<'a> HostVerifiedPackage<'a, '_> {
+    pub(crate) fn verify_device_ranges(self) -> Result<ReferencePackage<'a>, HostTensorError> {
+        let tensors = &self.source.manifest().device_tensors;
+        let include = |t: &DeviceTensorDescriptor| {
+            !self.source.parallel_routed_upload || !routed_plane(t)
+        };
+        startup::timed("device_preverify_read_sha", || {
+            verify_device_ranges(&self.source.external, tensors, include)
+        })?;
+        if startup::enabled() {
+            // The preverification worker pool reads each distinct extent once.
+            let mut seen = BTreeSet::new();
+            for r in tensors.iter().filter(|t| include(t)).flat_map(|t| &t.ranges) {
+                if seen.insert((&r.file, r.offset, r.byte_length)) {
+                    startup::verified(
+                        "device_preverify_pread_sha",
+                        &self.checkpoint.join(&r.file),
+                        r.byte_length,
+                    );
+                }
+            }
+        }
+        Ok(self.source)
+    }
+}
+
 impl<'a> ReferencePackage<'a> {
     pub(crate) fn validate_package(
         bytes: &'a [u8],
@@ -428,6 +464,17 @@ impl<'a> ReferencePackage<'a> {
         checkpoint: &Path,
         parallel_routed_upload: bool,
     ) -> Result<Self, HostTensorError> {
+        Self::verify_host(bytes, manifest_sha256, checkpoint, parallel_routed_upload, false)?
+            .verify_device_ranges()
+    }
+
+    pub(crate) fn verify_host<'p>(
+        bytes: &'a [u8],
+        manifest_sha256: &str,
+        checkpoint: &'p Path,
+        parallel_routed_upload: bool,
+        track_startup: bool,
+    ) -> Result<HostVerifiedPackage<'a, 'p>, HostTensorError> {
         let package = Self::validate_package(bytes, manifest_sha256)?;
         let m = package.manifest();
         if parallel_routed_upload
@@ -438,7 +485,7 @@ impl<'a> ReferencePackage<'a> {
             )));
         }
         let external = startup::timed("host_map_open_verify", || {
-            if parallel_routed_upload {
+            if parallel_routed_upload || track_startup {
                 HostTensors::open_with_startup_identities(
                     &m.host_tensors,
                     &m.device_tensors,
@@ -453,32 +500,13 @@ impl<'a> ReferencePackage<'a> {
                 startup::verified("host_mmap_sha", &checkpoint.join(&t.file), t.byte_length);
             }
         }
-        let include = |t: &DeviceTensorDescriptor| !parallel_routed_upload || !routed_plane(t);
-        startup::timed("device_preverify_read_sha", || {
-            verify_device_ranges(&external, &m.device_tensors, include)
-        })?;
-        if startup::enabled() {
-            // The preverification worker pool reads each distinct extent once.
-            let mut seen = BTreeSet::new();
-            for r in m
-                .device_tensors
-                .iter()
-                .filter(|t| include(t))
-                .flat_map(|t| &t.ranges)
-            {
-                if seen.insert((&r.file, r.offset, r.byte_length)) {
-                    startup::verified(
-                        "device_preverify_pread_sha",
-                        &checkpoint.join(&r.file),
-                        r.byte_length,
-                    );
-                }
-            }
-        }
-        Ok(Self {
-            package,
-            external: Arc::new(external),
-            parallel_routed_upload,
+        Ok(HostVerifiedPackage {
+            source: Self {
+                package,
+                external: Arc::new(external),
+                parallel_routed_upload,
+            },
+            checkpoint,
         })
     }
 

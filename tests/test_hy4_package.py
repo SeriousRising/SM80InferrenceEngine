@@ -76,7 +76,7 @@ class PinnedHy4Test(unittest.TestCase):
         self.assertEqual(set(self.cp.weight_map) - set(self.refs),
                          {k for k in self.cp.weight_map if k.startswith("vit.")})
         self.assertEqual(len(self.refs), 1988)
-        for split in (1, 22, 41):
+        for split in (1, 21, 22, 23, 41):
             all_groups = [g for part in PARTS for g in groups_for(part, split)]
             self.assertCountEqual(all_groups, PINS["groups"].keys())
         for part, expected in zip(PARTS, [(10, 993), (3, 844), (0, 138)]):

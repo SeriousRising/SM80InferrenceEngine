@@ -129,7 +129,8 @@ fn profiles_select_checked_geometry_and_leave_cuda_closed_by_default() {
     for flags in [
         &["--profile", "A", "--slots", "16"][..],
         &["--max-context", "32768"],
-        &["--pp-split", "21"],
+        &["--pp-split", "20"],
+        &["--pp-split", "24"],
         &["--device1", "0"],
         &["--device0", "-3"],
         &["--rank0-package", "one.qep"],
@@ -628,6 +629,7 @@ fn trace_file_with_math(
         arithmetic,
         dfly.then_some("ordered"),
         None,
+        crate::executor::hy4::ResidentSplit::DEFAULT,
     )
     .unwrap();
     (path, trace)
@@ -660,6 +662,7 @@ fn normal_round_trace_identifies_the_admitted_rope_cache() {
             "ordered-fidelity",
             None,
             value.clone(),
+            crate::executor::hy4::ResidentSplit::DEFAULT,
         )
         .unwrap();
         let mut request = trace.begin(1, 0, &[42], Sampling::GREEDY);

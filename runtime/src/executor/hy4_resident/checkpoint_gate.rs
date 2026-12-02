@@ -7,7 +7,7 @@
 use super::*;
 use crate::executor::{
     e1::f32_to_bf16,
-    hy4::{Arithmetic, CaptureTrust, CheckedCapture},
+    hy4::{Arithmetic, CaptureTrust, CheckedCapture, DEFAULT_SPLIT},
 };
 use crate::hy4_cache::Span;
 use serde_json::json;
@@ -236,7 +236,7 @@ impl Expected<'_> {
         streams: &DeviceBuffer<'c, u16>,
     ) -> Result<(), String> {
         let index = dev.rank;
-        if layer + 1 != layer_span(index).end {
+        if layer + 1 != plan.layout().split().span(index).end {
             return Ok(());
         }
         let truth = if index == 0 {
@@ -262,7 +262,7 @@ impl Expected<'_> {
         let stage = format!(
             "slot.{}.rank.{index}.layer.{}.streams",
             plan.slot_index(),
-            layer_span(index).end - 1
+            plan.layout().split().span(index).end - 1
         );
         let result = compare(
             &stage,
@@ -334,8 +334,10 @@ fn rank_config_and_devices() -> Result<(ResidentConfig, [Context; 2]), String> {
     let rope_phase_cache = crate::executor::hy4_resident::probe_rope_phase_source()?;
     let config = ResidentConfig {
         parallel_routed_upload: false,
+        overlap_rank_host_verify: false,
         prefill_dequant_cache_mib: 0,
         ranks: [rank(0)?, rank(1)?],
+        split: ResidentSplit::DEFAULT,
         checkpoint: env_string("CHECKPOINT")?.into(),
         packs: env_string("PACKS")?.into(),
         cublaslt: env::var_os("HY4_RESIDENT_CUBLASLT").map(Into::into),

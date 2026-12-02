@@ -33,7 +33,7 @@ fn with_slice<T>(
         unreachable!("validated Hy4 package");
     };
     let span = shape.first_layer as usize..shape.last_layer as usize + 1;
-    if shape.part != expected || !span.clone().all(|i| layer_span(rank).contains(&i)) {
+    if shape.part != expected || !span.clone().all(|i| ResidentSplit::DEFAULT.span(rank).contains(&i)) {
         return Err("expected a native package slice of the requested rank".into());
     }
     run(&source, Path::new(&packs), span)
@@ -244,4 +244,155 @@ fn rejects_routed_source_replacement_after_open() -> Result<(), String> {
         );
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "requires two staged native rank slices and kernel packs; CPU driver mock"]
+fn staged_rank_pair_startup_receipt() -> Result<(), String> {
+    let var = |key| std::env::var(key).map_err(err);
+    let source = |package, digest| -> Result<RankSource, String> {
+        Ok(RankSource {
+            package: PathBuf::from(var(package)?),
+            manifest_sha256: var(digest)?,
+        })
+    };
+    let sources = [
+        source("HY4_RANK0_SLICE", "HY4_RANK0_SLICE_SHA256")?,
+        source("HY4_RANK1_SLICE", "HY4_RANK1_SLICE_SHA256")?,
+    ];
+    let checkpoint = PathBuf::from(var("HY4_RESIDENT_CHECKPOINT")?);
+    let packs = PathBuf::from(var("HY4_RESIDENT_PACKS")?);
+    let output = PathBuf::from(var("SM80_HY4_STARTUP_RECEIPT")?);
+    let overlap = std::env::var_os("SM80_HY4_OVERLAP_RANK_HOST_VERIFY").is_some();
+    let expect_overlap = std::env::var_os("SM80_HY4_EXPECT_RANK_HOST_OVERLAP").is_some();
+    let digest_copies = std::env::var_os("SM80_HY4_STARTUP_COPY_DIGESTS").is_some();
+    let fault = std::env::var("SM80_HY4_STARTUP_PAIR_FAULT").unwrap_or_default();
+    let receipt = Receipt::create(
+        &output,
+        json!({
+            "entry_point":"rank startup with CPU CUDA driver mock",
+            "overlap_rank_host_verify":overlap, "parallel_routed_upload":true,
+            "rank_manifest_sha256":sources.each_ref().map(|s| &s.manifest_sha256),
+            "copy_digests":digest_copies,
+        }),
+    )?;
+    mock::reset();
+    cublaslt::mock::reset();
+    if digest_copies {
+        mock::enable_upload_digests();
+    }
+    let ctx = [
+        Context::with_driver(mock::driver(), 0).map_err(err)?,
+        Context::with_driver(mock::driver(), 1).map_err(err)?,
+    ];
+    let mut owners = Vec::new();
+    let result = {
+        let _scope = receipt.observer.enter("worker");
+        startup_packages::load_pair(&sources, &checkpoint, true, overlap, |rank, source| {
+            let _stage = startup::span("mock_owner_load");
+            owners.push(rank);
+            let ExecutionShape::Hy4Flash(shape) = source.manifest().shape else {
+                unreachable!("validated Hy4 package");
+            };
+            assert_eq!(shape.part, [Part::Rank0, Part::Rank1][rank]);
+            if rank == 0 && fault == "rank0-repack" {
+                mock::fail_once(mock::Operation::LaunchKernel);
+            }
+            let span = shape.first_layer as usize..shape.last_layer as usize + 1;
+            let loaded = load_mock_rank(&ctx[rank], rank, source, &packs, span)?;
+            if rank == 0 && fault == "rank1-checkpoint-replace" {
+                let path = checkpoint.join("model-nonexpert-08.safetensors");
+                assert!(path.symlink_metadata().map_err(err)?.is_symlink());
+                std::fs::rename(&path, path.with_extension("previous")).map_err(err)?;
+                std::os::unix::fs::symlink(path.with_extension("alternate"), &path).map_err(err)?;
+            }
+            Ok((loaded, source.host_tensors().clone()))
+        })
+        .and_then(|(ranks, opened)| {
+            if fault == "rank1-package-replace" {
+                let path = &sources[1].package;
+                std::fs::rename(path, path.with_extension("previous")).map_err(err)?;
+                std::fs::write(path, b"replacement rank1 package").map_err(err)?;
+            }
+            if let Some(file) = opened {
+                file.verify().map_err(err)?;
+            }
+            for (_, host) in &ranks {
+                host.verify_startup_identities().map_err(err)?;
+            }
+            Ok(())
+        })
+    };
+    drop(ctx);
+    let calls = mock::calls();
+    for (alloc, free) in [
+        (mock::Operation::MemoryAllocate, mock::Operation::MemoryFree),
+        (
+            mock::Operation::MemoryAllocateHost,
+            mock::Operation::MemoryFreeHost,
+        ),
+        (
+            mock::Operation::StreamCreate,
+            mock::Operation::StreamDestroy,
+        ),
+        (
+            mock::Operation::ContextCreate,
+            mock::Operation::ContextDestroy,
+        ),
+    ] {
+        let count = |op| calls.iter().filter(|&&call| call == op).count();
+        assert_eq!(count(alloc), count(free), "{alloc:?} / {free:?}");
+    }
+    let uploads = mock::uploads();
+    let content = digest_copies.then(|| {
+        let digests = mock::take_upload_digests();
+        assert_eq!(uploads.len(), digests.len());
+        let copies: Vec<_> = uploads
+            .iter()
+            .zip(digests)
+            .map(|(u, digest)| (u.destination, u.bytes, digest.hex()))
+            .collect();
+        let launches: Vec<_> = mock::launches()
+            .into_iter()
+            .map(|l| (l.name, l.grid, l.block, l.shared_memory_bytes, l.arguments))
+            .collect();
+        json!({"ordered_copies":copies,"ordered_launches":launches})
+    });
+    receipt.finish(
+        if result.is_ok() {
+            "cpu_mock_pair_loaded"
+        } else {
+            "cpu_mock_pair_failed"
+        },
+        json!({
+            "owner_ranks":owners, "upload_calls":uploads.len(),
+            "upload_bytes":uploads.iter().map(|u| u.bytes).sum::<usize>(),
+            "ordered_submission_content":content, "error":result.as_ref().err(),
+        }),
+    )?;
+    result?;
+    let raw = std::fs::read_to_string(output).map_err(err)?;
+    let end: Value = serde_json::from_str(raw.lines().last().unwrap()).map_err(err)?;
+    let timings = end["timings"].as_array().unwrap();
+    let stage = |scope: &str, name: &str| {
+        timings
+            .iter()
+            .find(|row| row["scope"] == scope && row["stage"] == name)
+    };
+    let left = stage("rank0", "mock_owner_load").unwrap();
+    let right = stage("rank1", "host_map_open_verify").unwrap();
+    let left_end = left["last_end_ns"].as_u64().unwrap();
+    let right_begin = right["first_start_ns"].as_u64().unwrap();
+    assert_eq!(owners, [0, 1]);
+    if expect_overlap {
+        assert!(
+            right_begin < left_end,
+            "rank 1 host hashing started after rank 0 loading"
+        );
+    }
+    let device = stage("rank1", "device_preverify_read_sha").unwrap();
+    let device_begin = device["first_start_ns"].as_u64().unwrap();
+    assert!(device_begin >= left_end);
+    assert!(device_begin >= right["last_end_ns"].as_u64().unwrap());
+    Ok(())
 }

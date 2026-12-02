@@ -72,6 +72,8 @@ def joined_health(start, finish, path):
     require(len(epoch) == 3 and epoch[0] and epoch[1] == str(start["pid"]) and epoch[2].isdigit(),
             "startup PID differs from the process epoch")
     bench.validate_service(frozen, frozen["k"])
+    require(identity.get("pp_split", 22) == frozen.get("pp_split", 22)
+            and type(identity.get("pp_split", 22)) is int, "frozen pipeline split differs from startup")
     require(frozen["name"] == "sm80-serve hy4" and frozen.get("startup_trace", True) is True,
             "frozen launch differs from the instrumented normal service")
     ranks = identity["rank_packages"]

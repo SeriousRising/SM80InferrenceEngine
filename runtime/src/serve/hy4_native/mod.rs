@@ -14,7 +14,7 @@ use super::http::{
 use super::openai::parse_chat_request_with_format;
 use super::{Hy4Tokenizer, Server, Tokenizer};
 use crate::execution_package::hy4::ReferencePackage;
-use crate::executor::hy4::{DEFAULT_SPLIT, EOS, RopePhaseCache};
+use crate::executor::hy4::{EOS, RopePhaseCache};
 use crate::executor::hy4_resident::{HeadRows, ResidentTarget};
 use crate::executor::sample::Sampling;
 use crate::host_tensors::MappedFile;
@@ -25,6 +25,26 @@ use backend::{Backend, Target, validate_ids};
 use config::Options;
 use serde_json::{Value, json};
 use std::io::Read;
+
+const PROFILE_DEVICE_BYTES: u64 = 64 << 30;
+const PROFILE_HOST_BYTES: u64 = 104 << 30;
+
+fn check_host_budget(required: u64, available: u64) -> Result<(), String> {
+    if required > available {
+        return Err(format!("Hy4 needs {required} host bytes, {available} available"));
+    }
+    Ok(())
+}
+
+fn available_host_bytes() -> Result<u64, String> {
+    std::fs::read_to_string("/proc/meminfo")
+        .map_err(|e| format!("cannot read Hy4 host memory availability: {e}"))?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|line| line.split_whitespace().next()?.parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024))
+        .ok_or_else(|| "cannot determine Hy4 host memory availability".into())
+}
 use std::path::Path;
 
 struct Device<'ctx> {
@@ -182,9 +202,11 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
             "process_epoch":epoch, "instance_id":options.serve.hy4_instance_id.as_ref().unwrap_or(&epoch),
             "profile":options.profile.name, "max_context":options.profile.context,
             "slots":options.profile.slots, "max_batch":options.profile.batch, "devices":options.devices,
+            "pp_split":options.split.layer(),
             "arithmetic":options.arithmetic(), "prefill_chunk":options.prefill_chunk,
             "verification_policy":options.verification.name(), "tiled_prefill":options.tiled_prefill,
             "parallel_routed_upload":options.parallel_routed_upload,
+            "overlap_rank_host_verify":options.overlap_rank_host_verify,
             "nvtx":options.nvtx, "round_trace":options.trace.is_some(), "trace_experts":options.experts,
             "strict_q1":options.strict_q1, "direct_q1_pack":config::direct_q1_pins(options.strict_q1),
             "prefix_cache_entries":options.prefixes, "pipeline":options.pipeline,
@@ -254,7 +276,9 @@ fn start(
     let arithmetic = options.arithmetic();
     let draft_arithmetic = options.draft.as_ref().map(config::DraftConfig::arithmetic);
     let p = options.profile;
-    let layout = CacheLayout::new(p.context, p.slots, options.prefixes, options.prefill_chunk)
+    let layout = CacheLayout::with_split(
+        p.context, p.slots, options.prefixes, options.prefill_chunk, options.split,
+    )
         .map_err(|e| e.to_string())?;
     let rope_phase_source = options.resident.as_ref().and_then(|config| {
         config.rope_phase_cache.as_ref().map(|source| (config, source))
@@ -288,10 +312,43 @@ fn start(
         .map(|[r0, r1]| -> Result<_, String> {
             let (steady0, peak0) = r0.with_draft(0)?;
             let (steady1, peak1) = r1.with_draft(draft_bytes)?;
+            for (rank, required) in [peak0, peak1].into_iter().enumerate() {
+                if required > PROFILE_DEVICE_BYTES {
+                    return Err(format!(
+                        "Hy4 rank {rank} needs {required} device bytes, profile budget is {PROFILE_DEVICE_BYTES}"
+                    ));
+                }
+            }
             Ok(json!({"steady_bytes_per_rank":[steady0,steady1],"startup_peak_bytes_per_rank":[peak0,peak1],
+                "device_budget_bytes_per_rank":( [PROFILE_DEVICE_BYTES, PROFILE_DEVICE_BYTES] ),
                 "excludes":["driver_and_blas_internal_allocations"]}))
         })
         .transpose()?;
+    let host_memory = memory.map(|ranks| -> Result<_, String> {
+        use crate::executor::hy4_resident::{
+            PARALLEL_ROUTED_EXTRA_HOST_BYTES,
+        };
+        let mapped = ranks.map(|r| r.host_weights);
+        let pinned = ranks.map(|r| r.host_pinned);
+        let staging = crate::host_tensors::DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES
+            + usize::from(options.parallel_routed_upload) * PARALLEL_ROUTED_EXTRA_HOST_BYTES
+;
+        let planned = mapped.into_iter().sum::<u64>() + pinned.into_iter().sum::<u64>()
+            + staging as u64;
+        check_host_budget(planned, PROFILE_HOST_BYTES)?;
+        let available = options.execute.then(available_host_bytes).transpose()?;
+        if let Some(bytes) = available {
+            check_host_budget(planned, bytes)?;
+        }
+        Ok(json!({
+            "mapped_checkpoint_tensor_bytes_per_rank":mapped,
+            "pinned_target_rows_and_handoff_bytes_per_rank":pinned,
+            "startup_source_staging_bytes":staging, "accounted_bytes":planned,
+            "budget_bytes":PROFILE_HOST_BYTES, "observed_available_bytes":available,
+            "excludes":["reclaimable_device_weight_file_cache","driver_and_blas",
+                "process_and_request_metadata","tokenizer","draft_transients"]
+        }))
+    }).transpose()?;
     let mut tokenizer = options
         .tokenizer
         .as_deref()
@@ -304,10 +361,14 @@ fn start(
         (Some(path), Some(tok)) => Some(validate_request(&options, tok, path)?),
         _ => None,
     };
+    let rank_layer_spans = [0, 1].map(|rank| {
+        let span = options.split.span(rank);
+        [span.start, span.end]
+    });
     let mut plan = json!({
         "mode":if options.execute {"execute"} else {"dry_run"}, "target":"hy4_resident",
         "profile":p.name, "max_context":p.context,"slots":p.slots,"max_batch":p.batch,
-        "pp_split":DEFAULT_SPLIT,"devices":options.devices,"prefill_chunk":options.prefill_chunk,
+        "pp_split":options.split.layer(),"devices":options.devices,"prefill_chunk":options.prefill_chunk,
         "experimental_tiled_prefill":options.tiled_prefill,"arithmetic":arithmetic,
         "strict_q1":options.strict_q1,"direct_q1_pack":config::direct_q1_pins(options.strict_q1),
         "experimental_ordered_prefill":options.ordered_prefill.enabled(),
@@ -342,9 +403,18 @@ fn start(
         "nvtx_requested":options.nvtx, "nvtx_library_checked":nvtx.is_some(),
         "paired_decode_dispatch":options.pipeline,"fused_multi_request_batch":false,"hardware_qualification":"unverified"
     });
+    plan["rank_layer_spans"] = json!(rank_layer_spans);
+    plan["host_allocation_plan"] = json!(host_memory);
     if options.parallel_routed_upload {
         plan["parallel_routed_upload"] = json!({
             "extra_host_batch_and_stack_bytes":crate::executor::hy4_resident::PARALLEL_ROUTED_EXTRA_HOST_BYTES,
+            "extra_pinned_bytes":0, "extra_device_peak_bytes":0
+        });
+    }
+    if options.overlap_rank_host_verify {
+        plan["overlap_rank_host_verify"] = json!({
+            "coordinator_stack_bytes":crate::executor::hy4_resident::RANK_HOST_OVERLAP_STACK_BYTES,
+            "extra_host_payload_copy_bytes":0,
             "extra_pinned_bytes":0, "extra_device_peak_bytes":0
         });
     }
@@ -428,10 +498,11 @@ fn start(
                     arithmetic,
                     draft_arithmetic,
                     config.rope_phase_cache.as_ref().map(|source| source.sha256.clone()),
+                    options.split,
                 )
             })
             .transpose()?;
-        if config.parallel_routed_upload {
+        if config.parallel_routed_upload || config.overlap_rank_host_verify {
             startup::timed("rank_file_identity_recheck", || {
                 target.verify_startup_sources()
             })?;

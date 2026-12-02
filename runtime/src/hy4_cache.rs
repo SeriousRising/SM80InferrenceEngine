@@ -10,8 +10,9 @@
 //!
 //! All device addresses are byte offsets into one caller-owned allocation on each rank.
 //! [`CacheIo`] executes device copies. Allocation, kernel dispatch and stream fencing
-//! belong to the executor. The pinned split is layers 0..22 and 22..42.
+//! belong to the executor.
 
+use crate::executor::hy4::{LAYERS, ResidentSplit};
 use crate::hy4_engram::{Ngram, TokenHistory};
 use std::collections::VecDeque;
 use std::fmt;
@@ -226,6 +227,7 @@ impl RankLayout {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheLayout {
+    split: ResidentSplit,
     context: usize,
     slots: usize,
     prefixes: usize,
@@ -239,6 +241,16 @@ impl CacheLayout {
     /// `prefixes` reserves extra bounded ring/snapshot banks. Retained and live
     /// sequences share the same DSA page pool. `prefill_rows` bounds a single launch.
     pub fn new(context: usize, slots: usize, prefixes: usize, prefill_rows: usize) -> Result<Self> {
+        Self::with_split(context, slots, prefixes, prefill_rows, ResidentSplit::DEFAULT)
+    }
+
+    pub fn with_split(
+        context: usize,
+        slots: usize,
+        prefixes: usize,
+        prefill_rows: usize,
+        split: ResidentSplit,
+    ) -> Result<Self> {
         if !matches!(
             (context, slots),
             (262_144, 5) | (1_048_576, 1) | (16_384, 16)
@@ -247,10 +259,10 @@ impl CacheLayout {
                 "unsupported Hy4 context and slot count",
             ));
         }
-        Self::build(context, slots, prefixes, prefill_rows)
+        Self::build(context, slots, prefixes, prefill_rows, split)
     }
 
-    fn build(context: usize, slots: usize, prefixes: usize, prefill_rows: usize) -> Result<Self> {
+    fn build(context: usize, slots: usize, prefixes: usize, prefill_rows: usize, split: ResidentSplit) -> Result<Self> {
         if prefill_rows == 0
             || prefill_rows > context
             || !context.is_multiple_of(PAGE)
@@ -270,16 +282,17 @@ impl CacheLayout {
             bytes: 0,
         });
         for (rank, r) in ranks.iter_mut().enumerate() {
-            let dsa = [7, 5][rank];
+            let span = split.span(rank);
+            let dsa = DSA_LAYERS.iter().filter(|i| span.contains(i)).count();
             let draft_rank = usize::from(rank == 1);
             let draft = DFLY_LAYERS.len() * draft_rank;
             r.add(PageKv, pages, dsa, PAGE, KV_BYTES)?;
             r.add(PageIndex, pages, dsa, PAGE / GROUP, INDEX_BYTES)?;
-            r.add(BankSwa, banks, 15, WINDOW, KV_BYTES)?;
+            r.add(BankSwa, banks, span.len() - dsa, WINDOW, KV_BYTES)?;
             r.add(BankPending, banks, dsa, GROUP - 1, INDEX_BYTES)?;
             r.add(BankSelection, banks, draft, 1, SELECTION_BYTES)?;
             r.add(BankHidden, banks, draft_rank, 1, HIDDEN_BYTES)?;
-            r.add(StageKv, slots, 15 + dsa, stage_rows, KV_BYTES)?;
+            r.add(StageKv, slots, span.len(), stage_rows, KV_BYTES)?;
             r.add(StageKeys, slots, dsa, GROUP - 1 + stage_rows, INDEX_BYTES)?;
             r.add(
                 StagePooled,
@@ -294,7 +307,7 @@ impl CacheLayout {
             r.add(
                 IndexSelection,
                 1,
-                usize::from(rank == 0),
+                usize::from(dsa > draft),
                 stage_rows,
                 SELECTION_BYTES,
             )?;
@@ -318,6 +331,7 @@ impl CacheLayout {
             r.bytes = align(r.bytes)?;
         }
         Ok(Self {
+            split,
             context,
             slots,
             prefixes,
@@ -330,6 +344,9 @@ impl CacheLayout {
 
     pub fn context(&self) -> usize {
         self.context
+    }
+    pub fn split(&self) -> ResidentSplit {
+        self.split
     }
     pub fn slots(&self) -> usize {
         self.slots
@@ -346,7 +363,7 @@ impl CacheLayout {
         Some(*self.ranks.get(rank)?.regions.get(buffer as usize)?)
     }
     pub fn indexed_pages(&self, layer: usize) -> Option<IndexedPages> {
-        let l = Layer::at(layer)?;
+        let l = self.layer(layer)?;
         if !l.indexed {
             return None;
         }
@@ -383,6 +400,29 @@ impl CacheLayout {
         self.span(rank, buffer, owner, layer, row, count)
             .expect("validated cache geometry")
     }
+    fn layer(&self, index: usize) -> Option<Layer> {
+        if index >= LAYERS {
+            return None;
+        }
+        let rank = usize::from(index >= self.split.layer());
+        let first = self.split.span(rank).start;
+        let local = index - first;
+        let earlier_dsa = DSA_LAYERS.partition_point(|&i| i < index);
+        let local_dsa = earlier_dsa - DSA_LAYERS.partition_point(|&i| i < first);
+        let indexed = DSA_LAYERS.get(earlier_dsa) == Some(&index);
+        let kind = if indexed {
+            local_dsa
+        } else {
+            local - local_dsa
+        };
+        Some(Layer {
+            rank,
+            local,
+            kind,
+            indexed,
+            draft: DFLY_LAYERS.iter().position(|&i| i == index),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -391,30 +431,7 @@ struct Layer {
     local: usize,
     kind: usize,
     indexed: bool,
-}
-
-impl Layer {
-    fn at(index: usize) -> Option<Self> {
-        if index >= 42 {
-            return None;
-        }
-        let rank = usize::from(index >= 22);
-        let local = index - 22 * rank;
-        let earlier_dsa = DSA_LAYERS.partition_point(|&i| i < index);
-        let local_dsa = earlier_dsa - 7 * rank;
-        let indexed = DSA_LAYERS.get(earlier_dsa) == Some(&index);
-        let kind = if indexed {
-            local_dsa
-        } else {
-            local - local_dsa
-        };
-        Some(Self {
-            rank,
-            local,
-            kind,
-            indexed,
-        })
-    }
+    draft: Option<usize>,
 }
 
 /// A completed 64-row page can outlive its original slot. Only the final, private
@@ -846,7 +863,7 @@ impl CacheStore {
                 .expect("distinct leased pages");
             destination[..tail].copy_from_slice(&source[..tail]);
             for rank in 0..2 {
-                for d in 0..[7, 5][rank] {
+                for d in 0..self.layout.region(rank, PageIndex).unwrap().layers {
                     for (kind, count) in [(PageKv, tail), (PageIndex, tail / GROUP)] {
                         if count > 0 {
                             ops.push(CopyOp {
@@ -953,7 +970,7 @@ impl CacheStore {
         if tail > 0 {
             let mut ops = Vec::with_capacity(DSA_LAYERS.len());
             for rank in 0..2 {
-                for d in 0..[7, 5][rank] {
+                for d in 0..self.layout.region(rank, PageIndex).unwrap().layers {
                     ops.push(CopyOp {
                         src: self.layout.addr(rank, BankPending, slot.index, d, 0, tail),
                         dst: self.layout.addr(rank, StageKeys, slot.index, d, 0, tail),
@@ -1122,8 +1139,8 @@ impl CacheStore {
         let start = b.len;
         let end = start + n;
         let mut ops = Vec::new();
-        for index in 0..42 {
-            let l = Layer::at(index).unwrap();
+        for index in 0..LAYERS {
+            let l = self.layout.layer(index).unwrap();
             let at = |buf, owner, layer, first, count| {
                 self.layout.addr(l.rank, buf, owner, layer, first, count)
             };
@@ -1157,10 +1174,10 @@ impl CacheStore {
                         dst: at(BankPending, bank, l.kind, 0, end % GROUP),
                     });
                 }
-                if l.rank == 1 {
+                if let Some(draft) = l.draft {
                     ops.push(CopyOp {
-                        src: at(StageSelection, bank, l.kind, n - 1, 1),
-                        dst: at(BankSelection, bank, l.kind, 0, 1),
+                        src: at(StageSelection, bank, draft, n - 1, 1),
+                        dst: at(BankSelection, bank, draft, 0, 1),
                     });
                 }
             } else {
@@ -1232,7 +1249,7 @@ impl Committed<'_> {
     }
 
     pub fn kv(&self, layer: usize, relative: usize) -> Option<Span> {
-        let l = Layer::at(layer)?;
+        let l = self.layout.layer(layer)?;
         if relative >= self.len() {
             return None;
         }
@@ -1251,7 +1268,7 @@ impl Committed<'_> {
     /// Physical 512-row SWA ring. Within `len().saturating_sub(WINDOW)..len()`,
     /// address rows by logical position % WINDOW.
     pub fn swa_ring(&self, layer: usize) -> Option<Span> {
-        let l = Layer::at(layer)?;
+        let l = self.layout.layer(layer)?;
         if l.indexed {
             return None;
         }
@@ -1260,7 +1277,7 @@ impl Committed<'_> {
     }
 
     pub fn pooled(&self, layer: usize, group: usize) -> Option<Span> {
-        let l = Layer::at(layer)?;
+        let l = self.layout.layer(layer)?;
         if !l.indexed || group >= self.len() / GROUP {
             return None;
         }
@@ -1272,7 +1289,7 @@ impl Committed<'_> {
 
     /// Zero to three normalized BF16 token keys from the incomplete group.
     pub fn pending_keys(&self, layer: usize) -> Option<Span> {
-        let l = Layer::at(layer)?;
+        let l = self.layout.layer(layer)?;
         if !l.indexed {
             return None;
         }
@@ -1350,7 +1367,7 @@ impl TargetPlan<'_> {
     /// Write all normalized target KV latents followed by their rotated 64-wide PE.
     /// Both attention kinds use BF16 `[rows, 576]`.
     pub fn write_kv(&self, layer: usize) -> Option<Span> {
-        let l = Layer::at(layer)?;
+        let l = self.layout().layer(layer)?;
         self.stage(l, StageKv, l.local, 0, self.rows.len())
     }
 
@@ -1365,7 +1382,7 @@ impl TargetPlan<'_> {
         }
     }
     pub fn write_keys(&self, layer: usize) -> Option<Span> {
-        let l = Layer::at(layer)?;
+        let l = self.layout().layer(layer)?;
         if !l.indexed {
             return None;
         }
@@ -1378,7 +1395,7 @@ impl TargetPlan<'_> {
         )
     }
     pub fn pool_input(&self, layer: usize) -> Option<Span> {
-        let l = Layer::at(layer)?;
+        let l = self.layout().layer(layer)?;
         if !l.indexed {
             return None;
         }
@@ -1386,7 +1403,7 @@ impl TargetPlan<'_> {
         self.stage(l, StageKeys, l.kind, 0, count)
     }
     pub fn write_pooled(&self, layer: usize) -> Option<Span> {
-        let l = Layer::at(layer)?;
+        let l = self.layout().layer(layer)?;
         if !l.indexed {
             return None;
         }
@@ -1404,7 +1421,7 @@ impl TargetPlan<'_> {
     /// maximum context. Submit scoring and selection in order on the same rank stream
     /// before any other layer or ticket reuses the scores. Commit never reads them.
     pub fn index_scores(&self, layer: usize) -> Option<Span> {
-        let l = Layer::at(layer)?;
+        let l = self.layout().layer(layer)?;
         if !l.indexed {
             return None;
         }
@@ -1413,17 +1430,17 @@ impl TargetPlan<'_> {
     }
 
     /// Write 512 signed group IDs per query, including its own group and -1 padding.
-    /// Rank 0 consumes them in attention on the same stream before reusing its scratch.
+    /// Other layers consume them on their rank stream before reusing shared scratch.
     /// Rank 1 keeps each DFly layer's selections in this ticket's slot until commit
     /// chooses the accepted row, including when another ticket runs first. A dense
     /// shortcut must still produce the group list for each of these five target layers.
     pub fn write_selection(&self, layer: usize) -> Option<Span> {
-        let l = Layer::at(layer)?;
+        let l = self.layout().layer(layer)?;
         if !l.indexed {
             return None;
         }
-        if l.rank == 1 {
-            self.stage(l, StageSelection, l.kind, 0, self.rows.len())
+        if let Some(draft) = l.draft {
+            self.stage(l, StageSelection, draft, 0, self.rows.len())
         } else {
             self.layout()
                 .span(l.rank, IndexSelection, 0, 0, 0, self.rows.len())
@@ -1441,7 +1458,7 @@ impl TargetPlan<'_> {
     /// row can never overwrite an older ring row still visible to an earlier query.
     pub fn causal_kv(&self, layer: usize, query: usize, relative: usize) -> Option<Span> {
         let position = self.rows.get(query)?.position.relative;
-        let l = Layer::at(layer)?;
+        let l = self.layout().layer(layer)?;
         if relative > position || (!l.indexed && relative < (position + 1).saturating_sub(WINDOW)) {
             return None;
         }
@@ -1455,7 +1472,7 @@ impl TargetPlan<'_> {
     /// is always recalled without scoring, even when verification fills it later.
     pub fn score_key(&self, layer: usize, query: usize, group: usize) -> Option<Span> {
         let position = self.rows.get(query)?.position.relative;
-        let l = Layer::at(layer)?;
+        let l = self.layout().layer(layer)?;
         if !l.indexed || group >= position / GROUP {
             return None;
         }

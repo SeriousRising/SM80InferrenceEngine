@@ -1,4 +1,4 @@
-"""Pinned Hy4 text tensor inventory and logical work for the native split at layer 22.
+"""Pinned Hy4 text tensor inventory and logical work for the supported native splits.
 
 Source bytes assume one read of each reachable weight per invocation. They are
 independent of physical address traffic, scratch expansion, caching and rereads.
@@ -136,18 +136,19 @@ def visible_sparse(position):
     return min(position // GROUP, SELECTED - 1) * GROUP + position % GROUP + 1
 
 
-def target_source(inv, counts, past=None, rows=None):
+def target_source(inv, counts, past=None, rows=None, *, split=SPLIT):
     """All-branch footprint when past is None (the independent audit's assumption)."""
     require(
         counts is None or (len(counts) == 41 and all(type(n) is int and 16 <= n <= 512 for n in counts)),
         "bad expert unions",
     )
     conditional = past is not None
+    require(type(split) is int and split in (21, 22, 23), "invalid Hy4 target split")
     if conditional:
         require(type(past) is int and past >= 0 and type(rows) is int and rows > 0, "invalid target positions")
     ranks = [Counter(), Counter()]
     for i, sizes in enumerate(inv["layer_source_bytes"]):
-        rank = ranks[int(i >= SPLIT)]
+        rank = ranks[int(i >= split)]
         rank["nonexpert"] += sizes["always"]
         if not conditional or past + rows > GROUP * SELECTED:
             rank["nonexpert"] += sizes.get("score_weights", 0)
@@ -166,19 +167,20 @@ def target_source(inv, counts, past=None, rows=None):
     ]
 
 
-def target_cache(past, rows):
+def target_cache(past, rows, *, split=SPLIT):
     """Logical BF16 cache operands for the target. A read is counted per query, before cache/tile reuse."""
     require(
         type(past) is int and past >= 0 and type(rows) is int and rows > 0 and past + rows <= 1_048_576,
         "target positions exceed the model context",
     )
+    require(type(split) is int and split in (21, 22, 23), "invalid Hy4 target split")
     positions = range(past, past + rows)
     groups = (past + rows) // GROUP
     new = groups - past // GROUP
     score = past + rows > GROUP * SELECTED
     scanned = sum(p // GROUP for p in positions) if score else 0
     ranks = []
-    for lo, hi in ((0, SPLIT), (SPLIT, 42)):
+    for lo, hi in ((0, split), (split, 42)):
         sparse = sum(lo <= i < hi for i in DSA)
         sliding = hi - lo - sparse
         ranks.append(

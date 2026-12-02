@@ -1292,7 +1292,8 @@ def main():
                         help="Hy4 export writes rank0.ref.qep, rank1.ref.qep and dfly2.ref.qep to --output")
     parser.add_argument("--hy4-part", choices=("rank0", "rank1", "dfly2"),
                         help="write one Hy4 reference package to the --output file")
-    parser.add_argument("--pp-split", type=int, help="first target layer on Hy4 rank 1 (default 22)")
+    parser.add_argument("--pp-split", type=int,
+                        help="first target layer on Hy4 rank 1 (resident serving supports 21, 22, and 23; default 22)")
     parser.add_argument("--w8-head", action="store_true",
                         help="also embed derived per-row W8A16 lm_head weights on Hy4 rank 1")
     parser.add_argument("--layer", type=int, help="one layer (same as --layers N)")

@@ -1,4 +1,4 @@
-//! Checkpoint-native 22/20 PP2 Hy4 target. Each launch advances one store-issued
+//! Checkpoint-native PP2 Hy4 target. Each launch advances one store-issued
 //! causal block. The caller commits accepted inputs only after the launch drains.
 mod attention;
 mod dequant_cache;
@@ -10,19 +10,22 @@ mod layer;
 mod moe;
 mod prefill;
 mod reuse_prefill;
+mod startup_packages;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 #[path = "../../hy4_startup/resident_tests.rs"]
 mod startup_probe;
 
-use super::hy4::{DEFAULT_SPLIT, HIDDEN, LAYERS, RopePhaseCache, RopePhaseSource, STREAMS, VOCAB};
+use super::hy4::{HIDDEN, LAYERS, ResidentSplit, RopePhaseCache, RopePhaseSource, STREAMS, VOCAB};
 use crate::cuda::{Blas, Context, DeviceBuffer, PinnedBuffer, Stream};
 use crate::execution_package::{
     ExecutionPackage, ExecutionShape, Manifest,
-    hy4::{Part, ReferencePackage},
+    hy4::ReferencePackage,
 };
-use crate::host_tensors::{HostTensorRef, HostTensors, MappedFile};
+#[cfg(test)]
+use crate::execution_package::hy4::Part;
+use crate::host_tensors::{HostTensorRef, HostTensors, MappedFile, OpenedFileIdentity};
 use crate::hy4_cache::{CacheIo, CacheLayout, Committed, CopyOp, TargetPlan, Ticket};
 use crate::hy4_startup as startup;
 use attention::Attention;
@@ -41,6 +44,7 @@ pub use direct_q1::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
 pub use prefill::{ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256};
 pub use reuse_prefill::{REUSE_PREFILL_CUBIN_SHA256, REUSE_PREFILL_MANIFEST_SHA256};
 pub use kernels::validate_reuse_prefill_packs;
+pub(crate) use startup_packages::RANK_HOST_OVERLAP_STACK_BYTES;
 
 #[cfg(test)]
 fn probe_rope_phase_source() -> Result<Option<RopePhaseSource>, String> {
@@ -75,6 +79,7 @@ pub struct RankSource {
 
 pub struct ResidentConfig {
     pub ranks: [RankSource; 2],
+    pub split: ResidentSplit,
     pub checkpoint: PathBuf,
     /// Native SM80 packs live under fp8, engram_ihc, mla and moe. The tiled mode
     /// also loads prefill. Ordered mode loads engram_fidelity and mla_fidelity
@@ -83,6 +88,7 @@ pub struct ResidentConfig {
     pub cublaslt: Option<PathBuf>,
     /// Verify routed planes from the exact bounded batches sent to CUDA.
     pub parallel_routed_upload: bool,
+    pub overlap_rank_host_verify: bool,
     /// Explicitly enable the optional tiled attention and IndexPool prefill pack.
     pub experimental_prefill: bool,
     /// Use the W8-pinned scorer and attention for multirow blocks with the ordered backbone.
@@ -155,18 +161,12 @@ pub enum HeadRows {
     All,
 }
 
-fn weights_for_rank(manifest: &Manifest, rank: usize) -> Result<u64, String> {
-    let expected = if rank == 0 {
-        (Part::Rank0, 0, DEFAULT_SPLIT)
-    } else {
-        (Part::Rank1, DEFAULT_SPLIT, LAYERS)
-    };
-    if !matches!(manifest.shape,ExecutionShape::Hy4Flash(s) if (s.part,s.first_layer as usize,s.last_layer as usize+1)==expected)
+fn weights_for_rank(manifest: &Manifest, rank: usize, split: ResidentSplit) -> Result<u64, String> {
+    let span = split.span(rank);
+    if !matches!(manifest.shape, ExecutionShape::Hy4Flash(s)
+        if s.matches_target_rank(rank, span.clone()))
     {
-        return Err(format!(
-            "expected Hy4 rank {rank} for layers {}..{}",
-            expected.1, expected.2
-        ));
+        return Err(format!("expected Hy4 rank {rank} for layers {span:?}"));
     }
     manifest
         .device_tensors
@@ -207,7 +207,7 @@ impl ResidentConfig {
             )
             .and_then(ExecutionPackage::validate)
             .map_err(err)?;
-            bytes[rank] = weights_for_rank(package.manifest(), rank)?;
+            bytes[rank] = weights_for_rank(package.manifest(), rank, self.split)?;
         }
         Ok(bytes)
     }
@@ -218,6 +218,8 @@ const HEAD_TILE: usize = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RankMemory {
     pub weights: u64,
+    pub host_weights: u64,
+    pub host_pinned: u64,
     pub cache: u64,
     pub workspaces: u64,
     /// Included in workspaces and retained for the worker lifetime.
@@ -252,14 +254,6 @@ impl RankMemory {
     }
 }
 
-fn layer_span(rank: usize) -> std::ops::Range<usize> {
-    if rank == 0 {
-        0..DEFAULT_SPLIT
-    } else {
-        DEFAULT_SPLIT..LAYERS
-    }
-}
-
 fn memory(
     manifest: &Manifest,
     rank: usize,
@@ -269,7 +263,7 @@ fn memory(
     rope_bytes: u64,
     prefill_dequant_cache_mib: u64,
 ) -> Result<RankMemory, String> {
-    weights_for_rank(manifest, rank)?;
+    weights_for_rank(manifest, rank, layout.split())?;
     let rows = layout.max_stage_rows();
     if sms == 0 || sms > i32::MAX as usize || rows > i32::MAX as usize / 13824 {
         return Err("Hy4 launch geometry exceeds the SM80 kernel index range".into());
@@ -281,7 +275,7 @@ fn memory(
         .flat_map(|d| &d.ranges)
         .map(|r| r.byte_length)
         .sum::<u64>();
-    let span = layer_span(rank);
+    let span = layout.split().span(rank);
     let dequant = dequant_cache::Plan::select(manifest, span.clone(), prefill_dequant_cache_mib)?;
     let routed = span.clone().filter(|i| *i != 0).count();
     let weights = native + (routed * MoeLayer::DEVICE_BYTES) as u64;
@@ -294,7 +288,7 @@ fn memory(
     let workspaces = (Attention::workspace_bytes(rows)?
         + MoeWorkspace::device_bytes(rows, sms)
         + LayerScratch::bytes(rank, rows)
-        + Graph::joined_engram_bytes(span)
+        + Graph::joined_engram_bytes(span.clone())
         + device::BLAS_BYTES
         + 2 * device::DEQUANT_ELEMENTS
         + head) as u64 + rope_bytes;
@@ -311,6 +305,10 @@ fn memory(
         .ok_or("Hy4 footprint overflow")?;
     Ok(RankMemory {
         weights,
+        host_weights: manifest.host_tensors.iter().map(|t| t.byte_length).sum(),
+        host_pinned: (Graph::engram_staging_bytes(span, rows)
+            + rows * STREAMS * HIDDEN * 2
+            + if rank == 0 { rows * HIDDEN * 2 } else { rows.min(HEAD_TILE) * VOCAB * 4 }) as u64,
         cache,
         workspaces,
         prefill_dequant_cache_bytes: dequant.bytes,
@@ -326,6 +324,9 @@ impl ResidentConfig {
         layout: &CacheLayout,
         sms: [usize; 2],
     ) -> Result<[RankMemory; 2], String> {
+        if self.split != layout.split() {
+            return Err("Hy4 cache layout and rank packages require the same pipeline split".into());
+        }
         let mode = self.math_mode()?;
         let rope_bytes = self.rope_phase_cache.as_ref()
             .map_or(0, |_| RopePhaseSource::device_bytes(layout.context()));
@@ -353,6 +354,7 @@ struct Rank<'c> {
 pub(crate) const PARALLEL_ROUTED_EXTRA_HOST_BYTES: usize = MoeLayer::PARALLEL_ROUTED_EXTRA_HOST_BYTES;
 
 impl<'c> Rank<'c> {
+    #[allow(clippy::too_many_arguments)]
     fn load(
         ctx: &'c Context,
         config: &ResidentConfig,
@@ -361,23 +363,17 @@ impl<'c> Rank<'c> {
         plan: RankMemory,
         draft_bytes: u64,
         phase_cache: Option<&RopePhaseCache>,
+        package: &ReferencePackage<'_>,
     ) -> Result<(Self, Arc<HostTensors>), String> {
-        let _scope = startup::scope(["rank0", "rank1"][rank]);
-        let _load = startup::span("rank_load");
-        let source = &config.ranks[rank];
-        let file = MappedFile::open(&source.package).map_err(err)?;
-        let package = ReferencePackage::open_for_routed_upload(
-            file.bytes(), &source.manifest_sha256, &config.checkpoint, config.parallel_routed_upload,
-        ).map_err(err)?;
-        weights_for_rank(package.manifest(), rank)?;
+        weights_for_rank(package.manifest(), rank, config.split)?;
         let mode = config.math_mode()?;
         plan.check_free(ctx, rank, draft_bytes)?;
         let mut result = Self::from_source(
             ctx,
             rank,
             layout,
-            layer_span(rank),
-            &package,
+            config.split.span(rank),
+            package,
             &config.packs,
             mode,
             Blas::new(ctx, config.cublaslt.as_deref()).map_err(err)?,
@@ -388,7 +384,7 @@ impl<'c> Rank<'c> {
         if config.prefill_dequant_cache_mib != 0 {
             // Routed prepacking has already released its temporary device buffers.
             let selected = dequant_cache::Plan::select(
-                package.manifest(), layer_span(rank), config.prefill_dequant_cache_mib,
+                package.manifest(), config.split.span(rank), config.prefill_dequant_cache_mib,
             )?;
             let actual = startup::timed("prefill_dequant_cache_fill", || {
                 result.dev.install_prefill_dequant_cache(&selected)
@@ -418,6 +414,10 @@ impl<'c> Rank<'c> {
         mode: MathMode,
         blas: Blas<'c>,
     ) -> Result<Self, String> {
+        let assigned = layout.split().span(rank);
+        if span.is_empty() || span.start < assigned.start || span.end > assigned.end {
+            return Err(format!("Hy4 rank {rank} graph span {span:?} is outside {assigned:?}"));
+        }
         if source.parallel_routed_upload()
             && !matches!(source.manifest().shape, ExecutionShape::Hy4Flash(s)
                 if s.first_layer as usize == span.start && s.last_layer as usize + 1 == span.end)
@@ -686,7 +686,12 @@ pub struct ResidentTarget<'ctx> {
     trace_enabled: bool,
     routing: HashMap<Ticket, Vec<Vec<u16>>>,
     retired: Option<String>,
-    startup_sources: Option<[Arc<HostTensors>; 2]>,
+    startup_sources: Option<StartupSources>,
+}
+
+struct StartupSources {
+    checkpoint: [Arc<HostTensors>; 2],
+    rank1_package: Option<OpenedFileIdentity>,
 }
 
 impl<'c> ResidentTarget<'c> {
@@ -725,11 +730,23 @@ impl<'c> ResidentTarget<'c> {
             startup::timed("rope_phase_cache_authenticate", || RopePhaseCache::open(source, &config.checkpoint))
         }).transpose()?;
         let rows = layout.max_stage_rows();
-        let (first, host) = Rank::load(ctx[0], config, 0, layout, plans[0], 0, phase_cache.as_ref())
-            .map_err(|e| format!("Hy4 rank 0: {e}"))?;
-        let (second, host1) = Rank::load(ctx[1], config, 1, layout, plans[1], rank1_draft_bytes, phase_cache.as_ref())
-            .map_err(|e| format!("Hy4 rank 1: {e}"))?;
-        let startup_sources = config.parallel_routed_upload.then(|| [Arc::clone(&host), host1]);
+        let ([(first, host), (second, host1)], startup_rank1_package) = startup_packages::load_pair(
+            &config.ranks,
+            &config.checkpoint,
+            config.parallel_routed_upload,
+            config.overlap_rank_host_verify,
+            |rank, source| {
+                Rank::load(
+                    ctx[rank], config, rank, layout, plans[rank], [0, rank1_draft_bytes][rank],
+                    phase_cache.as_ref(), source,
+                )
+            },
+        )?;
+        let startup_sources = (config.parallel_routed_upload || config.overlap_rank_host_verify)
+            .then(|| StartupSources {
+                checkpoint: [Arc::clone(&host), host1],
+                rank1_package: startup_rank1_package,
+            });
         let input = Input::new(ctx[0], host, rows)?;
         let head = Head::new(&second, rows)?;
         let transfer = if ctx[1].can_access_peer(a.ordinal).map_err(err)? {
@@ -763,7 +780,10 @@ impl<'c> ResidentTarget<'c> {
     /// Recheck both ranks at the normal worker's readiness boundary.
     pub(crate) fn verify_startup_sources(&self) -> Result<(), String> {
         if let Some(sources) = &self.startup_sources {
-            for source in sources {
+            if let Some(package) = &sources.rank1_package {
+                package.verify().map_err(err)?;
+            }
+            for source in &sources.checkpoint {
                 source.verify_startup_identities().map_err(err)?;
             }
         }

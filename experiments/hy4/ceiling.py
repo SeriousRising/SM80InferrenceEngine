@@ -140,7 +140,7 @@ Report fields
 """
 
 
-def target_passes(inv, row, past, configured_policy=None):
+def target_passes(inv, row, past, configured_policy=None, *, split=22):
     """Apply source and cache costs at the actual start position of each forward."""
     widths = row.get("target_forward_rows")
     basis = "recorded target_forward_rows"
@@ -149,7 +149,7 @@ def target_passes(inv, row, past, configured_policy=None):
             return None, None, None
         require(widths == [row["verify_rows"]], "independent-q1 requires one measured target ticket")
         experts = row.get("distinct_experts_L1_L41")
-        footprint = [r["experts"] for r in target_source(inv, experts, past, widths[0])] if experts else None
+        footprint = [r["experts"] for r in target_source(inv, experts, past, widths[0], split=split)] if experts else None
         operand_keys = (
             "latent_kv_read_per_query",
             "latent_kv_write",
@@ -157,7 +157,7 @@ def target_passes(inv, row, past, configured_policy=None):
             "index_pool_input",
             "index_pooled_key_write",
         )
-        operands = [{key: rank[key] for key in operand_keys} for rank in target_cache(past, widths[0])]
+        operands = [{key: rank[key] for key in operand_keys} for rank in target_cache(past, widths[0], split=split)]
         # A ticket can batch dequantization while issuing singleton head and causal attention work.
         # Its routed inventory footprint counts each selected tensor once, independently of execution.
         ticket = {
@@ -194,8 +194,8 @@ def target_passes(inv, row, past, configured_policy=None):
                 "rows": width,
                 "shape_basis": basis,
                 "expert_counts_by_layer": experts,
-                "weight_source_bytes_by_rank": target_source(inv, experts, past, width),
-                "logical_cache_bytes_and_flops_by_rank": target_cache(past, width),
+                "weight_source_bytes_by_rank": target_source(inv, experts, past, width, split=split),
+                "logical_cache_bytes_and_flops_by_rank": target_cache(past, width, split=split),
             }
         )
         past += width
@@ -215,7 +215,7 @@ def target_passes(inv, row, past, configured_policy=None):
     return forwards, totals("weight_source_bytes_by_rank"), totals("logical_cache_bytes_and_flops_by_rank")
 
 
-def logical_request(inv, sample, k, cal, configured_policy=None):
+def logical_request(inv, sample, k, cal, configured_policy=None, *, split=22):
     trace = sample.get("trace")
     result = {
         "response_id": sample.get("response_id"),
@@ -237,7 +237,7 @@ def logical_request(inv, sample, k, cal, configured_policy=None):
     for row in trace["rounds"]:
         counts, width = row["distinct_experts_L1_L41"], row["verify_rows"]
         policy = row.get("verification_policy") or trace.get("verification_policy") or configured_policy
-        forwards, weights, cache = target_passes(inv, row, past, policy)
+        forwards, weights, cache = target_passes(inv, row, past, policy, split=split)
         if policy == "independent-q1":
             result["missing"].append("independent-q1 per-operator passes and cache traffic within the target ticket")
         if forwards is None:
@@ -246,7 +246,7 @@ def logical_request(inv, sample, k, cal, configured_policy=None):
             result["missing"].append("per-forward routed expert unions")
         next_count = row["next_proposal_count"] if k else 0
         draft = draft_source(inv, next_count, past + row["emitted"]) if next_count is not None else None
-        projection = None
+        projection = modeled = None
         if draft is not None and weights is not None and all(w["total"] is not None for w in weights):
             # One source-weight pass per target forward, per-query KV/pooled scans, score writes and minimum
             # selection reads. Excludes dequant scratch, cache copies, spill/reloads and host traffic.
@@ -263,16 +263,17 @@ def logical_request(inv, sample, k, cal, configured_policy=None):
             )
             modeled = [w["total"] + sum(c[key] for key in keys) for w, c in zip(weights, cache, strict=True)]
             modeled[1] += draft["weight_source_bytes"] + draft["latent_kv_read_per_query"] + draft["latent_kv_write"]
-            projection = {}
-            for regime in physical.REGIMES:
-                seconds = [
-                    n / (physical.probe(cal, r, "sm_stream_read_bytes")[regime] * 1e9) for r, n in enumerate(modeled)
-                ]
-                projection[regime] = {
-                    "source_and_logical_bytes": modeled,
-                    "seconds_by_rank": seconds,
-                    "serial_seconds": sum(seconds) if row["group_id"] is None else None,
-                }
+            if cal is not None:
+                projection = {}
+                for regime in physical.REGIMES:
+                    seconds = [
+                        n / (physical.probe(cal, r, "sm_stream_read_bytes")[regime] * 1e9) for r, n in enumerate(modeled)
+                    ]
+                    projection[regime] = {
+                        "source_and_logical_bytes": modeled,
+                        "seconds_by_rank": seconds,
+                        "serial_seconds": sum(seconds) if row["group_id"] is None else None,
+                    }
         result["rounds"].append(
             {
                 "index": row["index"],
@@ -292,6 +293,7 @@ def logical_request(inv, sample, k, cal, configured_policy=None):
                 "logical_cache_bytes_and_flops_by_rank": cache,
                 "next_proposal_count": row.get("next_proposal_count"),
                 "next_draft": draft,
+                "modeled_source_and_logical_bytes_by_rank": modeled,
                 "algorithmic_projection": projection,
             }
         )
@@ -489,6 +491,7 @@ def coverage(wave, scope, k):
 
 
 def derive(run, inv, cal, windows):
+    require(run["service"].get("pp_split", 22) == 22, "the Hy4 physical ceiling is calibrated for split 22")
     out = {"logical_requests": {}, "physical_windows": {}, "records": {}, "missing": {}}
     logical = out["logical_requests"]
     for s in bench.sample_iter(run):
@@ -724,6 +727,7 @@ def main(argv=None):
             run = bench.read_json(args.run)
             require(run.get("schema") == bench.SCHEMA and run.get("completed_at_utc"), "incomplete benchmark receipt")
             bench.validate_service(run["service"], run["service"]["k"])
+            require(run["service"].get("pp_split", 22) == 22, "the Hy4 physical ceiling is calibrated for split 22")
             require(bench.digest(run["service"]) == run["service_sha256"], "frozen service digest changed")
             old_trace = run.get("trace_sha256")
             bench.enrich(run, args.trace, args.reference)

@@ -59,8 +59,11 @@ impl Observer {
 }
 
 pub(crate) fn scope(name: &'static str) -> Option<Scope> {
-    let observer = CURRENT.with_borrow(|lane| lane.as_ref().map(|l| l.observer.clone()));
-    observer.map(|o| o.enter(name))
+    observer().map(|o| o.enter(name))
+}
+
+pub(crate) fn observer() -> Option<Observer> {
+    CURRENT.with_borrow(|lane| lane.as_ref().map(|l| l.observer.clone()))
 }
 
 #[inline]

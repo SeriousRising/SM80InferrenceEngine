@@ -341,6 +341,10 @@ impl<'c> Graph<'c> {
         ENGRAM_LAYERS.iter().filter(|i| span.contains(i)).count() * 2 * (WIDTH + 3 * STREAM_WIDTH)
     }
 
+    pub(super) fn engram_staging_bytes(span: Range<usize>, rows: usize) -> usize {
+        ENGRAM_LAYERS.iter().filter(|i| span.contains(i)).count() * rows * (WIDTH + 4 * HEADS + 1)
+    }
+
     #[cfg(test)]
     pub(super) fn forward(
         &mut self,
