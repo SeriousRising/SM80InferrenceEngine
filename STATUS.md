@@ -2,6 +2,21 @@
 
 ## December 2 Hy4 Flash on VM131
 
+Four fresh Profile A processes on serving ELF `e1406716` ran the same cold serial-Q1 workloads at split 22. Each process ran six one-request waves, six two-request waves, one cold32 chain and one upstream Q36 prompt. The selectors were tested independently. All 24 two-request waves had positive common residency on distinct slots, with a minimum of 1.621 s. Every measured reply matched its expected IDs, UTF-8 bytes, finish reason and speculative decisions. The original Qwen service passed authenticated model discovery and chat at 16:13 UTC.
+
+| Normal HTTP wall time | Baseline before | Ordered prefill | Strict Q1 KV expansion | Baseline after |
+|---|---:|---:|---:|---:|
+| One request, median of six | 5.868 s | 2.337 s | 5.353 s | 5.876 s |
+| Two concurrent requests, median of six waves | 16.638 s | 6.680 s | 14.423 s | 16.626 s |
+| Cold32 through EOS, one per arm | 18.444 s | 14.927 s | 10.997 s | 18.451 s |
+| Q36, one per arm | 5.592 s | 1.598 s | 5.388 s | 5.573 s |
+
+The DFly2 correction graph matched all 15 trained correction rows and five draws in each of three sampler modes on both physical cards. Median host submission per correction fell from 33–45 µs to 2.7–3.8 µs. Device time fell from 0.427–0.428 to 0.410–0.412 ms on card 0 and from 0.377–0.379 to 0.362–0.364 ms on card 1. The five-draw comparison checked arithmetic. Serving impact still needs the matched HTTP run.
+
+For the six trained singleton routed-expert rows per card, W20 n64 matched W9's BF16 words and was slower in every full routed case. W9 therefore remains the singleton control. The published W17 baseline contains 159 physical HTTP requests across six executables. Fifty-two used the frozen W17 serving binary. All 70 original metric cells still lack a qualifying measurement in that artifact.
+
+For C1, median first-content time was 4.651, 1.152, 4.647 and 4.662 s in arm order. For C2, median time after first content across the 12 request lanes was 3.734, 3.683, 1.523 and 3.739 s. These observations cover the 80-shape prefill allowlist and the 32–64-position strict Q1 selector. Combined-selector performance and whole-serving hardware efficiency remain open.
+
 W21 repeated the cold 14,000-token midpoint retrieval on the 1M profile. It returned the exact code and all 11 output IDs through EOS, with zero cached tokens. First content arrived at 696.57 s and the stream completed at 739.89 s. W18 took 2,273.70 s and 2,316.98 s for the same request. Each release contributed one observation. Peak VRAM was 54,868 / 52,118 MiB on both runs.
 
 The same W21 executable served an 81,000-token cold request. It returned `HY-C5BDBDD59A4F` from token 40,504. All 81,000 input IDs and the 11 streamed output IDs through EOS matched the native trace. First content arrived at 5,300.26 s and the stream finished at 5,343.68 s, with zero cached tokens. Peak VRAM was 54,868 / 52,118 MiB. Qwen passed authenticated model discovery and chat after restoration.
@@ -10,7 +25,7 @@ W22 verified 42 synthetic long-context component cases across both GPUs. At 1M d
 
 The replacement IndexPool scorer passed 23 cases on each card. On the 1M synthetic input with 64 query rows and compact selection, median scoring time fell from 70.46 to 17.98 ms on GPU 0 and from 65.14 to 16.62 ms on GPU 1. Including selection, the corresponding medians were 90.51 to 42.97 ms and 91.77 to 43.24 ms. The earlier attempt failed its raw-dot check. Ordering diagnostic buffer initialization on the scoring stream fixed the capture with all five cubins unchanged. Both runs restored Qwen and passed authenticated chat.
 
-The first trained KV diagnostic admitted the original 14K prompt on an unprofiled worker after 491.88 s of startup. With the older 19-shape projection selection, the client reached its 1,200 s deadline after receiving only the initial SSE role event. The sampled arm produced no device intervals. Qwen passed authenticated restoration. The retry uses the W21 80-shape selection and a 3,600 s request deadline for each arm.
+The first trained KV diagnostic admitted the original 14K prompt on an unprofiled worker after 491.88 s of startup. With the older 19-shape projection selection, the client reached its 1,200 s deadline after receiving only the initial SSE role event. The sampled arm produced no device intervals. Qwen passed authenticated restoration. The repeat with the W21 80-shape selection completed cold32 in 15.155 s and returned the exact midpoint code and all 11 output IDs through EOS from the cold 14K request. First content arrived at 697.987 s and the stream finished at 741.135 s. The ownership guard ended that window before the sampled worker collected any trained KV intervals.
 
 The widened strict-Q1 KV kernel passed 194 geometries per card. Across timed points in the added ranges, paired median speedups for gather, expansion and attention were 18.30–24.66×. The DFly2 proposal head matched 1,812,480 FP32 logits per implementation per card and all 15 draws across three sampler modes. Its device projection took 0.761–0.772 ms versus 4.621–4.655 ms for the incumbent across the captured rows. Normal HTTP latency for these two changes is under qualification.
 
