@@ -2,7 +2,7 @@
 
 `tools/assemble_hy4_baseline.py` reproduces the published W17 baseline from the historical seed and the pinned physical acquisitions. Use `--seed-only` to reproduce the original 159-request seed. Supplying acquisition arguments replays the exact list supplied. Include every acquisition intended for the next baseline, write to a fresh private path, rerun with `--check`, and review the diff before publishing.
 
-The first original Profile B C1 greedy k0 acquisition contributed six zero-cache requests. All 408 output IDs, response bytes and finish reasons matched their independent CPU references. Median time to first content was 10.387 s, median full response time was 57.094 s and median output rate after first content was 1.413 tokens/s. Native round timing, expert counts and calibrated bandwidth require a separate observation.
+The original Profile B C1 greedy acquisitions contributed six zero-cache requests per draft policy. Each policy matched all 408 output IDs, response bytes and finish reasons against independent CPU references. The median at k0 was 10.387 s to first content, 57.094 s to completion and 1.413 output tokens/s after first content. At serial k5 these values were 10.529 s, 58.721 s and 1.370 tokens/s. Both acquisitions restored the original service and passed authenticated chat. Native round timing, expert counts and calibrated bandwidth require separate observations.
 
 ## Reuse the grouped v4 HTTP captures
 

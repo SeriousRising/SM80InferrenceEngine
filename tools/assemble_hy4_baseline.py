@@ -40,6 +40,8 @@ FROZEN_ELF = "7292a227186d07c69d37c88e4549d1eb3530a4094102464dd883bf346a768418"
 PUBLISHED_PROFILE_B = {
     "window/continued-qualification/frozen-b-clock-phase3-b-c1-greedy-k0/phase3-b-c1-greedy-k0-p78z6__9": (
         "window/phase3-b-extended-clock", "122c091f04b55e8b72d83a804dd802c76a9778dc1978fa6dda2f9ae949453b8d"),
+    "window/continued-qualification/frozen-b-clock-phase3-b-c1-greedy-k5/phase3-b-c1-greedy-k5-t5hs5oka": (
+        "window/phase3-b-extended-clock", "2663c2f4c6b5276d76af52f7647003ec40f2b25e4aec8eeb24371c3f967ba372"),
 }
 WINDOW_PINS = {
     "16": "99a50fb83b696ab1dcbe692c8224d8208771de5f82b4e5f7dda890fa07d5bdc7",
