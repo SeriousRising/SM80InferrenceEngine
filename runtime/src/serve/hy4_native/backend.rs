@@ -270,6 +270,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         next: Option<i64>,
         work: &P::Work,
     ) -> Result<i32, ApiError> {
+        let started = self.session(slot).trace.as_ref().map(|_| std::time::Instant::now());
         let ticket = self
             .cache
             .begin_prefill(&mut ScopedCopies(&mut self.target, work), slot, ids)
@@ -292,12 +293,14 @@ impl<T: Target, P: Profiling> Backend<T, P> {
                     head(&logits)?.sample(&self.session(slot).sampler, position, &[])
                 }
             };
-            Ok((Decision::Prefill, token))
+            Ok((Decision::Prefill, (token, plan.past().len())))
         })();
-        let token = self.settle(ticket, result, work)?;
-        if self.session(slot).trace.is_some() {
+        let (token, past) = self.settle(ticket, result, work)?;
+        if let Some(started) = started {
+            let elapsed_ns = started.elapsed().as_nanos() as u64;
             let counts = self.target.last_ordered_expert_dispatches();
             if let Some(record) = self.session_mut(slot).trace.as_mut() {
+                record.prefill_forward(past, ids.len(), elapsed_ns);
                 record.record_ordered_expert_dispatches(ids.len(), counts);
             }
         }
@@ -306,12 +309,13 @@ impl<T: Target, P: Profiling> Backend<T, P> {
 
     fn prefill(&mut self, slot: Slot, ids: &[i64], next: Option<i64>) -> Result<i32, ApiError> {
         let token = self.prefill_target(slot, ids, next)?;
-        if next.is_none()
-            && let Some(trace) = &self.trace
-        {
-            let time = trace.nanos();
+        if let Some(trace) = &self.trace {
+            let time = next.is_none().then(|| trace.nanos());
             if let Some(record) = self.session_mut(slot).trace.as_mut() {
-                record.prefilled(token, time);
+                record.prefill_step(ids.len());
+                if let Some(time) = time {
+                    record.prefilled(token, time);
+                }
             }
         }
         Ok(token)

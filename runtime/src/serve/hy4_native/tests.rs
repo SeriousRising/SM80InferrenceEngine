@@ -18,6 +18,44 @@ fn opts(args: &[&str]) -> Result<Options, String> {
 }
 
 #[test]
+fn large_prefill_round_trace_reports_full_tickets_and_the_terminal_tail() {
+    let prompt: Vec<i64> = (0..14_000).map(|row| i64::from(12 + row % 97)).collect();
+    for (profile, width) in [("A", 512), ("B", 1024), ("1M", 2048), ("1M", 3072)] {
+        let (path, trace) = trace_file(&format!("prefill-{profile}-{width}"), false);
+        let (mut scheduler, audit) = scheduler_with_chunk(
+            profile, 0, config::VerificationPolicy::PlainQ1, Some(trace), (), width,
+        );
+        scheduler.submit(1, prompt.clone(), 1).unwrap();
+        while !scheduler.is_idle() {
+            scheduler.step(&mut Vec::new()).unwrap();
+        }
+        let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let forwards = record["prefill_forwards"].as_array().unwrap();
+        assert_eq!(
+            record["prefill_timing_scope"],
+            "wall from ticket preparation through successful commit"
+        );
+        let expected: Vec<_> = prompt.chunks(width).collect();
+        assert_eq!(forwards.len(), expected.len());
+        assert_eq!(
+            record["prefill_step_rows"],
+            json!(expected.iter().map(|chunk| chunk.len()).collect::<Vec<_>>())
+        );
+        let audit = audit.lock().unwrap();
+        assert_eq!(audit.runs.len(), expected.len());
+        for (i, chunk) in expected.into_iter().enumerate() {
+            let (slot, past, ids) = &audit.runs[i];
+            assert_eq!((*slot, *past), (0, i * width));
+            assert!(ids.iter().map(|&id| i64::from(id)).eq(chunk.iter().copied()));
+            assert_eq!(forwards[i]["past"], *past);
+            assert_eq!(forwards[i]["rows"], chunk.len());
+            assert!(forwards[i]["elapsed_ns"].as_u64().unwrap() > 0);
+        }
+    }
+}
+
+#[test]
 fn q1_expansion_is_opt_in_and_requires_strict_math() {
     assert!(opts(&["--hy4-strict-q1"]).unwrap().q1_expand.is_none());
     assert_eq!(

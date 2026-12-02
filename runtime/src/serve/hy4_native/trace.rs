@@ -5,6 +5,7 @@ use crate::executor::hy4_resident::MATH_VERSION;
 use crate::executor::sample::Sampling;
 use crate::hy4_dfly::sampling_widths;
 use crate::serve::engine::MtpRoundOutcome;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -77,10 +78,30 @@ pub(super) struct RequestTrace {
     sampling: Sampling,
     pub proposed: bool,
     prefill: Option<(i32, u64)>,
+    prefill_step_rows: Vec<usize>,
+    prefill_forwards: Vec<PrefillForward>,
     ordered_expert_dispatches: std::collections::BTreeMap<usize, [usize; 2]>,
     pub prefill_proposal_count: usize,
     rounds: Vec<Value>,
     outputs: Vec<i32>,
+}
+
+#[derive(Serialize)]
+struct PrefillForward {
+    past: usize,
+    rows: usize,
+    elapsed_ns: u64,
+}
+
+// Serialize the growing per-request arrays directly to the file.
+#[derive(Serialize)]
+struct CompletedTrace {
+    #[serde(flatten)]
+    fields: Value,
+    prefill_step_rows: Vec<usize>,
+    prefill_forwards: Vec<PrefillForward>,
+    output_ids: Vec<i32>,
+    rounds: Vec<Value>,
 }
 
 pub(super) enum RoundTiming {
@@ -164,6 +185,8 @@ impl Trace {
             sampling,
             proposed: false,
             prefill: None,
+            prefill_step_rows: vec![],
+            prefill_forwards: vec![],
             ordered_expert_dispatches: Default::default(),
             prefill_proposal_count: 0,
             rounds: vec![],
@@ -188,8 +211,9 @@ impl Trace {
             "arithmetic":self.arithmetic,"dfly2_arithmetic":self.draft_arithmetic,
             "rope_phase_cache":rope_phase_identity(self.rope_phase_sha256.as_deref()),
             "verification_policy":verification.name(),
+            "prefill_timing_scope":"wall from ticket preparation through successful commit",
             "prefill_output_ids":[first],"prefill_proposal_count":request.prefill_proposal_count,
-            "output_ids":request.outputs,"expert_scope":"request","rounds":request.rounds,
+            "expert_scope":"request",
             "routing_capture_in_timing":self.experts,"timing_scope":"wall from prepare through commit and next proposal, including enabled capture",
             "nvtx_enabled":nvtx_enabled,"nvtx_clock":nvtx_enabled.then_some("profiler_capture"),
             "residency":{"clock":"monotonic_ns_since_trace_open","slot":request.slot,"prompt_tokens":request.prompt_tokens,"start_ns":start_ns,"end_ns":self.nanos()}});
@@ -209,7 +233,14 @@ impl Trace {
         record["ordered_expert_prefill_dispatches"] = json!(request.ordered_expert_dispatches
             .into_iter().map(|(rows, counts)| json!({"rows": rows, "launches_by_rank": counts}))
             .collect::<Vec<_>>());
-        serde_json::to_writer(&mut self.file, &record).map_err(|e| e.to_string())?;
+        let completed = CompletedTrace {
+            fields: record,
+            prefill_step_rows: request.prefill_step_rows,
+            prefill_forwards: request.prefill_forwards,
+            output_ids: request.outputs,
+            rounds: request.rounds,
+        };
+        serde_json::to_writer(&mut self.file, &completed).map_err(|e| e.to_string())?;
         self.file
             .write_all(b"\n")
             .and_then(|()| self.file.flush())
@@ -225,6 +256,14 @@ impl RequestTrace {
                 *total += count;
             }
         }
+    }
+
+    pub fn prefill_step(&mut self, rows: usize) {
+        self.prefill_step_rows.push(rows);
+    }
+
+    pub fn prefill_forward(&mut self, past: usize, rows: usize, elapsed_ns: u64) {
+        self.prefill_forwards.push(PrefillForward { past, rows, elapsed_ns });
     }
 
     pub fn prefilled(&mut self, token: i32, ns: u64) {

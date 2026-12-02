@@ -39,6 +39,7 @@ impl CacheIo for CheckedCopies<'_, '_> {
 }
 
 fn with_rank_pair(
+    layout: CacheLayout,
     run: impl FnOnce(ResidentTarget<'_>, CacheStore) -> Result<(), String>,
 ) -> Result<(), String> {
     let last_file = MappedFile::open(Path::new(&env_string("LAST_SLICE")?)).map_err(err)?;
@@ -59,7 +60,6 @@ fn with_rank_pair(
         cublaslt::mock::reset();
         let a = Context::with_driver(mock::driver(), 0).map_err(err)?;
         let b = Context::with_driver(mock::driver(), 1).map_err(err)?;
-        let layout = CacheLayout::new(16384, 16, 0, 6).map_err(err)?;
         let rows = layout.max_stage_rows();
         let mode = checkpoint_gate::mode()?;
         let r0 = Rank::from_source(
@@ -101,7 +101,7 @@ fn with_rank_pair(
 #[test]
 #[ignore = "requires native HY4_RESIDENT_SLICE and HY4_RESIDENT_LAST_SLICE, their detached digests and both kernel packs; uses the CUDA mock"]
 fn capture_ranges_follow_request_and_rank_for_real_submissions() -> Result<(), String> {
-    with_rank_pair(|mut target, mut store| {
+    with_rank_pair(CacheLayout::new(16_384, 16, 0, 6).map_err(err)?, |mut target, mut store| {
         let (left, _) = store.open(&mut target, 0, &[]).map_err(err)?;
         let (right, _) = store.open(&mut target, 0, &[]).map_err(err)?;
         let ta = store.begin_prefill(&mut target, left, &[12]).map_err(err)?;
@@ -157,9 +157,77 @@ fn env_string(key: &str) -> Result<String, String> {
 }
 
 #[test]
+#[ignore = "requires authenticated L0..2/L41 slices, pinned reuse packs, and the frozen 14K prompt IDs; uses the CUDA mock"]
+fn large_prefill_submits_the_full_ticket_on_both_trained_rank_slices() -> Result<(), String> {
+    let raw = fs::read(env_string("PREFILL_PROMPT_IDS")?).map_err(err)?;
+    assert_eq!(raw.len(), 14_000 * 4);
+    let prompt: Vec<_> = raw.chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    assert!(checkpoint_gate::mode()?.reuse_kv_prefill());
+    let layout = CacheLayout::new(1_048_576, 1, 0, 3072).map_err(err)?;
+    with_rank_pair(layout, |mut target, mut store| {
+        for width in [64usize, 512, 1024, 2048, 3072] {
+            let (slot, _) = store.open(&mut target, 0, &prompt).map_err(err)?;
+            for (i, rows) in prompt.chunks(width).enumerate() {
+                let past = i * width;
+                let ticket = store.begin_prefill(&mut target, slot, rows).map_err(err)?;
+                mock::clear_launches();
+                mock::clear_peer_copies();
+                let mut ranks = Vec::new();
+                let last = past + rows.len() == prompt.len();
+                let scores = target.forward_scoped(
+                    &store.target(ticket).map_err(err)?,
+                    if last { HeadRows::Last } else { HeadRows::None },
+                    |actual, rank| {
+                        assert_eq!(actual, ticket);
+                        ranks.push(rank);
+                    },
+                )?;
+                assert_eq!(ranks, [0, 1]);
+                assert_eq!(scores.len(), if last { VOCAB } else { 0 });
+                assert_eq!(
+                    mock::peer_copies().iter().map(|copy| copy.bytes).collect::<Vec<_>>(),
+                    [rows.len() * HIDDEN * STREAMS * 2],
+                );
+                let launches = mock::launches();
+                let packed: Vec<_> = launches.iter()
+                    .filter(|launch| launch.name == "hy4_prefill_index_scores")
+                    .collect();
+                let end = past + rows.len();
+                if end > 2048 {
+                    assert!(!packed.is_empty());
+                    for l in packed {
+                        assert_eq!(l.grid, [rows.len().div_ceil(4) as u32, (end / 4).div_ceil(16) as u32, 1]);
+                    }
+                } else {
+                    assert!(packed.is_empty());
+                }
+                let slabs: Vec<_> = launches.windows(3)
+                    .filter(|ops| ops[0].name == "hy4_reuse_positions")
+                    .map(|ops| {
+                        assert_eq!(ops[1].name, "hy4_reuse_project");
+                        assert_eq!(ops[2].name, "hy4_reuse_consume");
+                        ops[2].grid[0] as usize
+                    })
+                    .collect();
+                let expected: Vec<_> = rows.chunks(32)
+                    .map(|slab| slab.len())
+                    .collect();
+                assert_eq!(slabs, expected.repeat(4));
+                let commit = store.finish(&mut target, ticket, Decision::Prefill).map_err(err)?;
+                assert_eq!((commit.consumed, commit.end), (rows.len(), end));
+            }
+            assert_eq!(store.cancel(slot).map_err(err)?, crate::hy4_cache::Cancellation::Released);
+        }
+        target.drain()
+    })
+}
+
+#[test]
 #[ignore = "requires the authenticated L0..2/L41 slices and ordered packs; executes both ranks on the CUDA driver mock"]
 fn one_m6_ticket_submits_six_q1_operators_and_one_handoff() -> Result<(), String> {
-    with_rank_pair(|mut target, mut store| {
+    with_rank_pair(CacheLayout::new(16_384, 16, 0, 6).map_err(err)?, |mut target, mut store| {
         let (slot, _) = store.open(&mut target, 0, &[]).map_err(err)?;
         let pre = store
             .begin_prefill(&mut target, slot, &[120000])

@@ -922,6 +922,7 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "percent-encoding",
+ "serde",
  "serde_json",
  "sha2",
  "tokenizers",
