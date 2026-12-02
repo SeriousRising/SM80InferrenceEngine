@@ -19,7 +19,7 @@ from report import BENCH, records, review_wave
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
 import jobs
-from packed_guard import BASE, CARDS, clock_stamp, operator_argv, telemetry_peaks, utc_ns
+from packed_guard import BASE, CARDS, check_prefill_time, clock_stamp, operator_argv, telemetry_peaks, utc_ns
 
 SERIES = LABEL = "dfly-kv-serving"
 ARMS = ("control-before", "candidate", "control-after")
@@ -215,11 +215,22 @@ def checked_wave(plan, directory, workload, service, instance, owner_bounds):
               and owner_bounds[0] <= send <= sent < done <= owner_bounds[1]
               and sample["send_monotonic_s"] == send / 1e9 and sample["done_monotonic_s"] == done / 1e9,
               "wave outside worker ownership or differs from socket timestamps")
+        check(sent / 1e9 <= sample["first_content_at"] <= done / 1e9,
+              "first content falls outside the socket read interval")
         row = rows[sample["response_id"]]
         resident = row["residency"]
         check(resident["clock"] == "monotonic_ns_since_trace_open", "unknown native residency clock")
-        lanes.append(dict(send_ns=send, first_content_ns=ceil(sample["first_content_at"] * 1e9), done_ns=done,
-                          resident_start_ns=resident["start_ns"], resident_end_ns=resident["end_ns"]))
+        lane = dict(send_ns=send, first_content_ns=ceil(sample["first_content_at"] * 1e9), done_ns=done,
+                    resident_start_ns=resident["start_ns"], resident_end_ns=resident["end_ns"])
+        if service["binary_sha256"] == plan["elf_sha256"]:
+            check_prefill_time(row, sample["http_ttft_content_s"])
+            tickets = row["prefill_forwards"]
+            tokens = case["prompt_tokens"]
+            check(row["prefill_step_rows"] == [tokens]
+                  and [(t["past"], t["rows"], t["head"]) for t in tickets] == [(0, tokens, "last")],
+                  "native prefill tickets differ from the frozen cold prompt")
+            lane["prefill_start_ns"] = tickets[0]["start_ns"]
+        lanes.append(lane)
         _, decode = BENCH.decode_trace(
             row, sample | {"prompt_ids_sha256": case["prompt_ids_sha256"]}, {"service": service, **instance})
         if service.get(FIELD):
@@ -241,7 +252,8 @@ def wave_clock(mark, label, instance, previous_end, last_owned, lanes, origin):
         check(begin <= lane["send_ns"] < lane["done_ns"] <= observed, "socket time lies outside its HTTP wave")
         # Full-prompt residency starts after submission and before first content. The client
         # reads the terminal native trace before it exits, including when SSE finishes earlier.
-        earliest = max(earliest, lane["send_ns"] - lane["resident_start_ns"])
+        first_native = lane.get("prefill_start_ns", lane["resident_start_ns"])
+        earliest = max(earliest, lane["send_ns"] - first_native)
         latest = min(latest, lane["first_content_ns"] - lane["resident_start_ns"],
                      observed - lane["resident_end_ns"])
     check(earliest <= latest, "native residency cannot fit its worker and HTTP wave on the same clock")

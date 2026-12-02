@@ -67,7 +67,7 @@ python3 -B "$bundle/launch.py" --series dfly-kv-serving \
 
 The controller can run that sealed series in an approved 9,525-second window with its existing authenticated incumbent launcher. Preserve the output directory through desktop replay and authenticated handback. The job budget is 8,760 seconds with a 61,440 MiB cap per card.
 
-Every measured request and the warmup must fit between launch of its HTTP client and readback of its native trace. Replay verifies that each worker can have one trace-open time consistent with all of its residency intervals and with the order of its HTTP waves.
+Every measured request and the warmup must fit between launch of its HTTP client and readback of its native trace. The client finishes sending before it reads first content. Every frozen cold prompt commits its final ticket before full-prompt residency begins. Replay reconciles those intervals across all the worker's requests using one trace-open time.
 
 For an approved window, pass the detached inventory digest recorded when the bundle was sealed.
 

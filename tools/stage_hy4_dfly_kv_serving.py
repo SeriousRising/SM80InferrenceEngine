@@ -14,8 +14,9 @@ sys.path.insert(0, str(SCRIPTS))
 from dfly_kv_archive import COMPONENT_INVENTORY, check, component, digest, read
 
 RUNTIME_TREE = "5b1037489b1b5f74b881072f43afbd8a7301ae15"
+RELEASE_SOURCE = "cd6a661999a83813b2f7bf3580b583987d2d131f"
 ELF_SHA256 = "9d18382c6f4a1ab672110b6ac8d958da58a36526203a25ed1313405344617363"
-GUARD_INVENTORY = "b4430e1a1a261ee8328c58c6e38eda9ac09dd10d4d8635677ae46c224876bdf5"
+GUARD_INVENTORY = "15b9276c3cb5e265a3b6b5fcbe6c32c3b178500292045e568e6d8813ebeaaae0"
 LAUNCH = "50f63426747253b284f1b9b2cab5a74785676e288dd0e884ce3ffe1039c819b6"
 FLANKS_INVENTORY = "c69e5da424ed41b2eb9ad799695e927e0a056df4d5f38f004987faf87cafe94d"
 FLANKS_REPORT = "47f26d31a316c3d6778c84367ccfe88bed3d81082edce01d94cfdfae0c4fe1de"
@@ -53,16 +54,16 @@ def git(*args):
 
 
 def stage(controller, elf, repeat, out):
-    revision = git("rev-parse", "HEAD")
-    check(git("rev-parse", "HEAD:runtime") == RUNTIME_TREE and not git("status", "--porcelain"),
-          "expected the clean, qualified DFly2 runtime")
+    operator_revision = git("rev-parse", "HEAD")
+    check(git("rev-parse", f"{RELEASE_SOURCE}:runtime") == RUNTIME_TREE and not git("status", "--porcelain"),
+          "expected the qualified DFly2 runtime and a clean operator checkout")
     check(not elf.samefile(repeat) and digest(elf) == digest(repeat) == ELF_SHA256 and elf.read_bytes()[:4] == b"\x7fELF",
           "independently built native ELFs differ")
     window = controller / ".local/window"
     original = window / "dfly-kv-backbone/payload"
     raw = window / "continued-qualification/dfly-backbone-component/component-j5_a_asz"
     flank_raw = window / "continued-qualification/flanks-owned-serial-q1/serial-q1-nlz0jjcm"
-    guard = window / "packed-consumer-native-r3"
+    guard = window / "packed-consumer-native-final"
     flanks = window / "flanked-serving-qualified-vm5/payload"
     guard_index = read(pinned(guard / "payload/inventory.json", GUARD_INVENTORY))
     flank_index = read(pinned(flanks / "inventory.json", FLANKS_INVENTORY))
@@ -125,6 +126,8 @@ def stage(controller, elf, repeat, out):
     for name in ("hy4_pins.json", "hy4_ordered_ihc_v1.json", "hy4_index_scores_v1.json",
                  "hy4_ordered_q1_shapes.json", "hy4_dfly_kv_v1.json"):
         package = f"runtime/src/package/{name}"
+        check(not git("diff", RELEASE_SOURCE, operator_revision, "--", package),
+              f"native package differs from the sealed runtime: {package}")
         copy(ROOT / package, serve / package)
     copy(elf, serve / "sm80-serve")
     for src, dest, key in (
@@ -146,9 +149,12 @@ def stage(controller, elf, repeat, out):
                                    "elf_sha256": digest(elf), "backbone_artifacts": old_plan["backbone_artifacts"]})
     archive = out / "source.tar"
     with archive.open("xb") as f:
-        subprocess.run(["git", "-C", ROOT, "archive", "--format=tar", revision], stdout=f, check=True)
+        subprocess.run(["git", "-C", ROOT, "archive", "--format=tar", RELEASE_SOURCE], stdout=f, check=True)
+    check(not git("diff", RELEASE_SOURCE, operator_revision, "--", "runtime/Cargo.lock"), "native Cargo lock differs")
     write(serve / "release.json", {
-        "controller_base": git("rev-parse", "HEAD^"), "source_commit": revision, "source_tree": git("rev-parse", "HEAD^{tree}"),
+        "controller_base": git("rev-parse", f"{RELEASE_SOURCE}^"),
+        "source_commit": RELEASE_SOURCE, "source_tree": git("rev-parse", f"{RELEASE_SOURCE}^{{tree}}"),
+        "operator_source_commit": operator_revision, "operator_source_tree": git("rev-parse", "HEAD^{tree}"),
         "runtime_tree": RUNTIME_TREE,
         "source_tar_sha256": digest(archive), "elf_sha256": digest(elf),
         "reproduced_elf_sha256": digest(repeat), "cargo_lock_sha256": digest(ROOT / "runtime/Cargo.lock"),
