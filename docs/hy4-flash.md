@@ -47,6 +47,15 @@ sm80-serve hy4 --profile B
 
 The profile commands print allocation plans. With real rank packages and their detached digests they also size the target weights, cache, startup scratch and steady-state workspace for each rank. Add `--fidelity --dfly2` to the build command to compile the ordered target operators and the GPU-1 draft. The draft pack includes a separate ABI manifest. Its loader validates the cubin against the detached digest and checks each kernel's parameter layout in the assembled ELF.
 
+The resident CLI accepts `--pp-split 21|22|23` and defaults to 22. Both package spans must match the chosen split. The three splits keep DFly2's five target KV and index layers on rank 1. Split 21 also places layer 21 and its Engram tables on rank 1. Export the matching detached packages from the pinned checkpoint.
+
+```sh
+python3 tools/export_package.py --kind hy4_flash --reference-weights \
+  --checkpoint "$HY4_CHECKPOINT" --pp-split 21 --output .local/hy4-split/split21
+```
+
+The manifest-backed dry plan checks each rank against a 64 GiB device budget and reports the modeled host allocations against the 104 GiB host budget. Execution checks currently available host and device bytes before loading. The physical ceiling calibration applies to split 22.
+
 ## Run a private serving check
 
 The following configuration selects the ordered target, a five-token ordered draft and the 16K × 16 profile. Obtain the three package digests from the trusted export and the cubin digest from the offline build receipt. The command prints the checked configuration. Append `--execute` during the reserved GPU window to bind the service on `127.0.0.1:18431`.
@@ -70,7 +79,37 @@ To measure startup, add `--startup-trace` with a fresh file path on the executio
 
 For a complete service comparison, the benchmark runner binds the PID and listener to the model, both manifests, tokenizer, kernel artifacts and arithmetic settings. The offline plan lists the required cells. A running service and its request traces supply actual timing, output tokens, acceptance and prefix hits. [Benchmark runner](../tools/bench_hy4.py)
 
+The normal startup flag `--hy4-parallel-routed-upload` hashes the owned routed code and scale batches before readiness. Use the same executable for both settings and record prelaunch file residency with each startup measurement. W16 Profile A reached external health in 875.49 s with serial upload and 441.92 s with the flag. Engram cache residency differed by 48.05 GB. Each arm reproduced all 32 independent cold32 IDs and all five short codes.
+
+For sampled launch timing, add `--hy4-cuda-profile NEW.jsonl` and record complete line offsets at idle before and after the request wave. Use separate fresh processes for unprofiled latency and traced launch timing. W16's from-startup Nsight Systems run on CMP exported zero CUDA kernels. [Native CUDA event collection](../experiments/hy4/cuda-profile.md)
+
+The W17 CUDA event run timed all 1,739 selected samples in its one- and two-request waves. In the two-request wave, ordered BF16 projections accounted for 396.43 ms of sampled prefill time on rank 0 and 399.06 ms on rank 1. During verification, expanding the gathered attention KV took 102.61 ms across 16 samples on rank 0 and 46.18 ms across eight samples on rank 1. Those sums identify optimization targets. Per-request throughput comes from the unprofiled HTTP arms.
+
+W18 measured six greedy Profile B requests for JSON square arrays with zero prefix entries. The stored cell label was `prose`. All six wire requests used the JSON lane of the concurrent workload. Median traced decode was 1.364 tokens/s, median end-to-end throughput was 1.136 tokens/s and median first content arrived in 10.58 s. The separate 16-request cold code wave returned every answer and joined every trace. Its peak was 14 complete prompts resident. With the revised admission wait in W20, all 16 cold 45-token prompts occupied separate slots for a common 29.769 s. The five-slot Profile A wave had a common interval of 6.274 s.
+
+On the 1M allocation, W18 served a fresh 14,000-token request and returned the exact needle at position 7,005. The stream reached first content after 2,273.70 s and EOS after 2,316.98 s. Native progress averaged 6.156 prompt tokens/s between the first and last recorded commits. Measure each full-depth request through the same normal HTTP path, preserving the rendered prompt IDs, raw SSE, cache usage, committed-token progress, answer and elapsed time for that depth.
+
+W21 served the identical 14K request on the 1M allocation with 80 ordered projection shapes enabled. It reproduced all 11 W18 IDs through EOS, the exact midpoint code and zero cached tokens. Time to first content was 696.57 s and stream wall time was 739.89 s. The last 4,784 prompt rows committed at 17.96 tokens/s. Run a fresh server from the same executable with only the selector varied to isolate its effect.
+
+W21 also served the cold 81K midpoint request on the same executable. The code `HY-C5BDBDD59A4F` appeared at zero-based token 40,504. The response contained 11 output tokens through EOS and reported zero cached tokens. First content took 5,300.26 s and stream completion took 5,343.68 s. Between the first 64 committed tokens and the final 81,000, the native rank-pair path advanced at 15.28 prompt tokens/s. The last 4,200 rows committed at 13.31 tokens/s. The 1M retrievals and full-slot context measurements remain open.
+
+The independent W22 component measurements use pairs of controlled index distributions at 14K, 244K and 1M contexts. On the 1M 64-row cases, a compact union used 2,076 positions per slab and a spread union used 65,440. Scoring took about 66 ms on either set. Projection took roughly 19 ms on the compact union and 465 ms on the spread union. A trained request's union distribution determines which comparison applies.
+
+The replacement scorer passed both-card checks for finite and exceptional BF16 inputs, masked groups and final selector IDs where the live scores were finite. At 1M, score followed by selection took 42.97 and 43.24 ms per card on the compact input. The per-arm reports retain the raw score, live-dot and ID comparisons. Exceptional cases with nonfinite scores check arithmetic and path selection. [Scorer qualification](../kernels/hy4_index_scores_cuda/README.md)
+
+For the trained KV trace, match the 80-shape projection selection and full wire body used in the W21 calibration. The older 19-shape run admitted the 14K prompt but exceeded its 1,200 s client timeout before first content. The normal and sampled arms each need enough time to return the complete stream. Read stage times and union lengths only from a completed sampled request joined to the process and exact output IDs.
+
+For parallel prefill, add `--pp-overlap-prefill` on an allocation with at least two resident slots. Adjacent chunks on distinct slots can run on different pipeline ranks. Full cache hits and chunks containing an interior retained-prefix cut use the serial path. Each request's round trace carries the committed widths, host time through commit, and its own dispatch counts. Compare per-request output and total unprofiled HTTP wall time with this flag disabled and enabled.
+
+W19 measured the single-query KV expansion and ordered prefill projection on both cards. Its 17 timed single-query cases compared the full gather, expansion and strict attention step as well as expansion alone. Its 61 added projection shapes met the timing threshold in all eight alternating pairs on both cards, including dequantization for FP8 inputs. The 19 original shapes retain their W18 card-0 results. For matched service measurements, record the live manifest, cubin and selection digests on each request together with the complete token sequence. The shared benchmark reader now rejects conflicting selections and marks a request with a missing enabled selection incomplete.
+
+For singleton verification, the target head and ordered iHC packs have separate identities. A selected head runs on one BF16 activation row and produces a full FP32 vocabulary row on rank 1. A selected iHC pack uses 36 extra bytes of scratch per rank for the eligible single-row target calls. Each request trace identifies the loaded packs. The Phase 2 checker compares the process arguments with the frozen identities before joining the traces. The offline analyzer can retain output parity for a request whose selected pack identity is missing while leaving its performance comparison incomplete.
+
 ## Qualify attention and concurrent requests
+
+For W20’s cold four-token C1 workload, six untraced requests per policy took a median 5.557 s in plain mode and 5.850 s with serial Q1. The matching traced requests took 5.571 s and 5.837 s. Each of the 36 traced target forwards selected 16 experts per layer. The source-tensor inventory for those selections totals 5,806,175,264 bytes on rank 0 and 5,856,933,844 on rank 1 at each observed position. Hardware DRAM and L2 byte counters remain unavailable on these CMP devices.
+
+When the ordered expert pack is selected, collect the raw HTTP run with `--execute` and join its native round trace with `--analyze`. A successful raw capture records dispatch counts as missing until this join. Each native request reports the prefill widths that used the pack and the observed launch counts on both ranks. An empty list records zero launches. The analyzer checks the counts against the pipeline split and uncached prompt length.
 
 The ordered target supports `--hy4-ordered-prefill` for multirow attention and `--hy4-strict-q1` for one-row attention. `--hy4-reuse-kv-prefill` also enables ordered prefill and reuses a projection across queries in an ordinary multirow prefill ticket. Install both the faithful and reusable-KV packs. Batched verification uses the ordered verifier selected for its ticket. The single-query and reuse options can be combined. [Kernel build and test commands](../kernels/hy4_prefill_cuda/README.md)
 
