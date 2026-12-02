@@ -18,10 +18,10 @@ The versioned operator package wraps [the Pack32 runner](pack32_serving.py) in t
 
 The runner retains raw per-request streams, native target decisions, rank-local launch counts, slot residency, time to first content, and host wall times. Paired round time is recorded once per group. The router contract supplies the active cohort size of 16 experts per layer per physical singleton call. The sealed cold32 oracle includes all 32 IDs through EOS. Both policies compare exact output, finish reason and target decisions across their own three arms. HTTP serving timings and full-model device efficiency remain unmeasured for Pack32. Datacenter CUPTI hardware counters are unsupported on this CMP rig. [Profiler observations](normal-profiling.md)
 
-Use the pinned `operator-v1` bundle produced with the matching serving ELF. The operator command below needs an approved 8,400-second pause. The guard lists 8,215 seconds for the full job and restoration caps. The 7,450-second job cap includes six 1,200-second arms. Each arm permits up to 900 seconds for startup and up to 100 seconds for any wave within the arm cap.
+Use the reviewed Pack32 operator bundle with the matching serving ELF. The guard checks the 8,400-second reservation before takeover. The job has 7,450 seconds for six 1,200-second arms and their supervision. Each arm permits up to 900 seconds for startup and up to 100 seconds per wave within the arm cap. A supervisor timeout makes that repetition incomplete even when the client has already saved its response.
 
 ```sh
-cd "$PACK32_OPERATOR_V1"
+cd "$PACK32_OPERATOR"
 sha256sum -c inventory.sha256
 python3 -B launch.py --series pack32-serving --execute \
   --launcher /home/charrison/SM80InferrenceEngine/.local/deploy/serve-18420.sh \

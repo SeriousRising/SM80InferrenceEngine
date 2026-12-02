@@ -197,13 +197,18 @@ def live(plan, expected, policy, argv, out, cards):
 
 
 def measured(wave, name):
+    failed = wave / "incomplete.json"
+    if failed.is_file():
+        raise ValueError(f"wave supervisor recorded failure: {read(failed)['error']}")
     report, receiver = read(wave / "run.json"), read(wave / "receiver.json")
     trace_path = wave / "rounds.jsonl"
     trace_sha = digest(trace_path)
-    native_rows = {r["response_id"]: r for r in lines(trace_path)}
+    rows = lines(trace_path)
+    native_rows = {r["response_id"]: r for r in rows}
     samples = report["samples"]
     check(report["passed"] and len(samples) == (2 if name == "c2" else 1)
-          and all(s["cached_tokens"] == 0 for s in samples) and len(native_rows) == len(samples)
+          and all(s["cached_tokens"] == 0 for s in samples) and len(rows) == len(native_rows) == len(samples)
+          and set(native_rows) == {sample["response_id"] for sample in samples}
           and receiver["trace_sha256"] == trace_sha,
           "incomplete or non-cold HTTP wave")
     residency = BENCH.residency_overlap([
@@ -267,6 +272,37 @@ def compare(run):
         datacenter_cupti="unsupported on the qualified CMP 170HX rig; hardware counters unmeasured")
 
 
+def active_window(run):
+    payload = ROOT.parents[1]
+    work = payload.parent
+    leg = run.parent
+    name = "pack32-serving"
+    check(run == work / "run" / name and not any(
+        (leg / marker).exists() for marker in ("cleanup.json", "restored.json", name + "-exit.json")),
+        "execution requires a fresh leg of the active Pack32 acquisition")
+    guard_pid = os.getppid()
+    argv = (Path("/proc") / str(guard_pid) / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    guard = os.fsencode(payload / "remote.py")
+    check(len(argv) >= 3 and argv[2] == guard, "only the running W22 guard can execute this leg")
+    args = list(map(os.fsdecode, argv[3:]))
+    selected = read(leg / "selection.json")
+    series = read(payload / "jobs.json")["series"][name]
+    check(flag(args, "--series") == name and Path(flag(args, "--work")) == work
+          and flag(args, "--manifest-sha") == digest(payload / "inventory.json")
+          and selected["series"] == name and selected["remote"] is True and selected["jobs"] == series["rows"]
+          and selected["pause_seconds"] == int(flag(args, "--pause-seconds"))
+          and selected["pause_seconds"] >= series["minimum_pause_seconds"],
+          "guard selection, payload or pause budget differs from the current acquisition")
+    owner = Path(f"/run/user/{os.getuid()}/hy4-vm131-qualified-followups.lock").stat()
+    lock_id = f"{os.major(owner.st_dev):02x}:{os.minor(owner.st_dev):02x}:{owner.st_ino}"
+    check(any(fields[1:6] == ["FLOCK", "ADVISORY", "WRITE", str(guard_pid), lock_id]
+              for fields in map(str.split, Path("/proc/locks").read_text().splitlines())),
+          "the parent guard does not hold the VM131 lock")
+    check(read(leg / "takeover.json")["snapshot_sha256"] == digest(leg / "predecessor.json")
+          and read(leg / "predecessor.json")["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+          "takeover does not match this boot and predecessor")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path)
@@ -289,9 +325,7 @@ def main():
     plan, selected = seal(args.plan, args.plan_sha256)
     run = args.run.resolve()
     if args.execute:
-        taken, prior = run.parent / "takeover.json", run.parent / "predecessor.json"
-        check(taken.is_file() and read(taken)["snapshot_sha256"] == digest(prior),
-              "execution requires the approved guard and the pinned takeover receipt")
+        active_window(run)
     run.mkdir(mode=0o700)
     (run / "requests").mkdir()
     inputs = w17.load_inputs(plan, BENCH)
