@@ -6,7 +6,7 @@ import statistics
 
 import numpy as np
 
-from cases import CANARY, E, GOLD, GUARD, PROJECTIONS, SYMBOL, TOP, W, exact, load_layer
+from cases import CANARY, E, GOLD, GUARD, RESIDUAL_NAMES, SYMBOL, TOP, W, exact, load_layer
 from kernels.hy4_prefill_cuda.w9 import event_pair
 from tools.test_hy4_mla_device import Device
 
@@ -76,14 +76,19 @@ def device_planes(dev, root, layer):
     return resident
 
 
-def measure(dev, events, jobs, warmup, repeat):
+def measure(dev, events, jobs, warmup, repeat, outputs):
     begin, end = events
     order = tuple(jobs)
-    pairs = []
+    warmups, pairs = [], []
+    prepared = [(stage, buffer, expected, np.bitwise_not(expected))
+                for stage, buffer, expected in outputs]
     for i in range(warmup + repeat):
         turn = order if (i + dev.ordinal) % 2 == 0 else order[::-1]
-        pair = {}
+        pair = dict(order=turn, ms={}, readbacks={})
+        (warmups if i < warmup else pairs).append(pair)
         for name in turn:
+            for _, buffer, _, poison in prepared:
+                buffer.write(poison)
             dev.driver.check(dev.lib.cuEventRecord(begin, None))
             for run in jobs[name]:
                 run()
@@ -93,14 +98,22 @@ def measure(dev, events, jobs, warmup, repeat):
             dev.driver.check(dev.lib.cuEventElapsedTime(C.byref(elapsed), begin, end))
             if elapsed.value <= 0 or not math.isfinite(elapsed.value):
                 raise ValueError("invalid CUDA event interval")
-            pair[name] = elapsed.value
-        if i >= warmup:
-            pairs.append(dict(order=turn, ms=pair))
+            pair["ms"][name] = elapsed.value
+            checks = pair["readbacks"][name] = {}
+            for stage, buffer, expected, _ in prepared:
+                try:
+                    actual = buffer.read(stage)
+                except (ValueError, AssertionError) as exc:
+                    checks[stage] = {"error": str(exc)}
+                    return dict(passed=False, warmups=warmups, samples=pairs)
+                checks[stage] = word_diff(actual, expected)
+                if checks[stage]["different"]:
+                    return dict(passed=False, warmups=warmups, samples=pairs)
     summary = {}
     for name in order:
         scores = [p["ms"][name] for p in pairs]
         summary[name] = dict(median_ms=statistics.median(scores), min_ms=min(scores), max_ms=max(scores))
-    return dict(samples=pairs, **summary)
+    return dict(passed=True, warmups=warmups, samples=pairs, **summary)
 
 
 def word_diff(actual, expected):
@@ -109,7 +122,23 @@ def word_diff(actual, expected):
     return dict(words=actual.size, different=different.size, first=first)
 
 
-def run_case(dev, events, spec, planes, a, warmup, repeat):
+def residual_jobs(dev, weights, a, reduced):
+    if a["ids"].shape != (1, TOP):
+        raise ValueError("expected one row for the residual comparison")
+    shared, post, skip = (dev.write(a[key], a[key].dtype) for key in
+                          ("shared_act", "ffn_post", "ffn_residual"))
+    block = Guarded(dev, a["joined"].shape, "u2")
+    streams = Guarded(dev, a["layer_streams"].shape, "u2")
+    routed_post, shared_down, gain = weights
+    return (
+        ("joined", launch(dev, "hy4_fidelity_output", 2 * W // 32, 1, reduced, shared,
+                          routed_post, shared_down, block.ptr, 1), block),
+        ("output", launch(dev, "hy4_ordered_norm", 1, 1, block.ptr, gain, block.ptr, 2 * W), block),
+        ("layer_streams", launch(dev, "hy4_ihc_post", 1, 4, post, block.ptr, skip, streams.ptr), streams),
+    )
+
+
+def run_case(dev, events, spec, planes, a, warmup, repeat, residual_weights=None):
     active = {}
     inputs = ["pre", "ids", "weights"]
     prefix = "prefix_ids" in a
@@ -141,6 +170,7 @@ def run_case(dev, events, spec, planes, a, warmup, repeat):
                         ptr["gate"], pairs * W, 1)
     reduce = launch(dev, "hy4_reduce", (rows * W + 255) // 256, 1,
                     ptr["up"], ptr["weights"], ptr["reduce"], rows)
+    finish = residual_jobs(dev, residual_weights, a, ptr["reduce"]) if spec.get("residual") else ()
     checks, control = {}, {}
     for kind, symbol, tile in (("control", "hy4_fidelity_expert", 32), ("candidate", SYMBOL, 64)):
         def project(name, x, dst, top):
@@ -157,11 +187,12 @@ def run_case(dev, events, spec, planes, a, warmup, repeat):
         for count in count_jobs:
             count()
         exact(counts.read("counts"), expected_counts, spec["name"] + " count saturation")
-        for name, stage, buf in zip(GOLD, run[-5:], ("gate", "up", "gate", "up", "reduce"), strict=True):
-            if name == "down":
-                active[buf].poison()
+        stages = zip(GOLD, run[-5:], (active[name] for name in ("gate", "up", "gate", "up", "reduce")), strict=True)
+        for name, stage, buf in (*stages, *finish):
+            if name in ("down", "joined", "layer_streams"):
+                buf.poison()
             stage()
-            actual = active[buf].read(name)
+            actual = buf.read(name)
             eager[name] = word_diff(actual, a[name])
             if kind == "control":
                 control[name] = actual
@@ -177,12 +208,21 @@ def run_case(dev, events, spec, planes, a, warmup, repeat):
     times = {}
     passed = all(r["different"] == 0 for scope in checks.values() for r in scope.values())
     if repeat and passed:
+        # The full chain leaves the activation in gate and the down projection in up.
+        # Project-only intervals have one destination and down reads a frozen activation.
+        outputs = {
+            "routed": [("act", active["gate"], a["act"]), ("down", active["up"], a["down"]),
+                       ("reduce", active["reduce"], a["reduce"])],
+            "gate_full_grid": [("gate", active["gate"], a["gate"])],
+            "up_full_grid": [("up", active["up"], a["up"])],
+            "down_full_grid": [("down", active["up"], a["down"])],
+        }
         for scope in jobs["control"]:
-            times[scope] = measure(dev, events, {k: v[scope] for k, v in jobs.items()}, warmup, repeat)
-        for kind, schedule in jobs.items():
-            for submit in schedule["routed"]:
-                submit()
-            exact(active["reduce"].read("after timing"), a["reduce"], kind + " after event pass")
+            times[scope] = measure(dev, events, {k: v[scope] for k, v in jobs.items()},
+                                   warmup, repeat, outputs[scope])
+            if not times[scope]["passed"]:
+                passed = False
+                break
         exact(fixed_act.read("frozen down input"), a["act"], "frozen down input unchanged")
     for name in inputs:
         exact(active[name].read(name), a[name], name + " unchanged")
@@ -194,8 +234,12 @@ def run_case(dev, events, spec, planes, a, warmup, repeat):
 
 def run_gpu(args, specs, control_names, control_manifest_sha256):
     pins = {args.control: control_manifest_sha256, args.release / "candidate": args.candidate_sha256}
+    if args.residual_pack:
+        pins[args.residual_pack] = args.residual_sha256
     dev = Device(args.device, args.control, manifest_pins=pins)
     dev.packs = [(args.control, control_names), (args.release / "candidate", (SYMBOL,))]
+    if args.residual_pack:
+        dev.packs.append((args.residual_pack, RESIDUAL_NAMES))
     with dev, event_pair(dev) as events:
         lib = dev.lib
         lib.cuDeviceGetPCIBusId.argtypes = [C.c_char_p, C.c_int, C.c_int]
@@ -211,19 +255,30 @@ def run_gpu(args, specs, control_names, control_manifest_sha256):
             if observed != dict(registers=want["registers"], smem_bytes=want["smem_bytes"], local_bytes=0):
                 raise ValueError(f"{name}: loaded SM80 resource usage differs from the release")
             resources[name] = observed
-        print(json.dumps(dict(ordinal=args.device, device_pci=pci.value.decode(), sm=80,
-                              control_fidelity_sha256=control_names["hy4_fidelity_expert"],
-                              candidate_manifest_sha256=args.candidate_sha256,
-                              fixtures_sha256=args.fixtures_sha256, resources=resources)), flush=True)
+        header = dict(ordinal=args.device, device_pci=pci.value.decode(), sm=80,
+                      control_fidelity_sha256=control_names["hy4_fidelity_expert"],
+                      candidate_manifest_sha256=args.candidate_sha256,
+                      fixtures_sha256=args.fixtures_sha256, resources=resources)
+        if args.residual_pack:
+            header.update(residual_manifest_sha256=args.residual_sha256,
+                          l2_bytes=dev.driver.device_attribute(dev.device, 38))
+        print(json.dumps(header), flush=True)
         failed = []
         for layer in sorted({s["layer"] for s in specs}):
             with dev.scope():
                 weight = device_planes(dev, args.fixtures, layer)
+                residual_weights = None
+                if args.residual_pack:
+                    with np.load(args.fixtures / f"layer-{layer}" / "residual.npz", allow_pickle=False) as a:
+                        residual_weights = [dev.write(a[key], "u2") for key in ("routed_post", "shared_down", "gain")]
                 for spec in (s for s in specs if s["layer"] == layer):
                     with dev.scope(), np.load(args.fixtures / spec["file"], allow_pickle=False) as a:
                         repeat = args.repeat if spec["rows"] in (3, 36, 45, 64) and spec["name"] in (
                             "L31-m3", "L19-m36", "L1-m45", "L1-m64") else 0
-                        result = run_case(dev, events, spec, weight, a, args.warmup, repeat)
+                        if spec.get("residual"):
+                            exact(a["ids"], np.asarray([spec["selected_ids"]], "i4"), "selected expert IDs")
+                            repeat = args.repeat
+                        result = run_case(dev, events, spec, weight, a, args.warmup, repeat, residual_weights)
                     print(json.dumps(result), flush=True)
                     if not result["passed"]:
                         failed.append(spec["name"])

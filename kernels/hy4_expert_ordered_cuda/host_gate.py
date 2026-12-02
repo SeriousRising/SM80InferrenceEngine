@@ -74,9 +74,13 @@ def run_host(binary, root, specs):
     host.restype = None
     for layer in sorted({s["layer"] for s in specs}):
         ids, planes = load_layer(root, layer)
+        residual = root / f"layer-{layer}" / "residual.npz"
         for spec in (s for s in specs if s["layer"] == layer):
             with np.load(root / spec["file"], allow_pickle=False) as a:
                 actual = chain(host, ids, planes, a)
+                if spec.get("residual"):
+                    with np.load(residual, allow_pickle=False) as weights:
+                        actual.update(residual_host(a, weights, actual["reduce"]))
                 checks = {name: exact(value, a[name], f"{spec['name']} {name}") for name, value in actual.items()}
                 if "prefix_ids" in a:
                     wrong = chain(host, ids, planes, a, logical=False, gate_only=True)
@@ -85,3 +89,20 @@ def run_host(binary, root, specs):
                         raise ValueError("the logical singleton negative control did not diverge")
                     checks["without_logical_prefix_changed_gate_words"] = wrong_words
             print(json.dumps(dict(spec, checks=checks, passed=True)), flush=True)
+
+
+def residual_host(case, weights, reduced):
+    import torch
+    from kernels.hy4_moe_cuda.checkpoint_case import canonical_linear
+    from tools._cuda_test_common import bf16_bits_to_f32_np as f32, f32_to_bf16_bits_np as bf16
+
+    routed = canonical_linear(f32(reduced), f32(weights["routed_post"]))
+    shared = canonical_linear(f32(case["shared_act"]), f32(weights["shared_down"]))
+    joined = bf16(routed + shared)
+    operand = torch.from_numpy(f32(joined))
+    inv = torch.rsqrt(operand.square().mean(-1, keepdim=True) + 1e-5)
+    block = bf16(f32(bf16((operand * inv).numpy())) * f32(weights["gain"]))
+    residual = f32(case["ffn_residual"]).reshape(1, 4, -1)
+    scaled = case["ffn_post"][:, :, None] * f32(block)[:, None, :]
+    streams = bf16(scaled + residual).reshape(case["layer_streams"].shape)
+    return dict(joined=joined, output=block, layer_streams=streams)

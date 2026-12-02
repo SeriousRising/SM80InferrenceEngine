@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
 
-from cases import PINS, SYMBOL, load_fixtures, prepare, sha, verify
+from cases import PINS, RESIDUAL_NAMES, SYMBOL, load_fixtures, prepare, sha, verify
 from tools._cuda_test_common import parse_ptxas_v, verify_ptxas
 
 MODE_ARGS = ("build", "prepare", "host", "execute")
@@ -80,6 +80,20 @@ def check_candidate(release, digest, control):
     verify(path.parent / spec["cubin"], spec["sha256"])
 
 
+def check_residual_pack(path, pin):
+    verify(path / "manifest.json", pin)
+    spec = json.loads((path / "manifest.json").read_bytes())
+    if (spec["format"] != "sm80-cuda-kernels/v1" or
+            spec["target"] != {"backend": "cuda", "architecture": 80, "warp_size": 32} or
+            tuple(kernel["name"] for kernel in spec["kernels"]) != RESIDUAL_NAMES):
+        raise ValueError("unexpected singleton residual pack")
+    for kernel in spec["kernels"]:
+        image = path / kernel["cubin"]
+        if not image.resolve().is_relative_to(path.resolve()):
+            raise ValueError("residual image escaped its pack")
+        verify(image, kernel["sha256"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -92,6 +106,8 @@ def main():
     parser.add_argument("--fixtures", type=Path)
     parser.add_argument("--fixtures-sha256")
     parser.add_argument("--candidate-sha256")
+    parser.add_argument("--residual-pack", type=Path)
+    parser.add_argument("--residual-sha256")
     parser.add_argument("--nvcc", default=os.environ.get("NVCC", "nvcc"))
     parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"))
     parser.add_argument("--device", type=int, choices=(0, 1), default=0)
@@ -127,12 +143,20 @@ def main():
         parser.error("use --repeat 0 for parity or 5..100 event pairs and --warmup 1..30")
     control = control_manifest(args.control)
     check_candidate(args.release, args.candidate_sha256, control)
+    residual = any(s.get("residual") for s in specs)
+    if (bool(args.residual_pack), bool(args.residual_sha256)) != (residual, residual):
+        parser.error("singleton residual cases require the pinned --residual-pack and --residual-sha256")
+    if residual:
+        check_residual_pack(args.residual_pack, args.residual_sha256)
     from gpu_gate import run_gpu
     if args.preflight:
-        print(json.dumps(dict(preflight_passed=True, device_executed=False, device=args.device,
-                              cases=[s["name"] for s in specs], repeat=args.repeat,
-                              control_sha256=CONTROL_MANIFEST, candidate_sha256=args.candidate_sha256,
-                              fixtures_sha256=args.fixtures_sha256)))
+        report = dict(preflight_passed=True, device_executed=False, device=args.device,
+                      cases=[s["name"] for s in specs], repeat=args.repeat,
+                      control_sha256=CONTROL_MANIFEST, candidate_sha256=args.candidate_sha256,
+                      fixtures_sha256=args.fixtures_sha256)
+        if residual:
+            report["residual_sha256"] = args.residual_sha256
+        print(json.dumps(report))
         return
     run_gpu(args, specs, {s["name"]: s["sha256"] for s in control}, CONTROL_MANIFEST)
 

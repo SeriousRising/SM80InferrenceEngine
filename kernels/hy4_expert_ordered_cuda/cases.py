@@ -29,6 +29,7 @@ SYMBOL = "hy4_ordered_expert_n64_v1"
 W, TOP, E, CHUNK = 1536, 16, 512, 96
 PROJECTIONS = ("gate", "up", "down")
 GOLD = ("gate", "up", "act", "down", "reduce")
+RESIDUAL_NAMES = ("hy4_ordered_norm", "hy4_ihc_post")
 GUARD = 64
 CANARY = 0xA5
 
@@ -92,10 +93,17 @@ def read_case(path, pin):
     return case, arrays
 
 
-def variants(path, pin):
+def variants(path, pin, *, singleton_residual=False):
     case, arrays = read_case(ROOT / path, pin)
     name, layer = Path(path).stem, case["layer"]
     name = {19: "L19-m36", 31: "L31-m3"}.get(layer, name)
+    if singleton_residual:
+        if len(arrays["ids"]) != 1:
+            raise ValueError("residual witnesses require independent Q1 operands")
+        for key, dtype, width in (("shared_act", "u2", W), ("ffn_post", "f4", 4),
+                                  ("joined", "u2", W * 2), ("output", "u2", W * 2),
+                                  ("ffn_residual", "u2", W * 8), ("layer_streams", "u2", W * 8)):
+            arrays[key] = np.asarray(case[key], dtype).reshape(1, width)
     yield name, layer, pin, arrays
     if name == "L4-scheduled-89":
         reverse = {k: a[::-1].copy() for k, a in arrays.items()}
@@ -144,7 +152,7 @@ def build_layer(out, weights, layer, union):
     return {str(p.relative_to(out)): sha(p) for p in sorted(path.iterdir())}
 
 
-def prepare(out, checkpoint):
+def prepare(out, checkpoint, sealed=None, *, singleton_residual=False):
     from tools.hy4_reference_identity import VerifiedShards, release_shards
     from tools.hy4_reference_weights import Checkpoint
 
@@ -153,8 +161,8 @@ def prepare(out, checkpoint):
     if not weights.pinned_metadata:
         raise ValueError("expected pinned Hy4 checkpoint metadata")
     staged, layers, files = [], {}, {}
-    for path, pin in SEALED:
-        for name, layer, src, data in variants(path, pin):
+    for path, pin in SEALED if sealed is None else sealed:
+        for name, layer, src, data in variants(path, pin, singleton_residual=singleton_residual):
             file = out / (name + ".npz")
             np.savez(file, **data)
             files[file.name] = sha(file)
@@ -165,12 +173,23 @@ def prepare(out, checkpoint):
             staged.append(dict(name=name, layer=layer, case_sha256=src, file=file.name,
                                rows=len(data["ids"]), logical_rows=len(ids), distinct=len(active),
                                singleton=int(np.sum(counts[active] == 1))))
+            if singleton_residual:
+                staged[-1].update(residual=True, selected_ids=data["ids"][0].tolist())
     pins = release_shards()
-    present = (f"model-experts-L{layer:02}.safetensors" for layer in sorted(layers))
-    verified = VerifiedShards(weights.root, {s: pins[s] for s in present})
+    residual_keys = ("routed_expert_up_proj.weight", "shared_experts.down_proj.weight", "combine_output_norm.weight")
+    residual_names = {layer: [f"model.layers.{layer}.mlp.{key}" for key in residual_keys] for layer in layers}
+    present = {f"model-experts-L{layer:02}.safetensors" for layer in layers}
+    if singleton_residual:
+        present.update(weights.weight_map[key] for names in residual_names.values() for key in names)
+    verified = VerifiedShards(weights.root, {s: pins[s] for s in sorted(present)})
     weights._unverified_bytes = verified.read
     for layer, experts in sorted(layers.items()):
         files.update(build_layer(out, weights, layer, np.asarray(sorted(experts), "i4")))
+        if singleton_residual:
+            file = out / f"layer-{layer}" / "residual.npz"
+            np.savez(file, **{short: weights.raw(key) for short, key in
+                              zip(("routed_post", "shared_down", "gain"), residual_names[layer], strict=True)})
+            files[str(file.relative_to(out))] = sha(file)
     report = dict(schema="hy4-ordered-expert-fixtures-v1", checkpoint=weights.metadata_revision,
                   shards=verified.pins, files=files, cases=staged)
     (out / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")
