@@ -87,6 +87,14 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
             let ordered = config.memory_plan(&layout, [74, 74]).unwrap();
             assert_eq!(ordered[0], plan[0]);
             let ihc = config.memory_plan_with_ihc(&layout, [74, 74], true).unwrap();
+            let packed = config.memory_plan_with_prefill_transport(&layout, [74, 74], true, true).unwrap();
+            let packed_bytes = 19_200 * if rows == 64 { 64 } else { 512 };
+            for rank in 0..2 {
+                let device = packed_bytes + if rank == 0 { 4 } else { 0 };
+                assert_eq!(packed[rank].workspaces, ihc[rank].workspaces + device);
+                assert_eq!(packed[rank].peak, ihc[rank].peak + device);
+                assert_eq!(packed[rank].host_pinned, ihc[rank].host_pinned + if rank == 0 { 4 } else { 0 });
+            }
             for (rank, (baseline, selected)) in ordered.into_iter().zip(ihc).enumerate() {
                 let draft = [0, draft_bytes][rank];
                 let limit = baseline.with_draft(draft).unwrap().1;

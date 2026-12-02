@@ -18,6 +18,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --pp-pipeline                 overlap rank 0 of request B with rank 1 of A during decode/verify
                               (default for A and B); --no-pp-pipeline dispatches each slot serially
 --pp-overlap-prefill          overlap prefill chunks from adjacent requests on distinct slots (default off)
+--hy4-pp-prefill-lossless FILE  use the qualified SM80 residual cubin for prefill handoffs (default off)
 --prefill-chunk N             maximum input rows per prefill step (default 64)
 --prefill-dequant-cache-mib N retain up to N MiB per rank of expanded FP8 attention weights
                               for multirow prefill (default 0, requires both rank manifests)
@@ -211,6 +212,7 @@ pub(super) struct Options {
     pub projection_q1: Option<crate::executor::hy4_resident::ProjectionQ1Source>,
     pub ordered_head: Option<crate::executor::hy4_resident::OrderedHeadSingletonSource>,
     pub index_scores: Option<crate::executor::hy4_resident::IndexScoresSource>,
+    pub pp_prefill: Option<crate::executor::hy4_resident::PpPrefillSource>,
     pub ordered_ihc: Option<crate::executor::hy4_resident::ordered_ihc::OrderedIhcSource>,
     pub q1_expand: Option<crate::executor::hy4_resident::Q1ExpandSource>,
     pub ordered_expert_prefill: Option<crate::executor::hy4_resident::OrderedExpertPrefillSource>,
@@ -323,6 +325,7 @@ impl Options {
         let mut correction_graph = false;
         let mut ordered_ihc = None;
         let mut index_scores = None;
+        let mut pp_prefill = None;
         let mut reuse_kv_prefill = false;
         let mut strict_q1 = false;
         let mut q1_expand = None;
@@ -364,6 +367,11 @@ impl Options {
             match flag.as_str() {
                 "--hy4-tiled-prefill" => tiled_prefill = true,
                 "--hy4-ordered-prefill" => ordered_prefill = true,
+                "--hy4-pp-prefill-lossless" => {
+                    if pp_prefill.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-pp-prefill-lossless at most once".into());
+                    }
+                }
                 "--hy4-index-scores-v1" => {
                     if index_scores.replace(PathBuf::from(value()?)).is_some() {
                         return Err("supply --hy4-index-scores-v1 at most once".into());
@@ -765,6 +773,9 @@ impl Options {
                 );
             }
         };
+        let pp_prefill = pp_prefill
+            .map(|path| crate::executor::hy4_resident::PpPrefillSource::open(&path))
+            .transpose()?;
         serve.max_batch = profile.batch;
         serve.resident_slots = Some(profile.slots);
         serve.max_context = profile.context;
@@ -779,6 +790,7 @@ impl Options {
             ordered_head,
             ordered_ihc,
             index_scores,
+            pp_prefill,
             q1_expand,
             ordered_expert_prefill,
             strict_q1,

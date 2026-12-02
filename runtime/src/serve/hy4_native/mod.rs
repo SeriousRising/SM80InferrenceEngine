@@ -17,7 +17,7 @@ use super::openai::parse_chat_request_with_format;
 use super::{Hy4Tokenizer, Server, Tokenizer};
 use crate::execution_package::hy4::ReferencePackage;
 use crate::executor::hy4::{EOS, RopePhaseCache};
-use crate::executor::hy4_resident::{HeadRows, PairedForward, ResidentTarget};
+use crate::executor::hy4_resident::{HeadRows, PairedForward, PrefillHandoff, ResidentTarget};
 use crate::executor::sample::Sampling;
 use crate::host_tensors::MappedFile;
 use crate::hy4_cache::{CacheIo, CacheLayout, CacheStore, Committed, CopyOp, TargetPlan, Ticket};
@@ -72,6 +72,14 @@ impl Target for Device<'_> {
             return self.target.forward_independent_q1_scoped(plan, head, enter);
         }
         self.target.forward_scoped(plan, head, enter)
+    }
+    fn forward_prefill<G>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        head: HeadRows,
+        enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<(Vec<f32>, Option<PrefillHandoff>), String> {
+        self.target.forward_prefill_scoped(plan, head, enter)
     }
     fn forward_pair<G>(
         &mut self,
@@ -201,7 +209,7 @@ fn validate_request(
     })
     .map_err(|e| e.to_string())?;
     Ok(
-        json!({"prompt_tokens":ids.len(),"max_tokens":budget,"stream":req.stream,
+        json!({"prompt_tokens":ids.len(),"prompt_ids_sha256":trace::prompt_ids_sha256(&ids),"max_tokens":budget,"stream":req.stream,
         "reasoning":req.thinking,"sampling":if req.sampling.is_greedy() {"greedy"} else {"sampled"},
         "sampling_parameters":trace::sampling_parameters(&req.sampling, drafts > 0 && budget > 1),
         "declared_tools":req.tools.len(),"generation_executed":false}),
@@ -257,6 +265,9 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
             identity["prefill_dequant_cache_mib"] = config.prefill_dequant_cache_mib.into();
         }
         options.ordered_prefill.record(&mut identity);
+        if let Some(source) = &options.pp_prefill {
+            identity["pp_prefill_lossless"] = source.identity(options.prefill_chunk);
+        }
         if let Some(source) = &options.index_scores {
             identity["index_scores_v1"] = source.identity();
         }
@@ -354,7 +365,9 @@ fn start(
     let memory = options
         .resident
         .as_ref()
-        .map(|config| config.memory_plan_with_ihc(&layout, [74, 74], options.ordered_ihc.is_some()))
+        .map(|config| config.memory_plan_with_prefill_transport(
+            &layout, [74, 74], options.ordered_ihc.is_some(), options.pp_prefill.is_some(),
+        ))
         .transpose()?;
     let (draft_memory, draft_pack) = if let Some(draft) = &options.draft {
         let _scope = startup::scope("dfly2");
@@ -503,6 +516,11 @@ fn start(
         });
     }
     options.ordered_prefill.record(&mut plan);
+    let pp_prefill_identity = options.pp_prefill.as_ref()
+        .map(|source| source.identity(layout.max_stage_rows()));
+    if let Some(identity) = &pp_prefill_identity {
+        plan["pp_prefill_lossless"] = identity.clone();
+    }
     let index_scores_identity = options.index_scores.as_ref().map(|s| s.identity());
     if let Some(identity) = &index_scores_identity {
         plan["index_scores_v1"] = identity.clone();
@@ -575,6 +593,7 @@ fn start(
                         ("dfly_correction_graph", graph_identity.as_ref()),
                         ("ordered_ihc", ihc_identity.as_ref()),
                         ("index_scores_v1", index_scores_identity.as_ref()),
+                        ("pp_prefill_lossless", pp_prefill_identity.as_ref()),
                     ],
                 )
             })
@@ -587,6 +606,7 @@ fn start(
                 options.ordered_head.as_ref(),
                 options.ordered_ihc.as_ref(),
                 options.index_scores.as_ref(),
+                options.pp_prefill.as_ref(),
             )
         })?;
         let draft = if let Some(draft) = options.draft {

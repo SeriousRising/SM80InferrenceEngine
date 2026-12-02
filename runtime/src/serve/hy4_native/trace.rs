@@ -25,6 +25,14 @@ pub(super) fn process_id() -> Result<String, String> {
     Ok(format!("{}/{}/{start}", boot.trim(), std::process::id()))
 }
 
+pub(super) fn prompt_ids_sha256(prompt: &[i64]) -> String {
+    let mut hasher = Sha256::new();
+    for &token in prompt {
+        hasher.update((token as u32).to_le_bytes());
+    }
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 pub(in crate::serve) fn response_id(instance: &str, worker_id: u64) -> String {
     let digest = Sha256::digest(instance.as_bytes());
     let prefix: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
@@ -103,6 +111,8 @@ pub(super) struct PrefillForward {
     pub index_scores_by_rank: [crate::executor::hy4_resident::ScoreDispatches; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pair: Option<PrefillPair>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::executor::hy4_resident::PrefillHandoff>,
 }
 
 #[derive(Clone, Serialize)]
@@ -213,18 +223,9 @@ impl Trace {
     }
 
     pub fn begin(&self, id: u64, slot: usize, prompt: &[i64], sampling: Sampling) -> RequestTrace {
-        let mut hasher = Sha256::new();
-        for &token in prompt {
-            hasher.update((token as u32).to_le_bytes());
-        }
-        let prompt_hash = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
         RequestTrace {
             response_id: response_id(&self.instance, id),
-            prompt_hash,
+            prompt_hash: prompt_ids_sha256(prompt),
             prompt_tokens: prompt.len(),
             slot,
             sampling,

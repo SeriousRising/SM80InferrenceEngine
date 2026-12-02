@@ -183,14 +183,19 @@ fn trace_path(name: &str) -> PathBuf {
     PathBuf::from(dir).join(name)
 }
 
-async fn http_trial(enabled: bool) -> ([Value; 2], Vec<Value>, Vec<Scope>, Vec<DeviceCopy>) {
-    let label = if enabled { "on" } else { "off" };
+async fn http_trial(
+    label: &str, enabled: bool, codec: bool,
+) -> ([Value; 2], Vec<Value>, Vec<Scope>, Vec<DeviceCopy>) {
     let mut args = vec!["--profile", "B", "--instance-id", label];
     if enabled {
         args.push("--pp-overlap-prefill");
     }
-    let mut options =
-        super::super::Options::parse(args.into_iter().map(str::to_owned).collect()).unwrap();
+    let mut args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+    if codec {
+        args.extend(["--hy4-pp-prefill-lossless".into(), std::env::var("HY4_PP_PREFILL_CUBIN").unwrap()]);
+    }
+    let mut options = super::super::Options::parse(args).unwrap();
+    let codec_source = options.pp_prefill.take();
     options.serve.thinking = false;
     let profile = options.profile;
     let overlap = options.overlap_prefill;
@@ -214,7 +219,10 @@ async fn http_trial(enabled: bool) -> ([Value; 2], Vec<Value>, Vec<Scope>, Vec<D
     let worker = spawn_worker_batched_with_contexts(false, move |contexts| {
         let layout = CacheLayout::new(profile.context, profile.slots, 0, WIDTH)
             .map_err(|e| e.to_string())?;
-        let (target, store) = mock_rank_pair(contexts.mock_sm80_pair()?, layout)?;
+        let (mut target, store) = mock_rank_pair(contexts.mock_sm80_pair()?, layout)?;
+        if let Some(source) = &codec_source {
+            target.install_mock_prefill_codec(source, WIDTH)?;
+        }
         mock::clear_launches();
         mock::clear_device_copies();
         mock::clear_peer_copies();
@@ -253,15 +261,14 @@ async fn http_trial(enabled: bool) -> ([Value; 2], Vec<Value>, Vec<Scope>, Vec<D
     let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
     let request = |lane| {
         let client = client.clone();
+        let body = json!({
+            "messages":[{"role":"user","content":lane}],
+            "temperature":0, "max_tokens":1, "return_token_ids":true,
+        }).to_string();
+        std::fs::write(trace_path(&format!("http-{label}-{lane}-request.json")), body.as_bytes()).unwrap();
         let wire = Request::post(format!("http://{}/v1/chat/completions", server.address))
             .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(
-                json!({
-                    "messages":[{"role":"user","content":lane}],
-                    "temperature":0, "max_tokens":1, "return_token_ids":true,
-                })
-                .to_string(),
-            )))
+            .body(Full::new(Bytes::from(body)))
             .unwrap();
         tokio::spawn(async move {
             let response = client.request(wire).await.unwrap();
@@ -345,6 +352,40 @@ impl BatchedEngine for Reports<'_> {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires trained slices and the sealed PP cubin; CPU CUDA mock"]
+async fn http_pp_prefill_off_on_off_records_native_bytes() {
+    let mut expected = None;
+    for (label, candidate) in [("codec-off-before", false), ("codec-on", true), ("codec-off-after", false)] {
+        let (replies, records, _, peers) = http_trial(label, true, candidate).await;
+        let control = [44 * 24_576, if candidate { 64 * 19_200 } else { 64 * 24_576 }, 24_576];
+        assert_eq!(peers.iter().map(|p| p.bytes).collect::<Vec<_>>(), control);
+        let outputs: Vec<_> = replies.iter().map(|r| r["choices"][0]["token_ids"].clone()).collect();
+        assert_eq!(outputs, [json!([65]), json!([66])]);
+        let bodies = ["left", "right"].map(|lane| {
+            std::fs::read(trace_path(&format!("http-{label}-{lane}-request.json"))).unwrap()
+        });
+        if let Some(before) = &expected {
+            assert_eq!(before, &bodies);
+        } else {
+            expected = Some(bodies);
+        }
+        for (lane, reply) in replies.iter().enumerate() {
+            let row = records.iter().find(|r| r["response_id"] == reply["id"]).unwrap();
+            let forwards = row["prefill_forwards"].as_array().unwrap();
+            assert_eq!(forwards[0]["pair"]["lane"], lane);
+            for forward in forwards {
+                let rows = forward["rows"].as_u64().unwrap();
+                let packed = candidate && rows == 64;
+                assert_eq!(forward["handoff"]["source"], if packed { "packed" } else if candidate { "raw_unqualified_width" } else { "raw_disabled" });
+                assert_eq!(forward["handoff"]["rank0_control_d2h_bytes"], if packed { 4 } else { 0 });
+                assert_eq!(forward["handoff"]["peer_bytes"], rows * if packed { 19_200 } else { 24_576 });
+            }
+        }
+        println!("{label}: paired mock HTTP outputs {outputs:?}; peer payloads {control:?}");
+    }
+}
+
 fn launches_by_ticket(
     scopes: &[Scope],
 ) -> std::collections::BTreeMap<(usize, usize, usize, usize), (Vec<LaunchRecord>, Vec<usize>)> {
@@ -364,8 +405,8 @@ fn launches_by_ticket(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires trained L0..2/L41 slices, pinned reuse and ordered expert packs; CPU CUDA mock"]
 async fn http_prefill_overlap_preserves_real_ticket_submissions() {
-    let (off, off_records, off_scopes, off_peers) = http_trial(false).await;
-    let (on, on_records, on_scopes, on_peers) = http_trial(true).await;
+    let (off, off_records, off_scopes, off_peers) = http_trial("off", false, false).await;
+    let (on, on_records, on_scopes, on_peers) = http_trial("on", true, false).await;
     for lane in 0..2 {
         let width = [44, 65][lane];
         let output = json!([65 + lane]);

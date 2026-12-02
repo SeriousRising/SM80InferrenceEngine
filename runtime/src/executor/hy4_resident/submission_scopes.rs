@@ -96,6 +96,7 @@ pub(crate) fn mock_rank_pair<'c>(
             input: Input::new(a, first.host_tensors().clone(), rows)?,
             ranks: [r0, r1],
             transfer: Transfer::Peer,
+            prefill_codec: PrefillCodec::Off,
             pending: None,
             trace_enabled: false,
             routing: HashMap::new(),

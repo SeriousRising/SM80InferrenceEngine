@@ -14,6 +14,7 @@ pub(crate) mod ordered_ihc;
 mod ordered_projection_prefill;
 pub(crate) mod ordered_head_singleton;
 mod prefill;
+mod pp_prefill;
 mod q1_expand;
 mod reuse_prefill;
 mod startup_packages;
@@ -53,6 +54,8 @@ pub(crate) use ordered_expert_prefill::{OrderedExpertPrefillSource, OrderedExper
 pub(crate) use ordered_projection_prefill::{ProjectionPrefillSource, ProjectionQ1Source};
 pub(crate) use ordered_head_singleton::OrderedHeadSingletonSource;
 pub(crate) use q1_expand::Q1ExpandSource;
+pub(crate) use pp_prefill::{Handoff as PrefillHandoff, PpPrefillSource};
+use pp_prefill::{Allocation as PpAllocation, PrefillCodec};
 pub use prefill::{ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256};
 pub use reuse_prefill::{REUSE_PREFILL_CUBIN_SHA256, REUSE_PREFILL_MANIFEST_SHA256};
 pub use kernels::validate_reuse_prefill_packs;
@@ -178,6 +181,7 @@ pub(crate) struct PairedForward {
     pub logits: [Vec<f32>; 2],
     pub ordered_expert_dispatches: [[usize; 2]; 2],
     pub score_dispatches: [[ScoreDispatches; 2]; 2],
+    pub handoffs: [Option<PrefillHandoff>; 2],
 }
 
 #[cfg(test)]
@@ -355,6 +359,19 @@ impl ResidentConfig {
         sms: [usize; 2],
         ordered_ihc: bool,
     ) -> Result<[RankMemory; 2], String> {
+        self.memory_plan_with_prefill_transport(layout, sms, ordered_ihc, false)
+    }
+
+    pub(crate) fn memory_plan_with_prefill_transport(
+        &self,
+        layout: &CacheLayout,
+        sms: [usize; 2],
+        ordered_ihc: bool,
+        pp_prefill: bool,
+    ) -> Result<[RankMemory; 2], String> {
+        let allocation = pp_prefill
+            .then(|| PpAllocation::for_capacity(layout.max_stage_rows()))
+            .flatten();
         if self.split != layout.split() {
             return Err("Hy4 cache layout and rank packages require the same pipeline split".into());
         }
@@ -372,12 +389,14 @@ impl ResidentConfig {
                 package.manifest(), rank, layout, sms[rank], mode, rope_bytes,
                 self.prefill_dequant_cache_mib,
             )?;
-            if ordered_ihc {
-                let scratch = ordered_ihc::SCRATCH_BYTES;
-                plan.workspaces = plan.workspaces.checked_add(scratch)
-                    .ok_or("Hy4 iHC workspace footprint overflow")?;
-                plan.peak = plan.with_draft(0)?.1;
-            }
+            let device_bytes = allocation.map_or(0, |a| a.device_bytes()[rank]);
+            let pinned_bytes = allocation.map_or(0, |a| a.host_bytes()[rank]);
+            let ihc_bytes = if ordered_ihc { ordered_ihc::SCRATCH_BYTES } else { 0 };
+            plan.workspaces = plan.workspaces.checked_add(device_bytes + ihc_bytes)
+                .ok_or("Hy4 workspace footprint overflow")?;
+            plan.host_pinned = plan.host_pinned.checked_add(pinned_bytes)
+                .ok_or("Hy4 pinned footprint overflow")?;
+            plan.peak = plan.with_draft(0)?.1;
             Ok(plan)
         };
         Ok([plan(0)?, plan(1)?])
@@ -689,6 +708,16 @@ enum Transfer<'c> {
     },
 }
 
+fn handoff_elements(
+    source: &DeviceBuffer<'_, u16>, dest: &DeviceBuffer<'_, u16>, rows: usize,
+) -> Result<usize, String> {
+    let elements = rows.checked_mul(HIDDEN * STREAMS).ok_or("rank handoff length overflow")?;
+    if elements == 0 || elements > source.len() || elements > dest.len() {
+        return Err("invalid Hy4 rank handoff extent".into());
+    }
+    Ok(elements)
+}
+
 impl<'c> Transfer<'c> {
     /// Deliver the live rows from all four residual streams. Rank zero may reuse its
     /// activation only after the destination-stream fence has completed.
@@ -701,17 +730,26 @@ impl<'c> Transfer<'c> {
         dest: &DeviceBuffer<'c, u16>,
         rows: usize,
     ) -> Result<(), String> {
-        let elements = rows
-            .checked_mul(HIDDEN * STREAMS)
-            .ok_or("rank handoff length overflow")?;
-        if elements == 0 || elements > source.len() || elements > dest.len() {
-            return Err("invalid Hy4 rank handoff extent".into());
-        }
+        let elements = handoff_elements(source, dest, rows)?;
+        self.copy_payload(source_ctx, source_stream, source, dest_stream, dest, elements, false)?;
+        let _fence = coarse::host("handoff_destination_fence");
+        dest_stream.synchronize().map_err(err)
+    }
+
+    fn copy_payload(
+        &mut self,
+        source_ctx: &'c Context,
+        source_stream: &Stream<'c>,
+        source: &DeviceBuffer<'c, u16>,
+        dest_stream: &Stream<'c>,
+        dest: &DeviceBuffer<'c, u16>,
+        elements: usize,
+        source_fenced: bool,
+    ) -> Result<(), String> {
         let scope = coarse::scope();
-        let _wall = coarse::host_for(scope.clone(), "handoff_wall");
         match self {
             Self::Peer => {
-                {
+                if !source_fenced {
                     let _fence = coarse::host_for(scope.clone(), "handoff_source_fence");
                     source_stream.synchronize().map_err(err)?;
                 }
@@ -743,8 +781,7 @@ impl<'c> Transfer<'c> {
                     .map_err(err)?;
             }
         }
-        let _fence = coarse::host_for(scope, "handoff_destination_fence");
-        dest_stream.synchronize().map_err(err)
+        Ok(())
     }
 }
 
@@ -756,6 +793,7 @@ pub struct ResidentTarget<'ctx> {
     input: Input<'ctx>,
     head: Head<'ctx>,
     transfer: Transfer<'ctx>,
+    prefill_codec: PrefillCodec<'ctx>,
     pending: Option<Ticket>,
     trace_enabled: bool,
     routing: HashMap<Ticket, Vec<Vec<u16>>>,
@@ -789,6 +827,7 @@ impl<'c> ResidentTarget<'c> {
         ordered_head: Option<&OrderedHeadSingletonSource>,
         ordered_ihc: Option<&ordered_ihc::OrderedIhcSource>,
         index_scores: Option<&IndexScoresSource>,
+        pp_prefill: Option<&PpPrefillSource>,
     ) -> Result<Self, String> {
         if projection.is_none()
             && projection_q1.is_none()
@@ -797,6 +836,7 @@ impl<'c> ResidentTarget<'c> {
             && ordered_head.is_none()
             && ordered_ihc.is_none()
             && index_scores.is_none()
+            && pp_prefill.is_none()
         {
             return Self::load_with_draft(ctx, config, layout, rank1_draft_bytes);
         }
@@ -842,7 +882,7 @@ impl<'c> ResidentTarget<'c> {
                 Ok([source.load(ctx[0])?, source.load(ctx[1])?])
             })
         }).transpose()?;
-        let mut target = Self::load_resident(ctx, config, layout, rank1_draft_bytes, ordered_ihc.is_some())?;
+        let mut target = Self::load_resident(ctx, config, layout, rank1_draft_bytes, ordered_ihc.is_some(), pp_prefill)?;
         if let Some(source) = ordered_ihc {
             startup::timed("ordered_ihc_load", || -> Result<(), String> {
                 for rank in &mut target.ranks {
@@ -899,7 +939,7 @@ impl<'c> ResidentTarget<'c> {
         layout: &CacheLayout,
         rank1_draft_bytes: u64,
     ) -> Result<Self, String> {
-        Self::load_resident(ctx, config, layout, rank1_draft_bytes, false)
+        Self::load_resident(ctx, config, layout, rank1_draft_bytes, false, None)
     }
 
     fn load_resident(
@@ -908,6 +948,7 @@ impl<'c> ResidentTarget<'c> {
         layout: &CacheLayout,
         rank1_draft_bytes: u64,
         ordered_ihc: bool,
+        pp_prefill: Option<&PpPrefillSource>,
     ) -> Result<Self, String> {
         let [a, b] = ctx.map(Context::device_info);
         if a.ordinal == b.ordinal
@@ -921,7 +962,10 @@ impl<'c> ResidentTarget<'c> {
         }
         let sms =
             |ctx: &Context| usize::try_from(ctx.multi_processor_count().map_err(err)?).map_err(err);
-        let plans = config.memory_plan_with_ihc(layout, [sms(ctx[0])?, sms(ctx[1])?], ordered_ihc)?;
+        let active_prefill = pp_prefill.filter(|source| source.eligible(ctx));
+        let plans = config.memory_plan_with_prefill_transport(
+            layout, [sms(ctx[0])?, sms(ctx[1])?], ordered_ihc, active_prefill.is_some(),
+        )?;
         plans[0].check_free(ctx[0], 0, 0)?;
         plans[1].check_free(ctx[1], 1, rank1_draft_bytes)?;
         let phase_cache = config.rope_phase_cache.as_ref().map(|source| {
@@ -966,11 +1010,20 @@ impl<'c> ResidentTarget<'c> {
                     .map_err(err)?,
             }
         };
+        let prefill_codec = match (pp_prefill, active_prefill, PpAllocation::for_capacity(rows)) {
+            (None, _, _) => PrefillCodec::Off,
+            (_, None, _) => PrefillCodec::Unsupported,
+            (_, Some(source), Some(allocation)) => {
+                PrefillCodec::Ready(startup::timed("pp_prefill_codec_load", || source.load(ctx, allocation))?)
+            }
+            (_, Some(_), None) => PrefillCodec::NoQualifiedWidth,
+        };
         let target = Self {
             ranks: [first, second],
             input,
             head,
             transfer,
+            prefill_codec,
             pending: None,
             trace_enabled: false,
             routing: HashMap::new(),
@@ -979,6 +1032,17 @@ impl<'c> ResidentTarget<'c> {
         };
         target.verify_startup_sources()?;
         Ok(target)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_mock_prefill_codec(&mut self, source: &PpPrefillSource, rows: usize) -> Result<(), String> {
+        let ctx = self.ranks.each_ref().map(|rank| rank.dev.ctx);
+        let allocation = PpAllocation::for_capacity(rows).ok_or("mock PP prefill width")?;
+        if !source.eligible(ctx) {
+            return Err("mock rank order does not match PP prefill".into());
+        }
+        self.prefill_codec = PrefillCodec::Ready(source.load(ctx, allocation)?);
+        Ok(())
     }
 
     /// Recheck both ranks at the normal worker's readiness boundary.
@@ -1134,16 +1198,22 @@ impl<'c> ResidentTarget<'c> {
         )
     }
 
-    fn transfer(&mut self, rows: usize) -> Result<(), String> {
+    fn transfer(&mut self, plan: &TargetPlan<'_>) -> Result<Option<PrefillHandoff>, String> {
+        let _wall = coarse::host("handoff_wall");
         let [left, right] = &self.ranks;
-        self.transfer.deliver(
-            left.dev.ctx,
-            &left.dev.stream,
-            &left.graph.scratch.streams,
-            &right.dev.stream,
-            &right.graph.scratch.streams,
-            rows,
-        )
+        let source_ctx = left.dev.ctx;
+        let source_stream = &left.dev.stream;
+        let source = &left.graph.scratch.streams;
+        let dest_stream = &right.dev.stream;
+        let dest = &right.graph.scratch.streams;
+        let rows = plan.rows().len();
+        if plan.is_verification() {
+            self.transfer.deliver(source_ctx, source_stream, source, dest_stream, dest, rows)?;
+            return Ok(None);
+        }
+        self.prefill_codec
+            .deliver(&mut self.transfer, source_ctx, source_stream, source, dest_stream, dest, rows)
+            .map(Some)
     }
 
     fn logits<const CHECK_FINITE: bool>(
@@ -1171,7 +1241,7 @@ impl<'c> ResidentTarget<'c> {
 
     /// Runs rank 0 and delivers its four BF16 streams into rank 1's activation buffer.
     pub fn run_rank0(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
-        self.rank0_scoped(plan, |_, _| (), |_, _, _| Ok(()))
+        self.rank0_scoped(plan, |_, _| (), |_, _, _| Ok(())).map(|_| ())
     }
 
     fn rank0_scoped<G>(
@@ -1179,7 +1249,7 @@ impl<'c> ResidentTarget<'c> {
         plan: &TargetPlan<'_>,
         mut enter: impl FnMut(Ticket, usize) -> G,
         observe: impl FnMut(&RankDevice<'c>, usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<PrefillHandoff>, String> {
         self.validate(plan)?;
         if self.pending.is_some() {
             return Err("Hy4 rank 1 has an unconsumed handoff".into());
@@ -1192,14 +1262,14 @@ impl<'c> ResidentTarget<'c> {
         };
         let result = layers.and_then(|()| {
             let _handoff_scope = scope.as_ref().map(|s| profile::enter(s.clone()));
-            self.transfer(plan.rows().len())
+            self.transfer(plan)
         });
-        {
+        let handoff = {
             let _fence = coarse::host_for(scope, "target_rank0_drain");
-            self.drained(result)?;
-        }
+            self.drained(result)?
+        };
         self.pending = Some(plan.ticket());
-        Ok(())
+        Ok(handoff)
     }
 
     pub fn run_rank1(
@@ -1259,6 +1329,17 @@ impl<'c> ResidentTarget<'c> {
         enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<Vec<f32>, String> {
         self.forward_observed::<true, _>(plan, which, enter, |_, _, _| Ok(()))
+    }
+
+    pub(crate) fn forward_prefill_scoped<G>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        which: HeadRows,
+        mut enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<(Vec<f32>, Option<PrefillHandoff>), String> {
+        let handoff = self.rank0_scoped(plan, &mut enter, |_, _, _| Ok(()))?;
+        let logits = self.rank1::<true, _>(plan, which, enter, |_, _, _| Ok(()))?;
+        Ok((logits, handoff))
     }
 
     fn forward_observed<const CHECK_FINITE: bool, G>(
@@ -1348,7 +1429,7 @@ impl<'c> ResidentTarget<'c> {
                 let _scope = enter(a.ticket(), 0);
                 self.rank_layers(0, a, |d, i, v| observe(a, d, i, v))?;
             }
-            self.transfer(a.rows().len())?;
+            let handoff_a = self.transfer(a)?;
             {
                 let _scope = enter(a.ticket(), 1);
                 self.rank_layers(1, a, |d, i, v| observe(a, d, i, v))?;
@@ -1366,7 +1447,7 @@ impl<'c> ResidentTarget<'c> {
                 let _scope = enter(a.ticket(), 1);
                 self.logits::<CHECK_FINITE>(a, heads[0])?
             };
-            self.transfer(b.rows().len())?;
+            let handoff_b = self.transfer(b)?;
             let _scope = enter(b.ticket(), 1);
             self.rank_layers(1, b, |d, i, v| observe(b, d, i, v))?;
             let out_b = self.logits::<CHECK_FINITE>(b, heads[1])?;
@@ -1374,6 +1455,7 @@ impl<'c> ResidentTarget<'c> {
                 logits: [out_a, out_b],
                 ordered_expert_dispatches: [counts_a, self.last_ordered_expert_dispatches()],
                 score_dispatches: [scores_a, self.last_score_dispatches()],
+                handoffs: [handoff_a, handoff_b],
             })
         })();
         self.drained(result)

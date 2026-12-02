@@ -311,6 +311,11 @@ impl Context {
         self.info
     }
 
+    pub(crate) fn device_uuid(&self) -> Result<[u8; 16]> {
+        let device = self.inner.driver.device_get(self.info.ordinal)?;
+        self.inner.driver.device_uuid(device)
+    }
+
     pub fn multi_processor_count(&self) -> Result<i32> {
         let device = self.inner.driver.device_get(self.info.ordinal)?;
         self.inner
@@ -1420,6 +1425,15 @@ impl<'ctx> Stream<'ctx> {
                 }
                 _ => None,
             }));
+        Ok(())
+    }
+
+    pub(crate) fn memset_zero<T: Element>(&self, dest: &DeviceBuffer<'ctx, T>) -> Result<()> {
+        self.inner.context.make_current()?;
+        self.inner.context.driver.memset_zero(
+            dest.raw_address(), dest.byte_len(), self.inner.handle.get(),
+        )?;
+        self.inner.submit([Resource::Device(Rc::clone(&dest.allocation))]);
         Ok(())
     }
 

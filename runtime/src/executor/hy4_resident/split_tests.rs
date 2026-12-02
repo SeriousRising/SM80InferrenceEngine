@@ -38,6 +38,7 @@ fn with_full_mock_split(
         head: Head::new(&second, rows)?,
         ranks: [first, second],
         transfer: Transfer::Peer,
+        prefill_codec: PrefillCodec::Off,
         pending: None,
         trace_enabled: false,
         routing: HashMap::new(),
@@ -208,6 +209,140 @@ fn ordered_expert_w22_counts_true_cold32_and_final_14k_tickets_for_each_split() 
             target.drain()
         })?;
         println!("split {width}: [32, 48] paired widths and per-rank counts verified");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the authenticated trained rank pairs, CUDA packs, cubin and cold32 IDs"]
+fn pp_prefill_full_mock_all_splits() -> Result<(), String> {
+    use crate::cuda::ffi::mock::Operation;
+    use sha2::{Digest, Sha256};
+
+    let path = |key| env::var(key).map(PathBuf::from).map_err(err);
+    let bytes = fs::read(path("HY4_W22_COLD32_IDS")?).map_err(err)?;
+    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(digest, "0d1c719f474d242d2b9c8d425a3d6af630fbaa18751d75e6492c0b6129cba23b");
+    let short: Vec<_> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    let other: Vec<_> = short.iter().copied().cycle().take(45).collect();
+    let packages = path("HY4_W22_SPLIT_PACKAGES")?;
+    let source = PpPrefillSource::open(&path("HY4_PP_PREFILL_CUBIN")?)?;
+    for width in [21, 22, 23] {
+        let split = ResidentSplit::new(width)?;
+        let layout = CacheLayout::with_split(16_384, 16, 0, 64, split).map_err(err)?;
+        with_full_mock_split(
+            split, layout, &packages.join(format!("split{width}")),
+            MathMode::ReuseKvPrefillStrictQ1, true, |mut target, mut store| {
+                let contexts = target.ranks.each_ref().map(|rank| rank.dev.ctx);
+                assert!(source.eligible(contexts));
+                assert!(!source.eligible([contexts[1], contexts[0]]));
+                let allocation = PpAllocation::for_capacity(64).unwrap();
+                let (a, _) = store.open(&mut target, 0, &short).map_err(err)?;
+                let (b, _) = store.open(&mut target, 0, &other).map_err(err)?;
+                let first = store.begin_prefill(&mut target, a, &short).map_err(err)?;
+                let second = store.begin_prefill(&mut target, b, &other).map_err(err)?;
+                let left = store.target(first).map_err(err)?;
+                let right = store.target(second).map_err(err)?;
+                let (_, raw) = target.forward_prefill_scoped(&left, HeadRows::None, |_, _| ())?;
+                assert_eq!(raw.unwrap().source, "raw_disabled");
+                target.prefill_codec = PrefillCodec::Ready(source.load(contexts, allocation)?);
+                for peer in [true, false] {
+                    if !peer {
+                        target.transfer = Transfer::Host {
+                            from: contexts[0].allocate_pinned(64 * HIDDEN * STREAMS).map_err(err)?,
+                            to: contexts[1].allocate_pinned(64 * HIDDEN * STREAMS).map_err(err)?,
+                        };
+                    }
+                    mock::clear_uploads();
+                    mock::clear_peer_copies();
+                    mock::clear_launches();
+                    target.prefill_codec.mock_decision(0);
+                    target.prefill_codec.mock_decision(1);
+                    let mut order = Vec::new();
+                    let result = target.forward_pair_lanes::<true, _>(
+                        &left, &right, [HeadRows::None; 2],
+                        |ticket, rank| order.push((ticket, rank)),
+                        |_, _, _, _| Ok(()),
+                    )?;
+                    assert_eq!(order, [(first, 0), (first, 1), (second, 0), (second, 1)]);
+                    let [packed, fallback] = result.handoffs.map(Option::unwrap);
+                    assert_eq!((packed.source, fallback.source), ("packed", "raw_tile_overflow"));
+                    let sizes = [32 * 19_200, 45 * 24_576];
+                    for (handoff, bytes) in [packed, fallback].into_iter().zip(sizes) {
+                        assert_eq!(handoff.rank0_control_d2h_bytes, 4);
+                        assert_eq!(handoff.payload_bytes, bytes);
+                        assert_eq!(handoff.peer_bytes, if peer { bytes } else { 0 });
+                        let host = if peer { 0 } else { bytes };
+                        assert_eq!([handoff.rank0_payload_d2h_bytes,
+                            handoff.host_memcpy_bytes, handoff.rank1_payload_h2d_bytes], [host; 3]);
+                    }
+                    let tx = mock::peer_copies();
+                    let downloads = mock::downloads();
+                    if peer {
+                        assert_eq!(tx.iter().map(|copy| copy.bytes).collect::<Vec<_>>(), sizes);
+                        assert_eq!(downloads, [4, 4]);
+                    } else {
+                        assert!(tx.is_empty());
+                        assert_eq!(downloads, [4, sizes[0], 4, sizes[1]]);
+                        for bytes in sizes {
+                            assert!(mock::uploads().iter().any(|c| c.bytes == bytes));
+                        }
+                    }
+                    let codec: Vec<_> = mock::launches().into_iter()
+                        .filter(|launch| launch.name.starts_with("hy4_pp_")).collect();
+                    assert_eq!(codec.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+                        ["hy4_pp_pack", "hy4_pp_unpack", "hy4_pp_pack"]);
+                    assert_eq!(codec.iter().map(|l| l.grid[0]).collect::<Vec<_>>(), [768, 768, 1080]);
+                    assert_eq!(codec[0].arguments[0], target.ranks[0].graph.scratch.streams.raw_address());
+                    assert_eq!(codec[1].arguments[1], target.ranks[1].graph.scratch.streams.raw_address());
+                    assert_eq!(codec[2].arguments[0], codec[0].arguments[0]);
+                    if peer {
+                        assert_eq!((tx[0].source, tx[0].destination),
+                            (codec[0].arguments[1], codec[1].arguments[0]));
+                        assert_eq!((tx[1].source, tx[1].destination),
+                            (codec[0].arguments[0], codec[1].arguments[1]));
+                    }
+                    for failure in [Operation::MemsetD8Async, Operation::CopyDeviceToHost,
+                        if peer { Operation::CopyPeer } else { Operation::CopyHostToDevice },
+                        Operation::StreamSynchronize] {
+                        let mut seen_rank1 = false;
+                        target.prefill_codec.mock_decision(0);
+                        let result = target.forward_observed::<true, _>(
+                            &left, HeadRows::None, |_, rank| seen_rank1 |= rank == 1,
+                            |dev, layer, _| {
+                                if dev.rank == 0 && layer + 1 == width {
+                                    mock::fail_once(failure);
+                                }
+                                Ok(())
+                            },
+                        );
+                        assert!(result.is_err(), "split {width}, peer={peer}, failure={failure:?}");
+                        assert!(!seen_rank1 && target.pending.is_none());
+                        mock::clear_uploads();
+                    }
+                    target.prefill_codec.mock_decision(0);
+                    let (logits, retry) = target.forward_prefill_scoped(&left, HeadRows::Last, |_, _| ())?;
+                    assert_eq!(logits.len(), VOCAB);
+                    assert_eq!(retry.unwrap().source, "packed");
+                }
+                store.finish(&mut target, first, Decision::Prefill).map_err(err)?;
+                store.finish(&mut target, second, Decision::Prefill).map_err(err)?;
+                for drafts in [&[][..], &[12, 13, 14, 15, 16]] {
+                    let ticket = store.begin_verify(&mut target, a, 17, drafts).map_err(err)?;
+                    let plan = store.target(ticket).map_err(err)?;
+                    mock::clear_launches();
+                    if drafts.is_empty() {
+                        target.forward(&plan, HeadRows::All)?;
+                    } else {
+                        target.forward_independent_q1_scoped(&plan, HeadRows::All, |_, _| ())?;
+                    }
+                    assert!(mock::launches().iter().all(|l| !l.name.starts_with("hy4_pp_")));
+                    store.discard(ticket).map_err(err)?;
+                }
+                Ok(())
+            },
+        )?;
+        println!("split {width}: trained full-rank raw, packed, paired, fallback, failures and verify passed through the mock driver");
     }
     Ok(())
 }

@@ -6,7 +6,7 @@ use super::nvtx::{Phase, Profiling, RankRanges};
 use super::trace::{PrefillForward, PrefillPair, RequestTrace, Trace, group_id};
 use crate::executor::generate::MtpDraftStop;
 use crate::executor::hy4::{EOS, VOCAB};
-use crate::executor::hy4_resident::{HeadRows, PairedForward};
+use crate::executor::hy4_resident::{HeadRows, PairedForward, PrefillHandoff};
 use crate::executor::mtp::{ForcedRows, forced_rows_of};
 use crate::executor::sample::{Sampling, SlotSampler};
 use crate::hy4_cache::{
@@ -29,6 +29,14 @@ pub(super) trait Target: CacheIo {
         independent_q1: bool,
         enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<Vec<f32>, String>;
+    fn forward_prefill<G>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        head: HeadRows,
+        enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<(Vec<f32>, Option<PrefillHandoff>), String> {
+        self.forward(plan, head, false, enter).map(|logits| (logits, None))
+    }
     fn forward_pair<G>(
         &mut self,
         a: &TargetPlan<'_>,
@@ -348,6 +356,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         counts: [usize; 2],
         scores: [ScoreDispatches; 2],
         pair: Option<PrefillPair>,
+        handoff: Option<PrefillHandoff>,
     ) -> Result<i32, ApiError> {
         let token = self.settle(
             step.ticket,
@@ -367,6 +376,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
                     launches_by_rank: counts,
                     index_scores_by_rank: scores,
                     pair,
+                    handoff,
                 });
             }
         }
@@ -381,18 +391,20 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         work: &P::Work,
     ) -> Result<i32, ApiError> {
         let step = self.begin_prefill(slot, ids, next, work)?;
-        let result = (|| {
-            let plan = self.cache.target(step.ticket).map_err(|e| e.to_string())?;
-            let logits = {
-                let _timing = work.host("target_wall");
-                self.target.forward(&plan, step.head(), false, |_, rank| step.enter(rank))?
-            };
-            let _timing = work.host("prefill_sample");
-            step.sample(&logits, &self.session(slot).sampler)
-        })();
+        let result = self.cache.target(step.ticket).map_err(|e| e.to_string()).and_then(|plan| {
+            let _timing = work.host("target_wall");
+            self.target.forward_prefill(&plan, step.head(), |_, rank| step.enter(rank))
+        });
+        let (token, handoff) = match result {
+            Ok((logits, handoff)) => {
+                let _timing = work.host("prefill_sample");
+                (step.sample(&logits, &self.session(slot).sampler), handoff)
+            }
+            Err(error) => (Err(error), None),
+        };
         let counts = self.target.last_ordered_expert_dispatches();
         let scores = self.target.last_score_dispatches();
-        self.finish_prefill(step, result, counts, scores, None)
+        self.finish_prefill(step, token, counts, scores, None, handoff)
     }
 
     fn prefill(&mut self, slot: Slot, ids: &[i64], next: Option<i64>) -> Result<i32, ApiError> {
@@ -539,9 +551,9 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         let sample = result.and_then(|forward| {
             let l = left.sample(&forward.logits[0], &self.session(a.slot).sampler)?;
             let r = right.sample(&forward.logits[1], &self.session(b.slot).sampler)?;
-            Ok(([l, r], forward.ordered_expert_dispatches, forward.score_dispatches))
+            Ok(([l, r], forward.ordered_expert_dispatches, forward.score_dispatches, forward.handoffs))
         });
-        let (tokens, counts, scores) = match sample {
+        let (tokens, counts, scores, handoffs) = match sample {
             Ok(output) => output,
             Err(error) => {
                 let l = self.cache.discard(left.ticket);
@@ -566,7 +578,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         {
             let end = step.past + step.rows;
             let work = step.work;
-            self.finish_prefill(step, Ok(tokens[lane]), counts[lane], scores[lane], timing)?;
+            self.finish_prefill(step, Ok(tokens[lane]), counts[lane], scores[lane], timing, handoffs[lane])?;
             if self.session(input.slot).retain_at.last() == Some(&end) {
                 self.retain_prefill_cut(input.slot, work)?;
             }

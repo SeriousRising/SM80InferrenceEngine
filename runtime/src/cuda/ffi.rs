@@ -30,6 +30,8 @@ pub(crate) const FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 type Init = unsafe extern "C" fn(c_uint) -> DriverResult;
 type DeviceGetCount = unsafe extern "C" fn(*mut c_int) -> DriverResult;
 type DeviceGet = unsafe extern "C" fn(*mut DeviceHandle, c_int) -> DriverResult;
+type DeviceGetUuid = unsafe extern "C" fn(*mut [u8; 16], DeviceHandle) -> DriverResult;
+type MemsetD8Async = unsafe extern "C" fn(DevicePointer, u8, usize, StreamHandle) -> DriverResult;
 type DeviceGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, DeviceHandle) -> DriverResult;
 type ContextCreate = unsafe extern "C" fn(*mut ContextHandle, c_uint, DeviceHandle) -> DriverResult;
 type ContextDestroy = unsafe extern "C" fn(ContextHandle) -> DriverResult;
@@ -172,6 +174,8 @@ pub(crate) struct DriverApi {
     device_get_count: DeviceGetCount,
     device_get: DeviceGet,
     device_get_attribute: DeviceGetAttribute,
+    device_get_uuid: Option<DeviceGetUuid>,
+    memset_d8_async: Option<MemsetD8Async>,
     context_create: ContextCreate,
     context_destroy: ContextDestroy,
     context_set_current: ContextSetCurrent,
@@ -231,7 +235,9 @@ impl Driver {
         macro_rules! symbols {
             ($($field:ident: $type:ty = $name:literal / $v2:literal),+ $(,)?) => {
                 DriverApi {
-                    $($field: library.symbol::<$type>($v2, $name)?),+
+                    $($field: library.symbol::<$type>($v2, $name)?),+,
+                    device_get_uuid: library.symbol("cuDeviceGetUuid_v2", "cuDeviceGetUuid").ok(),
+                    memset_d8_async: library.symbol("cuMemsetD8Async", "cuMemsetD8Async").ok(),
                 }
             };
         }
@@ -335,6 +341,22 @@ impl Driver {
             "cuDeviceGet",
         )?;
         Ok(device)
+    }
+
+    pub(crate) fn device_uuid(&self, device: DeviceHandle) -> Result<[u8; 16]> {
+        let get = self.api.device_get_uuid.ok_or(CudaError::MissingSymbol("cuDeviceGetUuid"))?;
+        let mut uuid = [0; 16];
+        // SAFETY: uuid is the writable 16-byte CUuuid returned for this device.
+        self.check(unsafe { get(&mut uuid, device) }, "cuDeviceGetUuid")?;
+        Ok(uuid)
+    }
+
+    pub(crate) fn memset_zero(
+        &self, pointer: DevicePointer, bytes: usize, stream: StreamHandle,
+    ) -> Result<()> {
+        let set = self.api.memset_d8_async.ok_or(CudaError::MissingSymbol("cuMemsetD8Async"))?;
+        // SAFETY: the stream owner validates and retains the entire device range.
+        self.check(unsafe { set(pointer, 0, bytes, stream) }, "cuMemsetD8Async")
     }
 
     pub(crate) fn device_attribute(&self, device: DeviceHandle, attribute: c_int) -> Result<c_int> {
@@ -967,6 +989,8 @@ pub(crate) mod mock {
         DeviceGetCount,
         DeviceGet,
         DeviceGetAttribute,
+        DeviceGetUuid,
+        MemsetD8Async,
         ContextCreate,
         ContextDestroy,
         ContextSetCurrent,
@@ -1438,6 +1462,27 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn context_enable_peer_access(_: ContextHandle, _: c_uint) -> DriverResult {
         record(Operation::ContextEnablePeerAccess)
+    }
+
+    unsafe extern "C" fn device_get_uuid(uuid: *mut [u8; 16], device: DeviceHandle) -> DriverResult {
+        let result = record(Operation::DeviceGetUuid);
+        if result == 0 {
+            let bytes = match device {
+                7 => 0xa8100439634227fcdd1af8dddf7e07c2u128,
+                8 => 0xf03b4a7910cd4acf47debe6a4d056cd8u128,
+                _ => 0,
+            }.to_be_bytes();
+            // SAFETY: the caller supplies the UUID output slot.
+            unsafe { uuid.write(bytes) };
+        }
+        result
+    }
+
+    unsafe extern "C" fn memset_d8_async(
+        _: DevicePointer, _: u8, _: usize, stream: StreamHandle,
+    ) -> DriverResult {
+        let result = record(Operation::MemsetD8Async);
+        if result == 0 { check_resource(stream as usize) } else { result }
     }
 
     unsafe extern "C" fn device_get_attribute(
@@ -1964,6 +2009,8 @@ pub(crate) mod mock {
                     Some("hy4_ordered_bf16_small_v1") => (32, 36, 0),
                     Some("hy4_q1_expand_kv_v1") => (128, 61, 24832),
                     Some("hy4_ordered_expert_n64_v1") => (128, 32, 256),
+                    Some("hy4_pp_pack") => (128, 26, 0),
+                    Some("hy4_pp_unpack") => (128, 22, 0),
                     Some("hy4_index_scores_v1") => (128, 63, 49152),
                     Some("hy4_ordered_fp32_head_singleton_v1") => (128, 30, 0),
                     _ => (1024, 128, 0),
@@ -2063,6 +2110,8 @@ pub(crate) mod mock {
                     | "marlin_moe_align32_fast3072_e512_k10"
                     | "marlin_moe_align64_fast_e512_k10" => (7, &[4, 5, 6]),
                     "ple_short_conv_prefill_cuda" => (10, &[9]),
+                    "hy4_pp_pack" => (4, &[2]),
+                    "hy4_pp_unpack" => (3, &[2]),
                     "bf16_pp_pack_cuda" => (4, &[2, 3]),
                     "bf16_pp_unpack_cuda" => (3, &[2]),
                     "router_top10_align8_fused_e512_k10"
@@ -2538,6 +2587,8 @@ pub(crate) mod mock {
             device_get_count,
             device_get,
             device_get_attribute,
+            device_get_uuid: Some(device_get_uuid),
+            memset_d8_async: Some(memset_d8_async),
             context_create,
             context_destroy,
             context_set_current,

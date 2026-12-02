@@ -411,6 +411,7 @@ impl Target for TestTarget {
             logits: self.pair(a, b, heads, false, enter)?,
             ordered_expert_dispatches: [[0; 2]; 2],
             score_dispatches: Default::default(),
+            handoffs: [None; 2],
         })
     }
     fn forward<G>(
