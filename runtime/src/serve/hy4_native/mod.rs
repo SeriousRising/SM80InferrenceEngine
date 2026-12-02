@@ -253,6 +253,9 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         if let Some(source) = &options.ordered_head {
             identity["ordered_head_singleton"] = source.identity();
         }
+        if let Some(source) = options.draft.as_ref().and_then(|d| d.proposal_head.as_ref()) {
+            identity["dfly_proposal_head"] = source.identity();
+        }
         if let Some(source) = &options.ordered_expert_prefill {
             identity["ordered_expert_prefill"] = source.identity();
         }
@@ -472,6 +475,8 @@ fn start(
     let projection_identity = options.projection_prefill.as_ref().map(|s| s.identity());
     let projection_q1_identity = options.projection_q1.as_ref().map(|s| s.identity());
     let head_identity = options.ordered_head.as_ref().map(|s| s.identity());
+    let proposal_head_identity = options.draft.as_ref()
+        .and_then(|d| d.proposal_head.as_ref()).map(|s| s.identity());
     let expansion_identity = options.q1_expand.as_ref().map(|s| s.identity());
     let expert_identity = options.ordered_expert_prefill.as_ref().map(|s| s.identity());
     if let Some(identity) = &projection_identity {
@@ -482,6 +487,9 @@ fn start(
     }
     if let Some(identity) = &head_identity {
         plan["ordered_head_singleton"] = identity.clone();
+    }
+    if let Some(identity) = &proposal_head_identity {
+        plan["dfly_proposal_head"] = identity.clone();
     }
     if let Some(identity) = &expert_identity {
         plan["ordered_expert_prefill"] = identity.clone();
@@ -518,6 +526,7 @@ fn start(
                         ("ordered_projection_q1", projection_q1_identity.as_ref()),
                         ("q1_expand_kv", expansion_identity.as_ref()),
                         ("ordered_head_singleton", head_identity.as_ref()),
+                        ("dfly_proposal_head", proposal_head_identity.as_ref()),
                         ("ordered_ihc", ihc_identity.as_ref()),
                     ],
                 )
@@ -541,7 +550,7 @@ fn start(
             })?;
             let (ctx1, stream, _, _, _) = target.rank1_device();
             Some(startup::timed("dfly_resident_load", || {
-                ResidentDfly::load_with_backend(
+                ResidentDfly::load_with_proposal_head(
                     &model,
                     ctx1,
                     stream,
@@ -549,6 +558,7 @@ fn start(
                         .as_ref()
                         .ok_or("missing verified DFly2 kernel pack")?,
                     draft.backend(),
+                    draft.proposal_head.as_ref(),
                 )
             })?)
         } else {
@@ -574,7 +584,7 @@ fn start(
                 ).map(|trace| trace.with_experiment_packs(
                     projection_identity, projection_q1_identity, expansion_identity, expert_identity,
                     head_identity, ihc_identity,
-                ))
+                ).with_dfly_proposal_head(proposal_head_identity))
             })
             .transpose()?;
         if config.parallel_routed_upload || config.overlap_rank_host_verify {

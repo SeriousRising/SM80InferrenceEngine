@@ -30,6 +30,8 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-ordered-ihc-v1 DIR                 use the sealed SM80 iHC image for singleton ordered target decode (default off)
 --hy4-ordered-projection-q1-v1 DIR       use the sealed W18 M1 image for qualified ordered decode and serial Q1
 --hy4-ordered-head-singleton-v1 DIR      use the sealed SM80 FP32 singleton image for the ordered target head
+--hy4-dfly-proposal-head-v1 DIR          use the qualified SM80 FP32 image for ordered k5 proposals (default off)
+--hy4-dfly-proposal-head-qualification-sha256 HEX
 --hy4-ordered-expert-prefill DIR  use the W20 SM80 image for qualified ordered multirow routed projections
 --hy4-reuse-kv-prefill        use experimental KV reuse for multirow ordered prefill (default off)
                               requires both pinned prefill packs under --packs, including for dry runs
@@ -233,6 +235,7 @@ pub(super) struct DraftConfig {
     pub source: RankSource,
     pub cubin: PathBuf,
     pub cubin_sha256: String,
+    pub proposal_head: Option<crate::hy4_dfly::proposal_head::ProposalHeadSource>,
     tensor_core: bool,
 }
 
@@ -287,6 +290,8 @@ impl Options {
         let mut projection_allowlist = None;
         let mut projection_q1 = None;
         let mut ordered_head = None;
+        let mut proposal_head = None;
+        let mut proposal_head_digest = None;
         let mut ordered_ihc = None;
         let mut reuse_kv_prefill = false;
         let mut strict_q1 = false;
@@ -357,6 +362,16 @@ impl Options {
                 "--hy4-ordered-head-singleton-v1" => {
                     if ordered_head.replace(PathBuf::from(value()?)).is_some() {
                         return Err("supply --hy4-ordered-head-singleton-v1 at most once".into());
+                    }
+                }
+                "--hy4-dfly-proposal-head-v1" => {
+                    if proposal_head.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-dfly-proposal-head-v1 at most once".into());
+                    }
+                }
+                "--hy4-dfly-proposal-head-qualification-sha256" => {
+                    if proposal_head_digest.replace(value()?).is_some() {
+                        return Err("supply --hy4-dfly-proposal-head-qualification-sha256 at most once".into());
                     }
                 }
                 "--hy4-reuse-kv-prefill" => reuse_kv_prefill = true,
@@ -601,12 +616,12 @@ impl Options {
             (p, cuda_profile_every.unwrap_or(crate::cuda::profile::DEFAULT_EVERY))
         });
         let [left, right] = sources;
-        let draft = match (draft.path, draft.digest, draft_cubin, draft_cubin_sha256) {
+        let mut draft = match (draft.path, draft.digest, draft_cubin, draft_cubin_sha256) {
             (None, None, None, None) if draft_count.is_none_or(|n| n == 0) && draft_tensor_core.is_none() => None,
             (Some(package), Some(manifest_sha256), Some(cubin), Some(cubin_sha256))
                 if draft_count.is_none_or(|n| n == crate::hy4_dfly::SLOTS)
                     && is_sha256(&manifest_sha256) && is_sha256(&cubin_sha256) =>
-                Some(DraftConfig { source: RankSource { package, manifest_sha256 }, cubin, cubin_sha256: cubin_sha256.to_ascii_lowercase(), tensor_core: draft_tensor_core.unwrap_or(false) }),
+                Some(DraftConfig { source: RankSource { package, manifest_sha256 }, cubin, cubin_sha256: cubin_sha256.to_ascii_lowercase(), tensor_core: draft_tensor_core.unwrap_or(false), proposal_head: None }),
             _ => return Err("DFly2 requires its package, --dfly2-manifest-sha256, SM80 cubin and --dfly2-cubin-sha256, with --dfly-k 5 if specified".into()),
         };
         let verification = match (draft.is_some(), verification) {
@@ -614,6 +629,23 @@ impl Options {
             (false, None) => VerificationPolicy::PlainQ1,
             (false, Some(_)) => return Err("--hy4-verify requires the k5 DFly2 proposer".into()),
         };
+        match (proposal_head, proposal_head_digest) {
+            (None, None) => {}
+            (Some(dir), Some(sha)) if is_sha256(&sha) => {
+                use crate::hy4_dfly::proposal_head::{DRAFT_CUBIN, DRAFT_MANIFEST, ProposalHeadSource};
+                let Some(draft) = draft.as_mut().filter(|d| {
+                    !d.tensor_core && d.cubin_sha256 == DRAFT_CUBIN
+                        && d.source.manifest_sha256.eq_ignore_ascii_case(DRAFT_MANIFEST)
+                }) else {
+                    return Err("--hy4-dfly-proposal-head-v1 requires ordinary ordered k5 and the qualified DFly2 package and cubin".into());
+                };
+                if !strict_q1 || !fidelity || verification != VerificationPolicy::SerialQ1 {
+                    return Err("--hy4-dfly-proposal-head-v1 requires ordinary ordered k5 with strict serial-q1 verification".into());
+                }
+                draft.proposal_head = Some(ProposalHeadSource::open(&dir, &sha)?);
+            }
+            _ => return Err("supply both --hy4-dfly-proposal-head-v1 and a valid --hy4-dfly-proposal-head-qualification-sha256".into()),
+        }
         if verification == VerificationPolicy::IndependentQ1 && !fidelity {
             return Err("independent-q1 requires ordered target arithmetic (--hy4-fidelity or --hy4-ordered-prefill)".into());
         }
@@ -698,5 +730,32 @@ impl Options {
             cuda_profile,
             experts,
         })
+    }
+}
+
+#[cfg(test)]
+mod dfly_proposal_head_tests {
+    use super::Options;
+
+    #[test]
+    fn proposal_head_selector_requires_its_own_qualification_and_k5() {
+        let parse = |argv: &[&str]| {
+            Options::parse(argv.iter().map(|arg| (*arg).into()).collect())
+                .err()
+                .expect("unqualified proposal-head selection must fail")
+        };
+        assert!(
+            parse(&["--hy4-dfly-proposal-head-v1", "/missing"])
+                .contains("--hy4-dfly-proposal-head-qualification-sha256")
+        );
+        assert!(
+            parse(&[
+                "--hy4-dfly-proposal-head-v1",
+                "/missing",
+                "--hy4-dfly-proposal-head-qualification-sha256",
+                &"a".repeat(64),
+            ])
+            .contains("requires ordinary ordered k5")
+        );
     }
 }

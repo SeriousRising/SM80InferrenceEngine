@@ -134,6 +134,15 @@ impl DflyModel {
         state: &mut Boundary,
         capture: ResidentCapture<'_>,
     ) -> Result<DraftBlock, String> {
+        self.capture_resident_with_head(state, capture, None)
+    }
+
+    pub(super) fn capture_resident_with_head(
+        &self,
+        state: &mut Boundary,
+        capture: ResidentCapture<'_>,
+        proposal_head: Option<&crate::executor::hy4_resident::OrderedHeadSingletonSource>,
+    ) -> Result<DraftBlock, String> {
         let ResidentCapture {
             device,
             pack: kernel_pack,
@@ -170,6 +179,7 @@ impl DflyModel {
             backend,
             embedding_rows,
             additional,
+            proposal_head,
         )?;
         let cache = upload::<u8>(device, &stream, &bytes)?;
         let head = upload::<u16>(device, &stream, self.weights.head_bytes())?;
@@ -200,6 +210,10 @@ impl DflyModel {
         Ok(block)
     }
 }
+
+#[cfg(test)]
+#[path = "proposal_head_test.rs"]
+mod proposal_head_test;
 
 #[cfg(test)]
 mod tests {

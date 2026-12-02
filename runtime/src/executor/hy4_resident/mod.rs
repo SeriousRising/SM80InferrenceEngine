@@ -11,7 +11,7 @@ mod moe;
 mod ordered_expert_prefill;
 pub(crate) mod ordered_ihc;
 mod ordered_projection_prefill;
-mod ordered_head_singleton;
+pub(crate) mod ordered_head_singleton;
 mod prefill;
 mod q1_expand;
 mod reuse_prefill;

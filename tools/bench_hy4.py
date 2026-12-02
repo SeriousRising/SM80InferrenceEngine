@@ -111,6 +111,17 @@ ORDERED_HEAD = {
 ORDERED_IHC_FIELD = "ordered_ihc"
 ORDERED_IHC_FLAG = "--hy4-ordered-ihc-v1"
 ORDERED_IHC = json.loads((ROOT / "runtime/src/package/hy4_ordered_ihc_v1.json").read_text())
+PROPOSAL_HEAD_FIELD = "dfly_proposal_head"
+PROPOSAL_HEAD_FLAG = "--hy4-dfly-proposal-head-v1"
+PROPOSAL_PROOF_FLAG = "--hy4-dfly-proposal-head-qualification-sha256"
+PROPOSAL_PROOF_FILE = "proposal-qualification.json"
+PROPOSAL_HEAD = {
+    **ORDERED_HEAD, "scope": "dfly2_proposal", "phase": "next_proposal", "projections_per_block": 5,
+    "dfly_manifest_sha256": "5fee9a53ddb395a0cf070d6a9c3b6733c42ef0971883c976547653ea29812def",
+    "dfly_cubin_sha256": "be85d3dda8664f2990dc6d6807f9f6d43669da7bf18d574f757d4c04cbdc6ad0",
+    "extra_tensor_workspace_bytes_per_rank": [0, 0],
+}
+SINGLETON_SELECTIONS = (ORDERED_HEAD_FIELD, ORDERED_IHC_FIELD, PROPOSAL_HEAD_FIELD)
 TARGET_SELECTIONS = {
     ORDERED_IHC_FIELD: (ORDERED_IHC, "candidate.cubin", None),
     ORDERED_EXPERT_FIELD: (ORDERED_EXPERT, "ordered.cubin", None),
@@ -119,6 +130,7 @@ TARGET_SELECTIONS = {
     "q1_expand_kv": (Q1_EXPANSION, "project.cubin", "selection_sha256"),
     "ordered_projection_q1": (ORDERED_Q1_PROJECTION, "projection.cubin", "selection_sha256"),
 }
+TRACE_SELECTIONS = (*TARGET_SELECTIONS, PROPOSAL_HEAD_FIELD)
 TARGET_PACK_FLAGS = {
     ORDERED_HEAD_FIELD: (ORDERED_HEAD_FLAG,),
     ORDERED_IHC_FIELD: (ORDERED_IHC_FLAG,),
@@ -141,7 +153,8 @@ NATIVE_VALUE_FLAGS = frozenset("""
     --instance-id --dfly-k --mtp --hy4-verify --checkpoint-dir --packs --kernels --cublaslt
     --tokenizer-dir --validate-request --listen --model --temperature --top-p --top-k
     --default-max-tokens --max-queued --thinking --hy4-rope-cache --hy4-rope-cache-sha256 --backend
-""".split()).union(flag for flags in TARGET_PACK_FLAGS.values() for flag in flags)
+""".split()).union(flag for flags in TARGET_PACK_FLAGS.values() for flag in flags).union(
+    (PROPOSAL_HEAD_FLAG, PROPOSAL_PROOF_FLAG))
 TOKENIZER_PINS = {
     "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
     "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
@@ -353,7 +366,53 @@ def check_prefill_packs(service):
                 "wrong ordered prefill pack pins")
 
 
+def selected_proposal_head(directory, expected_sha, artifacts):
+    raw = (directory / PROPOSAL_PROOF_FILE).read_bytes()
+    pin = sha(raw)
+    require(pin == expected_sha.lower(), "DFly2 proposal qualification differs from the native launch digest")
+    proof = json.loads(raw)
+    require(isinstance(proof, dict), "invalid dual-card DFly2 proposal qualification")
+    required = {"schema": "hy4-dfly-proposal-head-qualification/v1", "physical_component_passed": True,
+                "candidate_cubin_sha256": PROPOSAL_HEAD["cubin_sha256"],
+                "baseline_ptx_sha256": PROPOSAL_HEAD["baseline_ptx_sha256"],
+                "dfly_manifest_sha256": PROPOSAL_HEAD["dfly_manifest_sha256"],
+                "dfly_cubin_sha256": PROPOSAL_HEAD["dfly_cubin_sha256"], "raw_words_per_card": 15 * VOCAB,
+                "sampler_modes": ["greedy", "seeded_shortlist", "seeded_wide"]}
+    cards = proof.get("card_uuids")
+    require(all(type(proof.get(k)) is type(v) and proof[k] == v for k, v in required.items())
+            and isinstance(cards, list) and len(cards) == 2 and cards[0] != cards[1]
+            and all(isinstance(c, str) and c.startswith("GPU-") and len(c) == 40 for c in cards),
+            "invalid dual-card DFly2 proposal qualification")
+    for name, key in (("manifest.json", "manifest_sha256"), ("head.cubin", "cubin_sha256")):
+        actual = file_digest(directory / name)
+        require(actual == PROPOSAL_HEAD[key], f"DFly2 proposal {name} differs from the pinned release")
+        artifacts[f"{PROPOSAL_HEAD_FIELD}/{name}"] = actual
+    artifacts[f"{PROPOSAL_HEAD_FIELD}/{PROPOSAL_PROOF_FILE}"] = pin
+    return {**PROPOSAL_HEAD, "qualification_sha256": pin}
+
+
+def check_proposal_head(service):
+    identity = service.get(PROPOSAL_HEAD_FIELD)
+    files = {k.removeprefix(PROPOSAL_HEAD_FIELD + "/"): v for k, v in service.get("artifacts", {}).items()
+             if k.startswith(PROPOSAL_HEAD_FIELD + "/")}
+    if identity is None:
+        require(not files, "frozen service has DFly2 proposal head files without selection")
+        return
+    pin = files.get(PROPOSAL_PROOF_FILE)
+    require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin)
+            and digest(identity) == digest({**PROPOSAL_HEAD, "qualification_sha256": pin})
+            and files == {PROPOSAL_PROOF_FILE: pin, "manifest.json": PROPOSAL_HEAD["manifest_sha256"],
+                          "head.cubin": PROPOSAL_HEAD["cubin_sha256"]}
+            and service.get("k") == 5 and service.get("verification_policy") == "serial-q1"
+            and service.get("fidelity") is True and service.get("strict_q1") is True
+            and service.get("dfly2_arithmetic") == "ordered"
+            and service.get("manifests", {}).get("dfly2") == PROPOSAL_HEAD["dfly_manifest_sha256"]
+            and service.get("artifacts", {}).get("dfly2_cubin") == PROPOSAL_HEAD["dfly_cubin_sha256"],
+            "invalid frozen DFly2 proposal head identity, qualification, or draft configuration")
+
+
 def check_target_variant(service):
+    check_proposal_head(service)
     artifacts = service.get("artifacts", {})
     for field, (pins, image, selector) in TARGET_SELECTIONS.items():
         variant = service.get(field)
@@ -400,7 +459,7 @@ def check_target_variant(service):
 
 def target_trace_contract(service):
     check_target_variant(service)
-    required = {field: service[field] for field in TARGET_SELECTIONS if service.get(field) is not None}
+    required = {field: service[field] for field in TRACE_SELECTIONS if service.get(field) is not None}
     if service.get("rope_phase_cache"):
         required["rope_phase_cache"] = service["rope_phase_cache"]
     if service.get("reuse_kv_prefill"):
@@ -419,7 +478,7 @@ def target_trace_contract(service):
 
 def trace_has_contract(record, contract):
     return (record.get("rope_phase_cache") == contract.get("rope_phase_cache")
-            and all(record.get(field) == contract.get(field) for field in TARGET_SELECTIONS)
+            and all(record.get(field) == contract.get(field) for field in TRACE_SELECTIONS)
             and type(record.get("pp_split", 22)) is int
             and record.get("pp_split", 22) == contract.get("pp_split", 22)
             and all(key in record and type(record[key]) is type(v) and record[key] == v for key, v in contract.items()))
@@ -442,6 +501,14 @@ def launch_target_math(options):
 
 
 def check_launch_target(options, service):
+    proposal = service.get(PROPOSAL_HEAD_FIELD)
+    require((PROPOSAL_HEAD_FLAG in options) == (PROPOSAL_PROOF_FLAG in options) == (proposal is not None),
+            "frozen DFly2 proposal head disagrees with the native launch")
+    if proposal is not None:
+        require(options[PROPOSAL_PROOF_FLAG].lower() == proposal["qualification_sha256"]
+                and options.get("--dfly2-manifest-sha256", "").lower() == proposal["dfly_manifest_sha256"]
+                and options.get("--dfly2-cubin-sha256", "").lower() == proposal["dfly_cubin_sha256"],
+                "frozen DFly2 proposal head proof or draft differs from the launch digest")
     for field, flags in TARGET_PACK_FLAGS.items():
         selected = service.get(field) is not None
         for flag in flags:
@@ -461,7 +528,7 @@ def check_launch_target(options, service):
 
 def record_singleton_selections(record, service, sample):
     """Keep an absent selection distinct from an explicit off or a different image."""
-    for field in (ORDERED_HEAD_FIELD, ORDERED_IHC_FIELD):
+    for field in SINGLETON_SELECTIONS:
         expected = service.get(field)
         if field not in record:
             if expected is None:
@@ -528,6 +595,10 @@ def process_info(pid, url, procfs=Path("/proc")):
     ordered, reuse, fidelity = (math_mode[k] for k in ("ordered_prefill", "reuse_kv_prefill", "fidelity"))
     artifacts = {}
     selected = {}
+    if PROPOSAL_HEAD_FLAG in options or PROPOSAL_PROOF_FLAG in options:
+        require(argv[1] == "hy4" and PROPOSAL_HEAD_FLAG in options and PROPOSAL_PROOF_FLAG in options,
+                "native DFly2 proposal head requires its directory and detached qualification digest")
+        selected[PROPOSAL_HEAD_FIELD] = selected_proposal_head(path(PROPOSAL_HEAD_FLAG), flag(PROPOSAL_PROOF_FLAG), artifacts)
     if "--hy4-ordered-projection-prefill" in options or "--hy4-ordered-projection-allowlist" in options:
         selected["ordered_projection_prefill"] = selected_target_pack(
             "ordered_projection_prefill", path("--hy4-ordered-projection-prefill"),
@@ -652,6 +723,7 @@ def process_info(pid, url, procfs=Path("/proc")):
     if split != 22:
         frozen["pp_split"] = split
     frozen.update(selected)
+    check_proposal_head(frozen)
     dequant_cache = int(flag("--prefill-dequant-cache-mib", 0))
     require(dequant_cache >= 0, "negative prefill dequant cache budget")
     if dequant_cache:
@@ -1302,7 +1374,7 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
             "requested_prompt_tokens_by_lane": [c["input_tokens"] for c in plan["requests"]],
             "needle_token_indices": [c["needle_token_index"] for c in plan["requests"]],
             "verification_policy": policy, **instance, "service_sha256": digest(service), "process_sha256": file_digest(process_path),
-            **{field: service.get(field) for field in (ORDERED_HEAD_FIELD, ORDERED_IHC_FIELD)
+            **{field: service.get(field) for field in SINGLETON_SELECTIONS
                if field in service or any(field in lane.get("singleton_selector_states", {}) for lane in lanes)},
             "plan_sha256": file_digest(plan_path), "barrier_sha256": file_digest(barrier_path), "trace_sha256": trace_hash.hexdigest(),
             "barrier_parties": requested, "barrier_released_monotonic_ns": released, "submitted": sum(r["submitted"] for r in lanes),
@@ -1762,7 +1834,7 @@ def decode_trace(row, s, run):
     if policy == "independent-q1":
         require(service.get("verification_policy") == policy, "independent-q1 needs a matching frozen verifier")
     reported_contract = target_trace_contract(service)
-    for key in ("rope_phase_cache", *TARGET_SELECTIONS):
+    for key in ("rope_phase_cache", *TRACE_SELECTIONS):
         reported_contract.setdefault(key, None)
     for key, value in reported_contract.items():
         if key in row:
@@ -1979,7 +2051,7 @@ def enrich(run, trace_path, reference_path):
                                                    "arithmetic", "tiled_prefill", "ordered_prefill", "ordered_prefill_pack",
                                                    "reuse_kv_prefill", "reuse_kv_prefill_pack", "strict_q1", "direct_q1_pack",
                                                    "dfly2_arithmetic", "nvtx_enabled", "verification_policy",
-                                                   "rope_phase_cache", "pp_split", *TARGET_SELECTIONS) if k in row}
+                                                   "rope_phase_cache", "pp_split", *TRACE_SELECTIONS) if k in row}
                 if "strict_q1" in conditions or "direct_q1_pack" in conditions:
                     strict = run["service"].get("strict_q1", False)
                     require(("strict_q1" not in conditions or conditions["strict_q1"] is strict)

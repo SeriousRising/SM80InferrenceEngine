@@ -12,6 +12,7 @@ mod backbone;
 #[cfg(test)]
 mod full_support_test;
 mod pack;
+pub(crate) mod proposal_head;
 mod resident;
 #[cfg(test)]
 mod tests;

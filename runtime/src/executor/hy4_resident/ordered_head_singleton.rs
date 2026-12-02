@@ -58,7 +58,7 @@ impl OrderedHeadSingletonSource {
         })
     }
 
-    pub(super) fn load<'c>(&self, ctx: &'c Context) -> Result<OrderedHeadSingleton<'c>, String> {
+    pub(crate) fn load<'c>(&self, ctx: &'c Context) -> Result<OrderedHeadSingleton<'c>, String> {
         let info = ctx.device_info();
         if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
             return Err("Hy4 ordered singleton head requires SM80".into());
@@ -80,10 +80,10 @@ impl OrderedHeadSingletonSource {
     }
 }
 
-pub(super) struct OrderedHeadSingleton<'c>(Function<'c>);
+pub(crate) struct OrderedHeadSingleton<'c>(Function<'c>);
 
 impl<'c> OrderedHeadSingleton<'c> {
-    pub(super) fn launch(
+    pub(crate) fn launch(
         &self,
         stream: &Stream<'c>,
         x: &DeviceBuffer<'c, f32>,

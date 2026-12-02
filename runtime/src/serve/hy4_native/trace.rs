@@ -61,6 +61,7 @@ pub(super) struct Trace {
     projection_prefill: Option<serde_json::Value>,
     projection_q1: Option<serde_json::Value>,
     ordered_head: Option<serde_json::Value>,
+    dfly_proposal_head: Option<serde_json::Value>,
     ordered_ihc: Option<serde_json::Value>,
     q1_expand: Option<serde_json::Value>,
     ordered_expert: Option<serde_json::Value>,
@@ -156,6 +157,7 @@ impl Trace {
             projection_prefill: None,
             projection_q1: None,
             ordered_head: None,
+            dfly_proposal_head: None,
             ordered_ihc: None,
             q1_expand: None,
             ordered_expert: None,
@@ -187,6 +189,11 @@ impl Trace {
         self.ordered_expert = expert;
         self.ordered_head = ordered_head;
         self.ordered_ihc = ordered_ihc;
+        self
+    }
+
+    pub fn with_dfly_proposal_head(mut self, identity: Option<Value>) -> Self {
+        self.dfly_proposal_head = identity;
         self
     }
 
@@ -254,6 +261,9 @@ impl Trace {
         }
         if let Some(identity) = &self.ordered_head {
             record["ordered_head_singleton"] = identity.clone();
+        }
+        if let Some(identity) = &self.dfly_proposal_head {
+            record["dfly_proposal_head"] = identity.clone();
         }
         if let Some(identity) = &self.q1_expand {
             record["q1_expand_kv"] = identity.clone();

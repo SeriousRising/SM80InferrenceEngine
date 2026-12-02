@@ -2,6 +2,7 @@
 //! conditional draws and predecessor IDs stay on device through the block.
 use super::super::capture::Array;
 use super::backbone::Trace;
+use super::proposal_head::{Projection, ProposalHeadSource};
 use super::{
     BLOCK, DflyKernelPack, DflyModel, DraftBlock, HIDDEN, HeadCandidates, KV_RANK, MASK_TOKEN,
     MAX_POSITIONS, MAX_SELECTED, ROPE, SLOTS, TARGET_LAYERS, VOCAB,
@@ -23,7 +24,7 @@ const HEADS: usize = 32;
 const QK: usize = 256;
 const EXPANDED: usize = 448;
 const INNER: usize = 9216;
-fn err(e: impl std::fmt::Display) -> String {
+pub(super) fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
@@ -368,7 +369,7 @@ pub struct ResidentDfly<'ctx> {
     ctx: &'ctx Context,
     params: BTreeMap<String, Parameter<'ctx>>,
     kernels: Kernels<'ctx>,
-    ordered_head: Function<'ctx>,
+    ordered_head: Projection<'ctx>,
     backend: Backend,
     scratch: Scratch<'ctx>,
     embeddings: Embeddings<'ctx>,
@@ -395,9 +396,23 @@ impl<'c> ResidentDfly<'c> {
         pack: &DflyKernelPack,
         backend: Backend,
     ) -> Result<Self, String> {
-        Self::load_embeddings(model, ctx, stream, pack, backend, None, 0)
+        Self::load_with_proposal_head(model, ctx, stream, pack, backend, None)
     }
 
+    pub(crate) fn load_with_proposal_head(
+        model: &DflyModel,
+        ctx: &'c Context,
+        stream: &Stream<'c>,
+        pack: &DflyKernelPack,
+        backend: Backend,
+        head: Option<&ProposalHeadSource>,
+    ) -> Result<Self, String> {
+        Self::load_embeddings(
+            model, ctx, stream, pack, backend, None, 0, head.map(ProposalHeadSource::image),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn load_embeddings(
         model: &DflyModel,
         ctx: &'c Context,
@@ -406,6 +421,7 @@ impl<'c> ResidentDfly<'c> {
         backend: Backend,
         rows: Option<&[(i32, &[u8])]>,
         additional_device_bytes: u64,
+        head: Option<&crate::executor::hy4_resident::OrderedHeadSingletonSource>,
     ) -> Result<Self, String> {
         if !backend.uses_cuda() {
             return Err("resident DFly requires a CUDA projection backend".into());
@@ -420,10 +436,7 @@ impl<'c> ResidentDfly<'c> {
         }
         let footprint = model.resident_memory(rows.map(|r| r.len()))?;
         let kernels = Kernels::bind(pack, ctx)?;
-        let ordered_head = ctx
-            .load_module(crate::executor::hy4::ORDERED_HEAD_PTX)
-            .and_then(|m| m.get_function("hy4_ordered_fp32_head"))
-            .map_err(err)?;
+        let ordered_head = Projection::load(ctx, head)?;
         // Modules are loaded first so the actual free byte count reflects their driver allocations.
         // A standalone capture also owns a target head, compact KV arena and optional BLAS workspace.
         let (free, _) = ctx.memory_info().map_err(err)?;
@@ -1142,18 +1155,9 @@ impl<'c> DeviceRun<'_, 'c> {
                     (HIDDEN as i32).into(),
                 ],
             )?;
-            self.stream
-                .launch(
-                    &self.model.ordered_head,
-                    LaunchConfig::new([VOCAB as u32, 1, 1], [4, 1, 1], 0),
-                    &[
-                        s.head_input.as_arg(),
-                        input.head.as_arg(),
-                        s.logits.as_arg(),
-                        (HIDDEN as i32).into(),
-                    ],
-                )
-                .map_err(err)?;
+            self.model
+                .ordered_head
+                .launch(self.stream, &s.head_input, input.head, &s.logits)?;
             DeviceSampler {
                 stream: self.stream,
                 kernels: &self.model.kernels,

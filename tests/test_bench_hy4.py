@@ -1333,16 +1333,24 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, field):
             b.summarize_run(run)
 
-    def test_offline_analysis_joins_both_selectors_to_the_same_request(self):
+    def test_offline_analysis_joins_target_and_draft_selectors_to_the_same_request(self):
         _, run = self.collect()
         service = run["service"]
-        service.update(fidelity=True, tiled_prefill=False, verification_policy="serial-q1", nvtx=False)
-        selectors = (b.ORDERED_HEAD_FIELD, b.ORDERED_IHC_FIELD)
-        for field in selectors:
+        service.update(fidelity=True, strict_q1=True, dfly2_arithmetic="ordered", tiled_prefill=False,
+                       verification_policy="serial-q1", nvtx=False)
+        for field in (b.ORDERED_HEAD_FIELD, b.ORDERED_IHC_FIELD):
             pins, image, _ = b.TARGET_SELECTIONS[field]
             service[field] = {"extra_tensor_workspace_bytes_per_rank": [0, 0], **pins}
             service.setdefault("artifacts", {}).update({f"{field}/manifest.json": pins["manifest_sha256"],
                                                         f"{field}/{image}": pins["cubin_sha256"]})
+        field = b.PROPOSAL_HEAD_FIELD
+        identity = service[field] = {**b.PROPOSAL_HEAD, "qualification_sha256": "c" * 64}
+        service["manifests"]["dfly2"] = identity["dfly_manifest_sha256"]
+        service["artifacts"].update({**b.direct_q1_artifacts(), "dfly2_cubin": identity["dfly_cubin_sha256"],
+                                     f"{field}/manifest.json": identity["manifest_sha256"],
+                                     f"{field}/head.cubin": identity["cubin_sha256"],
+                                     f"{field}/{b.PROPOSAL_PROOF_FILE}": identity["qualification_sha256"]})
+        selectors = b.SINGLETON_SELECTIONS
         rows = [{**trace_row(s, run), **b.target_trace_contract(service), "nvtx_enabled": False}
                 for s in b.sample_iter(run)]
         raw, trace, report = (self.directory / name for name in ("combined.json", "combined.jsonl", "report.json"))
@@ -1380,6 +1388,44 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn(state, stderr.getvalue())
                 self.assertFalse(report.exists())
             rows[0][field] = service[field]
+
+    def test_dfly_proposal_proof_matches_launch_digest_and_physical_draft(self):
+        field, pins = b.PROPOSAL_HEAD_FIELD, b.PROPOSAL_HEAD
+        proof = {"schema": "hy4-dfly-proposal-head-qualification/v1", "physical_component_passed": True,
+                 "candidate_cubin_sha256": pins["cubin_sha256"], "baseline_ptx_sha256": pins["baseline_ptx_sha256"],
+                 "dfly_manifest_sha256": pins["dfly_manifest_sha256"], "dfly_cubin_sha256": pins["dfly_cubin_sha256"],
+                 "raw_words_per_card": 15 * b.VOCAB, "sampler_modes": ["greedy", "seeded_shortlist", "seeded_wide"],
+                 "card_uuids": ["GPU-" + c*36 for c in "ab"]}
+        proof_path = self.directory / b.PROPOSAL_PROOF_FILE
+        images = {"manifest.json": pins["manifest_sha256"], "head.cubin": pins["cubin_sha256"]}
+        with mock.patch.object(b, "file_digest", side_effect=lambda path: images[path.name]):
+            for key, value in ((None, None), ("physical_component_passed", False), ("raw_words_per_card", b.VOCAB),
+                               ("dfly_cubin_sha256", "0"*64), ("card_uuids", [proof["card_uuids"][0]]*2)):
+                body = proof if key is None else {**proof, key: value}
+                proof_path.write_text(json.dumps(body))
+                pin = b.sha(proof_path.read_bytes())
+                if key is not None:
+                    with self.subTest(key=key), self.assertRaisesRegex(ValueError, "qualification"):
+                        b.selected_proposal_head(self.directory, pin, {})
+                    continue
+                artifacts = {}
+                identity = b.selected_proposal_head(self.directory, pin.upper(), artifacts)
+                self.assertEqual(identity, {**pins, "qualification_sha256": pin})
+                self.assertEqual(artifacts[f"{field}/{b.PROPOSAL_PROOF_FILE}"], pin)
+                service = {field: identity, "k": 5, "fidelity": True, "strict_q1": True, "dfly2_arithmetic": "ordered"}
+                opts = {b.PROPOSAL_HEAD_FLAG: "--head-dir", b.PROPOSAL_PROOF_FLAG: pin.upper(), "--hy4-strict-q1": None,
+                        "--dfly2-manifest-sha256": pins["dfly_manifest_sha256"], "--dfly2-cubin-sha256": pins["dfly_cubin_sha256"]}
+                b.check_launch_target(opts, service)
+                for flag in (b.PROPOSAL_PROOF_FLAG, "--dfly2-manifest-sha256", "--dfly2-cubin-sha256"):
+                    with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "launch digest"):
+                        b.check_launch_target({**opts, flag: "0"*64}, service)
+                with self.assertRaisesRegex(ValueError, "native launch"):
+                    b.check_launch_target(opts, {**service, field: None})
+                with self.assertRaisesRegex(ValueError, "launch digest"):
+                    b.selected_proposal_head(self.directory, "0"*64, {})
+            proof_path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                b.selected_proposal_head(self.directory, pin, {})
 
     def test_capped_verify_can_accept_its_last_prediction_without_a_bonus_row(self):
         raw = self.collect()[1]
