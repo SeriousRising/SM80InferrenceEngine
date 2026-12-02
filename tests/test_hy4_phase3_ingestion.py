@@ -1,0 +1,231 @@
+"""Offline Phase 3 replay tests. Private integration checks opt into retained archives."""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from tools import assemble_hy4_baseline as baseline, ingest_hy4_phase3 as ingestion
+from tools import package_hy4_phase3_b as profile_b
+
+
+bench = baseline.bench
+ARCHIVE = os.environ.get("HY4_PHASE3_TEST_ARCHIVE")
+BUNDLE = os.environ.get("HY4_PHASE3_TEST_B_BUNDLE")
+CPU_ATTEMPT = os.environ.get("HY4_PHASE3_TEST_CPU_ATTEMPT")
+
+
+class QualificationTests(unittest.TestCase):
+    def test_missing_or_mismatched_reference_and_incomplete_waves_keep_metrics_null(self):
+        row = {"semantic_constraints_passed": True, "independent_greedy": {
+            "ids_equal": None, "utf8_equal": None, "finish_equal": None}}
+        wave = {"idle_boundary_complete": True}
+        cell = {"wave_metrics": [wave] * 6, "samples": [row]}
+        self.assertFalse(ingestion.ready_cell(cell))
+        row["independent_greedy"].update(ids_equal=True, utf8_equal=True, finish_equal=False)
+        self.assertFalse(ingestion.ready_cell(cell))
+        row["independent_greedy"]["finish_equal"] = True
+        self.assertTrue(ingestion.ready_cell(cell))
+        self.assertFalse(ingestion.ready_cell({**cell, "wave_metrics": [wave] * 5}))
+
+    def test_complete_b_cell_keeps_unmeasured_metrics_and_other_policy_null(self):
+        name = "c1-t06"
+        sample = {"semantic_constraints_passed": True, "independent_greedy": None,
+                  "first_content_seconds": 1.0, "http_wall_seconds": 2.0,
+                  "post_first_output_tokens_per_s": None, "end_to_end_tok_s": 3.0}
+        wave = {"aggregate_end_to_end_tok_s": 3.0, "idle_boundary_complete": True}
+        observation = {"samples": [sample] * 6, "wave_metrics": [wave] * 6}
+        report = {"original_matrix": baseline.matrix_rows(), "observations": {"capture": observation}}
+        ingestion.install_metrics(report, "B", name, 0, ["capture"])
+        result = report["original_matrix"]["B"][name]["metrics"]
+        self.assertIsNone(result["5"])
+        metrics = result["0"]["per_observation"]["capture"]
+        self.assertEqual(metrics["first_content_seconds"]["count"], 6)
+        self.assertIsNone(metrics["observed_effective_sampling"])
+        self.assertIsNone(metrics["post_first_output_tokens_per_s"])
+
+    def test_original_sampled_transition_has_six_deterministic_four_lane_waves(self):
+        class Codec:
+            def render(self, text):
+                return text
+
+            def encode(self, text):
+                return list(text.encode())
+
+        cell = profile_b.original_cells("B")["c1-to-c4-t06"]
+        work = profile_b.exact_work(Codec(), "B", cell)
+        self.assertIs(work["transition"], True)
+        self.assertEqual(work["spec"]["max_tokens"], 192)
+        self.assertEqual(len(work["waves"]), 6)
+        for rep, (wave,) in enumerate(work["waves"]):
+            self.assertEqual([call["lane"] for call in wave], list(range(4)))
+            self.assertEqual([call["body"]["seed"] for call in wave], list(range(17 + 16*rep, 21 + 16*rep)))
+            self.assertEqual([call["body"]["temperature"] for call in wave], [0.6] * 4)
+            self.assertEqual([call["answer_kind"] for call in wave], list(bench.DOMAINS))
+
+
+@unittest.skipUnless(ARCHIVE, "set HY4_PHASE3_TEST_ARCHIVE for retained controller receipts")
+class RetainedReplayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(ARCHIVE).resolve()
+        cls.grouped = cls.root / profile_b.GROUPED
+        cls.domains = cls.grouped / "payload/domains"
+        sys.path.append(str(cls.domains))
+        cls.addClassCleanup(sys.path.remove, str(cls.domains))
+
+    def test_historical_seed_replays_byte_for_byte_and_w20_is_not_a_frozen_matrix_measurement(self):
+        result = baseline.assemble(baseline.Archive(self.root))
+        encoded = profile_b.encode(result)
+        self.assertEqual(encoded, Path("baselines/hy4-flash-baseline-cmp170hx.json").read_bytes())
+        self.assertEqual(result["counts"]["original_matrix_cells_with_frozen_metrics"], 0)
+        self.assertIn("W20-routes-01-a-plain-q1-off/c1-short", result["observations"])
+        self.assertEqual(result["processes"]["W20-routes-01-a-plain-q1-off"]["elf_sha256"], profile_b.ELF)
+        self.assertEqual(result["observations"]["W20-routes-01-a-plain-q1-off/c1-short"]["samples"][0]["max_output_tokens"], 4)
+        self.assertNotEqual(result["processes"]["W20-B"]["elf_sha256"], profile_b.ELF)
+
+    def test_v4_capture_verifier_rejects_out_of_order_and_keeps_missing_references(self):
+        from grouped_report import assess_runs
+
+        fixtures = self.grouped / "loopback-proof"
+        arms = [fixtures / f"grouped-k5-{tag}" for tag in ("a1", "b", "a2")]
+        result = assess_runs(arms)
+        self.assertTrue(result["profile_aba_complete"])
+        self.assertEqual(result["missing_greedy_request_instances"], 57)
+        self.assertFalse(result["passed"])
+        qualification = [{"stage": {"id": arm["stage"], "profile": arm["profile"], "k": arm["k"], "mode": "off"},
+                          "record": arm, "epoch": arm["process_epoch"], "hardware_id": "loopback"}
+                         for arm in result["arms"]]
+        ingestion.qualify_aba(qualification, 5)
+        qualification[0]["record"]["owners_released_monotonic_ns"] = qualification[1]["record"]["launch_monotonic_ns"] + 1
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            ingestion.qualify_aba(qualification, 5)
+        with self.assertRaisesRegex((RuntimeError, ValueError), "order"):
+            assess_runs([arms[1], arms[0], arms[2]])
+        with self.assertRaises((OSError, ValueError)):
+            ingestion.handback(ingestion.Evidence(baseline.Archive(self.root), None), arms[0],
+                               self.domains.parent, profile_b.GROUPED_INVENTORY, {})
+
+    def test_valid_auth_handback_checks_real_roster_and_rejects_wrong_inventory(self):
+        root = self.root / "window/w22-qualification"
+        run = root / "after-calibration/long-components/long-components-40todhdp"
+        evidence = ingestion.Evidence(baseline.Archive(self.root), None)
+        payload = root / "payload"
+        jobs = evidence.load(payload / "jobs.json")
+        pin = evidence.load(run / "locations.json")["manifest_sha256"]
+        self.assertEqual(ingestion.handback(evidence, run, payload, pin, jobs)[0], "long-components")
+        with self.assertRaisesRegex(ValueError, "physical window"):
+            ingestion.handback(evidence, run, payload, profile_b.GROUPED_INVENTORY, jobs)
+
+    @unittest.skipUnless(CPU_ATTEMPT, "set HY4_PHASE3_TEST_CPU_ATTEMPT to a snapshot of the real CPU receipt")
+    def test_later_cpu_seal_replays_without_mutating_grouped_matrix(self):
+        cpu = Path(CPU_ATTEMPT).resolve()
+        evidence = ingestion.Evidence(baseline.Archive(self.root), cpu.parent)
+        _, domains, matrix, _ = ingestion.plan(evidence, self.grouped, profile_b.GROUPED_INVENTORY,
+                                               profile_b.GROUPED_MATRIX)
+        works = ingestion.original_a_works(evidence, domains, matrix)
+        old = ingestion.independent_replies(evidence, domains, matrix, works)
+        new = ingestion.independent_replies(evidence, domains, matrix, works, cpu, bench.file_digest(cpu))
+        self.assertEqual(len(old), 5)
+        self.assertGreaterEqual(len(new), 6)
+        self.assertEqual({key: new[key] for key in old}, old)
+        self.assertEqual(bench.file_digest(domains / "matrix.json"), profile_b.GROUPED_MATRIX)
+
+    @unittest.skipUnless(BUNDLE, "set HY4_PHASE3_TEST_B_BUNDLE to the staged Profile B payload")
+    def test_exact_b_transition_on_loopback_and_early_follower_rejection(self):
+        from operations import capture_wave
+
+        bundle = Path(BUNDLE).resolve()
+        codec = bench.Codec(self.root / "hy4-serve-language")
+        work = bench.read_json(bundle / "payload/domains/bodies/c1-to-c4-t06.json")
+        (calls,) = work["waves"][0]
+        process = {"frozen": {"k": 0, "round_trace": False},
+                   "instance": {"instance_id": "loopback-hy4", "process_epoch": "fixture"}}
+        prefix = bench.sha(b"loopback-hy4")[:24]
+        by_wire = {bench.wire_bytes(call["body"]): call for call in calls}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                call = by_wire[raw]
+                if self.path == "/tokenize":
+                    content = call["body"]["messages"][0]["content"]
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"tokens": codec.encode(codec.render(content))}).encode())
+                    return
+                kind, expected = call["answer_kind"], call["expected_answer"]
+                answer = {
+                    "json": lambda: json.dumps(expected, separators=(",", ":")),
+                    "math": lambda: ", ".join(map(str, expected)),
+                    "code": lambda: "def lookup():\n    return " + str({int(k): v for k, v in expected.items()}),
+                    "prose": lambda: (
+                        f"At first light the harbor smelled of rain. Mara found a gull asleep on buoy {expected[2]} "
+                        "and waited for it to stir. When the tide tugged the old chain, the bird rose silently "
+                        "into the thick morning fog, and behind her the lamp went out."),
+                }[kind]()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                common = {"id": f"chatcmpl-{prefix}-{call['lane']}", "model": bench.SERVED_ID}
+
+                def event(data):
+                    self.wfile.write(("data: " + json.dumps({**common, **data}) + "\n\n").encode())
+                    self.wfile.flush()
+
+                ids = codec.encode(answer) + [ingestion.public.route_matrix.EOS]
+                first = codec.bpe.decode(ids[:1])
+                event({"choices": [{"index": 0, "delta": {"content": first}}]})
+                time.sleep(.15)
+                event({"choices": [{"index": 0, "delta": {"content": answer[len(first):]},
+                                    "finish_reason": "stop", "token_ids": ids}]})
+                event({"choices": [], "usage": {"prompt_tokens": call["input_tokens"], "completion_tokens": len(ids),
+                       "total_tokens": call["input_tokens"] + len(ids), "prompt_tokens_details": {"cached_tokens": 0}}})
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            directory = Path(tmp)
+            packet = directory / "packet.json"
+            profile_b.write(packet, {"calls": calls, "workload": "c1-to-c4-t06", "trace": None,
+                                     "timeout": work["request_timeout"], "process": process, "transition": True})
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                start = time.monotonic()
+                capture_wave(f"http://127.0.0.1:{server.server_port}", packet, directory)
+            finally:
+                server.shutdown()
+                thread.join()
+            evidence = ingestion.Evidence(baseline.Archive(directory), None)
+            replay = lambda: ingestion.replay_wave(evidence, directory, "c1-to-c4-t06", calls, work, process,
+                                                   start, time.monotonic(), routes=False, codec=codec)
+            rows, wave = replay()
+            self.assertEqual(len(rows), 4)
+            self.assertTrue(all(row["semantic_constraints_passed"] and row["native_trace"] is None for row in rows))
+            self.assertGreater(wave["common_client_overlap_seconds"], 0)
+            path = directory / "wave.json"
+            saved = bench.read_json(path)
+            first, follower = saved["samples"][:2]
+            delta = follower["send_monotonic_s"] - first["first_content_at"] + .001
+            for key in ("send_monotonic_s", "first_content_at", "done_monotonic_s"):
+                follower[key] -= delta
+            follower["http_wall_s"] = follower["done_monotonic_s"] - follower["send_monotonic_s"]
+            follower["http_ttft_content_s"] = follower["first_content_at"] - follower["send_monotonic_s"]
+            follower["http_stream_decode_estimate_tok_s"] = (follower["completion_tokens"] - 1) / (
+                follower["done_monotonic_s"] - follower["first_content_at"])
+            times = [row["send_monotonic_s"] for row in saved["samples"]]
+            saved["client_start_spread_s"] = max(times) - min(times)
+            saved["wall_s"] = max(row["done_monotonic_s"] for row in saved["samples"]) - min(times)
+            saved["aggregate_completion_tok_s"] = sum(row["completion_tokens"] for row in saved["samples"]) / saved["wall_s"]
+            path.write_bytes(profile_b.encode(saved))
+            evidence = ingestion.Evidence(baseline.Archive(directory), None)
+            with self.assertRaisesRegex(ValueError, "before leader"):
+                replay()

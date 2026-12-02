@@ -129,12 +129,15 @@ def check_lane(call, lane, instance):
     return result, bool(full_answer)
 
 
-def assess(matrix_path, pin, run, reference_path=None):
+def assess(matrix_path, pin, run, reference_path=None, *, stage_ids=None):
     bench.require(bench.file_digest(matrix_path) == pin, "matrix differs from its detached pin")
     matrix, selection = bench.read_json(matrix_path), bench.read_json(run / "selection.json")
     stages = matrix["selections"][selection["select"]]
     bench.require(selection["plan_sha256"] == pin and selection["stages"] == stages,
                   "run differs from the frozen selection")
+    if stage_ids is not None:
+        bench.require(set(stage_ids) <= {stage["id"] for stage in stages}, "stage absent from the frozen selection")
+        stages = [stage for stage in stages if stage["id"] in stage_ids]
     reference = None
     reference_digest = None
     verified_replies = {}

@@ -5,10 +5,9 @@ Run from the repository root with --archive-root pointing to the controller's
 .local archive and --output baselines/hy4-flash-baseline-cmp170hx.json. Use --check
 to verify the checked-in file byte for byte. Source paths are archive-relative.
 
-Give later campaigns new pinned receipts and observation IDs. Reuse routed_waves
-for frozen grouped requests, long_request for depth, attach_process for startup,
-and cold_short for the existing capacity capture format. Link completed runs
-from the matrix cells they satisfy. Leave the original receipt bytes untouched.
+Use --grouped-run and --profile-b-run to replay archived Phase 3 acquisitions.
+Supply --cpu-attempt and its detached SHA-256 to check later independent seals
+against existing grouped streams. These options do not issue HTTP requests.
 """
 
 import argparse
@@ -272,7 +271,7 @@ def request_metrics(sample, body, prompt_key, ttft, elapsed, process, trace=None
                       and sampler["seed"] == body["seed"] and sampler["top_p"] == body["top_p"]
                       and sampler["top_k_resolved"] == bench.VOCAB, "trace sampler differs from frozen request")
         rounds = joined["rounds"]
-        lane_ms = sum(r["elapsed_ms"] for r in rounds) if rounds and all(
+        lane_ms = math.fsum(r["elapsed_ms"] for r in rounds) if rounds and all(
             r["elapsed_ms"] is not None for r in rounds) else None
         row["native_trace"] = {
             "timing_scope": trace["timing_scope"], "sampler": sampler, "rounds": len(rounds),
@@ -922,16 +921,31 @@ def main(argv=None):
     parser.add_argument("--archive-root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--check", action="store_true", help="compare against the existing output without writing")
+    parser.add_argument("--phase3-evidence-root", type=Path, help="private root for additional campaign evidence")
+    parser.add_argument("--grouped-run", type=Path, action="append", default=[],
+                        help="retained grouped v4 desktop acquisition, in physical order")
+    parser.add_argument("--cpu-attempt", type=Path, help="snapshot of the trusted independent CPU continuation receipt")
+    parser.add_argument("--cpu-attempt-sha256", help="detached digest of --cpu-attempt")
+    parser.add_argument("--profile-b-bundle", type=Path, help="original sampled Profile B bundle")
+    parser.add_argument("--profile-b-run", type=Path, action="append", default=[],
+                        help="retained original sampled Profile B desktop acquisition")
     args = parser.parse_args(argv)
+    if bool(args.cpu_attempt) != bool(args.cpu_attempt_sha256) or bool(args.profile_b_bundle) != bool(args.profile_b_run):
+        parser.error("provide both --cpu-attempt and --cpu-attempt-sha256, or both Profile B options when applicable")
     try:
-        report = assemble(Archive(args.archive_root))
+        archive = Archive(args.archive_root)
+        report = assemble(archive)
+        if args.grouped_run or args.cpu_attempt or args.profile_b_run:
+            from tools.ingest_hy4_phase3 import ingest
+
+            ingest(report, archive, args)
         encoded = (json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
         if args.check:
             bench.require(args.output.read_bytes() == encoded, "baseline differs from offline assembly")
         else:
             with args.output.open("xb") as file:
                 file.write(encoded)
-    except (KeyError, ValueError, OSError, TypeError) as error:
+    except (KeyError, ValueError, OSError, TypeError, RuntimeError, StopIteration) as error:
         parser.exit(1, f"Hy4 baseline: {error}\n")
     return 0
 

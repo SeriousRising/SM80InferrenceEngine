@@ -27,6 +27,7 @@
 | Lossless prefill activation transfer | The prototype compressed a four-stream BF16 row from 24,576 to 19,200 bytes. P32 used a contiguous trained capture. Time pack, transfer and unpack together on the two physical devices, including raw fallback, before selecting a serving path. | GPT 6.2 Sol High implementation. Desktop verification covered all BF16 bit patterns. The first independent source review and the physical comparison are in progress. |
 | Singleton routed weights | Full-routed n64 took 1.55–1.66 times as long as W9 on six trained rows per card. The next two-card job compares W9 with Pack32 on those same rows, including the residual. | GPT 6.2 Astra Max controller, GPT 6.2 Sol High implementation and one Sol High Pack32 review. |
 | Phase 3 baseline | The reproducible baseline contains 159 physical requests, 52 on the specified W17 ELF. Its 70 matrix cells remain open. The six-wave grouped A/B/A campaign and original Profile B concurrency cells use W17. | GPT 6.2 Astra Max controller, GPT 6.2 Sol High implementation and one Sol High baseline review. |
+| Frozen Phase 3 replay | The W17 assembler replays grouped v4 captures with sealed CPU continuations. The separate original Profile B temperature-0.6 package passed desktop admission for both draft policies. Physical timing awaits a guarded capture. [Replay and controller commands](docs/hy4-phase3-replay.md) | GPT 6.2 Sol, high. Desktop replay and loopback verification. |
 
 The private run ledger and numerical failures are in `.local/hillclimb-hy4/`.
 
