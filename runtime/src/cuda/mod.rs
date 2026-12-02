@@ -34,6 +34,25 @@ use ffi::Driver;
 
 pub type Result<T> = std::result::Result<T, CudaError>;
 
+/// Match the two GPU identities from a component receipt using NVIDIA's UUID spelling.
+pub(crate) fn distinct_gpu_uuids(left: Option<&str>, right: Option<&str>) -> bool {
+    fn valid(id: &str) -> bool {
+        id.strip_prefix("GPU-").is_some_and(|uuid| {
+            uuid.len() == 36
+                && uuid.bytes().enumerate().all(|(index, byte)| match index {
+                    8 | 13 | 18 | 23 => byte == b'-',
+                    _ => byte.is_ascii_hexdigit(),
+                })
+        })
+    }
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            valid(left) && valid(right) && !left.eq_ignore_ascii_case(right)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CudaError {
     LibraryLoad {

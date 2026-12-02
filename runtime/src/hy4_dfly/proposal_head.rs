@@ -56,13 +56,8 @@ impl ProposalHeadSource {
 }
 
 fn verify_qualification(proof: &Value, image: &Value) -> Result<(), String> {
-    let cards = proof["card_uuids"].as_array().filter(|cards| {
-        cards.len() == 2
-            && cards[0] != cards[1]
-            && cards.iter().all(|uuid| {
-                uuid.as_str()
-                    .is_some_and(|s| s.starts_with("GPU-") && s.len() == 40)
-            })
+    let distinct_cards = proof["card_uuids"].as_array().is_some_and(|cards| {
+        matches!(cards.as_slice(), [a, b] if crate::cuda::distinct_gpu_uuids(a.as_str(), b.as_str()))
     });
     if proof["schema"] != QUALIFICATION_SCHEMA
         || proof["physical_component_passed"] != true
@@ -72,7 +67,7 @@ fn verify_qualification(proof: &Value, image: &Value) -> Result<(), String> {
         || proof["dfly_cubin_sha256"] != DRAFT_CUBIN
         || proof["raw_words_per_card"] != SLOTS * VOCAB * 3
         || proof["sampler_modes"] != json!(["greedy", "seeded_shortlist", "seeded_wide"])
-        || cards.is_none()
+        || !distinct_cards
     {
         return Err("DFly proposal head requires its own dual-SM80 qualification".into());
     }
@@ -130,15 +125,26 @@ mod tests {
     #[test]
     fn target_and_desktop_only_receipts_cannot_authorize_a_proposal_head() {
         let image = json!({"cubin_sha256": "candidate", "baseline_ptx_sha256": "original"});
+        let left = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let right = "GPU-bbbbbbbb-BBBB-bbbb-bbbb-bbbbbbbbbbbb";
         let mut proof = json!({
             "schema": QUALIFICATION_SCHEMA, "physical_component_passed": true,
             "candidate_cubin_sha256": "candidate", "baseline_ptx_sha256": "original",
             "dfly_manifest_sha256": DRAFT_MANIFEST, "dfly_cubin_sha256": DRAFT_CUBIN,
             "raw_words_per_card": SLOTS * VOCAB * 3,
             "sampler_modes": ["greedy", "seeded_shortlist", "seeded_wide"],
-            "card_uuids": [format!("GPU-{}", "a".repeat(36)), format!("GPU-{}", "b".repeat(36))],
+            "card_uuids": [left, right],
         });
         assert!(verify_qualification(&proof, &image).is_ok());
+        for invalid in [
+            left.to_ascii_uppercase(),
+            left.replace('-', "x"),
+            format!("GPU-{}", "g".repeat(36)),
+        ] {
+            let mut invalid_proof = proof.clone();
+            invalid_proof["card_uuids"] = json!([left, invalid]);
+            assert!(verify_qualification(&invalid_proof, &image).is_err());
+        }
         assert!(verify_qualification(&image, &image).is_err());
         proof["physical_component_passed"] = false.into();
         assert!(verify_qualification(&proof, &image).is_err());

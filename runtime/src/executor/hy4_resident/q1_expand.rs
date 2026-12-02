@@ -96,9 +96,11 @@ fn qualified_range(report: &Value) -> bool {
     }
     let left = &report["devices"]["0"];
     let right = &report["devices"]["1"];
-    left["uuid"] != right["uuid"] && [left, right].into_iter().all(|device| {
-        device["uuid"].as_str().is_some_and(|uuid| uuid.starts_with("GPU-") && uuid.len() == 40)
-            && device["resources"] == json!({"static_shared": 24832, "local": 0, "registers": 61, "binary_version": 80})
+    if !crate::cuda::distinct_gpu_uuids(left["uuid"].as_str(), right["uuid"].as_str()) {
+        return false;
+    }
+    [left, right].into_iter().all(|device| {
+        device["resources"] == json!({"static_shared": 24832, "local": 0, "registers": 61, "binary_version": 80})
             && device["cases"].as_object().is_some_and(|cases| cases.len() == qualification_cases().count())
             && qualification_cases().all(|(heads, visible)| {
                 let case = &device["cases"][format!("H{heads}-{visible}")];

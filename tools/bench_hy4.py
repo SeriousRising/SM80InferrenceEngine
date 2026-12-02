@@ -356,6 +356,13 @@ def check_legacy_q1_ranges(ranges):
         previous = heads, hi
 
 
+def distinct_gpu_uuids(cards):
+    pattern = r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+    return (isinstance(cards, list) and len(cards) == 2
+            and all(isinstance(card, str) and re.fullmatch(pattern, card) for card in cards)
+            and cards[0].lower() != cards[1].lower())
+
+
 def check_q1_range_receipt(report, pins):
     """Screen the sealed measurement at freeze time. The operator verifies fixture words before sealing."""
     devices = report["devices"]
@@ -365,9 +372,7 @@ def check_q1_range_receipt(report, pins):
                                                "candidate": pins["manifest_sha256"], "candidate_cubin": pins["cubin_sha256"]}
             and devices.keys() == {"0", "1"}, "invalid measured Q1 component receipt")
     uuids = [device["uuid"] for device in devices.values()]
-    require(len(set(uuids)) == 2 and all(re.fullmatch(
-        r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uuid) for uuid in uuids),
-            "Q1 component receipt requires distinct GPU UUIDs")
+    require(distinct_gpu_uuids(uuids), "Q1 component receipt requires distinct GPU UUIDs")
     measured = {f"H{h}-{n}": (h, n) for h, lo, hi in Q1_EXPANSION_RANGE_ADDITIONS
                 for n in range(lo, hi + 1)}
     measured.update({"H32-64": (32, 64), "H64-64": (64, 64)})
@@ -476,8 +481,7 @@ def selected_proposal_head(directory, expected_sha, artifacts):
                 "sampler_modes": ["greedy", "seeded_shortlist", "seeded_wide"]}
     cards = proof.get("card_uuids")
     require(all(type(proof.get(k)) is type(v) and proof[k] == v for k, v in required.items())
-            and isinstance(cards, list) and len(cards) == 2 and cards[0] != cards[1]
-            and all(isinstance(c, str) and c.startswith("GPU-") and len(c) == 40 for c in cards),
+            and distinct_gpu_uuids(cards),
             "invalid dual-card DFly2 proposal qualification")
     for name, key in (("manifest.json", "manifest_sha256"), ("head.cubin", "cubin_sha256")):
         actual = file_digest(directory / name)

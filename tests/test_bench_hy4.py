@@ -1577,12 +1577,14 @@ class RunnerTests(unittest.TestCase):
                  "candidate_cubin_sha256": pins["cubin_sha256"], "baseline_ptx_sha256": pins["baseline_ptx_sha256"],
                  "dfly_manifest_sha256": pins["dfly_manifest_sha256"], "dfly_cubin_sha256": pins["dfly_cubin_sha256"],
                  "raw_words_per_card": 15 * b.VOCAB, "sampler_modes": ["greedy", "seeded_shortlist", "seeded_wide"],
-                 "card_uuids": ["GPU-" + c*36 for c in "ab"]}
+                 "card_uuids": ["GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "GPU-bbbbbbbb-BBBB-bbbb-bbbb-bbbbbbbbbbbb"]}
         proof_path = self.directory / b.PROPOSAL_PROOF_FILE
         images = {"manifest.json": pins["manifest_sha256"], "head.cubin": pins["cubin_sha256"]}
         with mock.patch.object(b, "file_digest", side_effect=lambda path: images[path.name]):
             for key, value in ((None, None), ("physical_component_passed", False), ("raw_words_per_card", b.VOCAB),
-                               ("dfly_cubin_sha256", "0"*64), ("card_uuids", [proof["card_uuids"][0]]*2)):
+                               ("dfly_cubin_sha256", "0"*64), ("card_uuids", [proof["card_uuids"][0]]*2),
+                               ("card_uuids", [proof["card_uuids"][0], proof["card_uuids"][0].upper()]),
+                               ("card_uuids", [proof["card_uuids"][0], "GPU-" + "g"*36])):
                 body = proof if key is None else {**proof, key: value}
                 proof_path.write_text(json.dumps(body))
                 pin = b.sha(proof_path.read_bytes())
