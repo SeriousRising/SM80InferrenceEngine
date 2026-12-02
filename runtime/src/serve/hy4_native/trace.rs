@@ -58,7 +58,9 @@ pub(super) struct Trace {
     tiled_prefill: bool,
     ordered_prefill: OrderedPrefill,
     projection_prefill: Option<serde_json::Value>,
+    projection_q1: Option<serde_json::Value>,
     q1_expand: Option<serde_json::Value>,
+    ordered_expert: Option<serde_json::Value>,
     strict_q1: bool,
     arithmetic: &'static str,
     draft_arithmetic: Option<&'static str>,
@@ -75,6 +77,7 @@ pub(super) struct RequestTrace {
     sampling: Sampling,
     pub proposed: bool,
     prefill: Option<(i32, u64)>,
+    ordered_expert_dispatches: std::collections::BTreeMap<usize, [usize; 2]>,
     pub prefill_proposal_count: usize,
     rounds: Vec<Value>,
     outputs: Vec<i32>,
@@ -113,7 +116,9 @@ impl Trace {
             tiled_prefill,
             ordered_prefill,
             projection_prefill: None,
+            projection_q1: None,
             q1_expand: None,
+            ordered_expert: None,
             strict_q1,
             arithmetic,
             draft_arithmetic,
@@ -130,10 +135,14 @@ impl Trace {
     pub fn with_experiment_packs(
         mut self,
         projection: Option<serde_json::Value>,
+        projection_q1: Option<serde_json::Value>,
         expansion: Option<serde_json::Value>,
+        expert: Option<serde_json::Value>,
     ) -> Self {
         self.projection_prefill = projection;
+        self.projection_q1 = projection_q1;
         self.q1_expand = expansion;
+        self.ordered_expert = expert;
         self
     }
 
@@ -155,6 +164,7 @@ impl Trace {
             sampling,
             proposed: false,
             prefill: None,
+            ordered_expert_dispatches: Default::default(),
             prefill_proposal_count: 0,
             rounds: vec![],
             outputs: vec![],
@@ -187,9 +197,18 @@ impl Trace {
         if let Some(identity) = &self.projection_prefill {
             record["ordered_projection_prefill"] = identity.clone();
         }
+        if let Some(identity) = &self.projection_q1 {
+            record["ordered_projection_q1"] = identity.clone();
+        }
         if let Some(identity) = &self.q1_expand {
             record["q1_expand_kv"] = identity.clone();
         }
+        if let Some(identity) = &self.ordered_expert {
+            record["ordered_expert_prefill"] = identity.clone();
+        }
+        record["ordered_expert_prefill_dispatches"] = json!(request.ordered_expert_dispatches
+            .into_iter().map(|(rows, counts)| json!({"rows": rows, "launches_by_rank": counts}))
+            .collect::<Vec<_>>());
         serde_json::to_writer(&mut self.file, &record).map_err(|e| e.to_string())?;
         self.file
             .write_all(b"\n")
@@ -199,6 +218,15 @@ impl Trace {
 }
 
 impl RequestTrace {
+    pub fn record_ordered_expert_dispatches(&mut self, rows: usize, counts: [usize; 2]) {
+        if counts != [0, 0] {
+            let totals = self.ordered_expert_dispatches.entry(rows).or_default();
+            for (total, count) in totals.iter_mut().zip(counts) {
+                *total += count;
+            }
+        }
+    }
+
     pub fn prefilled(&mut self, token: i32, ns: u64) {
         self.prefill = Some((token, ns));
         self.outputs.push(token);

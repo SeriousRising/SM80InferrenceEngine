@@ -8,6 +8,7 @@ mod independent_q1;
 mod kernels;
 mod layer;
 mod moe;
+mod ordered_expert_prefill;
 mod ordered_projection_prefill;
 mod prefill;
 mod q1_expand;
@@ -43,7 +44,8 @@ use std::sync::Arc;
 /// Native BF16 execution with checkpoint FP32 IndexPool normalization gains.
 pub const MATH_VERSION: &str = "hy4-serving-v1";
 pub use direct_q1::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
-pub(crate) use ordered_projection_prefill::ProjectionPrefillSource;
+pub(crate) use ordered_expert_prefill::OrderedExpertPrefillSource;
+pub(crate) use ordered_projection_prefill::{ProjectionPrefillSource, ProjectionQ1Source};
 pub(crate) use q1_expand::Q1ExpandSource;
 pub use prefill::{ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256};
 pub use reuse_prefill::{REUSE_PREFILL_CUBIN_SHA256, REUSE_PREFILL_MANIFEST_SHA256};
@@ -713,20 +715,39 @@ impl<'c> ResidentTarget<'c> {
         layout: &CacheLayout,
         rank1_draft_bytes: u64,
         projection: Option<&ProjectionPrefillSource>,
+        projection_q1: Option<&ProjectionQ1Source>,
         q1_expand: Option<&Q1ExpandSource>,
+        ordered_expert: Option<&OrderedExpertPrefillSource>,
     ) -> Result<Self, String> {
-        if projection.is_none() && q1_expand.is_none() {
+        if projection.is_none()
+            && projection_q1.is_none()
+            && q1_expand.is_none()
+            && ordered_expert.is_none()
+        {
             return Self::load_with_draft(ctx, config, layout, rank1_draft_bytes);
         }
         let mode = config.math_mode()?;
-        if projection.is_some() && !mode.ordered() {
+        if (projection.is_some() || projection_q1.is_some()) && !mode.ordered() {
             return Err("W18 ordered projection requires ordered target arithmetic".into());
         }
         if q1_expand.is_some() && !mode.strict_q1() {
             return Err("Hy4 Q1 expansion requires strict Q1".into());
         }
+        if ordered_expert.is_some() && !mode.ordered() {
+            return Err("Hy4 ordered expert prefill requires ordered target arithmetic".into());
+        }
+        let experts = ordered_expert.map(|source| {
+            startup::timed("ordered_expert_prefill_load", || -> Result<_, String> {
+                Ok([source.load(ctx[0])?, source.load(ctx[1])?])
+            })
+        }).transpose()?;
         let projections = projection.map(|source| {
             startup::timed("ordered_projection_prefill_load", || -> Result<_, String> {
+                Ok([source.load(ctx[0])?, source.load(ctx[1])?])
+            })
+        }).transpose()?;
+        let singleton_projections = projection_q1.map(|source| {
+            startup::timed("ordered_projection_q1_load", || -> Result<_, String> {
                 Ok([source.load(ctx[0])?, source.load(ctx[1])?])
             })
         }).transpose()?;
@@ -741,12 +762,26 @@ impl<'c> ResidentTarget<'c> {
                 rank.dev.projection_prefill = Some(kernels);
             }
         }
+        if let Some(kernels) = singleton_projections {
+            for (rank, kernel) in target.ranks.iter_mut().zip(kernels) {
+                rank.dev.projection_q1 = Some(kernel);
+            }
+        }
         if let Some(kernels) = expansions {
             for (rank, kernel) in target.ranks.iter_mut().zip(kernels) {
                 rank.dev.q1_expand = Some(kernel);
             }
         }
+        if let Some(kernels) = experts {
+            for (rank, kernel) in target.ranks.iter_mut().zip(kernels) {
+                rank.graph.ordered_expert_prefill = Some(kernel);
+            }
+        }
         Ok(target)
+    }
+
+    pub(crate) fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
+        self.ranks.each_ref().map(|rank| rank.graph.ordered_expert_dispatches)
     }
 
     /// Checks both devices before uploading either rank. The draft's authenticated

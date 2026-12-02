@@ -83,9 +83,26 @@ Q1_EXPANSION = {
     "cubin_sha256": "fe1f37cf6f40bdce529933f1e3b2ab480133a5768d2995e7dc7404e9a19afd05",
     "source_sha256": "3611fd1a25490448bde6abb9ff13cb30ff87e1f7bb9f573b3200b959525f03de",
 }
+ORDERED_Q1_PROJECTION = {
+    **ORDERED_PROJECTION, "abi": "hy4-ordered-projection-q1/v1", "scope": "singleton_target_verify",
+    "symbol": "hy4_ordered_bf16_m1_v1",
+}
+ORDERED_Q1_TABLE = ROOT / "runtime/src/package/hy4_ordered_q1_shapes.json"
+ORDERED_Q1_TABLE_SHA256 = "1c1d1eb6c7a652168c8f12e0b0925488de7564fe48d8f080b758610f36fb2e4b"
+ORDERED_EXPERT = {
+    "abi": "hy4-ordered-expert-prefill/v1", "architecture": "sm_80", "scope": "multirow_prefill",
+    "entry": "hy4_ordered_expert_n64_v1", "qualified_rows": [36, 45, 64], "latent_width": 1536, "top_k": 16,
+    "manifest_sha256": "44665c44c8edf5fca324e757a5fa89dee31be8c5fe84eaab3838e93a5f28126b",
+    "cubin_sha256": "8088834fdfe5233a461653810816edea274a58f1613c802fccf416f1c6e9bfa6",
+    "source_sha256": "c849e4331af7649c8406d6f8c150f264552d4f3c00d734c90e1536320095ac34",
+}
+ORDERED_EXPERT_FIELD = "ordered_expert_prefill"
+ORDERED_EXPERT_DISPATCHES = "ordered_expert_prefill_dispatches"
 TARGET_SELECTIONS = {
+    ORDERED_EXPERT_FIELD: (ORDERED_EXPERT, "ordered.cubin", None),
     "ordered_projection_prefill": (ORDERED_PROJECTION, "projection.cubin", "allowlist_sha256"),
     "q1_expand_kv": (Q1_EXPANSION, "project.cubin", "selection_sha256"),
+    "ordered_projection_q1": (ORDERED_Q1_PROJECTION, "projection.cubin", "selection_sha256"),
 }
 TOKENIZER_PINS = {
     "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
@@ -224,18 +241,33 @@ def direct_q1_artifacts():
     return pack_artifacts(DIRECT_Q1, "direct-q1")
 
 
+def ordered_q1_projection_identity():
+    raw = ORDERED_Q1_TABLE.read_bytes()
+    require(sha(raw) == ORDERED_Q1_TABLE_SHA256, "ordered_projection_q1 table differs from the qualified release")
+    return {**ORDERED_Q1_PROJECTION, "selection_sha256": ORDERED_Q1_TABLE_SHA256,
+            "shapes": [{"m": 1, "n": n, "k": k, "fp8": bool(fp8)} for n, k, fp8 in json.loads(raw)],
+            "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+
+
 def selected_target_pack(field, directory, selection_path, artifacts):
     pins, image, selector = TARGET_SELECTIONS[field]
     for name, expected in (("manifest.json", pins["manifest_sha256"]), (image, pins["cubin_sha256"])):
         actual = file_digest(directory / name)
         require(actual == expected, f"{field} {name} differs from the pinned release")
         artifacts[f"{field}/{name}"] = actual
+    identity = {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+    if selector is None:
+        return identity
+    if field == "ordered_projection_q1":
+        identity = ordered_q1_projection_identity()
+        artifacts[f"{field}/{selector}"] = identity[selector]
+        return identity
     raw = selection_path.read_bytes()
     selection = json.loads(raw)
+    pin = artifacts[f"{field}/{selector}"] = sha(raw)
+    identity[selector] = pin
     require(selection["schema"] == pins["abi"] and selection["manifest_sha256"] == pins["manifest_sha256"],
             f"{field} selection requires the pinned release")
-    pin = artifacts[f"{field}/{selector}"] = sha(raw)
-    identity = {**pins, selector: pin, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
     if field == "ordered_projection_prefill":
         identity["shapes"] = [dict(zip(("m", "n", "k", "fp8"), row, strict=True)) for row in sorted(selection["shapes"])]
     else:
@@ -258,17 +290,24 @@ def check_prefill_packs(service):
 
 
 def check_target_variant(service):
+    artifacts = service.get("artifacts", {})
     for field, (pins, image, selector) in TARGET_SELECTIONS.items():
         variant = service.get(field)
         if variant is None:
+            require(not any(k.startswith(field + "/") for k in artifacts),
+                    f"frozen service has {field} pack files without selection")
             continue
-        artifacts = service.get("artifacts", {})
+        if field == "ordered_projection_q1":
+            require(digest(variant) == digest(ordered_q1_projection_identity()),
+                    "invalid frozen ordered_projection_q1 shape table or release identity")
         require(isinstance(variant, dict) and all(variant.get(key) == val for key, val in pins.items())
-                and re.fullmatch("[0-9a-f]{64}", str(variant.get(selector)))
                 and artifacts.get(f"{field}/manifest.json") == pins["manifest_sha256"]
                 and artifacts.get(f"{field}/{image}") == pins["cubin_sha256"]
-                and artifacts.get(f"{field}/{selector}") == variant[selector]
+                and (variant == {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]} if selector is None
+                     else re.fullmatch("[0-9a-f]{64}", str(variant.get(selector)))
+                     and artifacts.get(f"{field}/{selector}") == variant[selector])
                 and service.get("fidelity") is True
+                and (field != "ordered_projection_q1" or service.get("verification_policy") in ("plain-q1", "serial-q1"))
                 and (field != "q1_expand_kv" or service.get("strict_q1") is True),
                 f"invalid frozen {field} identity")
     phases = service.get("rope_phase_cache")
@@ -380,9 +419,18 @@ def process_info(pid, url, procfs=Path("/proc")):
         selected["ordered_projection_prefill"] = selected_target_pack(
             "ordered_projection_prefill", path("--hy4-ordered-projection-prefill"),
             path("--hy4-ordered-projection-allowlist"), artifacts)
+    if "--hy4-ordered-expert-prefill" in argv:
+        require(argv[1] == "hy4" and fidelity and "--hy4-tiled-prefill" not in argv
+                and int(flag("--prefill-chunk", 64)) > 1, "ordered expert prefill requires ordered multirow serving")
+        selected[ORDERED_EXPERT_FIELD] = selected_target_pack(
+            ORDERED_EXPERT_FIELD, path("--hy4-ordered-expert-prefill"), None, artifacts)
     if "--hy4-q1-expand-kv" in argv:
         directory = path("--hy4-q1-expand-kv")
         selected["q1_expand_kv"] = selected_target_pack("q1_expand_kv", directory, directory / "selection.json", artifacts)
+    if "--hy4-ordered-projection-q1-v1" in argv:
+        selected["ordered_projection_q1"] = selected_target_pack(
+            "ordered_projection_q1", path("--hy4-ordered-projection-q1-v1"),
+            None, artifacts)
     phase_cache = None
     if "--hy4-rope-cache" in argv or "--hy4-rope-cache-sha256" in argv:
         require(argv[1] == "hy4" and fidelity and "--hy4-rope-cache" in argv and "--hy4-rope-cache-sha256" in argv,
@@ -1077,6 +1125,9 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
                     _, trace = decode_trace(record, {**row, "prompt_ids_sha256": case["prompt_ids_sha256"]}, for_trace)
                     require(trace is not None, "missing request round accounting")
                     require(trace_has_contract(record, target_trace_contract(service)), "missing request target arithmetic or direct pack state")
+                    dispatches = checked_ordered_expert_dispatches(record, {**row, "input_tokens": case["input_tokens"]}, service)
+                    if dispatches is not None:
+                        row[ORDERED_EXPERT_DISPATCHES] = dispatches
                     for step in record["rounds"]:
                         if step.get("group_timing") is not None:
                             join_group(groups, rid, step)
@@ -1559,6 +1610,8 @@ def decode_trace(row, s, run):
         require(run["service"].get("verification_policy", policy) == policy,
                 "trace verification policy differs from frozen launch")
     service = run["service"]
+    require(row.get(ORDERED_EXPERT_FIELD) == service.get(ORDERED_EXPERT_FIELD),
+            "trace ordered_expert_prefill differs from frozen launch")
     observed_split = row.get("pp_split", 22)
     require(type(observed_split) is int and observed_split == service.get("pp_split", 22),
             "trace pipeline split differs from frozen launch")
@@ -1699,6 +1752,34 @@ def finish_groups(groups):
         group["E_eff"] = statistics.mean(counts) if counts is not None else None
 
 
+def checked_ordered_expert_dispatches(row, sample, service):
+    selected = service.get(ORDERED_EXPERT_FIELD)
+    if ORDERED_EXPERT_DISPATCHES not in row:
+        require(selected is None, "trace selected ordered experts without dispatch evidence")
+        return None
+    dispatches = row[ORDERED_EXPERT_DISPATCHES]
+    require(isinstance(dispatches, list) and (selected is not None or not dispatches),
+            "invalid ordered expert dispatch evidence")
+    split = service.get("pp_split", 22)
+    rank_launches = (3 * (split - 1), 3 * (42 - split))
+    last, attributed = 0, 0
+    for entry in dispatches:
+        require(isinstance(entry, dict) and set(entry) == {"rows", "launches_by_rank"},
+                "invalid ordered expert dispatch row")
+        width, counts = entry["rows"], entry["launches_by_rank"]
+        require(type(width) is int and width > last and width in selected["qualified_rows"]
+                and isinstance(counts, list) and len(counts) == 2
+                and all(type(n) is int and n > 0 and n % unit == 0 for n, unit in zip(counts, rank_launches))
+                and counts[0] // rank_launches[0] == counts[1] // rank_launches[1],
+                "wrong ordered expert dispatch width or rank count")
+        last = width
+        attributed += width * (counts[0] // rank_launches[0])
+    if attributed:
+        available = sample["input_tokens"] - (sample.get("cached_tokens") or 0)
+        require(attributed <= available, "ordered expert dispatches exceed uncached prompt rows")
+    return dispatches
+
+
 def enrich(run, trace_path, reference_path):
     samples = list(sample_iter(run))
     if trace_path:
@@ -1707,7 +1788,8 @@ def enrich(run, trace_path, reference_path):
         target_contract = target_trace_contract(run["service"])
         for s in samples:
             for field in ("trace", "residency", "traced_decode_tok_s", "mean_round_ms", "mean_E_eff", "mean_accepted_proposals",
-                          "execution_sampling", "sampling_trace_sha256", "target_mode_trace_sha256", "target_mode_complete"):
+                          "execution_sampling", "sampling_trace_sha256", "target_mode_trace_sha256",
+                          "target_mode_complete", ORDERED_EXPERT_DISPATCHES):
                 s.pop(field, None)
             if s.get("output_ids_source") == "trace":
                 if run.get("reference_sha256") and s.get("greedy_id_parity") is not None:
@@ -1727,6 +1809,9 @@ def enrich(run, trace_path, reference_path):
                 require(rid not in seen, "duplicate response ID in trace")
                 s = by_id[rid]
                 ids, summary = decode_trace(row, s, run)
+                dispatches = checked_ordered_expert_dispatches(row, s, run["service"])
+                if dispatches is not None:
+                    s[ORDERED_EXPERT_DISPATCHES] = dispatches
                 if isinstance(row.get("sampling"), dict):
                     s["execution_sampling"] = row["sampling"]
                 for r in row.get("rounds") or ():
@@ -2070,6 +2155,13 @@ def summarize_run(run):
             for s in w["samples"]:
                 issues.update(s["errors"])
                 users[s["lane"]].append(s)
+                if ORDERED_EXPERT_DISPATCHES in s or s.get("trace") is not None:
+                    try:
+                        checked_ordered_expert_dispatches(s, s, service)
+                    except ValueError as exc:
+                        issues.add(str(exc))
+                elif service.get(ORDERED_EXPERT_FIELD) is not None:
+                    missing.add("request-linked ordered expert dispatch counts")
                 if target_contract and (s.get("target_mode_complete") is not True or not run.get("trace_sha256")
                         or s.get("target_mode_trace_sha256") != run["trace_sha256"]):
                     missing.add("request-linked verification policy, target arithmetic and enabled pack pins")

@@ -100,6 +100,9 @@ impl Target for Device<'_> {
     fn take_routing_trace(&mut self, ticket: crate::hy4_cache::Ticket) -> Option<Vec<Vec<u16>>> {
         self.target.take_routing_trace(ticket)
     }
+    fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
+        self.target.last_ordered_expert_dispatches()
+    }
     fn has_drafter(&self) -> bool {
         self.draft.is_some()
     }
@@ -230,6 +233,12 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         options.ordered_prefill.record(&mut identity);
         if let Some(source) = &options.projection_prefill {
             identity["ordered_projection_prefill"] = source.identity();
+        }
+        if let Some(source) = &options.projection_q1 {
+            identity["ordered_projection_q1"] = source.identity();
+        }
+        if let Some(source) = &options.ordered_expert_prefill {
+            identity["ordered_expert_prefill"] = source.identity();
         }
         if let Some(source) = &options.q1_expand {
             identity["q1_expand_kv"] = source.identity();
@@ -439,9 +448,17 @@ fn start(
     }
     options.ordered_prefill.record(&mut plan);
     let projection_identity = options.projection_prefill.as_ref().map(|s| s.identity());
+    let projection_q1_identity = options.projection_q1.as_ref().map(|s| s.identity());
     let expansion_identity = options.q1_expand.as_ref().map(|s| s.identity());
+    let expert_identity = options.ordered_expert_prefill.as_ref().map(|s| s.identity());
     if let Some(identity) = &projection_identity {
         plan["ordered_projection_prefill"] = identity.clone();
+    }
+    if let Some(identity) = &projection_q1_identity {
+        plan["ordered_projection_q1"] = identity.clone();
+    }
+    if let Some(identity) = &expert_identity {
+        plan["ordered_expert_prefill"] = identity.clone();
     }
     if let Some(identity) = &expansion_identity {
         plan["q1_expand_kv"] = identity.clone();
@@ -470,14 +487,15 @@ fn start(
             .map(|(path, every)| {
                 crate::cuda::profile::Session::prepare(
                     path, *every, &instance, ctx,
-                    projection_identity.as_ref(), expansion_identity.as_ref(),
+                    projection_identity.as_ref(), projection_q1_identity.as_ref(), expansion_identity.as_ref(),
                 )
             })
             .transpose()?;
         let target = startup::timed("resident_target_load", || {
             ResidentTarget::load_with_experiments(
                 ctx, &config, &layout, draft_bytes, options.projection_prefill.as_ref(),
-                options.q1_expand.as_ref(),
+                options.projection_q1.as_ref(), options.q1_expand.as_ref(),
+                options.ordered_expert_prefill.as_ref(),
             )
         })?;
         let draft = if let Some(draft) = options.draft {
@@ -519,7 +537,9 @@ fn start(
                     draft_arithmetic,
                     config.rope_phase_cache.as_ref().map(|source| source.sha256.clone()),
                     options.split,
-                ).map(|trace| trace.with_experiment_packs(projection_identity, expansion_identity))
+                ).map(|trace| trace.with_experiment_packs(
+                    projection_identity, projection_q1_identity, expansion_identity, expert_identity,
+                ))
             })
             .transpose()?;
         if config.parallel_routed_upload || config.overlap_rank_host_verify {

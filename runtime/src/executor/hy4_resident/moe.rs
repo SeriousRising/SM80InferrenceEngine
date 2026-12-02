@@ -975,23 +975,30 @@ impl<'ctx> Projection<'ctx> {
         c: &DeviceBuffer<'ctx, u16>,
         m: usize,
         top: usize,
+        ordered_expert: Option<&Function<'ctx>>,
     ) -> Checked<()> {
         if kernels.fidelity {
-            return kernels.launch(
-                stream,
-                Op::FidelityExpert,
-                [(L / 32) as u32, (m * top) as u32, 1],
-                &[
-                    a.as_arg(),
-                    self.w.as_arg(),
-                    self.s.as_arg(),
-                    self.g.as_arg(),
-                    ws.ids.as_arg(),
-                    ws.tmp.as_arg(),
-                    c.as_arg(),
-                    (top as i32).into(),
-                ],
-            );
+            let args = [
+                a.as_arg(),
+                self.w.as_arg(),
+                self.s.as_arg(),
+                self.g.as_arg(),
+                ws.ids.as_arg(),
+                ws.tmp.as_arg(),
+                c.as_arg(),
+                (top as i32).into(),
+            ];
+            let pairs = (m * top) as u32;
+            if let Some(expert) = ordered_expert {
+                use super::ordered_expert_prefill::{THREADS, TILE};
+                stream.launch(
+                    expert,
+                    LaunchConfig::new([(L / TILE) as u32, pairs, 1], [THREADS, 1, 1], 0),
+                    &args,
+                )?;
+                return Ok(());
+            }
+            return kernels.launch(stream, Op::FidelityExpert, [(L / 32) as u32, pairs, 1], &args);
         }
         kernels.launch(
             stream,
@@ -1119,6 +1126,7 @@ impl<'ctx> MoeLayer<'ctx> {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn forward(
         &self,
         stream: &Stream<'ctx>,
@@ -1128,14 +1136,21 @@ impl<'ctx> MoeLayer<'ctx> {
         out: &DeviceBuffer<'ctx, u16>,
         rows: usize,
     ) -> Result<(), String> {
+        self.forward_with_expert(stream, kernels, workspace, x, out, rows, None).map(|_| ())
+    }
+
+    pub(super) fn forward_with_expert(
+        &self,
+        stream: &Stream<'ctx>,
+        kernels: &MoeKernels<'ctx>,
+        workspace: &mut MoeWorkspace<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        rows: usize,
+        ordered_expert: Option<&Function<'ctx>>,
+    ) -> Result<usize, String> {
         self.forward_observed::<false>(
-            stream,
-            kernels,
-            workspace,
-            x,
-            out,
-            rows,
-            |_, _, _, _| Ok(()),
+            stream, kernels, workspace, x, out, rows, ordered_expert, |_, _, _, _| Ok(()),
         )
     }
 
@@ -1157,8 +1172,9 @@ impl<'ctx> MoeLayer<'ctx> {
             x,
             out,
             rows,
+            None,
             |_, _, _, _| Ok(()),
-        )
+        ).map(|_| ())
     }
 
     // The normal path monomorphizes the empty observer away. The real checkpoint gate reads
@@ -1171,13 +1187,15 @@ impl<'ctx> MoeLayer<'ctx> {
         x: &DeviceBuffer<'ctx, u16>,
         out: &DeviceBuffer<'ctx, u16>,
         rows: usize,
+        ordered_expert: Option<&Function<'ctx>>,
         mut observe: impl FnMut(&'static str, &DeviceBuffer<'ctx, u16>, usize, usize) -> Checked<()>,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         workspace.clear_routing_union();
         if rows == 0 || rows > workspace.max_rows || rows > x.len() / H || rows > out.len() / H {
             return Err("Hy4 MoE input/output rows exceed buffer or workspace capacity".into());
         }
-        let mut forward = || -> Checked<()> {
+        let mut forward = || -> Checked<usize> {
+            let mut expert_dispatches = 0;
             stream.wait_sync_event(&workspace.complete)?;
             let logical_rows = if INDEPENDENT_Q1 { 1 } else { rows };
             let chunk_rows = logical_rows.min(MAX_CHUNK);
@@ -1243,14 +1261,15 @@ impl<'ctx> MoeLayer<'ctx> {
                     )?;
                 }
                 self.gate
-                    .run(stream, kernels, ws, &ws.pre, &ws.gate, m, TOP)?;
-                self.up.run(stream, kernels, ws, &ws.pre, &ws.up, m, TOP)?;
+                    .run(stream, kernels, ws, &ws.pre, &ws.gate, m, TOP, ordered_expert)?;
+                self.up.run(stream, kernels, ws, &ws.pre, &ws.up, m, TOP, ordered_expert)?;
                 observe("routed_gate", &ws.gate, 0, pairs * L)?;
                 observe("routed_up", &ws.up, 0, pairs * L)?;
                 kernels.swiglu(stream, &ws.gate, &ws.up, &ws.gate, pairs * L, true)?;
                 observe("routed_act", &ws.gate, 0, pairs * L)?;
                 self.down
-                    .run(stream, kernels, ws, &ws.gate, &ws.up, pairs, 1)?;
+                    .run(stream, kernels, ws, &ws.gate, &ws.up, pairs, 1, ordered_expert)?;
+                expert_dispatches += 3 * usize::from(ordered_expert.is_some());
                 observe("routed_down", &ws.up, 0, pairs * L)?;
                 kernels.launch(
                     stream,
@@ -1288,7 +1307,7 @@ impl<'ctx> MoeLayer<'ctx> {
                 observe("output", output, idx, m * H)?;
             }
             stream.record_sync_event(&workspace.complete)?;
-            Ok(())
+            Ok(expert_dispatches)
         };
         forward().map_err(|e| {
             workspace.clear_routing_union();

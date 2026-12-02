@@ -71,6 +71,7 @@ impl Session {
         instance: &str,
         contexts: [&Context; 2],
         projection_prefill: Option<&Value>,
+        projection_q1: Option<&Value>,
         q1_expand: Option<&Value>,
     ) -> std::result::Result<Self, String> {
         let devices = contexts.map(|ctx| ctx.device_info().ordinal);
@@ -108,6 +109,9 @@ impl Session {
             "max_log_bytes":MAX_LOG_BYTES});
         if let Some(identity) = projection_prefill {
             header["ordered_projection_prefill"] = identity.clone();
+        }
+        if let Some(identity) = projection_q1 {
+            header["ordered_projection_q1"] = identity.clone();
         }
         if let Some(identity) = q1_expand {
             header["q1_expand_kv"] = identity.clone();

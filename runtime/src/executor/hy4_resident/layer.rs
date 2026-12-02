@@ -1,6 +1,6 @@
 use super::device::{alloc, err};
 use super::{Attention, HIDDEN, LAYERS, MoeKernels, MoeLayer, MoeWorkspace, RankDevice, STREAMS};
-use crate::cuda::{Context, DeviceBuffer, PinnedBuffer};
+use crate::cuda::{Context, DeviceBuffer, Function, PinnedBuffer};
 use crate::host_tensors::HostTensors;
 use crate::hy4_cache::{Buffer, TargetPlan};
 use crate::hy4_engram::{EngramHost, HEAD_DIM, HEADS, Ngram, WIDTH};
@@ -307,6 +307,8 @@ pub(super) struct Graph<'c> {
     routed: BTreeMap<usize, MoeLayer<'c>>,
     moe: MoeKernels<'c>,
     moe_workspace: MoeWorkspace<'c>,
+    pub(super) ordered_expert_prefill: Option<Function<'c>>,
+    pub(super) ordered_expert_dispatches: usize,
     pub(super) scratch: LayerScratch<'c>,
 }
 
@@ -330,6 +332,8 @@ impl<'c> Graph<'c> {
             routed,
             moe,
             moe_workspace: MoeWorkspace::new(dev.ctx, rows)?,
+            ordered_expert_prefill: None,
+            ordered_expert_dispatches: 0,
             scratch: LayerScratch::new(dev.ctx, dev.rank, rows)?,
         };
         crate::hy4_startup::timed("existing_graph_stream_sync", || dev.stream.synchronize())
@@ -363,9 +367,15 @@ impl<'c> Graph<'c> {
         mut routing: Option<&mut Vec<Vec<u16>>>,
         mut after_layer: impl FnMut(usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.ordered_expert_dispatches = 0;
         self.moe_workspace.set_routing_trace(routing.is_some());
         let grams: Vec<_> = plan.rows().iter().map(|row| row.ngram).collect();
         let rows = grams.len();
+        let independent_q1 = dev.independent_q1();
+        // Select from the logical ticket before the MoE code can split it into microchunks.
+        let ordered_expert = self.ordered_expert_prefill.as_ref().filter(|_| {
+            super::ordered_expert_prefill::eligible(rows, plan.is_verification(), independent_q1)
+        });
         let s = &self.scratch;
         for i in self.span.clone() {
             let layer = format!("model.layers.{i}");
@@ -433,21 +443,18 @@ impl<'c> Graph<'c> {
                     .routed
                     .get(&i)
                     .ok_or_else(|| format!("missing routed layer {i}"))?;
-                let launch = if dev.independent_q1() {
-                    MoeLayer::forward_independent_q1
+                let dispatches = if independent_q1 {
+                    routed.forward_independent_q1(
+                        &dev.stream, &self.moe, &mut self.moe_workspace, &s.hidden, &s.block, rows,
+                    ).map(|()| 0)
                 } else {
-                    MoeLayer::forward
+                    routed.forward_with_expert(
+                        &dev.stream, &self.moe, &mut self.moe_workspace, &s.hidden, &s.block,
+                        rows, ordered_expert,
+                    )
                 };
-                launch(
-                    routed,
-                    &dev.stream,
-                    &self.moe,
-                    &mut self.moe_workspace,
-                    &s.hidden,
-                    &s.block,
-                    rows,
-                )
-                .map_err(|e| format!("{layer} routed FFN: {e}"))?;
+                self.ordered_expert_dispatches +=
+                    dispatches.map_err(|e| format!("{layer} routed FFN: {e}"))?;
                 if let Some(report) = routing.as_deref_mut() {
                     report.push(self.moe_workspace.take_routing_union());
                 }

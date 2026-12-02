@@ -26,6 +26,8 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-ordered-prefill         use the W8-pinned multirow scorer and attention with ordered target arithmetic (default off)
 --hy4-ordered-projection-prefill DIR  use the W18 SM80 BF16 image for allowlisted multirow prefill
 --hy4-ordered-projection-allowlist FILE  exact (M,N,K,FP8) shapes from W18 qualification
+--hy4-ordered-projection-q1-v1 DIR       use the sealed W18 M1 image for qualified ordered decode and serial Q1
+--hy4-ordered-expert-prefill DIR  use the W20 SM80 image for qualified ordered multirow routed projections
 --hy4-reuse-kv-prefill        use experimental KV reuse for multirow ordered prefill (default off)
                               requires both pinned prefill packs under --packs, including for dry runs
 --hy4-fidelity                use ordered target arithmetic (default off, incompatible with tiled prefill)
@@ -195,7 +197,9 @@ pub(super) struct Options {
     pub tiled_prefill: bool,
     pub ordered_prefill: OrderedPrefill,
     pub projection_prefill: Option<crate::executor::hy4_resident::ProjectionPrefillSource>,
+    pub projection_q1: Option<crate::executor::hy4_resident::ProjectionQ1Source>,
     pub q1_expand: Option<crate::executor::hy4_resident::Q1ExpandSource>,
+    pub ordered_expert_prefill: Option<crate::executor::hy4_resident::OrderedExpertPrefillSource>,
     pub strict_q1: bool,
     pub fidelity: bool,
     pub prefixes: usize,
@@ -275,9 +279,11 @@ impl Options {
         let mut ordered_prefill = false;
         let mut projection_prefill = None;
         let mut projection_allowlist = None;
+        let mut projection_q1 = None;
         let mut reuse_kv_prefill = false;
         let mut strict_q1 = false;
         let mut q1_expand = None;
+        let mut ordered_expert_prefill = None;
         let mut fidelity = false;
         let mut prefixes = 0;
         let mut pipeline = None;
@@ -314,6 +320,11 @@ impl Options {
             match flag.as_str() {
                 "--hy4-tiled-prefill" => tiled_prefill = true,
                 "--hy4-ordered-prefill" => ordered_prefill = true,
+                "--hy4-ordered-expert-prefill" => {
+                    if ordered_expert_prefill.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-ordered-expert-prefill at most once".into());
+                    }
+                }
                 "--hy4-ordered-projection-prefill" => {
                     if projection_prefill.replace(PathBuf::from(value()?)).is_some() {
                         return Err("supply --hy4-ordered-projection-prefill at most once".into());
@@ -322,6 +333,11 @@ impl Options {
                 "--hy4-ordered-projection-allowlist" => {
                     if projection_allowlist.replace(PathBuf::from(value()?)).is_some() {
                         return Err("supply --hy4-ordered-projection-allowlist at most once".into());
+                    }
+                }
+                "--hy4-ordered-projection-q1-v1" => {
+                    if projection_q1.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-ordered-projection-q1-v1 at most once".into());
                     }
                 }
                 "--hy4-reuse-kv-prefill" => reuse_kv_prefill = true,
@@ -529,6 +545,13 @@ impl Options {
             ),
             _ => return Err("W18 ordered projection requires --hy4-ordered-projection-prefill, --hy4-ordered-projection-allowlist, ordered target arithmetic and multirow prefill".into()),
         };
+        let ordered_expert_prefill = match ordered_expert_prefill {
+            None => None,
+            Some(dir) if fidelity && prefill_chunk > 1 => Some(
+                crate::executor::hy4_resident::OrderedExpertPrefillSource::open(&dir)?,
+            ),
+            Some(_) => return Err("--hy4-ordered-expert-prefill requires ordered target arithmetic and multirow prefill".into()),
+        };
         let q1_expand = match q1_expand {
             None => None,
             Some(dir) if strict_q1 => Some(crate::executor::hy4_resident::Q1ExpandSource::open(&dir)?),
@@ -574,6 +597,13 @@ impl Options {
         if verification == VerificationPolicy::IndependentQ1 && !fidelity {
             return Err("independent-q1 requires ordered target arithmetic (--hy4-fidelity or --hy4-ordered-prefill)".into());
         }
+        let projection_q1 = match projection_q1 {
+            None => None,
+            Some(dir) if fidelity && matches!(verification, VerificationPolicy::PlainQ1 | VerificationPolicy::SerialQ1) => {
+                Some(crate::executor::hy4_resident::ProjectionQ1Source::open(&dir)?)
+            }
+            Some(_) => return Err("--hy4-ordered-projection-q1-v1 requires ordered target arithmetic and ordinary or serial-q1 decode".into()),
+        };
         let resident = match (left.source(0)?, right.source(1)?) {
             (Some(left), Some(right)) => Some(ResidentConfig {
                 ranks: [left, right],
@@ -608,7 +638,9 @@ impl Options {
             tiled_prefill,
             ordered_prefill,
             projection_prefill,
+            projection_q1,
             q1_expand,
+            ordered_expert_prefill,
             strict_q1,
             fidelity,
             prefixes,

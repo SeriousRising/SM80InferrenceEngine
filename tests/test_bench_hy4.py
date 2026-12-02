@@ -225,7 +225,7 @@ class RunnerTests(unittest.TestCase):
                              *(["--expect-verification", kwargs["expect_verification"]] if "expect_verification" in kwargs else [])])
         return rc, b.read_json(output) if output.exists() else None
 
-    def analyze(self, raw, *, ids_from_fixture=False):
+    def analyze(self, raw, *, ids_from_fixture=False, trace_fields=None):
         trace = self.directory / "trace.jsonl"
         oracle = {"schema": "hy4-greedy-reference-v1", "checkpoint": [b.MODEL, b.REVISION],
                   "tokenizer": [b.TOKENIZER, b.TOKENIZER_REV], "target_head": "native-bf16",
@@ -233,7 +233,9 @@ class RunnerTests(unittest.TestCase):
         with trace.open("w") as f:
             for s in b.sample_iter(raw):
                 ids = self.server.generated[s["response_id"]] if ids_from_fixture else s["output_ids"]
-                f.write(json.dumps(trace_row(s, raw, ids)) + "\n")
+                row = trace_row(s, raw, ids)
+                row.update(trace_fields or {})
+                f.write(json.dumps(row) + "\n")
                 oracle["cases"][s["reference_key"]] = ids
         ref = self.directory / "oracle.json"
         b.write_json(ref, oracle)
@@ -315,10 +317,10 @@ class RunnerTests(unittest.TestCase):
                             "residency": {"clock": "monotonic_ns_since_trace_open", "slot": i, "prompt_tokens": len(prompt),
                                           "start_ns": i, "end_ns": i+50}})
         b.write_json(self.directory / "barrier.json", barrier)
-        def check():
-            trace.write_text("".join(json.dumps(r) + "\n" for r in records))
+        def check(rows=records, process=proc):
+            trace.write_text("".join(json.dumps(r) + "\n" for r in rows))
             with mock.patch.object(b, "opener", side_effect=AssertionError):
-                return b.phase2_check(plan_path, self.directory, proc, trace, "serial-q1")
+                return b.phase2_check(plan_path, self.directory, process, trace, "serial-q1")
         all_ok = check()
         self.assertTrue(all_ok["smoke_passed"])
         self.assertEqual(all_ok["common_client_in_flight_ns"], 184)
@@ -326,6 +328,29 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(all_ok["residency"]["common_overlap_ns"], 35)
         self.assertEqual(all_ok["completed_waves"], 1)
         self.assertFalse(all_ok["ceiling_95_qualified"])
+
+        field, counts = b.ORDERED_EXPERT_FIELD, b.ORDERED_EXPERT_DISPATCHES
+        expert_proc = self.directory / "expert-process.json"
+        expert_argv = [*argv, "--hy4-ordered-expert-prefill", "expert-pack"]
+        expert_service = {**service, "fidelity": True, "tiled_prefill": False,
+                          "argv_sha256": b.digest(b.comparable_argv(expert_argv)),
+                          "artifacts": {**service.get("artifacts", {}), f"{field}/manifest.json": b.ORDERED_EXPERT["manifest_sha256"],
+                                        f"{field}/ordered.cubin": b.ORDERED_EXPERT["cubin_sha256"]},
+                          field: {**b.ORDERED_EXPERT, "extra_tensor_workspace_bytes_per_rank": [0, 0]}}
+        b.write_json(expert_proc, {"frozen": expert_service, "argv": expert_argv,
+                                   "instance": {**instance, "launch_argv_sha256": b.digest(expert_argv[1:])}})
+        self.assertLess(cases[0]["input_tokens"], min(b.ORDERED_EXPERT["qualified_rows"]))
+        observed = [{**r, **b.target_trace_contract(expert_service), counts: []} for r in records]
+        selected_wave = check(observed, expert_proc)
+        self.assertTrue(selected_wave["smoke_passed"], selected_wave["lanes"][0]["errors"])
+        self.assertEqual(selected_wave["lanes"][0][counts], [])
+        observed[0][counts] = [{"rows": 36, "launches_by_rank": [63, 60]}]
+        self.assertFalse(check(observed, expert_proc)["smoke_passed"])
+        del observed[0][counts]
+        incomplete_wave = check(observed, expert_proc)
+        self.assertFalse(incomplete_wave["smoke_passed"])
+        self.assertFalse(incomplete_wave["lanes"][0]["trace_joined"])
+        check()
         checker = ["--phase2-check", str(plan_path), "--streams-dir", str(self.directory), "--process", str(proc),
                    "--trace", str(trace), "--expect-verification", "serial-q1", "--repetitions", "1"]
         result_path = self.directory / "checked.json"
@@ -803,24 +828,34 @@ class RunnerTests(unittest.TestCase):
                     (directory / "manifest.json").write_bytes(b"manifest")
                     (directory / filename).write_bytes(b"image")
                     selection = {"schema": pins["abi"], "manifest_sha256": pins["manifest_sha256"]}
-                    if field == "ordered_projection_prefill":
+                    if selector is None:
+                        table = None
+                        options = ["--hy4-ordered-expert-prefill", field]
+                    elif field == "ordered_projection_prefill":
                         selection["shapes"] = [[32, 1024, 3072, False]]
                         table = directory / "allowlist.json"
                         options = ["--hy4-ordered-projection-prefill", field,
                                    "--hy4-ordered-projection-allowlist", str(table.relative_to(cwd))]
+                    elif field == "ordered_projection_q1":
+                        table = b.ROOT / "runtime/src/package/hy4_ordered_q1_shapes.json"
+                        options = ["--hy4-verify", "serial-q1", "--hy4-ordered-projection-q1-v1", field]
                     else:
                         selection["ranges"] = [[32, 32, 64]]
                         table = directory / "selection.json"
                         options = ["--hy4-q1-expand-kv", field]
-                    table.write_text(json.dumps(selection))
+                    if table is not None and field != "ordered_projection_q1":
+                        table.write_text(json.dumps(selection))
                     selected, _ = snapshot("--hy4-strict-q1", *options)
                     b.validate_service(selected, 5)
                     contract = b.target_trace_contract(selected)
-                    self.assertEqual(contract[field][selector], b.file_digest(table))
+                    if table is None:
+                        self.assertEqual(contract[field], {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]})
+                    else:
+                        self.assertEqual(contract[field][selector], b.file_digest(table))
                     self.assertTrue(b.trace_has_contract(contract, contract))
                     self.assertFalse(b.trace_has_contract(b.target_trace_contract(direct), contract))
                     self.assertFalse(b.trace_has_contract(contract, b.target_trace_contract(direct)))
-                    altered = {**contract, field: {**contract[field], selector: "a"*64}}
+                    altered = {**contract, field: {**contract[field], selector or "cubin_sha256": "a"*64}}
                     self.assertFalse(b.trace_has_contract(altered, contract))
                     (directory / filename).write_bytes(b"different image")
                     with self.assertRaisesRegex(ValueError, "pinned release"):
@@ -1008,16 +1043,24 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "trace ordered"):
                 b.enrich(raw, path, None)
 
-    def test_enrich_binds_both_selected_kernels_to_each_request(self):
+    def test_enrich_binds_selected_kernels_to_each_request(self):
         service = dict(k=0, verification_policy="plain-q1", fidelity=True, strict_q1=True,
                        tiled_prefill=False, artifacts=b.direct_q1_artifacts())
         for field, (pins, image, selector) in b.TARGET_SELECTIONS.items():
+            if selector is None:
+                continue
             service[field] = {**pins, selector: b.sha(field.encode()), "extra_tensor_workspace_bytes_per_rank": [0, 0]}
             service["artifacts"].update({f"{field}/manifest.json": pins["manifest_sha256"],
                                          f"{field}/{image}": pins["cubin_sha256"],
                                          f"{field}/{selector}": service[field][selector]})
         service["ordered_projection_prefill"]["shapes"] = [{"m": 32, "n": 1024, "k": 3072, "fp8": False}]
         service["q1_expand_kv"]["visible_ranges_by_heads"] = [[32, 32, 64]]
+        q1_field = "ordered_projection_q1"
+        service[q1_field] = b.ordered_q1_projection_identity()
+        service["artifacts"][f"{q1_field}/selection_sha256"] = service[q1_field]["selection_sha256"]
+        for change in ({"selection_sha256": "0" * 64}, {"shapes": service[q1_field]["shapes"][:-1]}):
+            with self.assertRaisesRegex(ValueError, q1_field):
+                b.target_trace_contract({**service, q1_field: {**service[q1_field], **change}})
         samples = [dict(response_id=rid, prompt_ids_sha256=b.sha(rid.encode()), completion_tokens=1, output_ids=[40])
                    for rid in ("one", "two")]
         run = {"instance_id": "test-worker", "service": service, "cells": [{"waves": [{"samples": samples}]}]}
@@ -1033,6 +1076,8 @@ class RunnerTests(unittest.TestCase):
         for sample in samples:
             self.assertEqual(sample["target_mode_trace_sha256"], run["trace_sha256"])
         for field, (_, _, selector) in b.TARGET_SELECTIONS.items():
+            if selector is None:
+                continue
             with self.subTest(field=field):
                 self.assertEqual(run["trace_conditions"][field], service[field])
                 selected = rows[0].pop(field)
@@ -1049,6 +1094,97 @@ class RunnerTests(unittest.TestCase):
                     enrich()
                 run["service"] = service
                 enrich()
+
+    def test_raw_collection_accepts_selected_experts_before_trace_join(self):
+        field = b.ORDERED_EXPERT_FIELD
+        service = self.server.frozen
+        service.update(fidelity=True, tiled_prefill=False)
+        service[field] = {**b.ORDERED_EXPERT, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+        service["artifacts"] = {
+            f"{field}/manifest.json": b.ORDERED_EXPERT["manifest_sha256"],
+            f"{field}/ordered.cubin": b.ORDERED_EXPERT["cubin_sha256"],
+        }
+        b.write_json(self.frozen, service)
+        rc, run = self.collect()
+        self.assertEqual(rc, 0)
+        cell = run["summary"]["decode-math-greedy"]
+        self.assertEqual(cell["completed_streams"], 6)
+        self.assertEqual(cell["errors"], [])
+        self.assertIn("request-linked ordered expert dispatch counts", cell["missing"])
+        self.assertFalse(run["measurement_qualified"])
+
+        conditions = b.target_trace_contract(service)
+        with self.assertRaisesRegex(ValueError, "without dispatch evidence"):
+            self.analyze(run, trace_fields=conditions)
+        checked = self.analyze(run, trace_fields={**conditions, b.ORDERED_EXPERT_DISPATCHES: []})
+        self.assertTrue(checked["measurement_qualified"])
+
+    def test_enrich_distinguishes_ordered_expert_selection_from_dispatch_by_request(self):
+        field, dispatches = b.ORDERED_EXPERT_FIELD, b.ORDERED_EXPERT_DISPATCHES
+        pins = b.ORDERED_EXPERT
+        identity = {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+        service = dict(k=0, verification_policy="plain-q1", fidelity=True, tiled_prefill=False,
+                       artifacts={f"{field}/manifest.json": pins["manifest_sha256"],
+                                  f"{field}/ordered.cubin": pins["cubin_sha256"]}, **{field: identity})
+        samples = [dict(response_id=rid, prompt_ids_sha256=b.sha(rid.encode()), completion_tokens=1,
+                        input_tokens=width, cached_tokens=0, output_ids=[40])
+                   for rid, width in (("full", 64), ("fallback", 32))]
+        run = {"instance_id": "test-worker", "service": service, "cells": [{"waves": [{"samples": samples}]}]}
+        rows = [dict(schema="hy4-rounds-v1", instance_id=run["instance_id"], k=0, rounds=None,
+                     **sample, **b.target_trace_contract(service)) for sample in samples]
+        path = self.directory / "expert-dispatches.jsonl"
+
+        def enrich():
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            b.enrich(run, path, None)
+
+        good = [{"rows": 64, "launches_by_rank": [63, 60]}]
+        rows[0][dispatches] = good
+        rows[1][dispatches] = []
+        enrich()
+        self.assertEqual(run["trace_conditions"][field], identity)
+        self.assertEqual(samples[0][dispatches], good)
+        self.assertEqual(samples[1][dispatches], [])
+        self.assertTrue(all(sample["target_mode_complete"] for sample in samples))
+        for bad in ([{"rows": 32, "launches_by_rank": [63, 60]}],
+                    [{"rows": 64, "launches_by_rank": [63, 120]}],
+                    [{"rows": 64, "launches_by_rank": [126, 120]}], None):
+            rows[0][dispatches] = bad
+            with self.assertRaisesRegex(ValueError, "ordered expert dispatch"):
+                enrich()
+        del rows[0][dispatches]
+        with self.assertRaisesRegex(ValueError, "without dispatch evidence"):
+            enrich()
+        rows[0][dispatches] = good
+        rows[0][field] = {**identity, "qualified_rows": [32, 36, 45, 64]}
+        with self.assertRaisesRegex(ValueError, field):
+            enrich()
+        del rows[0][field], rows[1][field], service[field]
+        service["artifacts"] = {}
+        with self.assertRaisesRegex(ValueError, "invalid ordered expert dispatch"):
+            enrich()
+        rows[0][dispatches] = []
+        enrich()
+        self.assertEqual(samples[0][dispatches], [])
+        del rows[0][dispatches], rows[1][dispatches]
+        enrich()
+        self.assertNotIn(dispatches, samples[0])
+
+    def test_offline_analysis_verifies_the_compiled_singleton_selector(self):
+        rc, run = self.collect()
+        self.assertEqual(rc, 0)
+        field = "ordered_projection_q1"
+        identity = b.ordered_q1_projection_identity()
+        service = run["service"]
+        service.update(fidelity=True, tiled_prefill=False, verification_policy="serial-q1")
+        service[field] = identity
+        service.setdefault("artifacts", {}).update({f"{field}/manifest.json": identity["manifest_sha256"],
+                                                   f"{field}/projection.cubin": identity["cubin_sha256"],
+                                                   f"{field}/selection_sha256": identity["selection_sha256"]})
+        b.summarize_run(run)
+        service[field] = {**identity, "shapes": identity["shapes"][:-1]}
+        with self.assertRaisesRegex(ValueError, field):
+            b.summarize_run(run)
 
     def test_capped_verify_can_accept_its_last_prediction_without_a_bonus_row(self):
         raw = self.collect()[1]

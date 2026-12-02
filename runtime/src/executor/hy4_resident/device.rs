@@ -2,7 +2,7 @@
 use super::super::TensorBuffer;
 use super::dequant_cache;
 use super::kernels::Kernels;
-use super::ordered_projection_prefill::ProjectionPrefill;
+use super::ordered_projection_prefill::{ProjectionPrefill, ProjectionQ1};
 use super::q1_expand::Q1Expand;
 use crate::cuda::{Blas, Context, DeviceBuffer, Element, KernelArg, Stream};
 use crate::execution_package::{DType, hy4::ReferencePackage};
@@ -180,12 +180,20 @@ impl<'c> Weights<'c> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectionScope {
+    Other,
+    MultirowPrefill,
+    SingletonTarget,
+}
+
 pub(super) struct RankDevice<'ctx> {
     pub(super) ctx: &'ctx Context,
     pub(super) stream: Stream<'ctx>,
     pub(super) blas: Blas<'ctx>,
     pub(super) ordered: Option<OrderedDevice<'ctx>>,
     pub(super) projection_prefill: Option<ProjectionPrefill<'ctx>>,
+    pub(super) projection_q1: Option<ProjectionQ1<'ctx>>,
     pub(super) q1_expand: Option<Q1Expand<'ctx>>,
     // Set by the checked single-ticket verification scope on this CUDA thread.
     pub(super) independent_q1: bool,
@@ -245,6 +253,7 @@ impl<'c> RankDevice<'c> {
             blas,
             ordered,
             projection_prefill: None,
+            projection_q1: None,
             q1_expand: None,
             independent_q1: false,
             workspace,
@@ -340,7 +349,7 @@ impl<'c> RankDevice<'c> {
         n: usize,
         k: usize,
     ) -> Result<(), String> {
-        self.linear_with_policy(base, x, out, rows, n, k, false)
+        self.linear_with_policy(base, x, out, rows, n, k, ProjectionScope::Other)
     }
 
     pub(super) fn backbone_linear(
@@ -353,8 +362,12 @@ impl<'c> RankDevice<'c> {
         k: usize,
     ) -> Result<(), String> {
         let rows = plan.rows().len();
-        let multirow_prefill = rows > 1 && !plan.is_verification() && !self.independent_q1();
-        self.linear_with_policy(base, x, out, rows, n, k, multirow_prefill)
+        let scope = match (plan.is_verification(), rows, self.independent_q1()) {
+            (false, 2.., false) => ProjectionScope::MultirowPrefill,
+            (true, 1, false) => ProjectionScope::SingletonTarget,
+            _ => ProjectionScope::Other,
+        };
+        self.linear_with_policy(base, x, out, rows, n, k, scope)
     }
 
     pub(super) fn install_prefill_dequant_cache(
@@ -428,12 +441,13 @@ impl<'c> RankDevice<'c> {
         rows: usize,
         n: usize,
         k: usize,
-        multirow_prefill: bool,
+        scope: ProjectionScope,
     ) -> Result<(), String> {
         require_matrix(x, rows, k)?;
         require_matrix(out, rows, n)?;
         let name = format!("{base}.weight");
         let resident = self.weights.weight(&name, &[n, k])?;
+        let multirow_prefill = scope == ProjectionScope::MultirowPrefill;
         let weight = match &resident.data {
             TensorBuffer::Bf16(weight) => weight,
             TensorBuffer::U8(codes) => {
@@ -448,11 +462,18 @@ impl<'c> RankDevice<'c> {
             _ => return Err(format!("{base}: unsupported resident projection dtype")),
         };
         if let Some(ordered) = &self.ordered {
+            let fp8 = matches!(resident.data, TensorBuffer::U8(_));
+            if scope == ProjectionScope::SingletonTarget
+                && let Some(projection) = &self.projection_q1
+                && projection.try_launch(&self.stream, x, weight, out, n, k, fp8)?
+            {
+                return Ok(());
+            }
             if multirow_prefill
                 && let Some(projection) = &self.projection_prefill
                 && projection.try_launch(
                     &self.stream, x, weight, out, rows, n, k,
-                    matches!(resident.data, TensorBuffer::U8(_)),
+                    fp8,
                 )?
             {
                 return Ok(());

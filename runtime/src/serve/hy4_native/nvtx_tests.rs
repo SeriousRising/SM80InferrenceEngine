@@ -409,7 +409,7 @@ fn native_profile_uses_attached_identity_actual_prefill_rows_and_verify_index() 
     let r1 = Context::with_driver(mock::driver(), 0).unwrap();
     let instance = "native-cuda-scope";
     let path = trace_path(instance);
-    let session = profile::Session::prepare(&path, std::num::NonZeroU32::MIN, instance, [&r0, &r1], None, None)
+    let session = profile::Session::prepare(&path, std::num::NonZeroU32::MIN, instance, [&r0, &r1], None, None, None)
         .unwrap()
         .activate()
         .unwrap();

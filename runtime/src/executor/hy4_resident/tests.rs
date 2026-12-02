@@ -590,3 +590,95 @@ fn pp_delivers_exactly_the_live_four_stream_rows_by_peer_or_pinned_host() {
 
 #[path = "ordered_projection_tests.rs"]
 mod ordered_projection_tests;
+
+#[test]
+#[ignore = "requires the authenticated checkpoint slice, original serving packs and W20 cubin; uses CUDA mock"]
+fn ordered_expert_prefill_keeps_streamed_planes_and_only_replaces_qualified_projection_launches()
+-> Result<(), String> {
+    use super::ordered_expert_prefill::ENTRY;
+    let root = PathBuf::from(env::var("HY4_W20_EXPERT_PACK").map_err(err)?);
+    let image = OrderedExpertPrefillSource::open(&root)?;
+    let layout = CacheLayout::new(16_384, 16, 0, 132).map_err(err)?;
+    struct MockCopies;
+    impl CacheIo for MockCopies {
+        fn copy(&mut self, _: &[CopyOp]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let mut io = MockCopies;
+    let mut store = CacheStore::new(layout.clone(), layout.device_bytes()).map_err(err)?;
+    let tokens: Vec<_> = (250..382).collect();
+    let prefill = [1, 32, 36, 45, 48, 64, 132].map(|rows| {
+        let (slot, _) = store.open(&mut io, 0, &tokens[..rows]).unwrap();
+        store.begin_prefill(&mut io, slot, &tokens[..rows]).unwrap()
+    });
+    let verify = [1, 2, 6].map(|rows| {
+        let (slot, _) = store.open(&mut io, 0, &tokens[..1]).unwrap();
+        let seed = store.begin_prefill(&mut io, slot, &tokens[..1]).unwrap();
+        store.finish(&mut io, seed, Decision::Prefill).unwrap();
+        store.begin_verify(&mut io, slot, tokens[1], &tokens[2..rows + 1]).unwrap()
+    });
+    with_slice(|source, packs, layers| {
+        assert!(layers >= 3);
+        mock::reset();
+        cublaslt::mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).map_err(err)?;
+        let other = Context::with_driver(mock::driver(), 1).map_err(err)?;
+        let mut rank = Rank::from_source(
+            &ctx, 0, &layout, 0..3, source, packs, MathMode::ReuseKvPrefillStrictQ1,
+            Blas::with_library(&ctx, cublaslt::mock::library()).map_err(err)?,
+        )?;
+        let before = mock::allocated_bytes();
+        let mut function = Some(image.load(&ctx)?);
+        let _other = image.load(&other)?;
+        assert_eq!(mock::allocated_bytes(), before);
+        mock::set_function_registers(ENTRY, 31);
+        assert!(image.load(&other).err().unwrap().contains("attributes differ"));
+        mock::set_function_registers(ENTRY, 32);
+        // Keep both passes on the same resident graph and compare the packed-plane bindings.
+        for (ticket, independent) in prefill.into_iter().map(|t| (t, false))
+            .chain(verify.into_iter().map(|t| (t, false)))
+            .chain(verify.into_iter().map(|t| (t, true)))
+        {
+            let plan = store.target(ticket).map_err(err)?;
+            let rows = plan.rows().len();
+            rank.dev.independent_q1 = independent;
+            let record = |rank: &mut Rank<'_>| {
+                mock::clear_launches();
+                mock::clear_calls();
+                rank.graph.forward(&rank.dev, &plan, None)?;
+                rank.dev.stream.synchronize().map_err(err)?;
+                assert!(!mock::calls().contains(&mock::Operation::MemoryAllocate));
+                Ok::<_, String>((mock::launches(), rank.graph.ordered_expert_dispatches))
+            };
+            let (off, off_count) = record(&mut rank)?;
+            rank.graph.ordered_expert_prefill = function.take();
+            let (on, count) = record(&mut rank)?;
+            function = rank.graph.ordered_expert_prefill.take();
+            assert_eq!(off_count, 0);
+            assert_eq!(off.len(), on.len());
+            let qualified = !plan.is_verification() && matches!(rows, 36 | 45 | 64);
+            let mut top = Vec::new();
+            for (old, new) in off.iter().zip(&on) {
+                if qualified && old.name == "hy4_fidelity_expert" {
+                    assert_eq!(new.name, ENTRY);
+                    assert_eq!(new.arguments, old.arguments);
+                    assert_eq!(old.grid, [48, rows as u32 * 16, 1]);
+                    assert_eq!(new.grid, [24, rows as u32 * 16, 1]);
+                    assert_eq!(new.block, [128, 1, 1]);
+                    assert_eq!(new.shared_memory_bytes, 0);
+                    top.push(new.arguments[7]);
+                } else {
+                    assert_eq!(old, new, "unrelated launch at width {rows}");
+                }
+            }
+            assert_eq!(top, if qualified { vec![16, 16, 1, 16, 16, 1] } else { vec![] });
+            assert_eq!(count, top.len());
+            assert!(on.iter().any(|l| l.name == "hy4_ordered_norm"));
+            if rows == 132 {
+                assert!(on.iter().any(|l| l.name == "hy4_fidelity_expert" && l.grid[1] == 36 * 16));
+            }
+        }
+        Ok(())
+    })
+}

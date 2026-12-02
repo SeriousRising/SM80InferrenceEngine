@@ -39,6 +39,9 @@ pub(super) trait Target: CacheIo {
         enter: impl FnMut(usize) -> G,
     ) -> Result<(), String>;
     fn restored_head(&mut self, past: &Committed<'_>) -> Result<Vec<f32>, String>;
+    fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
+        [0, 0]
+    }
     fn has_drafter(&self) -> bool;
     fn set_routing_trace(&mut self, enabled: bool);
     fn take_routing_trace(&mut self, ticket: Ticket) -> Option<Vec<Vec<u16>>>;
@@ -291,7 +294,14 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             };
             Ok((Decision::Prefill, token))
         })();
-        self.settle(ticket, result, work)
+        let token = self.settle(ticket, result, work)?;
+        if self.session(slot).trace.is_some() {
+            let counts = self.target.last_ordered_expert_dispatches();
+            if let Some(record) = self.session_mut(slot).trace.as_mut() {
+                record.record_ordered_expert_dispatches(ids.len(), counts);
+            }
+        }
+        Ok(token)
     }
 
     fn prefill(&mut self, slot: Slot, ids: &[i64], next: Option<i64>) -> Result<i32, ApiError> {

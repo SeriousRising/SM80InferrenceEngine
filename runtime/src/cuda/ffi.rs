@@ -1923,11 +1923,13 @@ pub(crate) mod mock {
                 let state = state.borrow();
                 let name = state.functions.get(&(function as usize));
                 let (threads, regs, shared) = match name.map(String::as_str) {
+                    Some("hy4_ordered_bf16_m1_v1") => (128, 31, 0),
                     Some("hy4_ordered_bf16_m2_v1") => (128, 64, 18432),
                     Some("hy4_ordered_bf16_m3_v1") => (128, 64, 19456),
                     Some("hy4_ordered_bf16_m4_v1") => (128, 72, 20480),
                     Some("hy4_ordered_bf16_small_v1") => (32, 36, 0),
                     Some("hy4_q1_expand_kv_v1") => (128, 61, 24832),
+                    Some("hy4_ordered_expert_n64_v1") => (128, 32, 256),
                     _ => (1024, 128, 0),
                 };
                 match attribute {
@@ -2154,6 +2156,7 @@ pub(crate) mod mock {
                     "hy4_fidelity_input" => (11, &[9, 10]),
                     "hy4_fidelity_counts" => (4, &[2, 3]),
                     "hy4_fidelity_output" => (6, &[5]),
+                    "hy4_fidelity_expert" | "hy4_ordered_expert_n64_v1" => (8, &[7]),
                     "hy4_mla_gather" => (9, &[5, 6, 7, 8]),
                     "hy4_fidelity_index_scores" => (10, &[6, 7, 8, 9]),
                     "hy4_index_select" => (5, &[2, 3, 4]),
@@ -2162,7 +2165,7 @@ pub(crate) mod mock {
                     "hy4_fidelity_eager" => (9, &[6, 7, 8]),
                     "hy4_direct_q1_attention" => (9, &[7, 8]),
                     "hy4_direct_q1_scores" => (10, &[6, 7, 8, 9]),
-                    "hy4_ordered_bf16" => (6, &[3, 4, 5]),
+                    "hy4_ordered_bf16" | "hy4_ordered_bf16_m1_v1" => (6, &[3, 4, 5]),
                     "hy4_ordered_bf16_m2_v1" | "hy4_ordered_bf16_m3_v1"
                     | "hy4_ordered_bf16_m4_v1" | "hy4_ordered_bf16_small_v1" =>
                         (8, &[3, 4, 5, 6, 7]),
