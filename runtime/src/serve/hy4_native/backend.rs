@@ -661,7 +661,7 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
         let k = self.draft_count();
         let logged = match (self.trace.as_mut(), record) {
             (Some(trace), Some(record)) => trace
-                .finish(record, k, self.verification, P::Work::ENABLED)
+                .finish(record, k, self.verification, self.profiling.nvtx_enabled())
                 .map_err(internal),
             _ => Ok(()),
         };

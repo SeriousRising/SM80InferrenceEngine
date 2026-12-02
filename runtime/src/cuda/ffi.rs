@@ -1923,6 +1923,9 @@ pub(crate) mod mock {
                 let state = state.borrow();
                 let name = state.functions.get(&(function as usize));
                 let (threads, regs, shared) = match name.map(String::as_str) {
+                    Some("hy4_ihc_terms") => (128, 48, 49152),
+                    Some("hy4_ihc_finish") => (256, 23, 16),
+                    Some("hy4_ihc_norm") => (128, 29, 768),
                     Some("hy4_ordered_bf16_m1_v1") => (128, 31, 0),
                     Some("hy4_ordered_bf16_m2_v1") => (128, 64, 18432),
                     Some("hy4_ordered_bf16_m3_v1") => (128, 64, 19456),
@@ -1930,6 +1933,7 @@ pub(crate) mod mock {
                     Some("hy4_ordered_bf16_small_v1") => (32, 36, 0),
                     Some("hy4_q1_expand_kv_v1") => (128, 61, 24832),
                     Some("hy4_ordered_expert_n64_v1") => (128, 32, 256),
+                    Some("hy4_ordered_fp32_head_singleton_v1") => (128, 30, 0),
                     _ => (1024, 128, 0),
                 };
                 match attribute {
@@ -2173,9 +2177,11 @@ pub(crate) mod mock {
                     | "hy4_ordered_bf16_m4_v1" | "hy4_ordered_bf16_small_v1" =>
                         (8, &[3, 4, 5, 6, 7]),
                     "hy4_fp8_dequant_bf16" => (5, &[3, 4]),
-                    "hy4_ordered_fp32_head" => (4, &[3]),
+                    "hy4_ordered_fp32_head" | "hy4_ordered_fp32_head_singleton_v1" => (4, &[3]),
                     "hy4_ordered_fp32_batched_head" => (5, &[3, 4]),
                     "hy4_ordered_hc" => (7, &[6]),
+                    "hy4_ihc_terms" | "hy4_ihc_norm" | "hy4_ordered_norm" => (4, &[3]),
+                    "hy4_ihc_finish" => (7, &[6]),
                     "hy4_engram_project" => (5, &[4]),
                     "hy4_repack_scales" => (4, &[2, 3]),
                     "moe_reduce_shared_gate_kernel" => (4, &[]),

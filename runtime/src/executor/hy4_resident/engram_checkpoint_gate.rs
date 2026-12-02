@@ -345,7 +345,7 @@ fn conditional_hc<'ctx>(
             "output",
         ),
     ] {
-        s.collapse(dev, "model.layers.31", group, rows)?;
+        s.collapse(dev, "model.layers.31", group, rows, None)?;
         if !mocked {
             let fp = read(dev, &s.post, rows * STREAMS)?;
             let want: Vec<f32> = serde_json::from_value(

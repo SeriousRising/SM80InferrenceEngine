@@ -448,7 +448,7 @@ fn replay(mocked: bool) -> Result<(), String> {
         )?;
         check.bf("engram.updated", dev, &s.streams, rows * STREAM_WIDTH)?;
     }
-    s.collapse(dev, &key, "attn", rows)?;
+    s.collapse(dev, &key, "attn", rows, None)?;
     check.fp("attn.post", dev, &s.post, rows * STREAMS)?;
     check.bf("attn.collapsed", dev, &s.hidden, h)?;
     dev.norm(
@@ -582,7 +582,7 @@ fn replay(mocked: bool) -> Result<(), String> {
     check.bf("attn.normalized", dev, &s.block, h)?;
     s.inject(dev, rows)?;
     check.bf("attn.streams", dev, &s.streams, rows * STREAM_WIDTH)?;
-    s.collapse(dev, &key, "mlp", rows)?;
+    s.collapse(dev, &key, "mlp", rows, None)?;
     check.fp("ffn.post", dev, &s.post, rows * STREAMS)?;
     check.bf("ffn.collapsed", dev, &s.hidden, h)?;
     dev.norm(

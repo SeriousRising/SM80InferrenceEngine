@@ -85,6 +85,18 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
             config.fidelity = true;
             let ordered = config.memory_plan(&layout, [74, 74]).unwrap();
             assert_eq!(ordered[0], plan[0]);
+            let ihc = config.memory_plan_with_ihc(&layout, [74, 74], true).unwrap();
+            for (rank, (baseline, selected)) in ordered.into_iter().zip(ihc).enumerate() {
+                let draft = [0, draft_bytes][rank];
+                let limit = baseline.with_draft(draft).unwrap().1;
+                assert_eq!(selected.workspaces - baseline.workspaces, ordered_ihc::SCRATCH_BYTES);
+                assert_eq!(selected.with_draft(draft).unwrap().1 - limit, ordered_ihc::SCRATCH_BYTES);
+                mock::reset();
+                let ctx = Context::with_driver(mock::driver(), rank as i32).unwrap();
+                mock::set_memory_info(limit as usize, 64 << 30);
+                baseline.check_free(&ctx, rank, draft).unwrap();
+                assert!(selected.check_free(&ctx, rank, draft).is_err());
+            }
             assert!(ordered[0].peak <= 64 << 30);
             assert!(ordered[1].with_draft(draft_bytes).unwrap().1 <= 64 << 30);
             assert_eq!(
@@ -682,3 +694,6 @@ fn ordered_expert_prefill_keeps_streamed_planes_and_only_replaces_qualified_proj
         Ok(())
     })
 }
+
+#[path = "ordered_ihc_tests.rs"]
+mod ordered_ihc_tests;

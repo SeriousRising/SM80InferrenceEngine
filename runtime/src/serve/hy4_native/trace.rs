@@ -60,6 +60,8 @@ pub(super) struct Trace {
     ordered_prefill: OrderedPrefill,
     projection_prefill: Option<serde_json::Value>,
     projection_q1: Option<serde_json::Value>,
+    ordered_head: Option<serde_json::Value>,
+    ordered_ihc: Option<serde_json::Value>,
     q1_expand: Option<serde_json::Value>,
     ordered_expert: Option<serde_json::Value>,
     strict_q1: bool,
@@ -153,6 +155,8 @@ impl Trace {
             ordered_prefill,
             projection_prefill: None,
             projection_q1: None,
+            ordered_head: None,
+            ordered_ihc: None,
             q1_expand: None,
             ordered_expert: None,
             strict_q1,
@@ -174,11 +178,15 @@ impl Trace {
         projection_q1: Option<serde_json::Value>,
         expansion: Option<serde_json::Value>,
         expert: Option<serde_json::Value>,
+        ordered_head: Option<serde_json::Value>,
+        ordered_ihc: Option<serde_json::Value>,
     ) -> Self {
         self.projection_prefill = projection;
         self.projection_q1 = projection_q1;
         self.q1_expand = expansion;
         self.ordered_expert = expert;
+        self.ordered_head = ordered_head;
+        self.ordered_ihc = ordered_ihc;
         self
     }
 
@@ -235,11 +243,17 @@ impl Trace {
             "nvtx_enabled":nvtx_enabled,"nvtx_clock":nvtx_enabled.then_some("profiler_capture"),
             "residency":{"clock":"monotonic_ns_since_trace_open","slot":request.slot,"prompt_tokens":request.prompt_tokens,"start_ns":start_ns,"end_ns":self.nanos()}});
         self.ordered_prefill.record(&mut record);
+        if let Some(identity) = &self.ordered_ihc {
+            record["ordered_ihc"] = identity.clone();
+        }
         if let Some(identity) = &self.projection_prefill {
             record["ordered_projection_prefill"] = identity.clone();
         }
         if let Some(identity) = &self.projection_q1 {
             record["ordered_projection_q1"] = identity.clone();
+        }
+        if let Some(identity) = &self.ordered_head {
+            record["ordered_head_singleton"] = identity.clone();
         }
         if let Some(identity) = &self.q1_expand {
             record["q1_expand_kv"] = identity.clone();

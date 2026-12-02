@@ -4,6 +4,7 @@ import contextlib
 import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -271,6 +272,68 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotEqual(rc, 0)
                 self.assertFalse(self.server.posts)
 
+    def test_phase2_checks_singleton_flags_against_the_frozen_process(self):
+        plan_path, process_path, trace, report = (self.directory / name for name in
+                                                  ("plan.json", "process.json", "trace.jsonl", "check.json"))
+        for k, policy in ((0, "plain-q1"), (5, "serial-q1")):
+            plan = b.phase2_plan("A-short", k, self.server.codec, 17)
+            b.write_json(plan_path, plan)
+            base = ["sm80-serve", "hy4", "--execute", "--profile", "A", "--hy4-fidelity"]
+            if k:
+                base += ["--hy4-verify", policy, "--dfly2-package", "draft", "--dfly2-manifest-sha256", "a"*64,
+                         "--dfly2-cubin", "draft.cubin", "--dfly2-cubin-sha256", "b"*64]
+            for field in (b.ORDERED_HEAD_FIELD, b.ORDERED_IHC_FIELD):
+                flag, = b.TARGET_PACK_FLAGS[field]
+                pins, image, _ = b.TARGET_SELECTIONS[field]
+                for selected, args in ((False, [flag, "pack"]), (True, []), (True, [flag]), (True, [flag, ""]),
+                                       (True, [flag, "one", flag, "two"])):
+                    with self.subTest(k=k, field=field, args=args):
+                        argv = base + args
+                        frozen = {**self.server.frozen, "name": "sm80-serve hy4", "provider": "sm80-native",
+                                  "fidelity": True, "tiled_prefill": False, "k": k, "verification_policy": policy,
+                                  "argv_sha256": b.digest(argv[1:])}
+                        if not k:
+                            frozen["manifests"] = {key: v for key, v in frozen["manifests"].items() if key != "dfly2"}
+                        if selected:
+                            frozen[field] = {"extra_tensor_workspace_bytes_per_rank": [0, 0], **pins}
+                            frozen["artifacts"] = {f"{field}/manifest.json": pins["manifest_sha256"],
+                                                   f"{field}/{image}": pins["cubin_sha256"]}
+                        instance = {"instance_id": "cpu", "process_epoch": "test/7/100", "launch_argv_sha256": b.digest(argv[1:])}
+                        b.write_json(process_path, {"frozen": frozen, "instance": instance, "argv": argv})
+                        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                            rc = b.main(["--phase2-check", str(plan_path), "--process", str(process_path),
+                                         "--streams-dir", str(self.directory), "--trace", str(trace), "--output", str(report)])
+                        self.assertEqual(rc, 1)
+                        self.assertIn(flag, stderr.getvalue())
+                        self.assertFalse(report.exists())
+
+    def test_frozen_target_math_matches_consumed_launch_arguments(self):
+        pin = "a" * 64
+        argv = ["--hy4-rope-cache", "--phase-table", "--hy4-rope-cache-sha256", pin,
+                "--hy4-reuse-kv-prefill", "--hy4-strict-q1", "--startup-trace", b.ORDERED_HEAD_FLAG]
+        opts = b.native_launch_options(argv)
+        frozen = {"k": 5, "dfly2_arithmetic": "ordered", "fidelity": True, "strict_q1": True,
+                  "ordered_prefill": True, "reuse_kv_prefill": True,
+                  "rope_phase_cache": {"sha256": pin, "version": "hy4-text-rope-cache/v1"}}
+        b.check_launch_target(opts, frozen)
+        for field in ("fidelity", "strict_q1", "ordered_prefill", "reuse_kv_prefill", "rope_phase_cache"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                b.check_launch_target(opts, {k: v for k, v in frozen.items() if k != field})
+        with self.assertRaisesRegex(ValueError, "digest"):
+            b.check_launch_target({**opts, "--hy4-rope-cache-sha256": "b" * 64}, frozen)
+        with self.assertRaisesRegex(ValueError, "DFly2 arithmetic"):
+            b.check_launch_target({**opts, "--dfly2-arithmetic": "tensor-core"}, frozen)
+        for option in ("--hy4-rope-cache", "--hy4-rope-cache-sha256"):
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, "rope_phase_cache"):
+                b.check_launch_target({k: v for k, v in opts.items() if k != option}, frozen)
+        self.assertEqual(b.comparable_argv(["serve", "hy4", "--model", "--instance-id", "--pp-split", "23"]),
+                         ["hy4", "--model", "--instance-id", "--pp-split", "23"])
+        self.assertEqual(b.launch_split(["--model", "--pp-split"]), 22)
+        for args in (["--startup-trace", "--help"], ["--model", "-h"], ["--backend", "cuda"]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                b.serving_launch_options(["serve", "hy4", "--execute", *args])
+        self.assertEqual(b.serving_launch_options(["serve", "hy4-replay", "--backend", "cuda", "--execute"])["--backend"], "cuda")
+
     def test_phase2_plans_and_offline_slot_evidence(self):
         codec = FixtureCodec()
         for case, parties in (("A-short", 5), ("B-short", 16)):
@@ -329,9 +392,45 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(all_ok["completed_waves"], 1)
         self.assertFalse(all_ok["ceiling_95_qualified"])
 
+        for mode, pack, identity in (("ordered_prefill", "ordered_prefill_pack", b.ORDERED_PREFILL),
+                                     ("strict_q1", "direct_q1_pack", b.DIRECT_Q1),
+                                     ("reuse_kv_prefill", "reuse_kv_prefill_pack", b.REUSE_KV_PREFILL)):
+            rows = [{**record, mode: False, pack: None} for record in records]
+            self.assertTrue(check(rows)["smoke_passed"])
+            rows[0][pack] = identity
+            result = check(rows)
+            self.assertFalse(result["smoke_passed"])
+            self.assertIn(pack, result["lanes"][0]["errors"][0])
+
+        for field in (b.ORDERED_HEAD_FIELD, b.ORDERED_IHC_FIELD):
+            flag, = b.TARGET_PACK_FLAGS[field]
+            pins, image, _ = b.TARGET_SELECTIONS[field]
+            launch = [*argv, "--hy4-fidelity", "--startup-trace", flag, flag, "--pack-directory"]
+            identity = {"extra_tensor_workspace_bytes_per_rank": [0, 0], **pins}
+            selected = {**service, "fidelity": True, "tiled_prefill": False, field: identity,
+                        "argv_sha256": b.digest(b.comparable_argv(launch)),
+                        "artifacts": {f"{field}/manifest.json": pins["manifest_sha256"], f"{field}/{image}": pins["cubin_sha256"]}}
+            process = self.directory / "selected-process.json"
+            b.write_json(process, {"frozen": selected, "argv": launch,
+                                   "instance": {**instance, "launch_argv_sha256": b.digest(launch[1:])}})
+            rows = [{**record, **b.target_trace_contract(selected)} for record in records]
+            checked = check(rows, process)
+            self.assertTrue(checked["smoke_passed"])
+            self.assertEqual(checked[field], identity)
+            for state in ("missing", "disabled", "changed"):
+                if state == "missing":
+                    del rows[0][field]
+                else:
+                    rows[0][field] = None if state == "disabled" else {**identity, "cubin_sha256": "0"*64}
+                checked = check(rows, process)
+                self.assertFalse(checked["smoke_passed"])
+                self.assertEqual(checked["lanes"][0]["singleton_selector_states"][field], state)
+                self.assertEqual(checked["lanes"][1]["singleton_selector_states"][field], "selected")
+                self.assertIn(field, checked["lanes"][0]["errors"][0])
+
         field, counts = b.ORDERED_EXPERT_FIELD, b.ORDERED_EXPERT_DISPATCHES
         expert_proc = self.directory / "expert-process.json"
-        expert_argv = [*argv, "--hy4-ordered-expert-prefill", "expert-pack"]
+        expert_argv = [*argv, "--hy4-fidelity", "--hy4-ordered-expert-prefill", "expert-pack"]
         expert_service = {**service, "fidelity": True, "tiled_prefill": False,
                           "argv_sha256": b.digest(b.comparable_argv(expert_argv)),
                           "artifacts": {**service.get("artifacts", {}), f"{field}/manifest.json": b.ORDERED_EXPERT["manifest_sha256"],
@@ -830,7 +929,12 @@ class RunnerTests(unittest.TestCase):
                     selection = {"schema": pins["abi"], "manifest_sha256": pins["manifest_sha256"]}
                     if selector is None:
                         table = None
-                        options = ["--hy4-ordered-expert-prefill", field]
+                        if field == b.ORDERED_HEAD_FIELD:
+                            options = ["--hy4-verify", "serial-q1", b.ORDERED_HEAD_FLAG, field]
+                        elif field == b.ORDERED_IHC_FIELD:
+                            options = ["--hy4-ordered-ihc-v1", field]
+                        else:
+                            options = ["--hy4-ordered-expert-prefill", field]
                     elif field == "ordered_projection_prefill":
                         selection["shapes"] = [[32, 1024, 3072, False]]
                         table = directory / "allowlist.json"
@@ -849,7 +953,7 @@ class RunnerTests(unittest.TestCase):
                     b.validate_service(selected, 5)
                     contract = b.target_trace_contract(selected)
                     if table is None:
-                        self.assertEqual(contract[field], {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]})
+                        self.assertEqual(contract[field], {"extra_tensor_workspace_bytes_per_rank": [0, 0], **pins})
                     else:
                         self.assertEqual(contract[field][selector], b.file_digest(table))
                     self.assertTrue(b.trace_has_contract(contract, contract))
@@ -860,6 +964,23 @@ class RunnerTests(unittest.TestCase):
                     (directory / filename).write_bytes(b"different image")
                     with self.assertRaisesRegex(ValueError, "pinned release"):
                         snapshot("--hy4-strict-q1", *options)
+            with mock.patch.dict(b.ORDERED_HEAD, manifest_sha256=b.sha(b"manifest"), cubin_sha256=b.sha(b"different image")), \
+                 mock.patch.dict(b.ORDERED_IHC, manifest_sha256=b.sha(b"manifest"), cubin_sha256=b.sha(b"different image")):
+                for head, ihc in itertools.product((False, True), repeat=2):
+                    selection = ([b.ORDERED_HEAD_FLAG, b.ORDERED_HEAD_FIELD] if head else [])
+                    if ihc:
+                        selection += ["--hy4-ordered-ihc-v1", b.ORDERED_IHC_FIELD]
+                    combined, witness = snapshot("--hy4-strict-q1", "--hy4-verify", "serial-q1",
+                                                 "--pp-overlap-prefill", "--hy4-cuda-profile", "cuda.jsonl", *selection)
+                    b.validate_service(combined, 5)
+                    self.assertEqual(witness["process_epoch"], instance["process_epoch"])
+                    self.assertEqual(witness["instance_id"], instance["instance_id"])
+                    self.assertEqual(combined["artifacts"]["dfly2_cubin"], frozen["artifacts"]["dfly2_cubin"])
+                    self.assertFalse(combined["nvtx"])
+                    self.assertEqual(b.ORDERED_HEAD_FIELD in combined, head)
+                    self.assertEqual(b.ORDERED_IHC_FIELD in combined, ihc)
+                    if ihc:
+                        self.assertEqual(combined[b.ORDERED_IHC_FIELD]["extra_tensor_workspace_bytes_per_rank"], [36, 36])
             for artifact in b.direct_q1_artifacts():
                 wrong = {**direct, "artifacts": {**direct["artifacts"], artifact: "0"*64}}
                 with self.assertRaisesRegex(ValueError, "pack pins"):
@@ -1047,6 +1168,10 @@ class RunnerTests(unittest.TestCase):
         service = dict(k=0, verification_policy="plain-q1", fidelity=True, strict_q1=True,
                        tiled_prefill=False, artifacts=b.direct_q1_artifacts())
         for field, (pins, image, selector) in b.TARGET_SELECTIONS.items():
+            if field == b.ORDERED_IHC_FIELD:
+                service[field] = dict(pins)
+                service["artifacts"].update({f"{field}/manifest.json": pins["manifest_sha256"],
+                                             f"{field}/{image}": pins["cubin_sha256"]})
             if selector is None:
                 continue
             service[field] = {**pins, selector: b.sha(field.encode()), "extra_tensor_workspace_bytes_per_rank": [0, 0]}
@@ -1076,7 +1201,7 @@ class RunnerTests(unittest.TestCase):
         for sample in samples:
             self.assertEqual(sample["target_mode_trace_sha256"], run["trace_sha256"])
         for field, (_, _, selector) in b.TARGET_SELECTIONS.items():
-            if selector is None:
+            if selector is None and field != b.ORDERED_IHC_FIELD:
                 continue
             with self.subTest(field=field):
                 self.assertEqual(run["trace_conditions"][field], service[field])
@@ -1085,7 +1210,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertFalse(samples[0]["target_mode_complete"])
                 self.assertNotIn("target_mode_trace_sha256", samples[0])
                 self.assertTrue(samples[1]["target_mode_complete"])
-                rows[0][field] = {**selected, selector: "0" * 64}
+                rows[0][field] = {**selected, (selector or "cubin_sha256"): "0" * 64}
                 with self.assertRaisesRegex(ValueError, field):
                     enrich()
                 rows[0][field] = selected
@@ -1122,7 +1247,7 @@ class RunnerTests(unittest.TestCase):
     def test_enrich_distinguishes_ordered_expert_selection_from_dispatch_by_request(self):
         field, dispatches = b.ORDERED_EXPERT_FIELD, b.ORDERED_EXPERT_DISPATCHES
         pins = b.ORDERED_EXPERT
-        identity = {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+        identity = {"extra_tensor_workspace_bytes_per_rank": [0, 0], **pins}
         service = dict(k=0, verification_policy="plain-q1", fidelity=True, tiled_prefill=False,
                        artifacts={f"{field}/manifest.json": pins["manifest_sha256"],
                                   f"{field}/ordered.cubin": pins["cubin_sha256"]}, **{field: identity})
@@ -1170,6 +1295,28 @@ class RunnerTests(unittest.TestCase):
         enrich()
         self.assertNotIn(dispatches, samples[0])
 
+    def test_target_head_joins_only_the_authenticated_normal_selection(self):
+        field, pins = b.ORDERED_HEAD_FIELD, b.ORDERED_HEAD
+        identity = {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+        artifacts = {f"{field}/manifest.json": pins["manifest_sha256"],
+                     f"{field}/head.cubin": pins["cubin_sha256"]}
+        service = dict(k=0, fidelity=True, tiled_prefill=False, verification_policy="plain-q1",
+                       artifacts=artifacts, **{field: identity})
+        contract = b.target_trace_contract(service)
+        self.assertTrue(b.trace_has_contract(contract, contract))
+        for witness in (None, {**identity, "logical_mnk": [36, 120832, 3072]}):
+            row = {**contract, field: witness}
+            self.assertFalse(b.trace_has_contract(row, contract))
+        for policy in ("batch", "independent-q1"):
+            with self.assertRaisesRegex(ValueError, field):
+                b.target_trace_contract({**service, "k": 5, "verification_policy": policy})
+        with self.assertRaisesRegex(ValueError, field):
+            b.target_trace_contract({**service, "artifacts": {}})
+        with self.assertRaisesRegex(ValueError, field):
+            b.target_trace_contract({**service, field: None})
+        self.assertEqual(b.target_trace_contract({**service, "k": 5,
+                                                 "verification_policy": "serial-q1"})[field], identity)
+
     def test_offline_analysis_verifies_the_compiled_singleton_selector(self):
         rc, run = self.collect()
         self.assertEqual(rc, 0)
@@ -1185,6 +1332,54 @@ class RunnerTests(unittest.TestCase):
         service[field] = {**identity, "shapes": identity["shapes"][:-1]}
         with self.assertRaisesRegex(ValueError, field):
             b.summarize_run(run)
+
+    def test_offline_analysis_joins_both_selectors_to_the_same_request(self):
+        _, run = self.collect()
+        service = run["service"]
+        service.update(fidelity=True, tiled_prefill=False, verification_policy="serial-q1", nvtx=False)
+        selectors = (b.ORDERED_HEAD_FIELD, b.ORDERED_IHC_FIELD)
+        for field in selectors:
+            pins, image, _ = b.TARGET_SELECTIONS[field]
+            service[field] = {"extra_tensor_workspace_bytes_per_rank": [0, 0], **pins}
+            service.setdefault("artifacts", {}).update({f"{field}/manifest.json": pins["manifest_sha256"],
+                                                        f"{field}/{image}": pins["cubin_sha256"]})
+        rows = [{**trace_row(s, run), **b.target_trace_contract(service), "nvtx_enabled": False}
+                for s in b.sample_iter(run)]
+        raw, trace, report = (self.directory / name for name in ("combined.json", "combined.jsonl", "report.json"))
+        run["service_sha256"] = b.digest(service)
+        raw.write_text(json.dumps(run))
+
+        def analyze():
+            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return b.main(["--analyze", str(raw), "--trace", str(trace), "--output", str(report)])
+
+        self.assertEqual(analyze(), 1)
+        analyzed = json.loads(report.read_text())
+        self.assertFalse(analyzed["measurement_qualified"])
+        for field in selectors:
+            self.assertEqual(analyzed["trace_conditions"][field], service[field])
+        for sample in b.sample_iter(analyzed):
+            self.assertTrue(sample["target_mode_complete"])
+            self.assertEqual(sample["singleton_selector_states"], dict.fromkeys(selectors, "selected"))
+        report.unlink()
+        for field in selectors:
+            del rows[0][field]
+            self.assertEqual(analyze(), 1)
+            incomplete = b.read_json(report)
+            samples = list(b.sample_iter(incomplete))
+            self.assertEqual(samples[0]["singleton_selector_states"][field], "missing")
+            self.assertFalse(samples[0]["target_mode_complete"])
+            self.assertTrue(samples[1]["target_mode_complete"])
+            self.assertNotIn("target_mode_trace_sha256", samples[0])
+            report.unlink()
+            for state, observed in (("changed", {**service[field], "cubin_sha256": "0" * 64}), ("disabled", None)):
+                rows[0][field] = observed
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(analyze(), 1)
+                self.assertIn(field, stderr.getvalue())
+                self.assertIn(state, stderr.getvalue())
+                self.assertFalse(report.exists())
+            rows[0][field] = service[field]
 
     def test_capped_verify_can_accept_its_last_prediction_without_a_bonus_row(self):
         raw = self.collect()[1]

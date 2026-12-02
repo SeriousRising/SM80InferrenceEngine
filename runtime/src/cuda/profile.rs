@@ -70,9 +70,7 @@ impl Session {
         every: NonZeroU32,
         instance: &str,
         contexts: [&Context; 2],
-        projection_prefill: Option<&Value>,
-        projection_q1: Option<&Value>,
-        q1_expand: Option<&Value>,
+        packs: &[(&str, Option<&Value>)],
     ) -> std::result::Result<Self, String> {
         let devices = contexts.map(|ctx| ctx.device_info().ordinal);
         let file = OpenOptions::new()
@@ -107,14 +105,10 @@ impl Session {
             "pid":std::process::id(),"devices":devices,"every":every.get(),"setup_probe_ns":setup_probe_ns,
             "max_cells_per_stream":MAX_CELLS,"max_event_pairs_per_stream":MAX_PAIRS,
             "max_log_bytes":MAX_LOG_BYTES});
-        if let Some(identity) = projection_prefill {
-            header["ordered_projection_prefill"] = identity.clone();
-        }
-        if let Some(identity) = projection_q1 {
-            header["ordered_projection_q1"] = identity.clone();
-        }
-        if let Some(identity) = q1_expand {
-            header["q1_expand_kv"] = identity.clone();
+        for (field, identity) in packs {
+            if let Some(identity) = identity {
+                header[*field] = (*identity).clone();
+            }
         }
         session.write(header)
             .map_err(|err| format!("--hy4-cuda-profile {}: {err}", path.display()))?;

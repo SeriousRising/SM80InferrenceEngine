@@ -27,7 +27,9 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-ordered-prefill         use the W8-pinned multirow scorer and attention with ordered target arithmetic (default off)
 --hy4-ordered-projection-prefill DIR  use the W18 SM80 BF16 image for allowlisted multirow prefill
 --hy4-ordered-projection-allowlist FILE  exact (M,N,K,FP8) shapes from W18 qualification
+--hy4-ordered-ihc-v1 DIR                 use the sealed SM80 iHC image for singleton ordered target decode (default off)
 --hy4-ordered-projection-q1-v1 DIR       use the sealed W18 M1 image for qualified ordered decode and serial Q1
+--hy4-ordered-head-singleton-v1 DIR      use the sealed SM80 FP32 singleton image for the ordered target head
 --hy4-ordered-expert-prefill DIR  use the W20 SM80 image for qualified ordered multirow routed projections
 --hy4-reuse-kv-prefill        use experimental KV reuse for multirow ordered prefill (default off)
                               requires both pinned prefill packs under --packs, including for dry runs
@@ -199,6 +201,8 @@ pub(super) struct Options {
     pub ordered_prefill: OrderedPrefill,
     pub projection_prefill: Option<crate::executor::hy4_resident::ProjectionPrefillSource>,
     pub projection_q1: Option<crate::executor::hy4_resident::ProjectionQ1Source>,
+    pub ordered_head: Option<crate::executor::hy4_resident::OrderedHeadSingletonSource>,
+    pub ordered_ihc: Option<crate::executor::hy4_resident::ordered_ihc::OrderedIhcSource>,
     pub q1_expand: Option<crate::executor::hy4_resident::Q1ExpandSource>,
     pub ordered_expert_prefill: Option<crate::executor::hy4_resident::OrderedExpertPrefillSource>,
     pub strict_q1: bool,
@@ -282,6 +286,8 @@ impl Options {
         let mut projection_prefill = None;
         let mut projection_allowlist = None;
         let mut projection_q1 = None;
+        let mut ordered_head = None;
+        let mut ordered_ihc = None;
         let mut reuse_kv_prefill = false;
         let mut strict_q1 = false;
         let mut q1_expand = None;
@@ -338,9 +344,19 @@ impl Options {
                         return Err("supply --hy4-ordered-projection-allowlist at most once".into());
                     }
                 }
+                "--hy4-ordered-ihc-v1" => {
+                    if ordered_ihc.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-ordered-ihc-v1 at most once".into());
+                    }
+                }
                 "--hy4-ordered-projection-q1-v1" => {
                     if projection_q1.replace(PathBuf::from(value()?)).is_some() {
                         return Err("supply --hy4-ordered-projection-q1-v1 at most once".into());
+                    }
+                }
+                "--hy4-ordered-head-singleton-v1" => {
+                    if ordered_head.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-ordered-head-singleton-v1 at most once".into());
                     }
                 }
                 "--hy4-reuse-kv-prefill" => reuse_kv_prefill = true,
@@ -608,6 +624,18 @@ impl Options {
             }
             Some(_) => return Err("--hy4-ordered-projection-q1-v1 requires ordered target arithmetic and ordinary or serial-q1 decode".into()),
         };
+        let ordered_head = match ordered_head {
+            None => None,
+            Some(dir) if fidelity && matches!(verification, VerificationPolicy::PlainQ1 | VerificationPolicy::SerialQ1) => {
+                Some(crate::executor::hy4_resident::OrderedHeadSingletonSource::open(&dir)?)
+            }
+            Some(_) => return Err("--hy4-ordered-head-singleton-v1 requires ordered target arithmetic and ordinary or serial-q1 decode".into()),
+        };
+        let ordered_ihc = match ordered_ihc {
+            None => None,
+            Some(dir) if fidelity => Some(crate::executor::hy4_resident::ordered_ihc::OrderedIhcSource::open(&dir)?),
+            Some(_) => return Err("--hy4-ordered-ihc-v1 requires ordered target arithmetic".into()),
+        };
         let resident = match (left.source(0)?, right.source(1)?) {
             (Some(left), Some(right)) => Some(ResidentConfig {
                 ranks: [left, right],
@@ -643,6 +671,8 @@ impl Options {
             ordered_prefill,
             projection_prefill,
             projection_q1,
+            ordered_head,
+            ordered_ihc,
             q1_expand,
             ordered_expert_prefill,
             strict_q1,

@@ -24,7 +24,7 @@ impl Log {
     }
 
     fn start(&self, ctx: [&Context; 2], every: u32) -> SessionGuard {
-        Session::prepare(&self.0, NonZeroU32::new(every).unwrap(), "mock", ctx, None, None, None)
+        Session::prepare(&self.0, NonZeroU32::new(every).unwrap(), "mock", ctx, &[])
             .unwrap()
             .activate()
             .unwrap()
@@ -289,13 +289,13 @@ fn setup_checks_both_devices_and_refuses_existing_output() {
     let [a, b] = contexts();
     let log = Log::new();
     mock::queue_elapsed_times([1.0, f32::NAN]);
-    let result = Session::prepare(&log.0, DEFAULT_EVERY, "mock", [&a, &b], None, None, None);
+    let result = Session::prepare(&log.0, DEFAULT_EVERY, "mock", [&a, &b], &[]);
     assert!(result.err().unwrap().contains("rank 1 device 0"));
     let unavailable = &log.read()[0];
     assert_eq!(unavailable["record"], "unavailable");
     assert_eq!(unavailable["rank"], 1);
     mock::clear_calls();
-    let result = Session::prepare(&log.0, DEFAULT_EVERY, "mock", [&a, &b], None, None, None);
+    let result = Session::prepare(&log.0, DEFAULT_EVERY, "mock", [&a, &b], &[]);
     assert!(result.err().unwrap().contains("File exists"));
     assert!(mock::calls().is_empty());
 }

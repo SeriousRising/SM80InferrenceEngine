@@ -409,7 +409,13 @@ fn native_profile_uses_attached_identity_actual_prefill_rows_and_verify_index() 
     let r1 = Context::with_driver(mock::driver(), 0).unwrap();
     let instance = "native-cuda-scope";
     let path = trace_path(instance);
-    let session = profile::Session::prepare(&path, std::num::NonZeroU32::MIN, instance, [&r0, &r1], None, None, None)
+    let head = json!({"abi":"hy4-fp32-head-singleton/v1","rank":1});
+    let ihc: Value =
+        serde_json::from_str(include_str!("../../package/hy4_ordered_ihc_v1.json")).unwrap();
+    let selections = [("ordered_head_singleton", Some(&head)), ("ordered_ihc", Some(&ihc))];
+    let session = profile::Session::prepare(
+        &path, std::num::NonZeroU32::MIN, instance, [&r0, &r1], &selections,
+    )
         .unwrap()
         .activate()
         .unwrap();
@@ -421,6 +427,17 @@ fn native_profile_uses_attached_identity_actual_prefill_rows_and_verify_index() 
         config::OrderedPrefill::Off,
     )
     .with_cuda(Some(session));
+    assert!(!ranges.nvtx_enabled());
+    let (rounds, trace) = trace_file_with_math(instance, false, "ordered-fidelity");
+    let mut trace = trace.with_experiment_packs(None, None, None, None, Some(head.clone()), Some(ihc.clone()));
+    let mut request = trace.begin(71, 0, &[24], Sampling::GREEDY);
+    request.prefilled(65, trace.nanos());
+    trace.finish(request, 0, config::VerificationPolicy::PlainQ1, ranges.nvtx_enabled()).unwrap();
+    let row: Value = serde_json::from_slice(&std::fs::read(&rounds).unwrap()).unwrap();
+    std::fs::remove_file(rounds).unwrap();
+    assert_eq!(row["response_id"], trace::response_id(instance, 71));
+    assert_eq!(row["nvtx_enabled"], false);
+    assert_eq!(row["nvtx_clock"], Value::Null);
     let layout = CacheLayout::new(16_384, 16, 0, 8).unwrap();
     let bytes = layout.device_bytes();
     let mut store = CacheStore::new(layout, bytes).unwrap();
@@ -473,6 +490,11 @@ fn native_profile_uses_attached_identity_actual_prefill_rows_and_verify_index() 
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    assert_eq!(rows[0]["instance_id"], row["instance_id"]);
+    for (field, expected) in selections {
+        assert_eq!(rows[0][field], *expected.unwrap());
+        assert_eq!(rows[0][field], row[field]);
+    }
     let fence = rows.iter().find(|row| row["record"] == "fence").unwrap();
     let cells = fence["batches"][0]["observations"].as_array().unwrap();
     let scope = |request| {

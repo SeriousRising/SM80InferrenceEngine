@@ -137,6 +137,9 @@ pub(super) enum Phase {
 
 pub(super) trait Profiling {
     type Work: RankRanges;
+    fn nvtx_enabled(&self) -> bool {
+        false
+    }
     fn attach(&mut self, slot: Slot, worker_id: u64);
     fn work(&self, slot: Slot, phase: Phase, group: Option<u64>) -> Result<Self::Work, String>;
     fn advance(&mut self, slot: Slot);
@@ -195,6 +198,9 @@ impl RequestRanges {
 
 impl Profiling for RequestRanges {
     type Work = Labels;
+    fn nvtx_enabled(&self) -> bool {
+        self.nvtx.is_some()
+    }
     fn attach(&mut self, slot: Slot, worker_id: u64) {
         self.slots[slot.index()] = Some(Request {
             slot,

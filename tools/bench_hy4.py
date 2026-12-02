@@ -98,12 +98,50 @@ ORDERED_EXPERT = {
 }
 ORDERED_EXPERT_FIELD = "ordered_expert_prefill"
 ORDERED_EXPERT_DISPATCHES = "ordered_expert_prefill_dispatches"
+ORDERED_HEAD_FLAG = "--hy4-ordered-head-singleton-v1"
+ORDERED_HEAD_FIELD = "ordered_head_singleton"
+ORDERED_HEAD = {
+    "abi": "hy4-fp32-head-singleton/v1", "architecture": "sm_80", "scope": "target_singleton",
+    "entry": "hy4_ordered_fp32_head_singleton_v1", "rank": 1, "logical_mnk": [1, 120832, 3072],
+    "manifest_sha256": "5774eb4018a1478e952c5f46560cad10f1e548ed91d6d2f0788748746d1f4be9",
+    "cubin_sha256": "aa74be9aa079701374a146515c029b20ed06601b379f5de4988ad8aff327e839",
+    "source_sha256": "c2c86968dfb41157974edb9f6f6513d68d0ed0dc119372c0148bc341f96a1195",
+    "baseline_ptx_sha256": "4e90f5196bc6e309a850ce153f1db191c1808d793a2bae9aac44a22f57729256",
+}
+ORDERED_IHC_FIELD = "ordered_ihc"
+ORDERED_IHC_FLAG = "--hy4-ordered-ihc-v1"
+ORDERED_IHC = json.loads((ROOT / "runtime/src/package/hy4_ordered_ihc_v1.json").read_text())
 TARGET_SELECTIONS = {
+    ORDERED_IHC_FIELD: (ORDERED_IHC, "candidate.cubin", None),
     ORDERED_EXPERT_FIELD: (ORDERED_EXPERT, "ordered.cubin", None),
+    ORDERED_HEAD_FIELD: (ORDERED_HEAD, "head.cubin", None),
     "ordered_projection_prefill": (ORDERED_PROJECTION, "projection.cubin", "allowlist_sha256"),
     "q1_expand_kv": (Q1_EXPANSION, "project.cubin", "selection_sha256"),
     "ordered_projection_q1": (ORDERED_Q1_PROJECTION, "projection.cubin", "selection_sha256"),
 }
+TARGET_PACK_FLAGS = {
+    ORDERED_HEAD_FIELD: (ORDERED_HEAD_FLAG,),
+    ORDERED_IHC_FIELD: (ORDERED_IHC_FLAG,),
+    ORDERED_EXPERT_FIELD: ("--hy4-ordered-expert-prefill",),
+    "ordered_projection_prefill": ("--hy4-ordered-projection-prefill", "--hy4-ordered-projection-allowlist"),
+    "q1_expand_kv": ("--hy4-q1-expand-kv",),
+    "ordered_projection_q1": ("--hy4-ordered-projection-q1-v1",),
+}
+NATIVE_SWITCHES = frozenset("""
+    --execute --dry-run --hy4-tiled-prefill --hy4-ordered-prefill --hy4-reuse-kv-prefill
+    --hy4-strict-q1 --hy4-fidelity --hy4-parallel-routed-upload --hy4-overlap-rank-host-verify
+    --hy4-nvtx --trace-experts --model-card-sampling --pp-pipeline --pp-pipeline-decode
+    --pp-pipeline-mtp --no-pp-pipeline --pp-overlap-prefill
+""".split())
+NATIVE_VALUE_FLAGS = frozenset("""
+    --profile --max-context --slots --max-batch --pp-split --prefill-chunk --prefill-dequant-cache-mib
+    --prefix-cache --device0 --device1 --rank0-package --rank1-package --rank0-manifest-sha256
+    --rank1-manifest-sha256 --dfly2-package --dfly2-manifest-sha256 --dfly2-cubin --dfly2-cubin-sha256
+    --dfly2-arithmetic --round-trace --startup-trace --hy4-cuda-profile --hy4-cuda-profile-every
+    --instance-id --dfly-k --mtp --hy4-verify --checkpoint-dir --packs --kernels --cublaslt
+    --tokenizer-dir --validate-request --listen --model --temperature --top-p --top-k
+    --default-max-tokens --max-queued --thinking --hy4-rope-cache --hy4-rope-cache-sha256 --backend
+""".split()).union(flag for flags in TARGET_PACK_FLAGS.values() for flag in flags)
 TOKENIZER_PINS = {
     "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
     "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
@@ -193,12 +231,38 @@ def file_digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def native_launch_options(args):
+    """Consume a value exactly once, even when its literal name starts with two dashes."""
+    options = {}
+    tokens = iter(args)
+    for name in tokens:
+        require(name in NATIVE_SWITCHES or name in NATIVE_VALUE_FLAGS, f"unsupported native launch option {name}")
+        require(name not in options, f"ambiguous repeated launch flag {name}")
+        if name in NATIVE_SWITCHES:
+            options[name] = None
+        else:
+            value = next(tokens, None)
+            require(isinstance(value, str) and value != "", f"missing launch value for {name}")
+            options[name] = value
+    return options
+
+
+def serving_launch_options(argv):
+    require(len(argv) >= 2 and argv[1] in ("hy4", "hy4-replay"), "expected a native Hy4 service")
+    require(not any(arg in ("-h", "--help") for arg in argv[2:]), "native help exits before serving")
+    options = native_launch_options(argv[2:])
+    require(argv[1] == "hy4-replay" or "--backend" not in options, "--backend is a replay service option")
+    require("--execute" in options and "--dry-run" not in options and "--validate-request" not in options,
+            "expected an executing native Hy4 service")
+    return options
+
+
 def launch_shape(args):
-    def value(name):
-        return args[args.index(name)+1] if name in args else None
+    options = args if isinstance(args, dict) else native_launch_options(args)
+    value = options.get
 
     draft_args = ("--dfly2-package", "--dfly2-manifest-sha256", "--dfly2-cubin", "--dfly2-cubin-sha256")
-    enabled = [name in args for name in draft_args]
+    enabled = [name in options for name in draft_args]
     require(all(enabled) or not any(enabled), "incomplete DFly2 launch artifacts")
     k = 5 if all(enabled) else 0
     for option in ("--dfly-k", "--mtp"):
@@ -255,7 +319,7 @@ def selected_target_pack(field, directory, selection_path, artifacts):
         actual = file_digest(directory / name)
         require(actual == expected, f"{field} {name} differs from the pinned release")
         artifacts[f"{field}/{name}"] = actual
-    identity = {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]}
+    identity = {"extra_tensor_workspace_bytes_per_rank": [0, 0], **pins}
     if selector is None:
         return identity
     if field == "ordered_projection_q1":
@@ -303,11 +367,12 @@ def check_target_variant(service):
         require(isinstance(variant, dict) and all(variant.get(key) == val for key, val in pins.items())
                 and artifacts.get(f"{field}/manifest.json") == pins["manifest_sha256"]
                 and artifacts.get(f"{field}/{image}") == pins["cubin_sha256"]
-                and (variant == {**pins, "extra_tensor_workspace_bytes_per_rank": [0, 0]} if selector is None
+                and (variant == {"extra_tensor_workspace_bytes_per_rank": [0, 0], **pins} if selector is None
                      else re.fullmatch("[0-9a-f]{64}", str(variant.get(selector)))
                      and artifacts.get(f"{field}/{selector}") == variant[selector])
                 and service.get("fidelity") is True
-                and (field != "ordered_projection_q1" or service.get("verification_policy") in ("plain-q1", "serial-q1"))
+                and (field not in ("ordered_projection_q1", ORDERED_HEAD_FIELD)
+                     or service.get("verification_policy") in ("plain-q1", "serial-q1"))
                 and (field != "q1_expand_kv" or service.get("strict_q1") is True),
                 f"invalid frozen {field} identity")
     phases = service.get("rope_phase_cache")
@@ -360,16 +425,70 @@ def trace_has_contract(record, contract):
             and all(key in record and type(record[key]) is type(v) and record[key] == v for key, v in contract.items()))
 
 
-def launch_split(argv):
-    values = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--pp-split"]
-    require(argv[-1:] != ["--pp-split"] and len(values) <= 1
-            and all(re.fullmatch(r"\+?0*2[123]", v) for v in values), "invalid native Hy4 pipeline split")
-    return int(values[0]) if values else 22
+def launch_split(args):
+    options = args if isinstance(args, dict) else native_launch_options(args)
+    value = options.get("--pp-split", "22")
+    require(re.fullmatch(r"\+?0*2[123]", value), "invalid native Hy4 pipeline split")
+    return int(value)
+
+
+def launch_target_math(options):
+    reuse = "--hy4-reuse-kv-prefill" in options
+    ordered = reuse or "--hy4-ordered-prefill" in options
+    strict = "--hy4-strict-q1" in options
+    return dict(reuse_kv_prefill=reuse, ordered_prefill=ordered, strict_q1=strict,
+                fidelity=ordered or strict or "--hy4-fidelity" in options,
+                tiled_prefill="--hy4-tiled-prefill" in options)
+
+
+def check_launch_target(options, service):
+    for field, flags in TARGET_PACK_FLAGS.items():
+        selected = service.get(field) is not None
+        for flag in flags:
+            require((flag in options) == selected, f"frozen {field} selection disagrees with launch flag {flag}")
+    for field, enabled in launch_target_math(options).items():
+        require(service.get(field, False) is enabled, f"frozen {field} disagrees with the native launch")
+    phase = service.get("rope_phase_cache")
+    require(("--hy4-rope-cache" in options) == ("--hy4-rope-cache-sha256" in options) == (phase is not None),
+            "frozen rope_phase_cache disagrees with the native launch")
+    if phase is not None:
+        require(options["--hy4-rope-cache-sha256"] == phase["sha256"],
+                "frozen rope_phase_cache differs from the launch digest")
+    if "dfly2_arithmetic" in service or "--dfly2-arithmetic" in options:
+        expected = options.get("--dfly2-arithmetic", "ordered" if service["k"] else None)
+        require(service.get("dfly2_arithmetic") == expected, "frozen DFly2 arithmetic disagrees with the native launch")
+
+
+def record_singleton_selections(record, service, sample):
+    """Keep an absent selection distinct from an explicit off or a different image."""
+    for field in (ORDERED_HEAD_FIELD, ORDERED_IHC_FIELD):
+        expected = service.get(field)
+        if field not in record:
+            if expected is None:
+                continue  # Older releases did not emit disabled selections.
+            state = "missing"
+        elif record[field] is None:
+            state = "disabled"
+        elif expected is not None and record[field] != expected:
+            state = "changed"
+        else:
+            state = "selected"
+        sample.setdefault("singleton_selector_states", {})[field] = state
+        if state == "changed":
+            raise ValueError(f"trace {field} identity changed from the frozen launch")
+        if state == "disabled" and expected is not None:
+            raise ValueError(f"trace {field} is disabled but the frozen launch selected it")
+        if state == "selected" and expected is None:
+            raise ValueError(f"trace {field} is selected but the frozen launch disabled it")
 
 
 def comparable_argv(argv):
-    return ["<per-launch value>" if argv[i-1] in ("--round-trace", "--startup-trace", "--instance-id") else argv[i]
-            for i in range(1, len(argv))]
+    result = [argv[1]]
+    for name, value in native_launch_options(argv[2:]).items():
+        result.append(name)
+        if value is not None:
+            result.append("<per-launch value>" if name in ("--round-trace", "--startup-trace", "--instance-id") else value)
+    return result
 
 
 def process_info(pid, url, procfs=Path("/proc")):
@@ -391,13 +510,8 @@ def process_info(pid, url, procfs=Path("/proc")):
                 for line in (proc / "net/tcp").read_text().splitlines()[1:]
                 if (fields := line.split())), "PID does not own the dedicated Hy4 listener")
     argv = (proc / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
-    require(len(argv) >= 2 and argv[1] in ("hy4", "hy4-replay") and "--execute" in argv and "--mock-engine" not in argv,
-            "PID is not an executing native Hy4 service")
-    require(len(set(a for a in argv if a.startswith("--"))) == sum(a.startswith("--") for a in argv),
-            "ambiguous repeated launch flag")
-
-    def flag(name, default=None):
-        return argv[argv.index(name) + 1] if name in argv else default
+    options = serving_launch_options(argv)
+    flag = options.get
 
     def path(name):
         value = flag(name)
@@ -410,30 +524,38 @@ def process_info(pid, url, procfs=Path("/proc")):
     verify_files(path("--checkpoint-dir"), {"config.json": pins["config_sha256"],
                                              "model.safetensors.index.json": pins["index_sha256"]})
     verify_files(path("--tokenizer-dir"), TOKENIZER_PINS)
-    reuse = "--hy4-reuse-kv-prefill" in argv
-    ordered = reuse or "--hy4-ordered-prefill" in argv
-    fidelity = ordered or "--hy4-fidelity" in argv or "--hy4-strict-q1" in argv
+    math_mode = launch_target_math(options)
+    ordered, reuse, fidelity = (math_mode[k] for k in ("ordered_prefill", "reuse_kv_prefill", "fidelity"))
     artifacts = {}
     selected = {}
-    if "--hy4-ordered-projection-prefill" in argv or "--hy4-ordered-projection-allowlist" in argv:
+    if "--hy4-ordered-projection-prefill" in options or "--hy4-ordered-projection-allowlist" in options:
         selected["ordered_projection_prefill"] = selected_target_pack(
             "ordered_projection_prefill", path("--hy4-ordered-projection-prefill"),
             path("--hy4-ordered-projection-allowlist"), artifacts)
-    if "--hy4-ordered-expert-prefill" in argv:
-        require(argv[1] == "hy4" and fidelity and "--hy4-tiled-prefill" not in argv
+    if "--hy4-ordered-expert-prefill" in options:
+        require(argv[1] == "hy4" and fidelity and "--hy4-tiled-prefill" not in options
                 and int(flag("--prefill-chunk", 64)) > 1, "ordered expert prefill requires ordered multirow serving")
         selected[ORDERED_EXPERT_FIELD] = selected_target_pack(
             ORDERED_EXPERT_FIELD, path("--hy4-ordered-expert-prefill"), None, artifacts)
-    if "--hy4-q1-expand-kv" in argv:
+    if "--hy4-q1-expand-kv" in options:
         directory = path("--hy4-q1-expand-kv")
         selected["q1_expand_kv"] = selected_target_pack("q1_expand_kv", directory, directory / "selection.json", artifacts)
-    if "--hy4-ordered-projection-q1-v1" in argv:
+    if "--hy4-ordered-projection-q1-v1" in options:
         selected["ordered_projection_q1"] = selected_target_pack(
             "ordered_projection_q1", path("--hy4-ordered-projection-q1-v1"),
             None, artifacts)
+    if ORDERED_HEAD_FLAG in options:
+        require(argv[1] == "hy4" and fidelity, "ordered singleton head requires ordered Hy4 serving")
+        selected[ORDERED_HEAD_FIELD] = selected_target_pack(
+            ORDERED_HEAD_FIELD, path(ORDERED_HEAD_FLAG), None, artifacts)
+    if ORDERED_IHC_FLAG in options:
+        require(argv[1] == "hy4" and fidelity and "--hy4-tiled-prefill" not in options,
+                "ordered iHC requires an ordered native target")
+        selected[ORDERED_IHC_FIELD] = selected_target_pack(
+            ORDERED_IHC_FIELD, path(ORDERED_IHC_FLAG), None, artifacts)
     phase_cache = None
-    if "--hy4-rope-cache" in argv or "--hy4-rope-cache-sha256" in argv:
-        require(argv[1] == "hy4" and fidelity and "--hy4-rope-cache" in argv and "--hy4-rope-cache-sha256" in argv,
+    if "--hy4-rope-cache" in options or "--hy4-rope-cache-sha256" in options:
+        require(argv[1] == "hy4" and fidelity and "--hy4-rope-cache" in options and "--hy4-rope-cache-sha256" in options,
                 "rotary phase cache requires ordered target math and a detached SHA-256")
         actual = file_digest(path("--hy4-rope-cache"))
         require(actual == flag("--hy4-rope-cache-sha256"), "rotary phase file differs from the launch digest")
@@ -442,18 +564,19 @@ def process_info(pid, url, procfs=Path("/proc")):
     if argv[1] == "hy4-replay":
         k, shape = 0, (int(flag("--max-context", 128)), 1, 1)
     else:
-        k, shape = launch_shape(argv[2:])
-        root = path("--packs" if "--packs" in argv else "--kernels")
+        k, shape = launch_shape(options)
+        pack_option = next((name for name in reversed(options) if name in ("--packs", "--kernels")), "--packs")
+        root = path(pack_option)
         packs = ["fp8", "engram_ihc", "mla", "moe"]
         if fidelity:
             packs.extend(("engram_fidelity", "mla_fidelity"))
-        if "--hy4-strict-q1" in argv:
+        if "--hy4-strict-q1" in options:
             packs.append(DIRECT_Q1["pack"])
         if ordered:
             packs.append(ORDERED_PREFILL["pack"])
         if reuse:
             packs.append(REUSE_KV_PREFILL["pack"])
-        if "--hy4-tiled-prefill" in argv:
+        if "--hy4-tiled-prefill" in options:
             packs.append("prefill")
         for pack in packs:
             directory = root / pack
@@ -467,14 +590,14 @@ def process_info(pid, url, procfs=Path("/proc")):
             require(artifacts["dfly2_cubin"] == flag("--dfly2-cubin-sha256"), "wrong pinned DFly2 cubin")
             # The native loader verifies the ELF and the entry ABI. Bind its exact manifest too.
             artifacts["dfly2_kernel_manifest"] = file_digest(cubin.with_name("manifest.json"))
-        if "--cublaslt" in argv:
+        if "--cublaslt" in options:
             artifacts["cublaslt"] = file_digest(path("--cublaslt"))
     draft_math = flag("--dfly2-arithmetic", "ordered" if k else None)
     check_dfly2_arithmetic(k, draft_math)
     verification_policy = launch_verification(k, flag("--hy4-verify"))
     devices = [int(flag("--device0", 0)), int(flag("--device1", 1))]
     require(min(devices) >= 0 and len(set(devices)) == 2, "invalid native CUDA device mapping")
-    split = launch_split(argv[2:])
+    split = launch_split(options)
     spans = {"rank0": f"0-{split - 1}", "rank1": f"{split}-41", "dfly2": "0-4"}
     parts = ("rank0", "rank1", "dfly2") if k else ("rank0", "rank1")
     manifests = {}
@@ -508,14 +631,14 @@ def process_info(pid, url, procfs=Path("/proc")):
               "model": flag("--model", SERVED_ID), "checkpoint": [MODEL, REVISION],
               "tokenizer": [TOKENIZER, TOKENIZER_REV], "binary_sha256": file_digest(proc / "exe"),
               "argv_sha256": digest(comparable_argv(argv)), "manifests": manifests, "artifacts": artifacts,
-              "round_trace": "--round-trace" in argv, "trace_experts": "--trace-experts" in argv,
-              "startup_trace": "--startup-trace" in argv,
-              "tiled_prefill": "--hy4-tiled-prefill" in argv,
+              "round_trace": "--round-trace" in options, "trace_experts": "--trace-experts" in options,
+              "startup_trace": "--startup-trace" in options,
+              "tiled_prefill": "--hy4-tiled-prefill" in options,
               "ordered_prefill": ordered,
-              "strict_q1": "--hy4-strict-q1" in argv,
+              "strict_q1": "--hy4-strict-q1" in options,
               "fidelity": fidelity,
-              "nvtx": "--hy4-nvtx" in argv, "device_ordinals": devices,
-              "sampling_launch_options": {"model_card_sampling": "--model-card-sampling" in argv,
+              "nvtx": "--hy4-nvtx" in options, "device_ordinals": devices,
+              "sampling_launch_options": {"model_card_sampling": "--model-card-sampling" in options,
                                           **{key: flag("--"+key.replace("_","-")) for key in ("temperature","top_p","top_k")}},
               "dfly2_arithmetic": draft_math, "verification_policy": verification_policy,
               "hardware_id": sha(Path("/etc/machine-id").read_bytes()), "k": k,
@@ -524,7 +647,7 @@ def process_info(pid, url, procfs=Path("/proc")):
         frozen["reuse_kv_prefill"] = reuse
     if phase_cache is not None:
         frozen["rope_phase_cache"] = phase_cache
-    if "--hy4-parallel-routed-upload" in argv:
+    if "--hy4-parallel-routed-upload" in options:
         frozen["parallel_routed_upload"] = True
     if split != 22:
         frozen["pp_split"] = split
@@ -981,13 +1104,15 @@ def residency_overlap(intervals, requested):
 def phase2_identity(plan, process, expected_policy):
     service, instance, argv = process["frozen"], process["instance"], process["argv"]
     validate_service(service, plan["k"])
-    require(launch_split(argv[2:]) == service.get("pp_split", 22), "frozen pipeline split differs from argv")
+    options = serving_launch_options(argv)
+    check_launch_target(options, service)
+    require(launch_split(options) == service.get("pp_split", 22), "frozen pipeline split differs from argv")
     require(plan.get("schema") == "hy4-phase2-plan-v1" and plan["case"] in PHASE2_CASES
             and PHASE2_CASES[plan["case"]] == plan["profile"] and plan["dry_run"] is True
             and plan["checkpoint"] == service["checkpoint"] and plan["tokenizer"] == service["tokenizer"],
             "wrong Phase 2 plan or process pins")
     geometry = tuple(service[key] for key in ("max_context", "slots", "max_batch"))
-    require(geometry == PROFILES[plan["profile"]] and launch_shape(argv[2:]) == (plan["k"], geometry)
+    require(geometry == PROFILES[plan["profile"]] and launch_shape(options) == (plan["k"], geometry)
             and plan["geometry"] == {key: service[key] for key in ("max_context", "slots", "max_batch")},
             "Phase 2 profile differs from the frozen process")
     require(service["provider"] == "sm80-native" and service["name"] == "sm80-serve hy4" and argv[1] == "hy4"
@@ -995,8 +1120,7 @@ def phase2_identity(plan, process, expected_policy):
             and service["model"] == SERVED_ID and instance.get("launch_argv_sha256") == digest(argv[1:])
             and re.fullmatch(r"[^/]+/[1-9][0-9]*/[0-9]+", str(instance.get("process_epoch", "")))
             and isinstance(instance.get("instance_id"), str) and instance["instance_id"], "invalid native process identity")
-    flag = argv[argv.index("--hy4-verify") + 1] if "--hy4-verify" in argv else None
-    policy = launch_verification(plan["k"], flag)
+    policy = launch_verification(plan["k"], options.get("--hy4-verify"))
     require(service.get("verification_policy") == policy and expected_policy in (None, policy)
             and plan.get("expected_verification_policy") in (None, policy),
             "frozen process selects a different verification policy")
@@ -1107,6 +1231,13 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
     joined, groups = set(), {}
     trace_hash = hashlib.sha256()
     for_trace = {**instance, "service": service, "service_sha256": digest(service)}
+    target_contract = target_trace_contract(service)
+    if "fidelity" in service:
+        target_contract.update(target_math="hy4-serving-v1", arithmetic="ordered-fidelity" if service["fidelity"] else "native")
+    if "dfly2_arithmetic" in service:
+        target_contract["dfly2_arithmetic"] = service["dfly2_arithmetic"]
+    if service.get("ordered_prefill"):
+        target_contract.update(ordered_prefill=True, ordered_prefill_pack=ORDERED_PREFILL)
     with trace_path.open("rb") as f:
         for line in f:
             trace_hash.update(line)
@@ -1122,9 +1253,20 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
                             "ambiguous response ID or missing verified prompt/output IDs")
                     require(record.get("verification_policy") == policy and record.get("seed") == case["body"]["seed"]
                             and record.get("checkpoint_revision") == REVISION, "trace seed, revision or verifier differs")
-                    _, trace = decode_trace(record, {**row, "prompt_ids_sha256": case["prompt_ids_sha256"]}, for_trace)
+                    record_singleton_selections(record, service, row)
+                    for field, state in row.get("singleton_selector_states", {}).items():
+                        require(state != "missing", f"request trace is missing selected {field}")
+                    _, trace = decode_trace(record, row, for_trace)
                     require(trace is not None, "missing request round accounting")
-                    require(trace_has_contract(record, target_trace_contract(service)), "missing request target arithmetic or direct pack state")
+                    require(trace_has_contract(record, target_contract), "missing request target arithmetic or direct pack state")
+                    for field in ("ordered_prefill", "strict_q1", "reuse_kv_prefill", "tiled_prefill"):
+                        if field in record or service.get(field):
+                            require(record.get(field) is service.get(field, False),
+                                    f"request trace {field} differs from the frozen launch")
+                    for mode, pack in (("ordered_prefill", "ordered_prefill_pack"),
+                                       ("strict_q1", "direct_q1_pack"), ("reuse_kv_prefill", "reuse_kv_prefill_pack")):
+                        if not service.get(mode):
+                            require(record.get(pack) is None, f"request trace reports {pack} with {mode} disabled")
                     dispatches = checked_ordered_expert_dispatches(record, {**row, "input_tokens": case["input_tokens"]}, service)
                     if dispatches is not None:
                         row[ORDERED_EXPERT_DISPATCHES] = dispatches
@@ -1160,6 +1302,8 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
             "requested_prompt_tokens_by_lane": [c["input_tokens"] for c in plan["requests"]],
             "needle_token_indices": [c["needle_token_index"] for c in plan["requests"]],
             "verification_policy": policy, **instance, "service_sha256": digest(service), "process_sha256": file_digest(process_path),
+            **{field: service.get(field) for field in (ORDERED_HEAD_FIELD, ORDERED_IHC_FIELD)
+               if field in service or any(field in lane.get("singleton_selector_states", {}) for lane in lanes)},
             "plan_sha256": file_digest(plan_path), "barrier_sha256": file_digest(barrier_path), "trace_sha256": trace_hash.hexdigest(),
             "barrier_parties": requested, "barrier_released_monotonic_ns": released, "submitted": sum(r["submitted"] for r in lanes),
             "common_client_in_flight_ns": client_common, "cold_cache": cold_cache,
@@ -1190,13 +1334,13 @@ def phase2_process(args):
     observed, identity = attest(frozen, args.pid, min(args.timeout, 10), require_http_instance=True)
     proc = Path("/proc") / str(args.pid)
     argv = (proc / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
-    require(digest(argv[1:]) == identity["launch_argv_sha256"] and "--execute" in argv and "--mock-engine" not in argv,
-            "executing PID argv differs from attestation")
+    options = serving_launch_options(argv)
+    require(digest(argv[1:]) == identity["launch_argv_sha256"], "executing PID argv differs from attestation")
     if prior:
         require(prior["instance"] == identity and prior["argv"] == argv, "running process differs from prior epoch or argv")
     trace = None
-    if "--round-trace" in argv:
-        name = Path(argv[argv.index("--round-trace")+1])
+    if "--round-trace" in options:
+        name = Path(options["--round-trace"])
         trace = (proc / "root" / name.relative_to("/") if name.is_absolute() else proc / "cwd" / name).resolve(strict=True)
     if args.trace:
         require(trace and args.trace.samefile(trace), "--trace differs from the native PID's round log")
@@ -1789,7 +1933,7 @@ def enrich(run, trace_path, reference_path):
         for s in samples:
             for field in ("trace", "residency", "traced_decode_tok_s", "mean_round_ms", "mean_E_eff", "mean_accepted_proposals",
                           "execution_sampling", "sampling_trace_sha256", "target_mode_trace_sha256",
-                          "target_mode_complete", ORDERED_EXPERT_DISPATCHES):
+                          "target_mode_complete", "singleton_selector_states", ORDERED_EXPERT_DISPATCHES):
                 s.pop(field, None)
             if s.get("output_ids_source") == "trace":
                 if run.get("reference_sha256") and s.get("greedy_id_parity") is not None:
@@ -1808,6 +1952,7 @@ def enrich(run, trace_path, reference_path):
                     continue  # Other runs and unmeasured cache primes can share the log.
                 require(rid not in seen, "duplicate response ID in trace")
                 s = by_id[rid]
+                record_singleton_selections(row, run["service"], s)
                 ids, summary = decode_trace(row, s, run)
                 dispatches = checked_ordered_expert_dispatches(row, s, run["service"])
                 if dispatches is not None:
@@ -2165,6 +2310,9 @@ def summarize_run(run):
                 if target_contract and (s.get("target_mode_complete") is not True or not run.get("trace_sha256")
                         or s.get("target_mode_trace_sha256") != run["trace_sha256"]):
                     missing.add("request-linked verification policy, target arithmetic and enabled pack pins")
+                    for field, state in s.get("singleton_selector_states", {}).items():
+                        if state == "missing":
+                            missing.add(f"request trace is missing selected {field}")
                 if sampled:
                     verified, reason = measured_sampling(s, run)
                     canonical = {"temperature": TEMPS[spec["sampling"]], "top_p":1.0, "repetition_penalty":1.0,

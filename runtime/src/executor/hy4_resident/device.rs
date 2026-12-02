@@ -2,6 +2,7 @@
 use super::super::TensorBuffer;
 use super::dequant_cache;
 use super::kernels::Kernels;
+use super::ordered_ihc::OrderedIhc;
 use super::ordered_projection_prefill::{ProjectionPrefill, ProjectionQ1};
 use super::q1_expand::Q1Expand;
 use crate::cuda::{Blas, Context, DeviceBuffer, Element, KernelArg, Stream};
@@ -192,6 +193,7 @@ pub(super) struct RankDevice<'ctx> {
     pub(super) stream: Stream<'ctx>,
     pub(super) blas: Blas<'ctx>,
     pub(super) ordered: Option<OrderedDevice<'ctx>>,
+    pub(super) ordered_ihc: Option<OrderedIhc<'ctx>>,
     pub(super) projection_prefill: Option<ProjectionPrefill<'ctx>>,
     pub(super) projection_q1: Option<ProjectionQ1<'ctx>>,
     pub(super) q1_expand: Option<Q1Expand<'ctx>>,
@@ -252,6 +254,7 @@ impl<'c> RankDevice<'c> {
             stream,
             blas,
             ordered,
+            ordered_ihc: None,
             projection_prefill: None,
             projection_q1: None,
             q1_expand: None,

@@ -1,4 +1,5 @@
 use super::device::{alloc, err};
+use super::ordered_ihc::OrderedIhc;
 use super::{Attention, HIDDEN, LAYERS, MoeKernels, MoeLayer, MoeWorkspace, RankDevice, STREAMS};
 use crate::cuda::{Context, DeviceBuffer, Function, PinnedBuffer};
 use crate::host_tensors::HostTensors;
@@ -235,13 +236,18 @@ impl<'c> LayerScratch<'c> {
         layer: &str,
         which: &str,
         rows: usize,
+        ordered_ihc: Option<&OrderedIhc<'c>>,
     ) -> Result<(), String> {
         let key = format!("{layer}.hc_{which}_layer.hc_pre.hc");
         let gates = 2 * STREAMS;
         let weight = dev.f32(&format!("{key}_fn"), &[gates, STREAM_WIDTH])?;
         let base = dev.f32(&format!("{key}_base"), &[gates])?;
         let scale = dev.f32(&format!("{key}_scale"), &[2])?;
-        if dev.fidelity() {
+        if let Some(ihc) = ordered_ihc {
+            ihc.mix(
+                &dev.stream, &self.streams, weight, base, scale, Some(&self.post), &self.hidden,
+            )?;
+        } else if dev.fidelity() {
             dev.ordered_hc(
                 &self.streams,
                 weight,
@@ -275,14 +281,14 @@ impl<'c> LayerScratch<'c> {
         which: &str,
         norm: &str,
         rows: usize,
+        ordered_ihc: Option<&OrderedIhc<'c>>,
     ) -> Result<(), String> {
-        self.collapse(dev, layer, which, rows)?;
-        dev.norm(
+        self.collapse(dev, layer, which, rows, ordered_ihc)?;
+        dev.ordered_ihc_norm_in_place(
+            ordered_ihc.filter(|_| which == "attn"),
             &format!("{layer}.{norm}.weight"),
             &self.hidden,
-            &self.hidden,
             rows,
-            HIDDEN,
         )
     }
 
@@ -372,6 +378,7 @@ impl<'c> Graph<'c> {
         let grams: Vec<_> = plan.rows().iter().map(|row| row.ngram).collect();
         let rows = grams.len();
         let independent_q1 = dev.independent_q1();
+        let ordered_ihc = dev.ordered_ihc(plan);
         // Select from the logical ticket before the MoE code can split it into microchunks.
         let ordered_expert = self.ordered_expert_prefill.as_ref().filter(|_| {
             super::ordered_expert_prefill::eligible(rows, plan.is_verification(), independent_q1)
@@ -390,7 +397,7 @@ impl<'c> Graph<'c> {
                     plan.slot_index(),
                 )?;
             }
-            s.pre(dev, &layer, "attn", "input_layernorm", rows)?;
+            s.pre(dev, &layer, "attn", "input_layernorm", rows, ordered_ihc)?;
             self.attention
                 .forward(dev, i, plan, &s.hidden, &s.block)
                 .map_err(|e| format!("{layer} attention: {e}"))?;
@@ -402,7 +409,7 @@ impl<'c> Graph<'c> {
                 HIDDEN,
             )?;
             s.inject(dev, rows)?;
-            s.pre(dev, &layer, "mlp", "post_attention_layernorm", rows)?;
+            s.pre(dev, &layer, "mlp", "post_attention_layernorm", rows, ordered_ihc)?;
             if i == 0 {
                 let [gate, up] = s.dense.as_ref().ok_or("missing layer zero workspace")?;
                 dev.backbone_linear(
@@ -466,7 +473,9 @@ impl<'c> Graph<'c> {
             let weight = dev.f32("model.hc_head.hc_head_fn", &[STREAMS, STREAM_WIDTH])?;
             let base = dev.f32("model.hc_head.hc_head_base", &[STREAMS])?;
             let scale = dev.f32("model.hc_head.hc_head_scale", &[1])?;
-            if dev.fidelity() {
+            if let Some(ihc) = ordered_ihc {
+                ihc.mix(&dev.stream, &s.streams, weight, base, scale, None, &s.hidden)?;
+            } else if dev.fidelity() {
                 dev.ordered_hc(&s.streams, weight, base, scale, None, &s.hidden, rows)?;
             } else {
                 dev.launch(
@@ -481,7 +490,7 @@ impl<'c> Graph<'c> {
                     ],
                 )?;
             }
-            dev.norm("model.norm.weight", &s.hidden, &s.hidden, rows, HIDDEN)?;
+            dev.ordered_ihc_norm_in_place(ordered_ihc, "model.norm.weight", &s.hidden, rows)?;
             let span = dev.cache_range(plan.write_hidden())?;
             if span.len() != rows * HIDDEN * 2 {
                 return Err("invalid final hidden cache span".into());

@@ -11,6 +11,7 @@ mod rope_cache;
 pub use rope_cache::{ROPE_PHASE_CACHE_VERSION, RopePhaseSource};
 pub(crate) use rope_cache::{PHASE_PAIRS, RopePhaseCache};
 mod ordered;
+pub(crate) use ordered::ORDERED_HC_PTX;
 mod weights;
 
 use capture::Array;

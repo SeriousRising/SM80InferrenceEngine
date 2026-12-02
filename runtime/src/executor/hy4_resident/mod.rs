@@ -9,7 +9,9 @@ mod kernels;
 mod layer;
 mod moe;
 mod ordered_expert_prefill;
+pub(crate) mod ordered_ihc;
 mod ordered_projection_prefill;
+mod ordered_head_singleton;
 mod prefill;
 mod q1_expand;
 mod reuse_prefill;
@@ -46,6 +48,7 @@ pub const MATH_VERSION: &str = "hy4-serving-v1";
 pub use direct_q1::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
 pub(crate) use ordered_expert_prefill::OrderedExpertPrefillSource;
 pub(crate) use ordered_projection_prefill::{ProjectionPrefillSource, ProjectionQ1Source};
+pub(crate) use ordered_head_singleton::OrderedHeadSingletonSource;
 pub(crate) use q1_expand::Q1ExpandSource;
 pub use prefill::{ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256};
 pub use reuse_prefill::{REUSE_PREFILL_CUBIN_SHA256, REUSE_PREFILL_MANIFEST_SHA256};
@@ -338,6 +341,15 @@ impl ResidentConfig {
         layout: &CacheLayout,
         sms: [usize; 2],
     ) -> Result<[RankMemory; 2], String> {
+        self.memory_plan_with_ihc(layout, sms, false)
+    }
+
+    pub(crate) fn memory_plan_with_ihc(
+        &self,
+        layout: &CacheLayout,
+        sms: [usize; 2],
+        ordered_ihc: bool,
+    ) -> Result<[RankMemory; 2], String> {
         if self.split != layout.split() {
             return Err("Hy4 cache layout and rank packages require the same pipeline split".into());
         }
@@ -351,10 +363,17 @@ impl ResidentConfig {
             let package =
                 ReferencePackage::validate_package(mapped.bytes(), &source.manifest_sha256)
                     .map_err(err)?;
-            memory(
+            let mut plan = memory(
                 package.manifest(), rank, layout, sms[rank], mode, rope_bytes,
                 self.prefill_dequant_cache_mib,
-            )
+            )?;
+            if ordered_ihc {
+                let scratch = ordered_ihc::SCRATCH_BYTES;
+                plan.workspaces = plan.workspaces.checked_add(scratch)
+                    .ok_or("Hy4 iHC workspace footprint overflow")?;
+                plan.peak = plan.with_draft(0)?.1;
+            }
+            Ok(plan)
         };
         Ok([plan(0)?, plan(1)?])
     }
@@ -534,6 +553,7 @@ impl<'c> Input<'c> {
 }
 
 struct Head<'c> {
+    singleton: Option<ordered_head_singleton::OrderedHeadSingleton<'c>>,
     wide: Option<DeviceBuffer<'c, f32>>,
     weight: DeviceBuffer<'c, u16>,
     input: DeviceBuffer<'c, u16>,
@@ -547,6 +567,7 @@ impl<'c> Head<'c> {
         let ctx = rank.dev.ctx;
         let tile = HEAD_TILE.min(rows);
         Ok(Self {
+            singleton: None,
             wide: if rank.dev.fidelity() {
                 Some(alloc(ctx, tile, HIDDEN)?)
             } else {
@@ -566,7 +587,11 @@ impl<'c> Head<'c> {
         source: &DeviceBuffer<'c, T>,
         offset: usize,
         rows: usize,
+        projection_rows: usize,
     ) -> Result<Vec<f32>, String> {
+        if projection_rows < rows {
+            return Err("Hy4 head selection exceeds its logical projection rows".into());
+        }
         let elements = rows.checked_mul(VOCAB).ok_or("head output size overflow")?;
         let mut logits = Vec::new();
         logits.try_reserve_exact(elements).map_err(err)?;
@@ -598,17 +623,21 @@ impl<'c> Head<'c> {
                         )?;
                     }
                 } else {
-                    let logical = if dev.independent_q1() { 1 } else { rows };
-                    ordered.head_rows(
-                        &dev.stream,
-                        wide,
-                        &self.weight,
-                        &self.logits,
-                        m,
-                        VOCAB,
-                        HIDDEN,
-                        logical,
-                    )?;
+                    let logical = if dev.independent_q1() { 1 } else { projection_rows };
+                    if logical == 1 && !dev.independent_q1() && let Some(kernel) = &self.singleton {
+                        kernel.launch(&dev.stream, wide, &self.weight, &self.logits)?;
+                    } else {
+                        ordered.head_rows(
+                            &dev.stream,
+                            wide,
+                            &self.weight,
+                            &self.logits,
+                            m,
+                            VOCAB,
+                            HIDDEN,
+                            logical,
+                        )?;
+                    }
                 }
             } else {
                 dev.blas
@@ -726,11 +755,15 @@ impl<'c> ResidentTarget<'c> {
         projection_q1: Option<&ProjectionQ1Source>,
         q1_expand: Option<&Q1ExpandSource>,
         ordered_expert: Option<&OrderedExpertPrefillSource>,
+        ordered_head: Option<&OrderedHeadSingletonSource>,
+        ordered_ihc: Option<&ordered_ihc::OrderedIhcSource>,
     ) -> Result<Self, String> {
         if projection.is_none()
             && projection_q1.is_none()
             && q1_expand.is_none()
             && ordered_expert.is_none()
+            && ordered_head.is_none()
+            && ordered_ihc.is_none()
         {
             return Self::load_with_draft(ctx, config, layout, rank1_draft_bytes);
         }
@@ -744,6 +777,15 @@ impl<'c> ResidentTarget<'c> {
         if ordered_expert.is_some() && !mode.ordered() {
             return Err("Hy4 ordered expert prefill requires ordered target arithmetic".into());
         }
+        if ordered_head.is_some() && !mode.ordered() {
+            return Err("Hy4 ordered singleton head requires ordered target arithmetic".into());
+        }
+        if ordered_ihc.is_some() && !mode.ordered() {
+            return Err("Hy4 ordered iHC requires ordered target arithmetic".into());
+        }
+        let singleton_head = ordered_head.map(|source| {
+            startup::timed("ordered_head_singleton_load", || source.load(ctx[1]))
+        }).transpose()?;
         let experts = ordered_expert.map(|source| {
             startup::timed("ordered_expert_prefill_load", || -> Result<_, String> {
                 Ok([source.load(ctx[0])?, source.load(ctx[1])?])
@@ -764,7 +806,16 @@ impl<'c> ResidentTarget<'c> {
                 Ok([source.load(ctx[0])?, source.load(ctx[1])?])
             })
         }).transpose()?;
-        let mut target = Self::load_with_draft(ctx, config, layout, rank1_draft_bytes)?;
+        let mut target = Self::load_resident(ctx, config, layout, rank1_draft_bytes, ordered_ihc.is_some())?;
+        if let Some(source) = ordered_ihc {
+            startup::timed("ordered_ihc_load", || -> Result<(), String> {
+                for rank in &mut target.ranks {
+                    rank.dev.ordered_ihc = Some(source.load(rank.dev.ctx)?);
+                }
+                Ok(())
+            })?;
+        }
+        target.head.singleton = singleton_head;
         if let Some(kernels) = projections {
             for (rank, kernels) in target.ranks.iter_mut().zip(kernels) {
                 rank.dev.projection_prefill = Some(kernels);
@@ -800,6 +851,16 @@ impl<'c> ResidentTarget<'c> {
         layout: &CacheLayout,
         rank1_draft_bytes: u64,
     ) -> Result<Self, String> {
+        Self::load_resident(ctx, config, layout, rank1_draft_bytes, false)
+    }
+
+    fn load_resident(
+        ctx: [&'c Context; 2],
+        config: &ResidentConfig,
+        layout: &CacheLayout,
+        rank1_draft_bytes: u64,
+        ordered_ihc: bool,
+    ) -> Result<Self, String> {
         let [a, b] = ctx.map(Context::device_info);
         if a.ordinal == b.ordinal
             || [a, b]
@@ -812,7 +873,7 @@ impl<'c> ResidentTarget<'c> {
         }
         let sms =
             |ctx: &Context| usize::try_from(ctx.multi_processor_count().map_err(err)?).map_err(err);
-        let plans = config.memory_plan(layout, [sms(ctx[0])?, sms(ctx[1])?])?;
+        let plans = config.memory_plan_with_ihc(layout, [sms(ctx[0])?, sms(ctx[1])?], ordered_ihc)?;
         plans[0].check_free(ctx[0], 0, 0)?;
         plans[1].check_free(ctx[1], 1, rank1_draft_bytes)?;
         let phase_cache = config.rope_phase_cache.as_ref().map(|source| {
@@ -1040,16 +1101,17 @@ impl<'c> ResidentTarget<'c> {
         let n = plan.rows().len();
         // Upstream slices logits_to_keep before calling the vocabulary projection.
         // Last therefore has one logical head row even for a multi-row prefill.
-        let (first, count) = match which {
+        let (first, count, projection_rows) = match which {
             HeadRows::None => return Ok(Vec::new()),
-            HeadRows::Last => (n - 1, 1),
-            HeadRows::All => (0, n),
+            HeadRows::Last => (n - 1, 1, 1),
+            HeadRows::All => (0, n, n),
         };
         self.head.read::<CHECK_FINITE, _>(
             &r.dev,
             &r.graph.scratch.hidden,
             first * HIDDEN * 2,
             count,
+            projection_rows,
         )
     }
 
@@ -1268,7 +1330,7 @@ impl<'c> ResidentTarget<'c> {
         }
         let result = self
             .head
-            .read::<CHECK_FINITE, _>(&r.dev, &r.dev.cache, range.start, 1);
+            .read::<CHECK_FINITE, _>(&r.dev, &r.dev.cache, range.start, 1, 1);
         self.drained(result)
     }
     /// Group consecutive physical cache copies by their rank on the submitting thread.

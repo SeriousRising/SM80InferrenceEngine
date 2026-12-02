@@ -241,11 +241,17 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
             identity["prefill_dequant_cache_mib"] = config.prefill_dequant_cache_mib.into();
         }
         options.ordered_prefill.record(&mut identity);
+        if let Some(source) = &options.ordered_ihc {
+            identity["ordered_ihc"] = source.identity();
+        }
         if let Some(source) = &options.projection_prefill {
             identity["ordered_projection_prefill"] = source.identity();
         }
         if let Some(source) = &options.projection_q1 {
             identity["ordered_projection_q1"] = source.identity();
+        }
+        if let Some(source) = &options.ordered_head {
+            identity["ordered_head_singleton"] = source.identity();
         }
         if let Some(source) = &options.ordered_expert_prefill {
             identity["ordered_expert_prefill"] = source.identity();
@@ -317,7 +323,7 @@ fn start(
     let memory = options
         .resident
         .as_ref()
-        .map(|config| config.memory_plan(&layout, [74, 74]))
+        .map(|config| config.memory_plan_with_ihc(&layout, [74, 74], options.ordered_ihc.is_some()))
         .transpose()?;
     let (draft_memory, draft_pack) = if let Some(draft) = &options.draft {
         let _scope = startup::scope("dfly2");
@@ -459,8 +465,13 @@ fn start(
         });
     }
     options.ordered_prefill.record(&mut plan);
+    let ihc_identity = options.ordered_ihc.as_ref().map(|s| s.identity());
+    if let Some(identity) = &ihc_identity {
+        plan["ordered_ihc"] = identity.clone();
+    }
     let projection_identity = options.projection_prefill.as_ref().map(|s| s.identity());
     let projection_q1_identity = options.projection_q1.as_ref().map(|s| s.identity());
+    let head_identity = options.ordered_head.as_ref().map(|s| s.identity());
     let expansion_identity = options.q1_expand.as_ref().map(|s| s.identity());
     let expert_identity = options.ordered_expert_prefill.as_ref().map(|s| s.identity());
     if let Some(identity) = &projection_identity {
@@ -468,6 +479,9 @@ fn start(
     }
     if let Some(identity) = &projection_q1_identity {
         plan["ordered_projection_q1"] = identity.clone();
+    }
+    if let Some(identity) = &head_identity {
+        plan["ordered_head_singleton"] = identity.clone();
     }
     if let Some(identity) = &expert_identity {
         plan["ordered_expert_prefill"] = identity.clone();
@@ -499,7 +513,13 @@ fn start(
             .map(|(path, every)| {
                 crate::cuda::profile::Session::prepare(
                     path, *every, &instance, ctx,
-                    projection_identity.as_ref(), projection_q1_identity.as_ref(), expansion_identity.as_ref(),
+                    &[
+                        ("ordered_projection_prefill", projection_identity.as_ref()),
+                        ("ordered_projection_q1", projection_q1_identity.as_ref()),
+                        ("q1_expand_kv", expansion_identity.as_ref()),
+                        ("ordered_head_singleton", head_identity.as_ref()),
+                        ("ordered_ihc", ihc_identity.as_ref()),
+                    ],
                 )
             })
             .transpose()?;
@@ -508,6 +528,8 @@ fn start(
                 ctx, &config, &layout, draft_bytes, options.projection_prefill.as_ref(),
                 options.projection_q1.as_ref(), options.q1_expand.as_ref(),
                 options.ordered_expert_prefill.as_ref(),
+                options.ordered_head.as_ref(),
+                options.ordered_ihc.as_ref(),
             )
         })?;
         let draft = if let Some(draft) = options.draft {
@@ -551,6 +573,7 @@ fn start(
                     options.split,
                 ).map(|trace| trace.with_experiment_packs(
                     projection_identity, projection_q1_identity, expansion_identity, expert_identity,
+                    head_identity, ihc_identity,
                 ))
             })
             .transpose()?;

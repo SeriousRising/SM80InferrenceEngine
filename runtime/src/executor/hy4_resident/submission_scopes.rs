@@ -355,3 +355,235 @@ fn one_m6_ticket_submits_six_q1_operators_and_one_handoff() -> Result<(), String
         target.drain()
     })
 }
+
+#[test]
+#[ignore = "requires both sealed selector images, trained target slices and DFly package; uses the CUDA driver mock"]
+fn ordered_head_singleton_changes_only_normal_fp32_singleton_dispatch() -> Result<(), String> {
+    use crate::executor::sample::Sampling;
+    use crate::hy4_dfly::{DflyKernelPack, DflyModel, ResidentDfly};
+
+    let source = OrderedHeadSingletonSource::open(Path::new(&env_string("HEAD_SINGLETON")?))?;
+    let ihc = ordered_ihc::OrderedIhcSource::open(Path::new(&env_string("ORDERED_IHC")?))?;
+    let draft_model = DflyModel::load(
+        Path::new(&env_string("DFLY_PACKAGE")?),
+        &env_string("DFLY_MANIFEST_SHA256")?,
+        Path::new(&env_string("CHECKPOINT")?),
+    )?;
+    let draft_pack = DflyKernelPack::open(
+        Path::new(&env_string("DFLY_CUBIN")?),
+        &env_string("DFLY_CUBIN_SHA256")?,
+    )?;
+    let entry = ordered_head_singleton::ENTRY;
+    let single = "hy4_ordered_fp32_head";
+    let batch = "hy4_ordered_fp32_batched_head";
+    for split in [21, 22, 23] {
+        let layout =
+            CacheLayout::with_split(16_384, 16, 0, 64, ResidentSplit::new(split)?).map_err(err)?;
+        with_rank_pair(layout, |mut target, mut store| {
+            assert!(target.ranks[1].dev.strict_q1());
+            let before = mock::allocated_bytes();
+            let ctx = target.ranks[1].dev.ctx;
+            let mut candidate = Some(source.load(ctx)?);
+            assert_eq!(mock::allocated_bytes(), before);
+            mock::set_function_registers(entry, 29);
+            assert!(
+                source
+                    .load(ctx)
+                    .err()
+                    .unwrap()
+                    .contains("attributes differ")
+            );
+            mock::set_function_registers(entry, 30);
+            let (slot, _) = store.open(&mut target, 0, &[]).map_err(err)?;
+            let seed = store
+                .begin_prefill(&mut target, slot, &[120000])
+                .map_err(err)?;
+            target.forward(&store.target(seed).map_err(err)?, HeadRows::Last)?;
+            store
+                .finish(&mut target, seed, Decision::Prefill)
+                .map_err(err)?;
+
+            for (prefill, rows, which, want) in [
+                (true, 36, HeadRows::Last, Some(single)),
+                (true, 36, HeadRows::All, Some(batch)),
+                (true, 36, HeadRows::None, None),
+                (false, 3, HeadRows::All, Some(batch)),
+                (false, 1, HeadRows::All, Some(single)),
+            ] {
+                let ticket = if prefill {
+                    store.begin_prefill(&mut target, slot, &vec![220; rows])
+                } else {
+                    store.begin_verify(&mut target, slot, 220, &vec![516; rows - 1])
+                }
+                .map_err(err)?;
+                let plan = store.target(ticket).map_err(err)?;
+                target.forward(&plan, which)?;
+                let mut launches = Vec::new();
+                let mut staging_allocations = Vec::new();
+                for enable in [false, true] {
+                    if enable {
+                        target.head.singleton = candidate.take();
+                    }
+                    mock::clear_calls();
+                    mock::clear_launches();
+                    mock::clear_device_copies();
+                    let mut rank_one_begin = 0;
+                    let logits = target.forward_scoped(&plan, which, |_, rank| {
+                        if rank == 1 {
+                            rank_one_begin = mock::launches().len();
+                        }
+                    })?;
+                    assert_eq!(
+                        logits.len(),
+                        match which {
+                            HeadRows::None => 0,
+                            HeadRows::Last => VOCAB,
+                            HeadRows::All => rows * VOCAB,
+                        }
+                    );
+                    let records = mock::launches();
+                    assert!(!mock::calls().contains(&mock::Operation::MemoryAllocate));
+                    staging_allocations.push(
+                        mock::calls()
+                            .iter()
+                            .filter(|&&op| op == mock::Operation::MemoryAllocateHost)
+                            .count(),
+                    );
+                    assert!(
+                        !records[..rank_one_begin]
+                            .iter()
+                            .any(|l| l.name.contains("fp32_head"))
+                    );
+                    if !prefill && rows == 1 {
+                        assert!(records.iter().any(|l| l.name == "hy4_direct_q1_attention"));
+                    }
+                    if matches!(which, HeadRows::Last) {
+                        let scratch = &target.ranks[1].graph.scratch.hidden;
+                        assert!(mock::device_copies().iter().any(|copy| {
+                            copy.source == scratch.raw_address() + ((rows - 1) * HIDDEN * 2) as u64
+                                && copy.destination == target.head.input.raw_address()
+                                && copy.bytes == HIDDEN * 2
+                        }));
+                    }
+                    launches.push(records);
+                }
+                candidate = target.head.singleton.take();
+                assert_eq!(staging_allocations[0], staging_allocations[1]);
+                let [mut off, on]: [_; 2] = launches.try_into().unwrap();
+                if want == Some(single) {
+                    let h = off.iter_mut().find(|r| r.name == single).unwrap();
+                    assert_eq!(
+                        h.arguments,
+                        [
+                            target.head.wide.as_ref().unwrap().raw_address(),
+                            target.head.weight.raw_address(),
+                            target.head.logits.raw_address(),
+                            HIDDEN as u64,
+                        ]
+                    );
+                    assert_eq!((h.grid, h.block), ([VOCAB as u32, 1, 1], [4, 1, 1]));
+                    h.name = entry.into();
+                    h.arguments[3] = VOCAB as u64;
+                    h.grid[0] = (VOCAB / 32) as u32;
+                    h.block[0] = 128;
+                } else {
+                    let heads = off.iter().filter(|r| r.name == batch);
+                    let covered = heads
+                        .map(|l| {
+                            assert_eq!(l.arguments[4], if rows < 4 { 0 } else { 192 });
+                            l.grid[1] as usize
+                        })
+                        .sum::<usize>();
+                    assert_eq!(covered, want.map_or(0, |_| rows));
+                }
+                assert_eq!(off, on);
+                store.discard(ticket).map_err(err)?;
+            }
+
+            target.head.singleton = candidate;
+            let (other, _) = store.open(&mut target, 0, &[]).map_err(err)?;
+            let a = store
+                .begin_prefill(&mut target, slot, &[220; 36])
+                .map_err(err)?;
+            let b = store
+                .begin_prefill(&mut target, other, &[516; 32])
+                .map_err(err)?;
+            let mut ranges = Vec::new();
+            mock::clear_launches();
+            let logits = target.forward_pair_scoped(
+                &store.target(a).map_err(err)?,
+                &store.target(b).map_err(err)?,
+                HeadRows::Last,
+                |ticket, rank| ranges.push((ticket, rank, mock::launches().len())),
+            )?;
+            assert_eq!(logits.map(|row| row.len()), [VOCAB; 2]);
+            let records = mock::launches();
+            let mut owners = Vec::new();
+            for (i, (ticket, rank, first)) in ranges.iter().copied().enumerate() {
+                let end = ranges.get(i + 1).map_or(records.len(), |next| next.2);
+                owners.extend(
+                    records[first..end]
+                        .iter()
+                        .filter(|l| l.name == entry)
+                        .map(|_| (ticket, rank)),
+                );
+            }
+            assert_eq!(owners, [(a, 1), (b, 1)]);
+            store.discard(a).map_err(err)?;
+            store.discard(b).map_err(err)?;
+
+            let rank = &target.ranks[1];
+            // A one-row intersection of a multirow projection retains its reference mode.
+            for (logical, segment) in [(3, 0), (36, 192)] {
+                mock::clear_launches();
+                target.head.read::<true, _>(
+                    &rank.dev,
+                    &rank.graph.scratch.hidden,
+                    (logical - 1) * HIDDEN * 2,
+                    1,
+                    logical,
+                )?;
+                let launches = mock::launches();
+                let head = launches.last().unwrap();
+                assert_eq!(
+                    (head.name.as_str(), head.grid[1], head.arguments[4]),
+                    (batch, 1, segment)
+                );
+            }
+
+            let (ctx, stream, _, _, _) = target.rank1_device();
+            let draft = ResidentDfly::load(&draft_model, ctx, stream, &draft_pack)?;
+            let ticket = store.begin_draft(slot).map_err(err)?;
+            mock::clear_launches();
+            draft.propose(
+                &target,
+                &store.draft(ticket).map_err(err)?,
+                220,
+                Sampling::GREEDY,
+            )?;
+            let launches = mock::launches();
+            for rank in &mut target.ranks {
+                rank.dev.ordered_ihc = Some(ihc.load(rank.dev.ctx)?);
+            }
+            mock::clear_launches();
+            draft.propose(
+                &target,
+                &store.draft(ticket).map_err(err)?,
+                220,
+                Sampling::GREEDY,
+            )?;
+            assert_eq!(mock::launches(), launches);
+            assert!(!launches.iter().any(|l| l.name == entry));
+            let heads: Vec<_> = launches.iter().filter(|l| l.name == single).collect();
+            assert_eq!(heads.len(), crate::hy4_dfly::SLOTS);
+            assert!(heads.iter().all(|h| {
+                h.arguments[1] == target.head.weight.raw_address()
+                    && h.arguments[0] != target.head.wide.as_ref().unwrap().raw_address()
+                    && h.arguments[2] != target.head.logits.raw_address()
+            }));
+            store.discard(ticket).map_err(err)?;
+            target.drain()
+        })?;
+    }
+    Ok(())
+}

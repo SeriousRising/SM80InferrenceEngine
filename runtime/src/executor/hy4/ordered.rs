@@ -6,7 +6,7 @@ use crate::cuda::{
     self, Context, CudaError, DeviceBuffer, Element, Function, LaunchConfig, Stream,
 };
 
-const ORDERED_HC_PTX: &[u8] = include_bytes!("ordered_hc.ptx");
+pub(crate) const ORDERED_HC_PTX: &[u8] = include_bytes!("ordered_hc.ptx");
 
 pub(crate) fn load_ordered_norm(ctx: &Context) -> cuda::Result<Function<'_>> {
     ctx.load_module(ORDERED_HC_PTX)?.get_function("hy4_ordered_norm")
