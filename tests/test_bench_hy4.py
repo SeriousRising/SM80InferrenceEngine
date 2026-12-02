@@ -17,6 +17,10 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import bench_hy4 as b
 
+PINNED_TOKENIZER_DIR = os.getenv("HY4_BENCH_TOKENIZER_DIR")
+NATIVE_SERIAL_TRACE = os.getenv("HY4_BENCH_SERIAL_TRACE")
+NATIVE_INDEPENDENT_TRACE = os.getenv("HY4_BENCH_INDEPENDENT_TRACE")
+
 
 class FixtureCodec:
     """Injectable test tokenizer. The CLI cannot select it."""
@@ -163,6 +167,14 @@ class LocalService:
         self.thread.join()
 
 
+def sampling_fixture(s, k):
+    return {"temperature": s["parameters"]["temperature"], "top_p":1.0, "seed":s["parameters"]["seed"],
+            "repetition_penalty":1.0, "presence_penalty":0.0, "frequency_penalty":0.0,
+            "top_k_resolved": b.VOCAB,
+            "target_top_k_effective": 1 if s["parameters"]["temperature"] == 0 else b.VOCAB,
+            "draft_top_k_effective": (1 if s["parameters"]["temperature"] == 0 else 64) if k else None}
+
+
 def trace_row(s, run, ids=None):
     ids = ids if ids is not None else s["output_ids"]
     rounds = []
@@ -175,7 +187,7 @@ def trace_row(s, run, ids=None):
                        "expert_ids_by_layer": [list(range(16 + layer % 4)) for layer in range(41)]})
     return {"schema": "hy4-rounds-v1", "instance_id": run["instance_id"], "response_id": s["response_id"],
             "prompt_ids_sha256": s["prompt_ids_sha256"], "output_ids": ids, "prefill_output_ids": ids[:1],
-            "k": 5, "expert_scope": "request", "rounds": rounds}
+            "k": 5, "expert_scope": "request", "sampling":sampling_fixture(s,run["service"]["k"]), "rounds": rounds}
 
 
 class RunnerTests(unittest.TestCase):
@@ -194,7 +206,8 @@ class RunnerTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 rc = b.main(["--execute", "--service", str(self.frozen), "--tokenizer-dir", "fixture",
                              "--k", str(kwargs.get("k", 5)), "--profile", profile, "--cells", cell,
-                             "--leg", leg, "--output", str(output)])
+                             "--leg", leg, "--output", str(output),
+                             *(["--expect-verification", kwargs["expect_verification"]] if "expect_verification" in kwargs else [])])
         return rc, b.read_json(output) if output.exists() else None
 
     def analyze(self, raw, *, ids_from_fixture=False):
@@ -219,6 +232,7 @@ class RunnerTests(unittest.TestCase):
         result = b.read_json(plan)
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["k"], [0, 5])
+        self.assertEqual(result["verification_policies_by_k"], {"0": ["plain-q1"], "5": ["batch", "serial-q1", "independent-q1"]})
         specs = result["cells"]
         self.assertEqual({(c["domain"], c["sampling"]) for c in specs["A"] if c["kind"] == "decode"},
                          {(d, m) for d in b.DOMAINS for m in b.TEMPS})
@@ -226,6 +240,107 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual({(c["depth"], c["fraction"]) for c in specs["1M"] if c["kind"] == "needle"},
                          {(n, p) for n in (524288, 1048576) for p in (.5, .99)})
         self.assertEqual(result["repetitions"], 6)
+
+    def test_expected_verifier_rejects_wrong_or_unattested_service_before_prompts(self):
+        for configured in (None, "batch", "serial-q1"):
+            if configured:
+                self.server.frozen["verification_policy"] = configured
+            b.write_json(self.frozen, self.server.frozen)
+            rc, run = self.collect(expect_verification="serial-q1")
+            if configured == "serial-q1":
+                self.assertEqual(rc, 0)
+                self.assertEqual(run["service"]["verification_policy"], "serial-q1")
+            else:
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(self.server.posts)
+
+    def test_phase2_plans_and_offline_slot_evidence(self):
+        codec = FixtureCodec()
+        for case, parties in (("A-short", 5), ("B-short", 16)):
+            plan = b.phase2_plan(case, 5, codec, 17)
+            self.assertEqual(plan["barrier_parties"], parties)
+            cases = plan["requests"]
+            self.assertEqual([v["body"]["seed"] for v in cases], list(range(17, 17+parties)))
+            self.assertEqual(len({v["prompt_ids_sha256"] for v in cases}), parties)
+            self.assertEqual(len({v["expected_answer"] for v in cases}), parties)
+            self.assertTrue(all(v["body"]["chat_template_kwargs"] == {"reasoning_effort": "no_think"} for v in cases))
+        # Use the operator's actual file contract with independent synthetic observations.
+        plan_path, proc, trace = [self.directory / n for n in ("plan.json", "process.json", "rounds.jsonl")]
+        b.write_json(plan_path, plan)
+        argv = ["sm80-serve", "hy4", "--execute", "--profile", "B", "--hy4-verify", "serial-q1",
+                "--dfly2-package", "p", "--dfly2-manifest-sha256", "a"*64, "--dfly2-cubin", "c",
+                "--dfly2-cubin-sha256", "b"*64]
+        service = {**self.server.frozen, **plan["geometry"], "provider": "sm80-native", "name": "sm80-serve hy4",
+                   "verification_policy": "serial-q1", "argv_sha256": b.digest(b.comparable_argv(argv))}
+        instance = {"instance_id": "cpu", "process_epoch": "test/7/100", "launch_argv_sha256": b.digest(argv[1:])}
+        b.write_json(proc, {"frozen": service, "instance": instance, "argv": argv})
+        barrier = {"parties": 16, "plan_sha256": b.file_digest(plan_path), "instance_id": "cpu",
+                   "released_monotonic_ns": 1000, "submissions": []}
+        records = []
+        for c in cases:
+            i = c["lane"]
+            rid, answer = f"r{i}", c["expected_answer"]
+            prompt = codec.encode(codec.render(c["body"]["messages"][0]["content"]))
+            ids = [i+1]
+            sse = self.directory / f"lane-{i:02d}.sse"
+            sse.write_bytes(frames(rid, b.SERVED_ID, answer, len(prompt), ids))
+            with sse.open("rb") as f:
+                response = b.stream(f, b.SERVED_ID)
+            start, end = 1001+i, 1200+i
+            b.write_json(self.directory / f"lane-{i:02d}.json",
+                         {"lane": i, "expected": answer, "request": c["body"], "prompt_ids": prompt,
+                          "prompt_ids_sha256": b.ids_digest(prompt), "client_start_monotonic_ns": start,
+                          "client_end_monotonic_ns": end, "response": response})
+            barrier["submissions"].append({"lane": i, "start_ns": start, "end_ns": end, "response_id": rid})
+            records.append({"schema": "hy4-rounds-v1", "instance_id": "cpu", "response_id": rid, "k": 5,
+                            "prompt_ids_sha256": c["prompt_ids_sha256"], "seed": c["body"]["seed"],
+                            "verification_policy": "serial-q1", "checkpoint_revision": b.REVISION,
+                            "prefill_output_ids": ids, "output_ids": ids, "prefill_proposal_count": 0,
+                            "expert_scope": "request", "rounds": [],
+                            "residency": {"clock": "monotonic_ns_since_trace_open", "slot": i, "prompt_tokens": len(prompt),
+                                          "start_ns": i, "end_ns": i+50}})
+        b.write_json(self.directory / "barrier.json", barrier)
+        def check():
+            trace.write_text("".join(json.dumps(r) + "\n" for r in records))
+            with mock.patch.object(b, "opener", side_effect=AssertionError):
+                return b.phase2_check(plan_path, self.directory, proc, trace, "serial-q1")
+        all_ok = check()
+        self.assertTrue(all_ok["smoke_passed"])
+        self.assertEqual((all_ok["submitted"], all_ok["exact_answers"], all_ok["trace_joins"]), (16,16,16))
+        self.assertEqual(all_ok["residency"]["common_overlap_ns"], 35)
+        self.assertEqual(all_ok["completed_waves"], 1)
+        self.assertFalse(all_ok["ceiling_95_qualified"])
+        checker = ["--phase2-check", str(plan_path), "--streams-dir", str(self.directory), "--process", str(proc),
+                   "--trace", str(trace), "--expect-verification", "serial-q1", "--repetitions", "1"]
+        result_path = self.directory / "checked.json"
+        with mock.patch.object(b, "opener", side_effect=AssertionError):
+            self.assertEqual(b.main([*checker, "--output", str(result_path)]), 0)
+            self.assertEqual(b.read_json(result_path), all_ok)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertNotEqual(b.main([*checker, "--output", str(trace)]), 0)
+        with mock.patch.object(b, "Codec", FixtureCodec), mock.patch.object(b, "opener", side_effect=AssertionError):
+            named = self.directory / "named-plan.json"
+            self.assertEqual(b.main(["--phase2-plan", "A-short", "--k", "5", "--tokenizer-dir", "fixture",
+                                     "--expect-verification", "independent-q1", "--repetitions", "1", "--output", str(named)]), 0)
+            self.assertEqual(b.read_json(named)["expected_verification_policy"], "independent-q1")
+        records[-1]["residency"].update(start_ns=100, end_ns=120, slot=0)
+        partial = check()
+        self.assertEqual(partial["residency"]["peak_simultaneously_resident_slots"], 15)
+        self.assertFalse(partial["smoke_passed"])
+        records[-1]["residency"].update(start_ns=0, end_ns=50)
+        self.assertIn("same slot", check()["errors"][0])
+        records[-1]["residency"].update(slot=15, clock="different")
+        self.assertIsNone(check()["residency"]["peak_simultaneously_resident_slots"])
+        records[-1]["residency"]["clock"] = "monotonic_ns_since_trace_open"
+        (self.directory/"lane-00.sse").write_bytes(frames("r0", b.SERVED_ID, "wrong", cases[0]["input_tokens"], [1]))
+        (self.directory/"lane-01.sse").write_bytes(frames("r1", b.SERVED_ID, "wrong", cases[1]["input_tokens"], [2], "partial"))
+        records[2]["instance_id"] = "different"
+        partial = check()
+        self.assertFalse(partial["smoke_passed"])
+        self.assertEqual((partial["submitted"], partial["completed_streams"], partial["exact_answers"],
+                          partial["trace_joins"], partial["completed_waves"]), (16,15,14,14,0))
+        self.assertIsNone(partial["residency"]["all_full_prompts_overlap"])
+        self.assertTrue(any("before [DONE]" in e for e in partial["lanes"][1]["errors"]))
 
     def test_production_ports_wrong_model_provider_pins_and_k_never_receive_prompts(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -305,6 +420,8 @@ class RunnerTests(unittest.TestCase):
         summary = checked["summary"]["decode-math-greedy"]
         self.assertEqual(summary["aggregate_end_to_end_tok_s"]["n"], 6)
         self.assertEqual(summary["per_user"][0]["mean_round_ms"]["median"], 2.5)
+        self.assertTrue(all(s["greedy_id_parity"] for s in b.sample_iter(checked)))
+        b.enrich(checked, self.directory/"trace.jsonl", None)
         self.assertTrue(all(s["greedy_id_parity"] for s in b.sample_iter(checked)))
 
     def test_rounds_need_all_actual_layers_ids_and_committed_tokens(self):
@@ -401,7 +518,7 @@ class RunnerTests(unittest.TestCase):
             b.read_metadata(run, meta)
 
     def test_target_only_width_is_observed_and_sent_as_a_service_setting(self):
-        self.server.frozen["k"] = 0
+        self.server.frozen.update(k=0, dfly2_arithmetic=None)
         self.server.fault = "finish_ids"
         del self.server.frozen["manifests"]["dfly2"]
         b.write_json(self.frozen, self.server.frozen)
@@ -418,6 +535,15 @@ class RunnerTests(unittest.TestCase):
              "elapsed_ms": 3, "expert_ids_by_layer": [list(range(16)) for _ in range(41)]}
             for i, value in enumerate(row["output_ids"][1:])]
         _, trace = b.decode_trace(row, s, run)
+        row["dfly2_arithmetic"] = None
+        path = self.directory/"disabled-draft.jsonl"
+        path.write_text(json.dumps(row)+"\n")
+        b.enrich(run, path, None)
+        self.assertEqual(run["trace_conditions"], {"dfly2_arithmetic": None})
+        row["dfly2_arithmetic"] = "ordered"
+        path.write_text(json.dumps(row)+"\n")
+        with self.assertRaisesRegex(ValueError, "invalid DFly2 arithmetic"):
+            b.enrich(run, path, None)
         self.assertEqual(trace["mean_accepted_proposals"], 0)
         self.assertEqual(trace["mean_emitted_per_round"], 1)
         self.assertEqual(trace["mean_E_eff"], 16)
@@ -470,10 +596,12 @@ class RunnerTests(unittest.TestCase):
         (pid/"exe").write_bytes(b"fixture binary")
         args = ["sm80-serve", "hy4", "--profile", "B", "--dfly-k", "5", "--execute", "--packs", "packs",
                 "--tokenizer-dir", "tokenizer", "--checkpoint-dir", "checkpoint", "--dfly2-cubin", "draft.cubin",
+                "--dfly2-cubin-sha256", b.sha(b"draft"),
                 "--instance-id", "before", "--round-trace", "before.jsonl", "--trace-experts"]
         cwd = pid/"cwd"
         (cwd/"draft.cubin").write_bytes(b"draft")
-        for pack in ("fp8", "engram_ihc", "mla", "moe"):
+        (cwd/"manifest.json").write_bytes(b"{}")
+        for pack in ("fp8", "engram_ihc", "mla", "moe", "prefill", "engram_fidelity", "mla_fidelity"):
             d = cwd/"packs"/pack
             d.mkdir(parents=True)
             (d/"manifest.json").write_bytes(b"{}")
@@ -494,8 +622,104 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((frozen["max_context"], frozen["slots"], frozen["max_batch"]), b.PROFILES["B"])
         self.assertIs(frozen["fidelity"], False)
         self.assertIs(frozen["tiled_prefill"], False)
+        self.assertIs(frozen["ordered_prefill"], False)
+        self.assertEqual(frozen["dfly2_arithmetic"], "ordered")
+        self.assertEqual(frozen["verification_policy"], "batch")
+        self.assertFalse(frozen["startup_trace"])
+        startup1, _ = snapshot("--startup-trace", "one.jsonl")
+        startup2, _ = snapshot("--startup-trace", "two.jsonl")
+        self.assertTrue(startup1["startup_trace"])
+        self.assertEqual(startup1, startup2)
+        self.assertNotEqual(startup1["argv_sha256"], frozen["argv_sha256"])
+        self.assertEqual(snapshot("--hy4-verify", "serial-q1")[0]["verification_policy"], "serial-q1")
+        flags = ("--hy4-verify", "independent-q1")
+        with self.assertRaisesRegex(ValueError, "ordered target"):
+            b.validate_service(snapshot(*flags)[0], 5)
+        new, _ = snapshot(*flags, "--hy4-fidelity")
+        b.validate_service(new, 5)
+        self.assertFalse(new["strict_q1"])
+        for elf in b.PRE_INDEPENDENT_ELFS:
+            with self.assertRaisesRegex(ValueError, "predates"):
+                b.validate_service({**new, "binary_sha256": elf}, 5)
+        with self.assertRaisesRegex(ValueError, "invalid frozen strict_q1"):
+            b.validate_service({**new, "strict_q1": 0}, 5)
+        with mock.patch.dict(b.DIRECT_Q1, manifest_sha256=b.sha(b"direct manifest"), cubin_sha256=b.sha(b"direct image")):
+            pack = cwd / "packs" / "direct_q1"
+            pack.mkdir()
+            (pack / "manifest.json").write_bytes(b"direct manifest")
+            image = pack / f"direct-q1-{b.DIRECT_Q1['cubin_sha256'][:16]}.cubin"
+            image.write_bytes(b"direct image")
+            direct, _ = snapshot(*flags, "--hy4-strict-q1")
+            self.assertTrue(direct["strict_q1"] and direct["fidelity"])
+            b.validate_service(direct, 5)
+            for artifact in b.direct_q1_artifacts():
+                wrong = {**direct, "artifacts": {**direct["artifacts"], artifact: "0"*64}}
+                with self.assertRaisesRegex(ValueError, "pack pins"):
+                    b.validate_service(wrong, 5)
+            image.write_bytes(b"changed direct image")
+            with self.assertRaisesRegex(ValueError, "pack pins"):
+                b.validate_service(snapshot(*flags, "--hy4-strict-q1")[0], 5)
+        with self.assertRaisesRegex(ValueError, "verification policy"):
+            snapshot("--hy4-verify", "fused")
+        self.assertEqual(frozen["artifacts"]["dfly2_kernel_manifest"], b.sha(b"{}"))
+        (cwd/"manifest.json").write_bytes(b'{"changed":true}')
+        self.assertNotEqual(snapshot()[0], frozen)
+        (cwd/"manifest.json").write_bytes(b"{}")
+        (cwd/"draft.cubin").write_bytes(b"stale")
+        with self.assertRaisesRegex(ValueError, "wrong pinned DFly2 cubin"):
+            snapshot()
+        (cwd/"draft.cubin").write_bytes(b"draft")
         fidelity_launch, fidelity_instance = snapshot("--hy4-fidelity")
+        instrumented, _ = snapshot("--hy4-nvtx", "--device0", "1", "--device1", "0")
+        self.assertEqual((instrumented["nvtx"], instrumented["device_ordinals"]), (True, [1,0]))
+        self.assertEqual((frozen["nvtx"], frozen["device_ordinals"]), (False, [0,1]))
         tiled_launch, _ = snapshot("--hy4-tiled-prefill")
+        directory = cwd / "packs" / "prefill_faithful"
+        directory.mkdir()
+        (directory / "manifest.json").write_bytes(b"ordered manifest")
+        cubin_digest = b.sha(b"ordered cubin")
+        cubin_path = directory / f"prefill-{cubin_digest[:16]}.cubin"
+        cubin_path.write_bytes(b"ordered cubin")
+        with mock.patch.dict(b.ORDERED_PREFILL, manifest_sha256=b.sha(b"ordered manifest"), cubin_sha256=cubin_digest):
+            ordered, _ = snapshot("--hy4-ordered-prefill")
+            self.assertEqual((ordered["fidelity"], ordered["tiled_prefill"], ordered["ordered_prefill"]), (True, False, True))
+            self.assertIn("mla_fidelity/manifest.json", ordered["artifacts"])
+            b.validate_service(ordered, 5)
+            reuse_dir = cwd / "packs" / "prefill_reuse_kv"
+            reuse_dir.mkdir()
+            (reuse_dir / "manifest.json").write_bytes(b"reuse manifest")
+            reuse_image = b.sha(b"reuse image")
+            (reuse_dir / f"reuse-kv-{reuse_image[:16]}.cubin").write_bytes(b"reuse image")
+            with mock.patch.dict(b.REUSE_KV_PREFILL, manifest_sha256=b.sha(b"reuse manifest"), cubin_sha256=reuse_image):
+                new, _ = snapshot("--hy4-reuse-kv-prefill", "--hy4-verify", "independent-q1")
+                self.assertTrue(all(new[key] is True for key in ("fidelity", "ordered_prefill", "reuse_kv_prefill")))
+                self.assertIs(new["strict_q1"], False)
+                b.validate_service(new, 5)
+                contract = b.target_trace_contract(new)
+                self.assertEqual(contract["reuse_kv_prefill_pack"], b.REUSE_KV_PREFILL)
+                self.assertEqual(contract["ordered_prefill_pack"], b.ORDERED_PREFILL)
+                for field in ("reuse_kv_prefill_pack", "ordered_prefill_pack"):
+                    self.assertFalse(b.trace_has_contract({**contract, field: None}, contract))
+                for key in ("prefill_faithful/manifest.json", "prefill_reuse_kv/manifest.json",
+                            f"prefill_reuse_kv/reuse-kv-{reuse_image[:16]}.cubin"):
+                    with self.assertRaisesRegex(ValueError, "prefill pack pins"):
+                        b.validate_service({**new, "artifacts": {**new["artifacts"], key: "f"*64}}, 5)
+                with self.assertRaisesRegex(ValueError, "incompatible"):
+                    b.validate_service({**new, "tiled_prefill": True}, 5)
+            cubin_path.write_bytes(b"other release")
+            with self.assertRaisesRegex(ValueError, "wrong ordered prefill pack pins"):
+                b.validate_service(snapshot("--hy4-ordered-prefill")[0], 5)
+        for pack, enabled in (("prefill", tiled_launch), ("mla_fidelity", fidelity_launch),
+                              ("engram_fidelity", fidelity_launch)):
+            self.assertEqual(enabled["artifacts"][f"{pack}/kernel.cubin"], b.sha(pack.encode()))
+            self.assertIn(f"{pack}/manifest.json", enabled["artifacts"])
+            self.assertNotIn(f"{pack}/kernel.cubin", frozen["artifacts"])
+        for target in ((), ("--hy4-fidelity",)):
+            for mode in ("ordered", "tensor-core"):
+                modes, _ = snapshot("--dfly2-arithmetic", mode, *target)
+                self.assertEqual((modes["fidelity"], modes["dfly2_arithmetic"]), (bool(target), mode))
+        with self.assertRaisesRegex(ValueError, "invalid DFly2 arithmetic"):
+            snapshot("--dfly2-arithmetic", "unknown")
         for actual, fidelity, tiled in [(fidelity_launch, True, False), (tiled_launch, False, True)]:
             self.assertIs(actual["fidelity"], fidelity)
             self.assertIs(actual["tiled_prefill"], tiled)
@@ -504,13 +728,17 @@ class RunnerTests(unittest.TestCase):
             b.validate_service({**fidelity_launch, "tiled_prefill": True}, 5)
         legacy = fidelity_launch.copy()
         del legacy["fidelity"]
+        del legacy["ordered_prefill"]
+        del legacy["dfly2_arithmetic"]
+        del legacy["verification_policy"]
         listing = {"data": [{"id": b.SERVED_ID, "owned_by": "sm80-native",
                              "instance_id": fidelity_instance["instance_id"]}]}
         with (mock.patch.object(b, "process_info", return_value=(fidelity_launch, fidelity_instance)),
               mock.patch.object(b, "opener") as op):
             op.return_value.open.return_value = contextlib.nullcontext(io.BytesIO(json.dumps(listing).encode()))
             self.assertEqual(b.attest(legacy, 23, 1), (fidelity_launch, fidelity_instance))
-            for mismatched in ({**legacy, "fidelity": False}, {**legacy, "argv_sha256": frozen["argv_sha256"]}):
+            for mismatched in ({**legacy, "fidelity": False}, {**legacy, "dfly2_arithmetic": "tensor-core"},
+                               {**legacy, "argv_sha256": frozen["argv_sha256"]}):
                 with self.assertRaisesRegex(ValueError, "differs from frozen service"):
                     b.attest(mismatched, 23, 1)
         self.assertEqual(instance["instance_id"], "before")
@@ -525,12 +753,54 @@ class RunnerTests(unittest.TestCase):
         args[args.index("5")] = "0"
         with self.assertRaisesRegex(ValueError, "disagrees"):
             snapshot()
+        for flag in ("--dfly2-package", "--dfly2-manifest-sha256", "--dfly2-cubin", "--dfly2-cubin-sha256"):
+            i = args.index(flag)
+            del args[i:i+2]
+        self.assertIsNone(snapshot()[0]["dfly2_arithmetic"])
+        self.assertEqual(snapshot()[0]["verification_policy"], "plain-q1")
+        with self.assertRaisesRegex(ValueError, "requires k=5"):
+            snapshot("--hy4-verify", "batch")
+        with self.assertRaisesRegex(ValueError, "invalid DFly2 arithmetic"):
+            snapshot("--dfly2-arithmetic", "ordered")
         (pid/"fd/5").unlink()
         with self.assertRaisesRegex(ValueError, "listener"):
             snapshot()
 
+    def test_sampled_target_policy_uses_execution_support_independently_of_draft(self):
+        raw = self.collect(cell="decode-math-t06")[1]
+        rows = [trace_row(s,raw) for s in b.sample_iter(raw)]
+        trace = self.directory/"sampling.jsonl"
+
+        def result():
+            trace.write_text("".join(json.dumps(row)+"\n" for row in rows))
+            b.enrich(raw,trace,None)
+            return b.summarize_run(raw)["summary"]["decode-math-t06"]
+
+        observed=result()
+        self.assertTrue(observed["measurement_qualified"])
+        self.assertEqual(observed["model_card_sampling"]["target_top_k_observed"],[120832])
+        self.assertEqual(observed["model_card_sampling"]["draft_top_k_observed"],[64])
+        rows[0]["sampling"]["target_top_k_effective"]=64
+        bounded=result()
+        self.assertFalse(bounded["model_card_sampling"]["target_policy_qualified"])
+        self.assertFalse(bounded["measurement_qualified"])
+        self.assertEqual(bounded["aggregate_end_to_end_tok_s"],observed["aggregate_end_to_end_tok_s"])
+        rows[0]["sampling"]["target_top_k_effective"]=b.VOCAB
+        rows[0]["sampling"]["presence_penalty"]=0.5
+        sample=next(b.sample_iter(raw))
+        sample["parameters"]["presence_penalty"]=0.5
+        self.assertFalse(result()["model_card_sampling"]["target_policy_qualified"])
+        del sample["parameters"]["presence_penalty"]
+        for row in rows:
+            del row["sampling"]
+        legacy=result()
+        self.assertFalse(legacy["model_card_sampling"]["target_policy_qualified"])
+        self.assertIn("request-linked effective target sampling policy",legacy["missing"])
+        self.assertEqual(legacy["model_card_sampling"]["target_top_k_observed"],[])
+        self.assertEqual(legacy["completed_streams"],6)
+
     def test_trace_mode_flags_must_agree_with_the_frozen_launch(self):
-        self.server.frozen.update(fidelity=True, tiled_prefill=False)
+        self.server.frozen.update(fidelity=True, tiled_prefill=False, dfly2_arithmetic="tensor-core", nvtx=True)
         b.write_json(self.frozen, self.server.frozen)
         raw = self.collect()[1]
         rows = [trace_row(s, raw) for s in b.sample_iter(raw)]
@@ -539,10 +809,12 @@ class RunnerTests(unittest.TestCase):
         def write_modes(**flags):
             path.write_text("".join(json.dumps({**row, **flags})+"\n" for row in rows))
 
-        write_modes(arithmetic="ordered-fidelity", tiled_prefill=False)
+        flags = {"arithmetic":"ordered-fidelity", "tiled_prefill":False, "dfly2_arithmetic":"tensor-core", "nvtx_enabled":True}
+        write_modes(**flags)
         b.enrich(raw, path, None)
-        self.assertEqual(raw["trace_conditions"], {"arithmetic": "ordered-fidelity", "tiled_prefill": False})
-        for field, val in (("arithmetic", "native"), ("tiled_prefill", True), ("tiled_prefill", 0)):
+        self.assertEqual(raw["trace_conditions"], flags)
+        for field, val in (("arithmetic", "native"), ("tiled_prefill", True), ("tiled_prefill", 0),
+                           ("dfly2_arithmetic", "ordered"), ("nvtx_enabled", False)):
             write_modes(**{field: val})
             with self.assertRaisesRegex(ValueError, f"trace {field} differs"):
                 b.enrich(raw, path, None)
@@ -553,6 +825,15 @@ class RunnerTests(unittest.TestCase):
         write_modes()
         b.enrich(raw, path, None)
         self.assertEqual(raw["trace_conditions"], {})
+        raw["service"]["ordered_prefill"] = True
+        qualified = {**flags, "ordered_prefill": True, "ordered_prefill_pack": b.ORDERED_PREFILL}
+        write_modes(**qualified)
+        b.enrich(raw, path, None)
+        self.assertEqual(raw["trace_conditions"], qualified)
+        for bad in (flags, {**qualified, "ordered_prefill": False}, {**qualified, "ordered_prefill_pack": None}):
+            write_modes(**bad)
+            with self.assertRaisesRegex(ValueError, "trace ordered"):
+                b.enrich(raw, path, None)
 
     def test_capped_verify_can_accept_its_last_prediction_without_a_bonus_row(self):
         raw = self.collect()[1]
@@ -567,6 +848,195 @@ class RunnerTests(unittest.TestCase):
         last["verify_rows"] -= 1
         with self.assertRaisesRegex(ValueError, "verify width"):
             b.decode_trace(row, s, raw)
+
+    def test_reuse_kv_prefill_freezes_both_loaded_packs_and_binds_each_request(self):
+        artifacts = {**b.pack_artifacts(b.ORDERED_PREFILL, "prefill"), **b.pack_artifacts(b.REUSE_KV_PREFILL, "reuse-kv")}
+        self.server.frozen.update(verification_policy="batch", fidelity=True, ordered_prefill=True, reuse_kv_prefill=True,
+                                  tiled_prefill=False, artifacts=artifacts)
+        b.write_json(self.frozen, self.server.frozen)
+        raw = self.collect()[1]
+        self.assertIsNotNone(raw)
+        samples = list(b.sample_iter(raw))
+        path = self.directory / "reuse.jsonl"
+        contract = b.target_trace_contract(raw["service"])
+        rows = [{**trace_row(s, raw), **contract} for s in samples]
+        for row in rows:
+            for step in row["rounds"]:
+                step.update(verification_policy="batch", target_forward_rows=[step["verify_rows"]])
+        def analyze():
+            path.write_text("".join(json.dumps(r)+"\n" for r in rows))
+            b.enrich(raw, path, None)
+        analyze()
+        self.assertTrue(all(s["target_mode_trace_sha256"] == raw["trace_sha256"] for s in samples))
+        del rows[0]["reuse_kv_prefill_pack"]
+        analyze()
+        self.assertNotIn("target_mode_trace_sha256", samples[0])
+        self.assertEqual(sum(s["target_mode_complete"] for s in samples), 5)
+        cell = b.summarize_run(raw)["summary"]["decode-math-greedy"]
+        self.assertIn("request-linked verification policy, target arithmetic and enabled pack pins", cell["missing"])
+        rows[0]["reuse_kv_prefill_pack"] = b.ORDERED_PREFILL
+        with self.assertRaisesRegex(ValueError, "reuse_kv_prefill_pack"):
+            analyze()
+
+    def test_independent_q1_has_one_physical_ticket_without_claiming_operator_passes(self):
+        self.server.frozen.update(verification_policy="independent-q1", fidelity=True, strict_q1=False, tiled_prefill=False)
+        b.write_json(self.frozen, self.server.frozen)
+        rc, raw = self.collect(expect_verification="independent-q1")
+        self.assertEqual(rc, 0)
+        self.analyze(raw)
+        path = self.directory / "trace.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in rows:
+            row.update(verification_policy="independent-q1", arithmetic="ordered-fidelity", target_math="hy4-serving-v1",
+                       tiled_prefill=False, strict_q1=False, direct_q1_pack=None)
+            for r in row["rounds"]:
+                r.update(verification_policy="independent-q1", target_forward_rows=[6], target_forward_count=1,
+                         target_forward_expert_ids_by_layer=[r["expert_ids_by_layer"]])
+        def check():
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            b.enrich(raw, path, self.directory / "oracle.json")
+            return b.summarize_run(raw)["summary"]["decode-math-greedy"]
+        cell = check()
+        self.assertTrue(cell["measurement_qualified"])
+        self.assertEqual(cell["observed_target_forwards_by_row_count"], {6: sum(len(row["rounds"]) for row in rows)})
+        s = next(b.sample_iter(raw))
+        row = rows[0]
+        for changes in ({"target_forward_rows": [1]*6}, {"target_forward_count": 6}, {"verification_policy": "serial-q1"}):
+            bad = {**row, "rounds": [{**row["rounds"][0], **changes}, *row["rounds"][1:]]}
+            with self.assertRaises(ValueError):
+                b.decode_trace(bad, s, raw)
+        pair = {"group_id": "gid", "response_ids": ["a", "b"], "elapsed_ms": 1.0, "expert_batch": "separate"}
+        groups = {}
+        b.join_group(groups, "a", {**row["rounds"][0], "group_timing": pair})
+        with self.assertRaisesRegex(ValueError, "fallback lane"):
+            b.join_group(groups, "b", {"verification_policy": "plain-q1", "group_timing": pair})
+        del rows[0]["direct_q1_pack"]
+        cell = check()
+        self.assertFalse(cell["measurement_qualified"])
+        self.assertEqual(cell["per_user"][0]["traced_decode_tok_s"]["n"], 6)
+        self.assertEqual(sum(s["target_mode_complete"] for s in b.sample_iter(raw)), 5)
+        for item in rows:
+            item.update(direct_q1_pack=None)
+        del rows[0]["rounds"][0]["target_forward_count"]
+        self.assertIn("one measured target ticket per independent or fallback round", check()["missing"])
+
+    def test_serial_verification_counts_only_executed_forwards_and_unions(self):
+        run = {"instance_id": "cpu", "service": {"k": 5, "verification_policy": "serial-q1"}}
+        proposed = [31, 32, 33, 34, 35]
+        def fixture(emitted, accepted, drafts=proposed):
+            s = {"response_id": "r", "prompt_ids_sha256": "p", "output_ids": [18] + emitted,
+                 "completion_tokens": 1 + len(emitted)}
+            layers = [[list(range(i, i+16)) for _ in range(41)] for i in range(len(emitted))]
+            step = {"index": 0, "verify_rows": len(emitted), "target_forward_count": len(emitted),
+                    "verification_policy": "serial-q1", "target_forward_rows": [1] * len(emitted),
+                    "target_forward_expert_ids_by_layer": layers, "proposed_ids": drafts,
+                    "expert_ids_by_layer": [list(range(15 + len(emitted))) for _ in range(41)],
+                    "accepted": accepted, "emitted_ids": emitted}
+            row = {"schema": "hy4-rounds-v1", "k": 5, "instance_id": "cpu", "response_id": "r",
+                   "verification_policy": "serial-q1", "expert_scope": "request", "prompt_ids_sha256": "p",
+                   "output_ids": s["output_ids"], "prefill_output_ids": [18], "rounds": [step]}
+            return row, s
+
+        for emitted, accepted in (([77], 0), ([31, 32, 78], 2), ([31, 32], 2), (proposed + [36], 5)):
+            row, sample = fixture(emitted, accepted)
+            _, trace = b.decode_trace(row, sample, run)
+            step, = trace["rounds"]
+            self.assertEqual((step["accepted"], step["emitted"], step["target_forward_rows"]),
+                             (accepted, len(emitted), [1] * len(emitted)))
+            self.assertEqual(step["E_eff"], 15 + len(emitted))
+            self.assertEqual(step["target_forward_expert_counts_by_layer"], [[16]*41] * len(emitted))
+
+        row, sample = fixture(proposed + [36], 5)
+        for changes in ({"target_forward_rows": [6]}, {"target_forward_rows": [1]*5},
+                        {"target_forward_rows": [True]*6}, {"target_forward_count": 1},
+                        {"verification_policy": "batch"}, {"verification_policy": "plain-q1"},
+                        {"expert_ids_by_layer": [list(range(22)) for _ in range(41)]},
+                        {"target_forward_expert_ids_by_layer": [None]}):
+            with self.subTest(changes=list(changes)), self.assertRaises(ValueError):
+                b.decode_trace({**row, "rounds": [{**row["rounds"][0], **changes}]}, sample, run)
+        with self.assertRaisesRegex(ValueError, "differs from frozen"):
+            b.decode_trace({**row, "verification_policy":"batch"}, sample, run)
+        partial = row["rounds"][0]["target_forward_expert_ids_by_layer"]
+        partial[0] = None
+        _, trace = b.decode_trace(row, sample, run)
+        self.assertEqual(trace["mean_E_eff"], 21)
+        self.assertIsNone(trace["rounds"][0]["target_forward_expert_counts_by_layer"][0])
+        row, sample = fixture([77], 0, [])
+        row["rounds"][0]["verification_policy"] = "plain-q1"
+        _, trace = b.decode_trace(row, sample, run)
+        self.assertEqual((trace["verification_policy"], trace["rounds"][0]["verification_policy"]),
+                         ("serial-q1", "plain-q1"))
+        plain = {"instance_id": "cpu", "service": {"k": 0, "verification_policy": "plain-q1"}}
+        _, trace = b.decode_trace({**row, "k": 0, "verification_policy": "plain-q1"}, sample, plain)
+        self.assertEqual(trace["rounds"][0]["target_forward_rows"], [1])
+        with self.assertRaisesRegex(ValueError, "invalid target verification policy"):
+            b.decode_trace({**row, "k": 0, "verification_policy": "batch"}, sample, plain)
+        row, sample = fixture([77], 0)
+        row["verification_policy"] = "batch"
+        row["rounds"][0].update(verification_policy="batch", verify_rows=6, target_forward_rows=[6])
+        batched = {"instance_id": "cpu", "service": {"k": 5, "verification_policy": "batch"}}
+        _, trace = b.decode_trace(row, sample, batched)
+        self.assertEqual((trace["rounds"][0]["target_forward_rows"], trace["rounds"][0]["emitted"]), ([6], 1))
+
+    def test_legacy_rounds_keep_rates_but_cannot_attest_a_serial_freeze(self):
+        self.server.frozen["verification_policy"] = "serial-q1"
+        b.write_json(self.frozen, self.server.frozen)
+        run = self.analyze(self.collect()[1])
+        name = "decode-math-greedy"
+        cell = run["summary"][name]
+        self.assertFalse(cell["measurement_qualified"])
+        self.assertEqual(cell["observed_target_forwards_by_row_count"], {})
+        self.assertEqual(cell["per_user"][0]["traced_decode_tok_s"]["n"], 6)
+        trace = self.directory / "trace.jsonl"
+        rows = [json.loads(line) for line in trace.read_text().splitlines()]
+        n = 0
+        for row in rows:
+            row["verification_policy"] = "serial-q1"
+            for r in row["rounds"]:
+                w = len(r["emitted_ids"])
+                layers = [list(range(16)) for _ in range(41)]
+                r.update(verification_policy="serial-q1", verify_rows=w, target_forward_rows=[1]*w,
+                         target_forward_expert_ids_by_layer=[layers]*w, expert_ids_by_layer=layers)
+                n += w
+        def check():
+            trace.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            b.enrich(run, trace, self.directory / "oracle.json")
+            return b.summarize_run(run)["summary"][name]
+
+        cell = check()
+        self.assertTrue(cell["measurement_qualified"])
+        self.assertEqual(cell["observed_target_forwards_by_row_count"], {1: n})
+        self.assertEqual(cell["observed_waves"], 6)
+        self.assertFalse(run["ceiling_95_qualified"])
+        rows[0]["rounds"][0]["target_forward_expert_ids_by_layer"][0] = None
+        cell = check()
+        self.assertFalse(cell["measurement_qualified"])
+        self.assertIn("per-forward routed expert unions for serial-q1", cell["missing"])
+
+    def test_legacy_batch_implementation_can_only_supply_its_own_source_bound_shape(self):
+        service = {"k": 5, "name": "sm80-serve hy4", "provider": "sm80-native",
+                   "binary_sha256": b.LEGACY_BATCH_BUILD["elf_sha256"]}
+        run = {"instance_id": "instance", "service": service, "process_epoch": "boot/123/456",
+               "launch_argv_sha256": "a"*64,
+               "service_sha256": b.digest(service)}
+        sample = {"response_id": "r", "prompt_ids_sha256": "p", "output_ids": [17, 12, 50], "completion_tokens": 3}
+        row = {"schema": "hy4-rounds-v1", "instance_id": "instance", "response_id": "r",
+               "prompt_ids_sha256": "p", "k": 5, "output_ids": sample["output_ids"], "prefill_output_ids": [17],
+               "expert_scope": "request", "rounds": [{"index": 0, "accepted": 1, "verify_rows": 6,
+                   "proposed_ids": [12, 2, 3, 4, 5], "emitted_ids": [12, 50]}]}
+        _, trace = b.decode_trace(row, sample, run)
+        self.assertEqual(trace["source_bound_verification_build"], b.LEGACY_BATCH_BUILD)
+        step, = trace["rounds"]
+        self.assertIsNone(step["target_forward_rows"])
+        self.assertIsNone(step["verification_policy"])
+        self.assertEqual(step["source_bound_verification_policy"], "batch")
+        for changed in ({"process_epoch": None}, {"process_epoch": "not-a-process"}, {"launch_argv_sha256": None},
+                        {"service_sha256": "f"*64},
+                        {"service": {**service, "binary_sha256": "0"*64}}):
+            _, unknown = b.decode_trace(row, sample, {**run, **changed})
+            self.assertIsNone(unknown["rounds"][0]["source_bound_verification_policy"])
+        with self.assertRaisesRegex(ValueError, "predates"):
+            b.decode_trace({**row, "verification_policy": "serial-q1"}, sample, run)
 
     def test_partial_telemetry_keeps_observed_acceptance_and_revokes_old_qualification(self):
         run = self.analyze(self.collect()[1])
@@ -646,10 +1116,80 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "observed workload"):
             b.read_metadata(run, meta)
 
-@unittest.skipUnless(os.environ.get("HY4_BENCH_TOKENIZER_DIR"), "set HY4_BENCH_TOKENIZER_DIR to run pinned BPE tests")
+class NativeSerialTraceTests(unittest.TestCase):
+    @unittest.skipUnless(NATIVE_SERIAL_TRACE, "set HY4_BENCH_SERIAL_TRACE to the native CPU pair fixture")
+    def test_actual_scheduler_trace_matches_its_mock_target_and_keeps_pair_time_shared(self):
+        rows = [json.loads(line) for line in Path(NATIVE_SERIAL_TRACE).read_text().splitlines()]
+        # Inputs and expected outputs from serial_tests.rs::paired_serial_lanes_can_reject_or_finish_on_eos_at_different_depths.
+        instance = "q1-control"
+        run = {"instance_id": instance, "service": {"k": 5, "verification_policy": "serial-q1"}}
+        prefix = "chatcmpl-" + b.sha(instance.encode())[:24]
+        expected = {prefix+"-1": (41, list(range(42, 49)), 0, 1), prefix+"-2": (697, [698, 699, 700, 120025], 3, 3)}
+        self.assertCountEqual([r["response_id"] for r in rows], expected)
+        groups = {}
+        for row in rows:
+            rid = row["response_id"]
+            prompt, ids, accepted, steps = expected[rid]
+            sample = {"response_id": rid, "prompt_ids_sha256": b.ids_digest([prompt]), "output_ids": ids,
+                      "completion_tokens": len(ids)}
+            decoded, trace = b.decode_trace(row, sample, run)
+            self.assertEqual(decoded, ids)
+            first = trace["rounds"][0]
+            self.assertEqual((first["accepted"], first["target_forward_rows"]), (accepted, [1] * steps))
+            self.assertEqual(first["target_forward_expert_counts_by_layer"], [[16]*41] * steps)
+            self.assertEqual(first["E_eff"], 15 + steps)
+            self.assertIsNone(first["elapsed_ms"])
+            b.join_group(groups, rid, row["rounds"][0])
+        paired, = groups.values()
+        self.assertEqual(paired["seen"], set(expected))
+        self.assertEqual(paired["expert_batch"], "separate")
+        self.assertGreater(paired["elapsed_ms"], 0)
+
+    @unittest.skipUnless(NATIVE_INDEPENDENT_TRACE, "set HY4_BENCH_INDEPENDENT_TRACE to the ordered CPU pair fixture")
+    def test_actual_independent_tickets_can_have_different_widths_and_early_rejection(self):
+        rows = [json.loads(line) for line in Path(NATIVE_INDEPENDENT_TRACE).read_text().splitlines()]
+        run = {"instance_id": "q1-control", "service": {"k": 5, "verification_policy": "independent-q1",
+               "fidelity": True, "tiled_prefill": False, "strict_q1": False}}
+        prefix = "chatcmpl-" + b.sha(b"q1-control")[:24]
+        expected = {prefix+"-1": ([42, 44, 45, 46, 48, 50, 52], 6), prefix+"-2": ([42, 44, 45], 2)}
+        self.assertCountEqual([r["response_id"] for r in rows], expected)
+        groups = {}
+        for row in rows:
+            rid = row["response_id"]
+            ids, width = expected[rid]
+            sample = {"response_id": rid, "prompt_ids_sha256": b.ids_digest([41]),
+                      "completion_tokens": len(ids), "output_ids": ids}
+            out, trace = b.decode_trace(row, sample, run)
+            self.assertEqual(out, ids)
+            first = trace["rounds"][0]
+            self.assertEqual((first["target_forward_rows"], first["target_forward_count"]), ([width], 1))
+            self.assertEqual(first["target_forward_expert_counts_by_layer"], [first["distinct_experts_L1_L41"]])
+            self.assertIsNone(first["elapsed_ms"])
+            if width == 6:
+                self.assertEqual((first["accepted"], first["emitted"]), (0, 1))
+            b.join_group(groups, rid, row["rounds"][0])
+            with self.assertRaisesRegex(ValueError, "arithmetic"):
+                b.decode_trace({**row, "arithmetic": "native"}, sample, run)
+        paired, = groups.values()
+        self.assertEqual(paired["expert_batch"], "separate")
+        self.assertEqual(paired["seen"], set(expected))
+
+
+@unittest.skipUnless(PINNED_TOKENIZER_DIR, "set HY4_BENCH_TOKENIZER_DIR to run pinned BPE tests")
 class PinnedTokenizerTests(unittest.TestCase):
+    def test_short_profile_file_hashes_reproduce_the_frozen_operator_wave(self):
+        codec = b.Codec(Path(PINNED_TOKENIZER_DIR))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plan.json"
+            for case, expected in (("B-short", "c5d0f9e87e1fbfc7b1351f0064d7d139b5440c52ec45f865609f1c9994051af0"),
+                                   ("A-short", "16d316a666e1bad016a8a505689bc3e0aa2bbc12cdaf71fe2fac7a056bde048d")):
+                plan = b.phase2_plan(case, 5, codec, 17)
+                b.write_json(path, plan)
+                self.assertEqual(b.file_digest(path), expected)
+                self.assertEqual({r["input_tokens"] for r in plan["requests"]}, {45})
+
     def test_real_template_lengths_and_retrieval_offsets(self):
-        codec = b.Codec(Path(os.environ["HY4_BENCH_TOKENIZER_DIR"]))
+        codec = b.Codec(Path(PINNED_TOKENIZER_DIR))
         for c in b.choose_cells("A", "cold-32,warm-32,cold-52,warm-52,needle-14000-50,needle-14000-99,warm-14000"):
             with self.subTest(cell=c.name):
                 p = b.prepare(codec, c, 262144, 0, 0, 17)

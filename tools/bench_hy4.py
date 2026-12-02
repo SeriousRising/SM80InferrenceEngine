@@ -7,6 +7,11 @@ On the service host, freeze the running native Hy4 process, then collect one leg
 Repeat with the candidate and restored control, using the same workload and seed.
 Select a subset with --cells (comma-separated names from the dry run). Use a
 separate, actually configured service for each k/profile. No service is launched.
+Use --expect-verification to check the configured verifier before sending a prompt.
+The choices are plain-q1 at k0 and batch, serial-q1 or independent-q1 at k5.
+Write one offline Phase 2 wave using B-short, A-short, 1M-50 or 1M-99:
+  python3 tools/bench_hy4.py --phase2-plan B-short --k 5 --tokenizer-dir DIR --output PLAN.json
+  python3 tools/bench_hy4.py --phase2-check PLAN.json --streams-dir LEG/short-capacity --process LEG/capture/process.json --trace LEG/rounds.jsonl --expect-verification serial-q1 --output CHECK.json
   python3 tools/bench_hy4.py --prepare decode-math-greedy --profile A --tokenizer-dir DIR --output .local/prompt.json
   python3 tools/bench_hy4.py --analyze .local/before.json --trace .local/rounds.jsonl --reference .local/oracle.json --metadata .local/measurements.json --output .local/before-checked.json
   python3 tools/bench_hy4.py --compare .local/before-checked.json .local/candidate-checked.json .local/after-checked.json
@@ -19,6 +24,7 @@ import argparse
 import ast
 from array import array
 from bisect import bisect_right
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -46,6 +52,21 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL, REVISION = stage_hy4.CHECKPOINT
 TOKENIZER, TOKENIZER_REV = stage_hy4.UPSTREAM
 SERVED_ID = "Hy4-flash-NVFP4"
+DIRECT_Q1 = {
+    "pack": "direct_q1",
+    "manifest_sha256": "ba437643fad95e6630e56db6be961e503792f6ea82c911cf1512caedbc71a3f3",
+    "cubin_sha256": "11fe50d2e78b7f6762870d4d35c6319cd473141010eea92c57b668d04e6e6301",
+}
+ORDERED_PREFILL = {
+    "pack": "prefill_faithful",
+    "manifest_sha256": "47afb7a6eaf8cb9b4c72a85e3042271fc1056ba32374b11860109ed5e2161771",
+    "cubin_sha256": "d315dbef2bc46385ad65000f26b45296dc2b7e8f35dcdad0afc309cbc3df4d1f",
+}
+REUSE_KV_PREFILL = {
+    "pack": "prefill_reuse_kv",
+    "manifest_sha256": "1ace654eaab63b93b853e44ec9e7e39cb1ac87e709f47fc3958e7b137f530ff6",
+    "cubin_sha256": "ec13198315983a671b939939a1d4371bab30db42ffb9627e47956eeddf75db4d",
+}
 TOKENIZER_PINS = {
     "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
     "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc",
@@ -55,9 +76,20 @@ PROFILES = {"A": (262_144, 5, 3), "1M": (1_048_576, 1, 1), "B": (16_384, 16, 16)
 TEMPS = {"greedy": 0.0, "t09": 0.9, "t06": 0.6}
 DOMAINS = ("json", "code", "math", "prose")
 LEGS = ("control-before", "candidate", "control-after")
+VERIFICATION_POLICIES = {0: ("plain-q1",), 5: ("batch", "serial-q1", "independent-q1")}
+INDEXED_POLICIES = {"serial-q1": "serial_forward", "independent-q1": "independent_forward"}
 SCHEMA = "hy4-bench-v1"
 MIN_REPS = 6
 VOCAB = 120_832
+# W8 release receipt binds this ELF to backend.rs::run_rounds. It issued one
+# target forward per lane and recorded its width. This release predates the selector.
+LEGACY_BATCH_BUILD = {
+    "elf_sha256": "c8ee4b6949e2ed218c25df5b5a4e7618a17d33802e0608159e295b1b386874e2",
+    "source_manifest_sha256": "80eff148f9cb0fc5be9e5b54205b8dfe9ed0dc64d82a88dea2fc091d980e0461",
+    "backend_rs_sha256": "c6cf038ad7b1c03fbbe0534f75d4300addc911424bef037e6cb8a8d452aa02c4",
+}
+PRE_INDEPENDENT_ELFS = {LEGACY_BATCH_BUILD["elf_sha256"],
+                        "0e65fbb6597700d4ffd7549e8973c439b2ccfb895e4f90a0c2055b25831fbc2f"}
 
 
 def require(ok, message):
@@ -128,7 +160,7 @@ def launch_shape(args):
     def value(name):
         return args[args.index(name)+1] if name in args else None
 
-    draft_args = ("--dfly2-package", "--dfly2-manifest-sha256", "--dfly2-cubin")
+    draft_args = ("--dfly2-package", "--dfly2-manifest-sha256", "--dfly2-cubin", "--dfly2-cubin-sha256")
     enabled = [name in args for name in draft_args]
     require(all(enabled) or not any(enabled), "incomplete DFly2 launch artifacts")
     k = 5 if all(enabled) else 0
@@ -145,6 +177,85 @@ def launch_shape(args):
 def check_dfly2_arithmetic(k, arithmetic):
     allowed = (None,) if k == 0 else ("ordered", "tensor-core")
     require(arithmetic in allowed, f"invalid DFly2 arithmetic for k={k}")
+
+
+def check_verification_policy(k, policy):
+    require(policy in VERIFICATION_POLICIES.get(k, ()),
+            f"invalid target verification policy for k={k}")
+
+
+def launch_verification(k, option):
+    if k == 0:
+        require(option is None, "--hy4-verify requires k=5")
+        return "plain-q1"
+    policy = "batch" if option is None else option
+    check_verification_policy(k, policy)
+    return policy
+
+
+def pack_artifacts(pins, basename):
+    image, manifest = pins["cubin_sha256"], pins["manifest_sha256"]
+    require(all(re.fullmatch("[0-9a-f]{64}", str(h)) for h in (image, manifest)),
+            f"trusted release pins unavailable for {pins['pack']}")
+    return {f"{pins['pack']}/manifest.json": manifest, f"{pins['pack']}/{basename}-{image[:16]}.cubin": image}
+
+
+def direct_q1_artifacts():
+    return pack_artifacts(DIRECT_Q1, "direct-q1")
+
+
+def check_prefill_packs(service):
+    artifacts = service.get("artifacts", {})
+    if service.get("reuse_kv_prefill"):
+        require(service.get("binary_sha256") not in PRE_INDEPENDENT_ELFS and service.get("ordered_prefill") is True,
+                "reuse KV needs an ordered-prefill release that supports it")
+        require(all(artifacts.get(k) == v for k, v in pack_artifacts(REUSE_KV_PREFILL, "reuse-kv").items()),
+                "wrong reuse KV prefill pack pins")
+    if service.get("ordered_prefill"):
+        require(service.get("fidelity") is True and service.get("tiled_prefill") is False,
+                "ordered prefill requires the ordered target and its own pack")
+        require(all(artifacts.get(k) == v for k, v in pack_artifacts(ORDERED_PREFILL, "prefill").items()),
+                "wrong ordered prefill pack pins")
+
+
+def check_target_variant(service):
+    if service.get("verification_policy") == "independent-q1" or service.get("strict_q1"):
+        check_verification_policy(service["k"], service.get("verification_policy"))
+        require(service.get("binary_sha256") not in PRE_INDEPENDENT_ELFS,
+                "the frozen W8/W10 executable predates independent-q1 and strict Q1")
+        require(service.get("fidelity") is True and service.get("tiled_prefill") is False
+                and type(service.get("strict_q1")) is bool, "independent/strict Q1 requires frozen ordered target math")
+    if service.get("strict_q1"):
+        artifacts = service.get("artifacts", {})
+        require(all(artifacts.get(key) == value for key, value in direct_q1_artifacts().items()),
+                "wrong strict direct-Q1 mode or pack pins")
+    elif service.get("verification_policy") == "independent-q1":
+        require(not direct_q1_artifacts().keys() & service.get("artifacts", {}).keys(),
+                "frozen non-strict Q1 unexpectedly reports a loaded direct pack")
+
+
+def target_trace_contract(service):
+    check_target_variant(service)
+    required = {}
+    if service.get("reuse_kv_prefill"):
+        check_prefill_packs(service)
+        required.update(ordered_prefill=True, ordered_prefill_pack=ORDERED_PREFILL, reuse_kv_prefill=True,
+                        reuse_kv_prefill_pack=REUSE_KV_PREFILL)
+    if service.get("strict_q1") or service.get("verification_policy") == "independent-q1":
+        required.update(strict_q1=service["strict_q1"], direct_q1_pack=DIRECT_Q1 if service["strict_q1"] else None)
+    if required:
+        required.update(target_math="hy4-serving-v1", arithmetic="ordered-fidelity", tiled_prefill=False,
+                        verification_policy=service.get("verification_policy"))
+    return required
+
+
+def trace_has_contract(record, contract):
+    return all(key in record and type(record[key]) is type(v) and record[key] == v for key, v in contract.items())
+
+
+def comparable_argv(argv):
+    return ["<per-launch value>" if argv[i-1] in ("--round-trace", "--startup-trace", "--instance-id") else argv[i]
+            for i in range(1, len(argv))]
 
 
 def process_info(pid, url, procfs=Path("/proc")):
@@ -185,24 +296,45 @@ def process_info(pid, url, procfs=Path("/proc")):
     verify_files(path("--checkpoint-dir"), {"config.json": pins["config_sha256"],
                                              "model.safetensors.index.json": pins["index_sha256"]})
     verify_files(path("--tokenizer-dir"), TOKENIZER_PINS)
+    reuse = "--hy4-reuse-kv-prefill" in argv
+    ordered = reuse or "--hy4-ordered-prefill" in argv
+    fidelity = ordered or "--hy4-fidelity" in argv or "--hy4-strict-q1" in argv
     artifacts = {}
     if argv[1] == "hy4-replay":
         k, shape = 0, (int(flag("--max-context", 128)), 1, 1)
     else:
         k, shape = launch_shape(argv[2:])
         root = path("--packs" if "--packs" in argv else "--kernels")
-        for pack in ("fp8", "engram_ihc", "mla", "moe"):
+        packs = ["fp8", "engram_ihc", "mla", "moe"]
+        if fidelity:
+            packs.extend(("engram_fidelity", "mla_fidelity"))
+        if "--hy4-strict-q1" in argv:
+            packs.append(DIRECT_Q1["pack"])
+        if ordered:
+            packs.append(ORDERED_PREFILL["pack"])
+        if reuse:
+            packs.append(REUSE_KV_PREFILL["pack"])
+        if "--hy4-tiled-prefill" in argv:
+            packs.append("prefill")
+        for pack in packs:
             directory = root / pack
             cubins = sorted(directory.glob("*.cubin"))
             require(cubins, f"no cubins in the resident {pack} pack")
             for artifact in [directory / "manifest.json", *cubins]:
                 artifacts[str(artifact.relative_to(root))] = file_digest(artifact)
         if k:
-            artifacts["dfly2_cubin"] = file_digest(path("--dfly2-cubin"))
+            cubin = path("--dfly2-cubin")
+            artifacts["dfly2_cubin"] = file_digest(cubin)
+            require(artifacts["dfly2_cubin"] == flag("--dfly2-cubin-sha256"), "wrong pinned DFly2 cubin")
+            # The native loader verifies the ELF and the entry ABI. Bind its exact manifest too.
+            artifacts["dfly2_kernel_manifest"] = file_digest(cubin.with_name("manifest.json"))
         if "--cublaslt" in argv:
             artifacts["cublaslt"] = file_digest(path("--cublaslt"))
     draft_math = flag("--dfly2-arithmetic", "ordered" if k else None)
     check_dfly2_arithmetic(k, draft_math)
+    verification_policy = launch_verification(k, flag("--hy4-verify"))
+    devices = [int(flag("--device0", 0)), int(flag("--device1", 1))]
+    require(min(devices) >= 0 and len(set(devices)) == 2, "invalid native CUDA device mapping")
     parts = ("rank0", "rank1", "dfly2") if k else ("rank0", "rank1")
     manifests = {}
     for part in parts:
@@ -229,18 +361,24 @@ def process_info(pid, url, procfs=Path("/proc")):
     instance = {"instance_id": flag("--instance-id", epoch), "process_epoch": epoch, "launch_argv_sha256": digest(argv[1:])}
     # Trace destinations and instance names often change on restart. Preserve the exact argv
     # hash in the run and retain instrumentation flags in the comparable configuration.
-    comparable = ["<per-launch value>" if i and argv[i-1] in ("--round-trace", "--instance-id") else arg
-                  for i, arg in enumerate(argv) if i]
     frozen = {"name": f"sm80-serve {argv[1]}", "base_url": url, "provider": "sm80-native",
               "model": flag("--model", SERVED_ID), "checkpoint": [MODEL, REVISION],
               "tokenizer": [TOKENIZER, TOKENIZER_REV], "binary_sha256": file_digest(proc / "exe"),
-              "argv_sha256": digest(comparable), "manifests": manifests, "artifacts": artifacts,
+              "argv_sha256": digest(comparable_argv(argv)), "manifests": manifests, "artifacts": artifacts,
               "round_trace": "--round-trace" in argv, "trace_experts": "--trace-experts" in argv,
+              "startup_trace": "--startup-trace" in argv,
               "tiled_prefill": "--hy4-tiled-prefill" in argv,
-              "fidelity": "--hy4-fidelity" in argv,
-              "dfly2_arithmetic": draft_math,
+              "ordered_prefill": ordered,
+              "strict_q1": "--hy4-strict-q1" in argv,
+              "fidelity": fidelity,
+              "nvtx": "--hy4-nvtx" in argv, "device_ordinals": devices,
+              "sampling_launch_options": {"model_card_sampling": "--model-card-sampling" in argv,
+                                          **{key: flag("--"+key.replace("_","-")) for key in ("temperature","top_p","top_k")}},
+              "dfly2_arithmetic": draft_math, "verification_policy": verification_policy,
               "hardware_id": sha(Path("/etc/machine-id").read_bytes()), "k": k,
               "max_context": int(shape[0]), "slots": int(shape[1]), "max_batch": int(shape[2])}
+    if reuse or frozen["binary_sha256"] not in PRE_INDEPENDENT_ELFS:
+        frozen["reuse_kv_prefill"] = reuse
     return frozen, instance
 
 
@@ -258,13 +396,22 @@ def validate_service(frozen, k):
         require(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v), "invalid frozen SHA-256")
     for field in ("max_context", "slots", "max_batch"):
         require(type(frozen[field]) is int and frozen[field] > 0, f"invalid frozen {field}")
-    for field in ("fidelity", "tiled_prefill"):
+    for field in ("fidelity", "tiled_prefill", "ordered_prefill", "reuse_kv_prefill", "strict_q1", "nvtx", "startup_trace"):
         if field in frozen:
             require(type(frozen[field]) is bool, f"invalid frozen {field}")
+    if "device_ordinals" in frozen:
+        devices = frozen["device_ordinals"]
+        require(isinstance(devices, list) and len(devices) == 2 and
+                all(type(d) is int and d >= 0 for d in devices) and devices[0] != devices[1],
+                "invalid frozen CUDA device mapping")
     require(not (frozen.get("fidelity") and frozen.get("tiled_prefill")),
             "ordered fidelity and tiled prefill are incompatible")
+    check_target_variant(frozen)
+    check_prefill_packs(frozen)
     if "dfly2_arithmetic" in frozen:
         check_dfly2_arithmetic(k, frozen["dfly2_arithmetic"])
+    if "verification_policy" in frozen:
+        check_verification_policy(k, frozen["verification_policy"])
 
 
 def opener():
@@ -280,7 +427,16 @@ def attest(frozen, pid, timeout):
         observed, instance = process_info(pid, frozen["base_url"])
         # Older freezes already include the complete comparable argv digest. Recover
         # the explicit arithmetic settings from that same launch when its digest matches.
-        modes = {key: observed[key] for key in ("fidelity", "dfly2_arithmetic")}
+        modes = {key: observed[key] for key in ("fidelity", "dfly2_arithmetic", "nvtx", "device_ordinals",
+                                                 "sampling_launch_options", "verification_policy")}
+        if observed.get("strict_q1") is False:
+            modes["strict_q1"] = False
+        if observed.get("ordered_prefill") is False:
+            modes["ordered_prefill"] = False
+        if observed.get("reuse_kv_prefill") is False:
+            modes["reuse_kv_prefill"] = False
+        if observed.get("startup_trace") is False:
+            modes["startup_trace"] = False
         require(observed == {**modes, **frozen}, "running process differs from frozen service")
     with opener().open(frozen["base_url"] + "/models", timeout=timeout) as reply:
         listing = json.load(reply)["data"]
@@ -525,6 +681,42 @@ def generation(cell, seed):
             "stream": True, "stream_options": {"include_usage": True}, "return_token_ids": True}
 
 
+PHASE2_CASES = {"B-short": "B", "A-short": "A", "1M-50": "1M", "1M-99": "1M"}
+
+
+def short_slot_prompt(profile, lane):
+    code = f"HY-{profile}-{lane+1:02d}-731"
+    return code, f"{code}\nRepeat the code on the first line exactly. Output only that code."
+
+
+def phase2_plan(case, k, codec, seed):
+    """Materialize exactly one wave. The short check uses one distinct answer per native bank."""
+    profile = PHASE2_CASES[case]
+    context, slots, batch = PROFILES[profile]
+    if profile == "1M":
+        cell, = choose_cells(profile, f"needle-{context}-{case.split('-')[1]}", k)
+    else:
+        cell = Cell(f"phase2-{case}", "slot-smoke", lanes=slots, max_tokens=32)
+    requests = []
+    for lane in range(cell.lanes):
+        if profile == "1M":
+            p = prepare(codec, cell, context, 0, lane, seed, k)
+        else:
+            code, text = short_slot_prompt(profile, lane)
+            p = Prompt(text, codec.encode(codec.render(text)), "exact", code)
+        params = generation(cell, seed + lane)
+        body = wire_body(SERVED_ID, p.text, params)
+        requests.append({"lane": lane, "body": body, "request_sha256": sha(wire_bytes(body)),
+                         "input_tokens": len(p.ids), "prompt_ids_sha256": ids_digest(p.ids),
+                         "expected_answer": p.expected, "needle_token_index": p.needle_token})
+    return {"schema": "hy4-phase2-plan-v1", "dry_run": True, "case": case, "profile": profile, "k": k,
+            "seed": seed, "checkpoint": [MODEL, REVISION], "tokenizer": [TOKENIZER, TOKENIZER_REV],
+            "geometry": {"max_context": context, "slots": slots, "max_batch": batch},
+            "barrier_parties": cell.lanes, "required_simultaneously_resident_slots": cell.lanes,
+            "verify_reserve_tokens": verify_reserve(k, cell.max_tokens),
+            "requests": requests}
+
+
 def token_ids(value):
     require(isinstance(value, list) and all(type(v) is int and 0 <= v < VOCAB for v in value),
             "invalid model token IDs")
@@ -534,6 +726,10 @@ def token_ids(value):
 def count(value, label):
     require(type(value) is int and value >= 0, f"invalid or missing {label}")
     return value
+
+
+def completion_length_ok(result, cap):
+    return result["completion_tokens"] <= cap and (result["finish_reason"] != "length" or result["completion_tokens"] == cap)
 
 
 def stream(lines, model, first_content=lambda: None):
@@ -593,9 +789,202 @@ def stream(lines, model, first_content=lambda: None):
     raise ValueError("stream ended before [DONE]")
 
 
+def checked_residency(resident, input_tokens, slots):
+    require(isinstance(resident, dict), "missing full-prompt residency")
+    slot = count(resident.get("slot"), "resident slot")
+    start = count(resident.get("start_ns"), "residency start_ns")
+    end = count(resident.get("end_ns"), "residency end_ns")
+    require(slot < slots and start < end and count(resident.get("prompt_tokens"), "resident prompt tokens") == input_tokens,
+            "invalid full-prompt residency interval")
+    return resident
+
+
+def residency_overlap(intervals, requested):
+    """The process clock starts at trace open. Intervals are half-open and belong to one attested instance."""
+    result = {"measured_intervals": len(intervals), "slots": sorted({r["slot"] for r in intervals}),
+              "peak_simultaneously_resident_slots": None, "common_overlap_ns": None, "all_full_prompts_overlap": None}
+    if not intervals or any(r.get("clock") != "monotonic_ns_since_trace_open" for r in intervals):
+        return result
+    events = sorted((t, delta, r["slot"]) for r in intervals for t, delta in ((r["start_ns"], 1), (r["end_ns"], -1)))
+    active = set()
+    peak = 0
+    for _, delta, slot in events:
+        if delta < 0:
+            active.remove(slot)
+        else:
+            require(slot not in active, "overlapping full-prompt intervals on the same slot")
+            active.add(slot)
+            peak = max(peak, len(active))
+    result["peak_simultaneously_resident_slots"] = peak
+    if len(intervals) == requested:
+        result["common_overlap_ns"] = max(0, min(r["end_ns"] for r in intervals) - max(r["start_ns"] for r in intervals))
+        result["all_full_prompts_overlap"] = len(result["slots"]) == requested and result["common_overlap_ns"] > 0
+    return result
+
+
+def phase2_identity(plan, process, expected_policy):
+    service, instance, argv = process["frozen"], process["instance"], process["argv"]
+    validate_service(service, plan["k"])
+    require(plan.get("schema") == "hy4-phase2-plan-v1" and plan["case"] in PHASE2_CASES
+            and PHASE2_CASES[plan["case"]] == plan["profile"] and plan["dry_run"] is True
+            and plan["checkpoint"] == service["checkpoint"] and plan["tokenizer"] == service["tokenizer"],
+            "wrong Phase 2 plan or process pins")
+    geometry = tuple(service[key] for key in ("max_context", "slots", "max_batch"))
+    require(geometry == PROFILES[plan["profile"]] and launch_shape(argv[2:]) == (plan["k"], geometry)
+            and plan["geometry"] == {key: service[key] for key in ("max_context", "slots", "max_batch")},
+            "Phase 2 profile differs from the frozen process")
+    require(service["provider"] == "sm80-native" and service["name"] == "sm80-serve hy4" and argv[1] == "hy4"
+            and service.get("argv_sha256") == digest(comparable_argv(argv))
+            and service["model"] == SERVED_ID and instance.get("launch_argv_sha256") == digest(argv[1:])
+            and re.fullmatch(r"[^/]+/[1-9][0-9]*/[0-9]+", str(instance.get("process_epoch", "")))
+            and isinstance(instance.get("instance_id"), str) and instance["instance_id"], "invalid native process identity")
+    flag = argv[argv.index("--hy4-verify") + 1] if "--hy4-verify" in argv else None
+    policy = launch_verification(plan["k"], flag)
+    require(service.get("verification_policy") == policy and expected_policy in (None, policy)
+            and plan.get("expected_verification_policy") in (None, policy),
+            "frozen process selects a different verification policy")
+    requested = PROFILES[plan["profile"]][1]
+    cases = plan["requests"]
+    require(plan["barrier_parties"] == plan["required_simultaneously_resident_slots"] == requested
+            and [c["lane"] for c in cases] == list(range(requested))
+            and len({c["prompt_ids_sha256"] for c in cases}) == requested, "invalid frozen lane plan")
+    for case in cases:
+        require(sha(wire_bytes(case["body"])) == case["request_sha256"] and case["body"]["model"] == service["model"],
+                "changed planned request")
+        if plan["profile"] != "1M":
+            answer, prompt = short_slot_prompt(plan["profile"], case["lane"])
+            cell = Cell("slot-smoke", "slot-smoke", lanes=requested, max_tokens=32)
+            expected = wire_body(service["model"], prompt, generation(cell, plan["seed"] + case["lane"]))
+            require(case["expected_answer"] == answer and case["body"] == expected, "unexpected short-slot workload")
+    return service, instance, policy, requested
+
+
+def phase2_check(plan_path, directory, process_path, trace_path, expected_policy):
+    plan = read_json(plan_path)
+    service, instance, policy, requested = phase2_identity(plan, read_json(process_path), expected_policy)
+    barrier_path = directory / "barrier.json"
+    barrier = read_json(barrier_path)
+    require(barrier["parties"] == requested and barrier["plan_sha256"] == file_digest(plan_path)
+            and barrier["instance_id"] == instance["instance_id"], "barrier belongs to another plan or instance")
+    submissions = {v["lane"]: v for v in barrier["submissions"]}
+    require(len(submissions) == len(barrier["submissions"]) and submissions.keys() <= set(range(requested)),
+            "duplicate or unknown lane in barrier receipt")
+    released = barrier.get("released_monotonic_ns")
+    lanes, samples = [], {}
+    for case in plan["requests"]:
+        i = case["lane"]
+        row = {"lane": i, "expected_answer": case["expected_answer"], "completed_stream": False, "submitted": False,
+               "planned_request_sha256": case["request_sha256"], "prompt_ids_sha256": case["prompt_ids_sha256"],
+               "prompt_verified": False, "exact_answer": None, "trace_joined": False, "errors": []}
+        lanes.append(row)
+        receipt = {}
+        try:
+            path = directory / f"lane-{i:02d}.json"
+            receipt = read_json(path)
+            row["receipt_sha256"] = file_digest(path)
+            require(receipt["lane"] == i and receipt["request"] == case["body"]
+                    and receipt["expected"] == case["expected_answer"], "captured request differs from planned lane")
+            prompt = token_ids(receipt["prompt_ids"])
+            require(len(prompt) == case["input_tokens"] and
+                    ids_digest(prompt) == receipt["prompt_ids_sha256"] == case["prompt_ids_sha256"],
+                    "captured native prompt IDs differ from frozen lane")
+            row["prompt_verified"] = True
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            row["errors"].append(str(exc))
+        try:
+            sub = submissions[i]
+            start = receipt.get("client_start_monotonic_ns")
+            require(type(released) is int and type(start) is int and 0 < released <= start == sub["start_ns"],
+                    "missing submission after barrier release")
+            row.update(submitted=True, start_ns=start)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            row["errors"].append(str(exc))
+        try:
+            path = directory / f"lane-{i:02d}.sse"
+            with path.open("rb") as f:
+                result = stream(f, service["model"])
+            result.pop("first_content_at")  # Replaying an SSE file cannot measure first-token time.
+            row.update(completed_stream=True, stream_sha256=file_digest(path), **result)
+            row["output_text_sha256"] = sha(result["content"].encode())
+            row["output_ids_sha256"] = ids_digest(result["output_ids"]) if result["output_ids"] is not None else None
+            row["exact_answer"] = answer_ok("exact", case["expected_answer"], result["content"])
+            require(completion_length_ok(result, case["body"]["max_tokens"]), "unexpected completion length")
+            require(row["prompt_tokens"] == case["input_tokens"], "wrong prompt usage")
+            require(row["output_ids"] is not None, "missing generated IDs in stream")
+            require(row["cached_tokens"] == 0, "cold lane has reused or unmeasured cache")
+            recorded = receipt.get("response") or {}
+            require(all(recorded.get(key) == value for key, value in result.items()), "lane receipt differs from raw stream")
+            sub = submissions[i]
+            end = receipt.get("client_end_monotonic_ns")
+            require(type(end) is int and row["submitted"] and row["start_ns"] < end == sub["end_ns"]
+                    and result["response_id"] == sub["response_id"], "completion differs from barrier receipt")
+            row["end_ns"] = end
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            row["errors"].append(str(exc))
+        if "response_id" in row:
+            samples.setdefault(row["response_id"], []).append((case, row))
+    joined, groups = set(), {}
+    trace_hash = hashlib.sha256()
+    for_trace = {**instance, "service": service, "service_sha256": digest(service)}
+    with trace_path.open("rb") as f:
+        for line in f:
+            trace_hash.update(line)
+            record = json.loads(line)
+            rid = record.get("response_id")
+            if rid not in samples:
+                continue
+            require(rid not in joined, "duplicate response ID in round trace")
+            joined.add(rid)
+            for case, row in samples[rid]:
+                try:
+                    require(len(samples[rid]) == 1 and row["prompt_verified"] and row["output_ids"] is not None,
+                            "ambiguous response ID or missing verified prompt/output IDs")
+                    require(record.get("verification_policy") == policy and record.get("seed") == case["body"]["seed"]
+                            and record.get("checkpoint_revision") == REVISION, "trace seed, revision or verifier differs")
+                    _, trace = decode_trace(record, {**row, "prompt_ids_sha256": case["prompt_ids_sha256"]}, for_trace)
+                    require(trace is not None, "missing request round accounting")
+                    require(trace_has_contract(record, target_trace_contract(service)), "missing request target arithmetic or direct pack state")
+                    for step in record["rounds"]:
+                        if step.get("group_timing") is not None:
+                            join_group(groups, rid, step)
+                    row.update(trace_joined=True, trace=trace)
+                    row["residency"] = checked_residency(record.get("residency"), case["input_tokens"], service["slots"])
+                except (TypeError, KeyError, ValueError) as exc:
+                    row["errors"].append(str(exc))
+    finish_groups(groups)
+    spans = [r["residency"] for r in lanes if r.get("residency")]
+    issues = []
+    try:
+        overlap = residency_overlap(spans, requested)
+    except ValueError as exc:
+        issues.append(str(exc))
+        overlap = {**residency_overlap([], requested), "measured_intervals": len(spans), "slots": sorted({r["slot"] for r in spans})}
+    client_common = (max(0, min(r["end_ns"] for r in lanes) - max(r["start_ns"] for r in lanes))
+                     if all("end_ns" in r for r in lanes) else None)
+    passed = (not issues and client_common is not None and client_common > 0 and overlap["all_full_prompts_overlap"] is True and
+              all(not r["errors"] and r["exact_answer"] is True and r["submitted"] and r["trace_joined"] for r in lanes))
+    return {"schema": "hy4-phase2-check-v1", "case": plan["case"], "profile": plan["profile"], "k": plan["k"],
+            "verification_policy": policy, **instance, "service_sha256": digest(service), "process_sha256": file_digest(process_path),
+            "plan_sha256": file_digest(plan_path), "barrier_sha256": file_digest(barrier_path), "trace_sha256": trace_hash.hexdigest(),
+            "barrier_parties": requested, "barrier_released_monotonic_ns": released, "submitted": sum(r["submitted"] for r in lanes),
+            "common_client_in_flight_ns": client_common,
+            "completed_streams": sum(r["completed_stream"] for r in lanes), "exact_answers": sum(r["exact_answer"] is True for r in lanes),
+            "trace_joins": sum(r["trace_joined"] for r in lanes), "decode_groups": groups, "residency": overlap, "lanes": lanes, "errors": issues,
+            "smoke_passed": passed, "scheduled_waves": 1,
+            "completed_waves": int(all(r["submitted"] and r["completed_stream"] for r in lanes)),
+            "ceiling_95_qualified": False}
+
+
+def wire_body(model, prompt, params):
+    return {**params, "model": model, "messages": [{"role": "user", "content": prompt}]}
+
+
+def wire_bytes(body):
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+
+
 def prepare_request(frozen, prompt, params, lane):
-    body = {**params, "model": frozen["model"], "messages": [{"role": "user", "content": prompt.text}]}
-    encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+    encoded = wire_bytes(wire_body(frozen["model"], prompt.text, params))
     client_id = uuid.uuid4().hex
     req = request.Request(frozen["base_url"] + "/chat/completions", data=encoded,
                           headers={"Content-Type": "application/json", "Accept": "text/event-stream",
@@ -629,8 +1018,7 @@ def send(prepared, timeout, first_content=lambda: None):
         sample["output_text_sha256"] = sha(result["content"].encode())
         if result["prompt_tokens"] != sample["input_tokens"]:
             sample["errors"].append("server prompt usage disagrees with pinned tokenizer")
-        if result["completion_tokens"] > sample["parameters"]["max_tokens"] or (
-                result["finish_reason"] == "length" and result["completion_tokens"] != sample["parameters"]["max_tokens"]):
+        if not completion_length_ok(result, sample["parameters"]["max_tokens"]):
             sample["errors"].append("unexpected completion length")
         if not answer_ok(sample["answer_kind"], sample["expected_answer"], result["content"]):
             sample["errors"].append("answer failed the workload check")
@@ -722,6 +1110,60 @@ def timed(value):
     return value
 
 
+def expert_sets(layers, rows):
+    if layers is None:
+        return None
+    require(isinstance(layers, list) and len(layers) == 41, "expected expert IDs for layers 1..41")
+    result = []
+    for layer in layers:
+        require(isinstance(layer, list) and all(type(e) is int and 0 <= e < 512 for e in layer),
+                "invalid per-layer distinct expert IDs")
+        distinct = set(layer)
+        require(len(layer) == len(distinct) and 16 <= len(distinct) <= min(rows * 16, 512),
+                "invalid per-layer distinct expert IDs")
+        result.append(distinct)
+    return result
+
+
+def target_forwards(r, policy, rows, emitted, whole):
+    widths = r.get("target_forward_rows")
+    actual = r.get("verification_policy")
+    if actual == "plain-q1":
+        require(policy is not None and not r["proposed_ids"] and r.get("accepted") in (0, None)
+                and emitted == rows == 1, "plain-q1 requires one target token and no proposals")
+    else:
+        require(actual in (None, policy), "round verification policy differs from request")
+        if actual is not None:
+            require(r["proposed_ids"], "speculative target verification requires recorded proposals")
+    if widths is not None:
+        require(actual is not None, "target forward widths lack their round verification policy")
+        require(isinstance(widths, list) and widths and all(type(w) is int and w > 0 for w in widths)
+                and sum(widths) == rows, "target forward widths differ from measured verify rows")
+        if actual == "serial-q1":
+            require(widths == [1] * emitted, "serial-q1 must execute one Q1 forward per emitted token")
+        else:
+            require(widths == [rows] and (actual in ("batch", "independent-q1") or rows == 1),
+                    "wrong single-forward verify shape")
+    if r.get("target_forward_count") is not None:
+        n = r["target_forward_count"]
+        require(type(n) is int and 1 <= n <= rows and (widths is None or n == len(widths)),
+                "target forward count differs from measured widths")
+    captured = r.get("target_forward_expert_ids_by_layer")
+    if captured is None:
+        return widths, None, whole
+    require(widths is not None and isinstance(captured, list) and len(captured) == len(widths),
+            "expert IDs do not match the target forwards")
+    forwards = [expert_sets(layers, w) for layers, w in zip(captured, widths)]
+    if whole is not None:
+        require(all(used <= union for f in forwards if f is not None for used, union in zip(f, whole)),
+                "forward expert IDs disagree with round union")
+    if all(f is not None for f in forwards):
+        combined = [set.union(*sets) for sets in zip(*forwards)]
+        require(whole is None or combined == whole, "forward expert IDs disagree with round union")
+        whole = combined
+    return widths, [list(map(len, f)) if f is not None else None for f in forwards], whole
+
+
 def decode_trace(row, s, run):
     """Only the linear DFly2 verify path. Group-wide and process-wide counters cannot populate these fields."""
     require(row.get("schema") == "hy4-rounds-v1" and row.get("instance_id") == run["instance_id"]
@@ -730,16 +1172,43 @@ def decode_trace(row, s, run):
     ids = token_ids(row["output_ids"])
     require(len(ids) == s["completion_tokens"] and (s["output_ids"] is None or s["output_ids"] == ids),
             "trace completion IDs disagree with stream usage or IDs")
+    policy = row.get("verification_policy")
+    if policy is not None:
+        check_verification_policy(row["k"], policy)
+        require(run["service"].get("verification_policy", policy) == policy,
+                "trace verification policy differs from frozen launch")
+    service = run["service"]
+    if policy == "independent-q1":
+        require(service.get("verification_policy") == policy, "independent-q1 needs a matching frozen verifier")
+    for key, value in target_trace_contract(service).items():
+        if key in row:
+            require(type(row[key]) is type(value) and row[key] == value, f"trace {key} differs from frozen target mode")
+    source_bound = (re.fullmatch(r"[^/]+/[1-9][0-9]*/[0-9]+", str(run.get("process_epoch", "")))
+                    and re.fullmatch("[0-9a-f]{64}", str(run.get("launch_argv_sha256", "")))
+                    and service.get("provider") == "sm80-native"
+                    and service.get("name") == "sm80-serve hy4"
+                    and service.get("binary_sha256") == LEGACY_BATCH_BUILD["elf_sha256"]
+                    and run.get("service_sha256") == digest(service))
+    if source_bound:
+        require(policy is None, "legacy batch executable predates the trace verification policy")
+        require(service.get("verification_policy") in (None, "batch" if row["k"] else "plain-q1"),
+                "legacy batch executable disagrees with frozen verification policy")
     if row.get("rounds") is None:
         return ids, None
     prefix = token_ids(row["prefill_output_ids"])
     require(len(prefix) <= 1 and row.get("expert_scope") == "request", "unsupported prefill or expert accounting")
     emitted, rounds = prefix.copy(), []
+    prefill_proposals = row.get("prefill_proposal_count")
+    if prefill_proposals is not None:
+        require(type(prefill_proposals) is int and prefill_proposals in (0, row["k"]), "invalid prefill proposal count")
     for index, r in enumerate(row["rounds"]):
         proposed, committed = token_ids(r["proposed_ids"]), token_ids(r["emitted_ids"])
         accepted = r.get("accepted")
         require(type(r["index"]) is int and r["index"] == index and len(proposed) <= row["k"]
                 and 0 < len(committed) <= len(proposed)+1, "invalid draft round accounting")
+        prepared = r.get("next_proposal_count")
+        if prepared is not None:
+            require(type(prepared) is int and prepared in (0, row["k"]), "invalid next proposal count")
         if accepted is not None:
             require(count(accepted, "accepted proposals") <= len(proposed)
                     and accepted <= len(committed) <= accepted+1 and committed[:accepted] == proposed[:accepted],
@@ -751,16 +1220,9 @@ def decode_trace(row, s, run):
                 "wrong verify width for the linear DFly2 trace")
         # Each of the 41 MoE layers records the actual expert IDs used by this request
         # across all target-verify rows. L0 is dense. DFly2's dense layers are excluded.
-        layers = r.get("expert_ids_by_layer")
-        unions = None
-        if layers is not None:
-            require(isinstance(layers, list) and len(layers) == 41, "expected expert IDs for layers 1..41")
-            unions = []
-            for layer in layers:
-                require(isinstance(layer, list) and all(type(e) is int and 0 <= e < 512 for e in layer)
-                        and len(layer) == len(set(layer)) and 16 <= len(layer) <= min(rows*16, 512),
-                        "invalid per-layer distinct expert IDs")
-                unions.append(len(layer))
+        widths, forward_counts, whole = target_forwards(r, policy, rows, len(committed),
+                                                       expert_sets(r.get("expert_ids_by_layer"), rows))
+        unions = list(map(len, whole)) if whole is not None else None
         group = r.get("group_timing")
         if group is not None:
             members = group["response_ids"]
@@ -770,14 +1232,24 @@ def decode_trace(row, s, run):
             timed(group["elapsed_ms"])
             require(group.get("expert_batch", "unspecified") in ("separate", "fused", "unspecified"),
                     "unknown expert batch scope")
+            if policy in INDEXED_POLICIES:
+                require(len(members) == 2 and group.get("expert_batch") == "separate",
+                        f"{policy} pair must identify two separate expert dispatches")
         rounds.append({"index": index, "proposed": len(proposed), "accepted": accepted,
+                       "verification_policy": r.get("verification_policy"), "target_forward_rows": widths,
+                       "target_forward_count": r.get("target_forward_count"),
+                       "source_bound_verification_policy": ("batch" if proposed else "plain-q1") if source_bound else None,
+                       "target_forward_expert_counts_by_layer": forward_counts,
+                       "next_proposal_count": prepared,
                        "emitted": len(committed), "elapsed_ms": timed(r["elapsed_ms"]) if r.get("elapsed_ms") is not None else None,
                        "group_id": group["group_id"] if group is not None else None,
                        "verify_rows": rows, "distinct_experts_L1_L41": unions,
                        "E_eff": statistics.mean(unions) if unions is not None else None})
         emitted.extend(committed)
     require(emitted == ids, "rounds do not account for the complete emitted ID sequence")
-    return ids, {"rounds": rounds, "prefill_output_tokens": len(prefix),
+    return ids, {"rounds": rounds, "verification_policy": policy, "prefill_output_tokens": len(prefix),
+                 "source_bound_verification_build": LEGACY_BATCH_BUILD if source_bound else None,
+                 "prefill_proposal_count": prefill_proposals,
                  "round_count": len(rounds), "mean_accepted_proposals": mean_field(rounds, "accepted"),
                  "mean_emitted_per_round": mean_field(rounds, "emitted"),
                  "mean_round_ms": mean_field(rounds, "elapsed_ms"),
@@ -809,12 +1281,16 @@ def join_group(groups, rid, r):
     expert_batch = info.get("expert_batch", "unspecified")
     if gid not in groups:
         groups[gid] = {"response_ids": members, "elapsed_ms": elapsed, "seen": set(),
-                       "expert_batch": expert_batch,
+                       "expert_batch": expert_batch, "policies": {},
                        "unions": [set() for _ in range(41)] if expert_batch == "fused" else None}
     group = groups[gid]
     require(group["response_ids"] == members and group["elapsed_ms"] == elapsed and rid not in group["seen"],
             "inconsistent or duplicate grouped verify step")
     require(group["expert_batch"] == expert_batch, "inconsistent expert batch scope")
+    group["policies"][rid] = r.get("verification_policy")
+    policies = set(group["policies"].values())
+    require("independent-q1" not in policies or policies == {"independent-q1"},
+            "independent-q1 cannot share its native verify group with a fallback lane")
     group["seen"].add(rid)
     layers = r.get("expert_ids_by_layer")
     if layers is None:
@@ -828,20 +1304,35 @@ def join_group(groups, rid, r):
         group["unions"] = None
 
 
+def finish_groups(groups):
+    for group in groups.values():
+        group["complete"] = group.pop("seen") == set(group["response_ids"])
+        group.pop("unions")
+        counts = group.get("distinct_experts_L1_L41")
+        group["E_eff"] = statistics.mean(counts) if counts is not None else None
+
+
 def enrich(run, trace_path, reference_path):
     samples = list(sample_iter(run))
     if trace_path:
         by_id = {s["response_id"]: s for s in samples if "response_id" in s}
+        old_parity = {}
+        target_contract = target_trace_contract(run["service"])
         for s in samples:
-            for field in ("trace", "residency", "traced_decode_tok_s", "mean_round_ms", "mean_E_eff", "mean_accepted_proposals"):
+            for field in ("trace", "residency", "traced_decode_tok_s", "mean_round_ms", "mean_E_eff", "mean_accepted_proposals",
+                          "execution_sampling", "sampling_trace_sha256", "target_mode_trace_sha256", "target_mode_complete"):
                 s.pop(field, None)
             if s.get("output_ids_source") == "trace":
+                if run.get("reference_sha256") and s.get("greedy_id_parity") is not None:
+                    old_parity[s["response_id"]] = (s["output_ids_sha256"], s["greedy_id_parity"])
                 s.update(output_ids=None, output_ids_sha256=None, output_ids_sha16=None,
                          output_ids_source=None, greedy_id_parity=None)
         seen, groups = set(), {}
         run.pop("trace_conditions", None)
-        with trace_path.open() as f:
+        trace_hash = hashlib.sha256()
+        with trace_path.open("rb") as f:
             for line in f:
+                trace_hash.update(line)
                 row = json.loads(line)
                 rid = row["response_id"]
                 if rid not in by_id:
@@ -849,29 +1340,49 @@ def enrich(run, trace_path, reference_path):
                 require(rid not in seen, "duplicate response ID in trace")
                 s = by_id[rid]
                 ids, summary = decode_trace(row, s, run)
+                if isinstance(row.get("sampling"), dict):
+                    s["execution_sampling"] = row["sampling"]
                 for r in row.get("rounds") or ():
                     if r.get("group_timing") is not None:
                         join_group(groups, rid, r)
                 s.update(output_ids=ids, output_ids_sha256=ids_digest(ids), trace=summary)
                 s["output_ids_sha16"] = s["output_ids_sha256"][:16]
+                if rid in old_parity and old_parity[rid][0] == s["output_ids_sha256"]:
+                    s["greedy_id_parity"] = old_parity[rid][1]
                 if s.get("output_ids_source") is None:
                     s["output_ids_source"] = "trace"
                 if "residency" in row:
-                    resident = row["residency"]
-                    slot = count(resident["slot"], "resident slot")
-                    start = count(resident["start_ns"], "residency start_ns")
-                    end = count(resident["end_ns"], "residency end_ns")
-                    require(slot < run["service"]["slots"] and start < end
-                            and count(resident["prompt_tokens"], "resident prompt tokens") == s["input_tokens"],
-                            "invalid full-prompt residency interval")
-                    s["residency"] = resident
+                    s["residency"] = checked_residency(row["residency"], s["input_tokens"], run["service"]["slots"])
                 seen.add(rid)
                 if "seed" in row:
                     require(type(row["seed"]) is int and row["seed"] == s["parameters"]["seed"], "trace seed mismatch")
                 if "checkpoint_revision" in row:
                     require(row["checkpoint_revision"] == REVISION, "trace checkpoint mismatch")
                 conditions = {k: row[k] for k in ("timing_scope", "routing_capture_in_timing", "target_math",
-                                                   "arithmetic", "tiled_prefill", "dfly2_arithmetic") if k in row}
+                                                   "arithmetic", "tiled_prefill", "ordered_prefill", "ordered_prefill_pack",
+                                                   "reuse_kv_prefill", "reuse_kv_prefill_pack", "strict_q1", "direct_q1_pack",
+                                                   "dfly2_arithmetic", "nvtx_enabled", "verification_policy") if k in row}
+                if "strict_q1" in conditions or "direct_q1_pack" in conditions:
+                    strict = run["service"].get("strict_q1", False)
+                    require(("strict_q1" not in conditions or conditions["strict_q1"] is strict)
+                            and ("direct_q1_pack" not in conditions or conditions["direct_q1_pack"] == (DIRECT_Q1 if strict else None)),
+                            "trace direct-Q1 mode or pins differ from frozen launch")
+                if not run["service"].get("reuse_kv_prefill"):
+                    require(conditions.get("reuse_kv_prefill", False) is False and conditions.get("reuse_kv_prefill_pack") is None,
+                            "trace reuse KV mode or pack differs from frozen launch")
+                if "ordered_prefill" not in target_contract and (
+                        run["service"].get("ordered_prefill") or "ordered_prefill" in conditions or "ordered_prefill_pack" in conditions):
+                    enabled = run["service"].get("ordered_prefill", False)
+                    require(conditions.get("ordered_prefill") is enabled, "trace ordered_prefill differs from frozen launch")
+                    require(conditions.get("ordered_prefill_pack") == (ORDERED_PREFILL if enabled else None),
+                            "trace ordered prefill pins differ from frozen launch")
+                    if enabled:
+                        require(conditions.get("arithmetic") == "ordered-fidelity" and conditions.get("tiled_prefill") is False,
+                                "ordered prefill trace requires explicit ordered target arithmetic")
+                if "nvtx_enabled" in conditions:
+                    enabled = conditions["nvtx_enabled"]
+                    require(type(enabled) is bool and ("nvtx" not in run["service"] or enabled is run["service"]["nvtx"]),
+                            "trace nvtx_enabled differs from frozen launch")
                 if "dfly2_arithmetic" in conditions:
                     draft_math = conditions["dfly2_arithmetic"]
                     check_dfly2_arithmetic(row["k"], draft_math)
@@ -889,19 +1400,27 @@ def enrich(run, trace_path, reference_path):
                             or tiled is run["service"]["tiled_prefill"]), "trace tiled_prefill differs from frozen launch")
                     require(not tiled or conditions.get("arithmetic") != "ordered-fidelity",
                             "ordered fidelity and tiled prefill are incompatible")
-                require(conditions == run.setdefault("trace_conditions", conditions),
+                common = run.setdefault("trace_conditions", conditions.copy())
+                # Missing optional mode keys on one request leave its own attestation incomplete.
+                # Conflicting values are rejected when each trace joins its frozen service.
+                if target_contract:
+                    s["target_mode_complete"] = trace_has_contract(conditions, target_contract)
+                require({k: v for k, v in common.items() if k not in target_contract}
+                        == {k: v for k, v in conditions.items() if k not in target_contract},
                         "trace instrumentation or target math changed during the run")
+                common.update(conditions)
                 if "routing_capture_in_timing" in conditions and "trace_experts" in run["service"]:
                     require(conditions["routing_capture_in_timing"] is run["service"]["trace_experts"],
                             "trace routing capture differs from frozen launch")
-        for group in groups.values():
-            group["complete"] = group.pop("seen") == set(group["response_ids"])
-            group.pop("unions")
-            counts = group.get("distinct_experts_L1_L41")
-            group["E_eff"] = statistics.mean(counts) if counts is not None else None
+        finish_groups(groups)
         run["decode_groups"] = groups
-        with trace_path.open("rb") as f:
-            run["trace_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
+        run["trace_sha256"] = trace_hash.hexdigest()
+        run["trace_source"] = {"file": str(trace_path), "sha256": run["trace_sha256"], "join_key": "response_id"}
+        for s in samples:
+            if "execution_sampling" in s:
+                s["sampling_trace_sha256"] = run["trace_sha256"]
+            if s.get("target_mode_complete") is True:
+                s["target_mode_trace_sha256"] = run["trace_sha256"]
     if reference_path:
         oracle = read_json(reference_path)
         require(oracle["schema"] == "hy4-greedy-reference-v1" and oracle["checkpoint"] == [MODEL, REVISION]
@@ -926,11 +1445,93 @@ def workload_digest(run, name):
     return digest([run["run_id"], run["service_sha256"], name, run.get("trace_sha256"), samples])
 
 
+def forward_evidence(run, cell, document, policy):
+    """Match observed lane/ticket widths and both ranks to the workload's counter report."""
+    field = INDEXED_POLICIES[policy] + "_coverage"
+    if not any(r.get("verification_policy") == policy for wave in cell["waves"] for s in wave["samples"]
+               for r in (s.get("trace") or {}).get("rounds", [])):
+        return None
+    if not isinstance(document, dict) or any(document.get(key) != run.get(key)
+                                             for key in ("run_id", "service_sha256", "trace_sha256")):
+        return False
+    if policy == "independent-q1":
+        modes = document.get("service_modes") or {}
+        strict = run["service"].get("strict_q1")
+        if (document.get("schema") != "hy4-ceilings-v1" or modes.get("verification_policy") != policy
+                or modes.get("strict_q1") is not strict or modes.get("fidelity") is not True or modes.get("tiled_prefill") is not False
+                or "direct_q1_pack" not in modes or modes["direct_q1_pack"] != (DIRECT_Q1 if strict else None)):
+            return False
+        if run["service"].get("reuse_kv_prefill") and (modes.get("reuse_kv_prefill") is not True
+                or modes.get("reuse_kv_prefill_pack") != REUSE_KV_PREFILL or modes.get("ordered_prefill_pack") != ORDERED_PREFILL):
+            return False
+    source = document.get("physical_source")
+    if not isinstance(source, dict) or source.get("clock_domain") != "common-monotonic-ns" or not source.get("collector"):
+        return False
+    raw = source.get("raw_sources")
+    if not raw or not isinstance(raw, list) or not all(
+            isinstance(ref, dict) and ref.get("file") and re.fullmatch("[a-f0-9]{64}", str(ref.get("sha256", "")))
+            for ref in [source, *raw]):
+        return False
+    physical = document.get("physical_windows")
+    windows = physical.get(cell["spec"]["name"]) if isinstance(physical, dict) else None
+    if not isinstance(windows, list) or len(windows) != len(cell["waves"]):
+        return False
+    by_rep = {}
+    for window in windows:
+        rep = window.get("repetition") if isinstance(window, dict) else None
+        if type(rep) is not int or rep in by_rep or window.get("missing") != []:
+            return False
+        by_rep[rep] = window
+    counters = ("dram_read_bytes", "dram_write_bytes", "l2_read_bytes", "l2_write_bytes")
+    for wave in cell["waves"]:
+        window = by_rep.get(wave["repetition"])
+        if window is None or not isinstance(window.get(field), list):
+            return False
+        if any(not r.get("target_forward_rows") for s in wave["samples"]
+               for r in (s.get("trace") or {}).get("rounds", []) if r.get("verification_policy") == policy):
+            return False
+        expected = {(s["response_id"], r["index"], i, rank, width)
+                    for s in wave["samples"] for r in (s.get("trace") or {}).get("rounds", [])
+                    if r.get("verification_policy") == policy
+                    for i, width in enumerate(r.get("target_forward_rows") or ()) for rank in (0, 1)}
+        seen = set()
+        for record in window[field]:
+            if not isinstance(record, dict):
+                return False
+            captured = record.get("counter_bytes")
+            events = record.get("linked_gpu_events")
+            key = tuple(record.get(f) for f in ("response_id", "round_index", "target_forward_index", "rank", "target_forward_rows"))
+            if (not isinstance(key[0], str) or any(type(v) is not int for v in key[1:]) or key not in expected or key in seen
+                    or type(events) is not int or events < 1 or type(record.get("events_with_all_counters")) is not int
+                    or record["events_with_all_counters"] != events
+                    or not isinstance(captured, dict) or any(type(captured.get(k)) is not int or captured[k] < 0 for k in counters)):
+                return False
+            seen.add(key)
+        if seen != expected:
+            return False
+    return True
+
+
+def serial_forward_evidence(run, cell, document):
+    return forward_evidence(run, cell, document, "serial-q1")
+
+
+def physical_source_matches(report, directory):
+    source = report["physical_source"]
+    try:
+        manifest = directory / source["report_relative_file"]
+        if file_digest(manifest) != source["sha256"]:
+            return False
+        return all(file_digest(manifest.parent / r["file"]) == r["sha256"] for r in source["raw_sources"])
+    except (KeyError, OSError, TypeError):
+        return False
+
+
 def read_metadata(run, path):
     meta = read_json(path)
     require(meta["schema"] == "hy4-measurements-v1" and meta["service_sha256"] == digest(run["service"])
             and meta["run_id"] == run["run_id"], "external measurements belong to another run/configuration")
-    sources = {}
+    sources, physical_verified = {}, {}
 
     def observation(ref):
         artifact = path.parent / ref["file"]
@@ -960,6 +1561,7 @@ def read_metadata(run, path):
     # These must be workload-specific rates or latency floors already derived by a hardware tool.
     # A scalar HBM bandwidth or an assumed expert count is not an application tok/s ceiling.
     ceilings = {}
+    cells = {c["spec"]["name"]: c for c in run["cells"]}
     for name, entry in meta.get("ceilings", {}).items():
         require(name in {c["spec"]["name"] for c in run["cells"]} | {"cold_start_seconds", "warm_start_seconds"},
                 "ceiling for unknown workload")
@@ -978,6 +1580,16 @@ def read_metadata(run, path):
                     "calibration does not identify this observed workload, metric and regime")
             if regime == "sustained_175w":
                 require(calibration.get("power_limit_w") == 175, "missing 175 W sustained calibration")
+            if name in cells and entry["metric"] in ("aggregate_end_to_end_tok_s", "traced_decode_tok_s"):
+                report_path = path.parent / r["file"]
+                document = sources[report_path][1]
+                for policy, prefix in INDEXED_POLICIES.items():
+                    evidence = forward_evidence(run, cells[name], document, policy)
+                    if policy == "independent-q1" and evidence:
+                        if report_path not in physical_verified:
+                            physical_verified[report_path] = physical_source_matches(document, report_path.parent)
+                        evidence = physical_verified[report_path]
+                    r[prefix + "_evidence"] = evidence
             r["value"] = timed(calibration["value"])
         peak, sustained = data["peak"]["value"], data["sustained_175w"]["value"]
         require(peak <= sustained if unit == "s" else peak >= sustained, "peak and sustained calibrations disagree")
@@ -990,6 +1602,38 @@ def six(values, expected):
     if len(values) != expected or expected < MIN_REPS or any(v is None for v in values):
         return None
     return summarize(values)
+
+
+def measured_sampling(sample, run):
+    """The HTTP request records intent. Only the joined execution policy records the support actually used."""
+    policy = sample.get("execution_sampling")
+    if not (isinstance(policy, dict) and run.get("trace_sha256") and sample.get("sampling_trace_sha256") == run["trace_sha256"]):
+        return None, "request-linked effective target sampling policy"
+    expected = sample["parameters"]
+    k = policy.get("target_top_k_effective")
+    if type(k) is not int or not 1 <= k <= VOCAB:
+        return None, "valid effective target top_k"
+    if type(expected.get("top_k")) is not int or expected["top_k"] != -1 or k != VOCAB:
+        return False, "sampled target did not use the full 120832-token vocabulary for top_k=-1"
+    if type(policy.get("top_k_resolved")) is not int:
+        return None, "observed resolved top_k"
+    if policy["top_k_resolved"] != VOCAB:
+        return False, "effective target top_k disagrees with the resolved request"
+    for field, default in (("temperature", None), ("top_p", None), ("repetition_penalty", 1.0),
+                           ("presence_penalty", 0.0), ("frequency_penalty", 0.0)):
+        value = policy.get(field)
+        if type(value) not in (float, int) or not math.isfinite(value):
+            return None, f"observed target {field}"
+        requested = expected.get(field, default)
+        if type(requested) not in (float, int) or not math.isfinite(requested):
+            return None, f"requested target {field}"
+        if not math.isclose(value, requested, rel_tol=1e-6, abs_tol=1e-8):
+            return False, f"effective target {field} differs from the request"
+    if type(policy.get("seed")) is not int:
+        return None, "observed target seed"
+    if policy["seed"] != expected["seed"]:
+        return False, "effective target seed differs from the request"
+    return True, None
 
 
 def summarize_run(run):
@@ -1009,6 +1653,11 @@ def summarize_run(run):
     for cell in run["cells"]:
         spec, waves = cell["spec"], cell["waves"]
         issues, missing = set(), set()
+        service = run["service"]
+        target_contract = target_trace_contract(service)
+        sampled = spec["sampling"] != "greedy"
+        sampling_states, target_ks, draft_ks = [], set(), set()
+        policies, source_policies, forward_histogram = set(), set(), Counter()
         cell_group_ids = set()
         users = {i: [] for i in range(spec["lanes"])}
         if [w["repetition"] for w in waves] != list(range(reps)) or reps < MIN_REPS:
@@ -1021,12 +1670,45 @@ def summarize_run(run):
                 residents = [s.get("residency") for s in w["samples"]]
                 if len(residents) != spec["lanes"] or not all(residents):
                     missing.add("overlapping full-prompt residency on distinct server slots")
-                elif (len({r["slot"] for r in residents}) != spec["lanes"]
-                      or max(r["start_ns"] for r in residents) >= min(r["end_ns"] for r in residents)):
-                    issues.add("full prompts were not simultaneously resident")
+                else:
+                    try:
+                        overlap = residency_overlap(residents, spec["lanes"])
+                        if overlap["all_full_prompts_overlap"] is None:
+                            missing.add("common native full-prompt residency clock")
+                        elif not overlap["all_full_prompts_overlap"]:
+                            issues.add("full prompts were not simultaneously resident")
+                    except ValueError as exc:
+                        issues.add(str(exc))
             for s in w["samples"]:
                 issues.update(s["errors"])
                 users[s["lane"]].append(s)
+                if target_contract and (s.get("target_mode_complete") is not True or not run.get("trace_sha256")
+                        or s.get("target_mode_trace_sha256") != run["trace_sha256"]):
+                    missing.add("request-linked verification policy, target arithmetic and enabled pack pins")
+                if sampled:
+                    verified, reason = measured_sampling(s, run)
+                    canonical = {"temperature": TEMPS[spec["sampling"]], "top_p":1.0, "repetition_penalty":1.0,
+                                 "presence_penalty":0.0, "frequency_penalty":0.0}
+                    if any(s["parameters"].get(key, val) != val for key,val in canonical.items()):
+                        verified, reason = False, "wire parameters differ from the requested workload sampling policy"
+                    sampling_states.append(verified)
+                    if reason:
+                        (missing if verified is None else issues).add(reason)
+                    policy = s.get("execution_sampling") or {}
+                    if run["service"]["k"] and policy:
+                        q = policy.get("draft_top_k_effective")
+                        trace = s.get("trace") or {}
+                        skipped = trace.get("prefill_proposal_count") == 0 and all(
+                            r.get("next_proposal_count") == 0 and r["proposed"] == 0 for r in trace.get("rounds", []))
+                        if not skipped and (type(q) is not int or not 1 <= q <= VOCAB):
+                            missing.add("observed DFly2 draft top_k")
+                        elif skipped and q is not None:
+                            issues.add("trace reports a DFly2 width for a skipped proposal")
+                    elif policy.get("draft_top_k_effective") is not None:
+                        issues.add("plain target trace unexpectedly reports DFly2 sampling")
+                    for field, values in (("target_top_k_effective", target_ks), ("draft_top_k_effective", draft_ks)):
+                        if type(policy.get(field)) is int:
+                            values.add(policy[field])
                 if s.get("output_ids") is None:
                     missing.add("actual generated token IDs")
                 if spec["sampling"] == "greedy" and s.get("greedy_id_parity") is not True:
@@ -1050,6 +1732,26 @@ def summarize_run(run):
                         missing.update(field for field in ("mean_E_eff", "mean_accepted_proposals")
                                        if s[field] is None)
                         for r in rounds:
+                            policy = r.get("verification_policy")
+                            widths = r.get("target_forward_rows")
+                            if policy is not None:
+                                policies.add(policy)
+                            if r.get("source_bound_verification_policy"):
+                                source_policies.add(r["source_bound_verification_policy"])
+                            if widths:
+                                forward_histogram.update(widths)
+                            if ((run["service"].get("verification_policy") or trace.get("verification_policy"))
+                                    and not (widths or r.get("source_bound_verification_policy"))):
+                                missing.add("request-linked target forward widths and verification policy")
+                            if policy == "serial-q1" and widths and len(widths) > 1:
+                                captured = r.get("target_forward_expert_counts_by_layer")
+                                if captured is None or any(f is None for f in captured):
+                                    missing.add("per-forward routed expert unions for serial-q1")
+                            if service.get("verification_policy") == "independent-q1":
+                                if not policy or not widths or r.get("target_forward_count") != 1:
+                                    missing.add("one measured target ticket per independent or fallback round")
+                                if policy == "independent-q1" and not r.get("distinct_experts_L1_L41"):
+                                    missing.add("routed expert unions for the independent target ticket")
                             gid = r.get("group_id")
                             if gid:
                                 cell_group_ids.add(gid)
@@ -1072,8 +1774,18 @@ def summarize_run(run):
         summary[spec["name"]] = {"scheduled_waves": reps, "observed_waves": len(waves),
                                  "workload_sha256": workload_digest(run, spec["name"]),
                                  "observed_verify_groups": len(cell_group_ids),
+                                 "observed_verification_policies": sorted(policies),
+                                 "source_bound_verification_policies": sorted(source_policies),
+                                 "observed_target_forwards_by_row_count": dict(sorted(forward_histogram.items())),
                                  "completed_streams": sum("completion_tokens" in s for ss in users.values() for s in ss),
                                  "aggregate_end_to_end_tok_s": agg, "per_user": per_user,
+                                 "model_card_sampling": {"required": sampled, "requested_top_k": -1 if sampled else None,
+                                     "requested_temperature":TEMPS[spec["sampling"]],
+                                     "model_card_default_temperature":0.9,
+                                     "target_top_k_observed": sorted(target_ks), "draft_top_k_observed": sorted(draft_ks),
+                                     "trace_sha256": run.get("trace_sha256") if sampled else None,
+                                     "target_policy_qualified": all(x is True for x in sampling_states)
+                                         if sampled and len(sampling_states) == reps*spec["lanes"] else None},
                                  "errors": sorted(issues), "missing": sorted(missing),
                                  "measurement_qualified": not issues and not missing}
     run["summary"] = summary
@@ -1084,6 +1796,7 @@ def summarize_run(run):
     run["startup_workload_sha256"] = {name: workload_digest(run, name)
                                      for name in ("cold_start_seconds", "warm_start_seconds")}
     run["ceiling_percent"] = {}
+    run["missing_ceiling_evidence"] = {}
     for name, proof in run.get("measured_ceilings", {}).items():
         if proof.get("workload_sha256") != workload_digest(run, name):
             continue
@@ -1092,6 +1805,12 @@ def summarize_run(run):
             observed = run.get("measurements", {}).get(name, {}).get("value")
         else:
             cell = summary[name]
+            policies = [p for p in INDEXED_POLICIES if p in cell["observed_verification_policies"]
+                        and not all(proof[t].get(INDEXED_POLICIES[p] + "_evidence") is True for t in ("peak", "sustained_175w"))]
+            if metric in ("aggregate_end_to_end_tok_s", "traced_decode_tok_s") and policies:
+                run["missing_ceiling_evidence"][name] = "per-forward physical counter coverage for both ranks of each " + ", ".join(
+                    "serial Q1" if p == "serial-q1" else "independent Q1 ticket" for p in policies)
+                continue
             val = cell.get(metric) if metric == "aggregate_end_to_end_tok_s" else (
                 cell["per_user"][0][metric] if len(cell["per_user"]) == 1 else None)
             observed = val["median"] if val and cell["measurement_qualified"] else None
@@ -1135,6 +1854,8 @@ def collect(args):
     require(not args.output.exists(), "measurement output already exists")
     frozen = read_json(args.service)
     validate_service(frozen, args.k)
+    if args.expect_verification and "verification_policy" in frozen:
+        require(frozen["verification_policy"] == args.expect_verification, "expected verifier differs from frozen service")
     require(not args.base_url or service_url(args.base_url) == frozen["base_url"], "URL differs from frozen service")
     cells = choose_cells(args.profile, args.cells, args.k)
     context, slots, batch = PROFILES[args.profile]
@@ -1142,6 +1863,8 @@ def collect(args):
     require(exact_profile or args.cells, "full profile requires the matching context, slots and batch size")
     codec = Codec(args.tokenizer_dir)
     frozen, instance = attest(frozen, args.pid, args.timeout)
+    if args.expect_verification:
+        require(frozen.get("verification_policy") == args.expect_verification, "expected verifier lacks matching service attestation")
     run = {"schema": SCHEMA, "run_id": uuid.uuid4().hex, "service": frozen, **instance,
            "git": bench_chat.git_state(), "harness_sha256": sha(Path(__file__).read_bytes()), "leg": args.leg,
            "profile": args.profile, "profile_matches": exact_profile, "seed": args.seed, "repetitions": args.repetitions,
@@ -1186,6 +1909,11 @@ def compare(runs):
     require(first["service"] == last["service"], "control service pins changed between flanks")
     require(first.get("trace_conditions", {}) == last.get("trace_conditions", {}),
             "control trace conditions changed between flanks")
+    for name, cell in first["summary"].items():
+        if cell["model_card_sampling"]["required"]:
+            require(name in last["summary"] and cell["model_card_sampling"]["draft_top_k_observed"]
+                    == last["summary"][name]["model_card_sampling"]["draft_top_k_observed"],
+                    "control draft sampling support changed between flanks")
     for r in runs[1:]:
         require(all(r[f] == first[f] for f in ("planned_cells", "seed", "profile", "repetitions", "harness_sha256")),
                 "workload, sampling, repetitions or harness changed between flanks")
@@ -1193,10 +1921,10 @@ def compare(runs):
                     ("k", "provider", "model", "hardware_id", "checkpoint", "tokenizer", "slots", "max_context", "max_batch")),
                 "incomparable model, hardware, k or serving profile")
         require(r.get("reference_sha256") == first.get("reference_sha256"), "greedy oracle changed between flanks")
-        require(all(r["service"].get(f) == first["service"].get(f) for f in ("round_trace", "trace_experts")),
+        require(all(r["service"].get(f) == first["service"].get(f) for f in ("round_trace", "trace_experts", "nvtx", "device_ordinals", "startup_trace")),
                 "trace instrumentation changed between flanks")
         require(all(r.get("trace_conditions", {}).get(f) == first.get("trace_conditions", {}).get(f)
-                    for f in ("timing_scope", "routing_capture_in_timing")), "round timing scope changed between flanks")
+                    for f in ("timing_scope", "routing_capture_in_timing", "nvtx_enabled")), "round timing scope changed between flanks")
 
     def workload(r):
         return [(s["request_sha256"], s["prompt_ids_sha256"], s["lane"], s["cached_tokens"])
@@ -1243,12 +1971,14 @@ FORMATS = """Hy4 service
   Alternatively a dedicated benchmark service may expose that identical frozen
   object under data[0].hy4_benchmark and a stable data[0].instance_id at /v1/models.
   The normal native model listing needs --pid. k is a server setting.
-  PID freezes record --hy4-fidelity and --hy4-tiled-prefill as separate booleans.
+  PID freezes record tiled_prefill, ordered_prefill and effective ordered target fidelity.
+  --hy4-ordered-prefill pins the W8 release and uses both ordered prefill entries at M>1.
   Request traces can attest target arithmetic ("native" or "ordered-fidelity") and
   tiled_prefill independently. dfly2_arithmetic is null at k=0 and defaults to
   "ordered" at k=5. The draft option --dfly2-arithmetic tensor-core is independent
   of target fidelity. The frozen modes identify the launch configuration.
-  DFly2 requires --dfly2-package, --dfly2-manifest-sha256 and --dfly2-cubin.
+  DFly2 requires --dfly2-package, --dfly2-manifest-sha256, --dfly2-cubin and
+  --dfly2-cubin-sha256. The freeze also hashes the adjacent kernel manifest.json.
   --dfly-k or --mtp must agree with the artifact set when supplied. The original
   hy4-replay diagnostic has a 128-token limit. A selected short cell can run there
   with its actual geometry recorded.
@@ -1280,10 +2010,28 @@ Workloads
    "proposed_ids":[...],"accepted":3,"emitted_ids":[...],"elapsed_ms":...,
    "expert_ids_by_layer":[[...], ...]}]}
   Associate the server's actual streaming response ID and prompt-ID digest. The
-  41 arrays contain the union of actually routed expert IDs in L1 through L41 over
+  sampling object reports top_k_resolved, target_top_k_effective and
+  draft_top_k_effective independently, plus effective temperature, top_p,
+  penalties and seed. The HTTP body retains the requested -1. Sampled full-width
+  rows require a measured target width of 120832. Earlier traces retain their
+  throughput observations and omit this qualification.
+  The 41 arrays contain the union of actually routed expert IDs in L1 through L41 over
   this request's verify rows. Keep the original trace as evidence. E_eff is the
   arithmetic mean of those 41 counts within a round. elapsed_ms is the actual
   duration of the complete decode round, including draft, verify and commit.
+  The request and each round record verification_policy (plain-q1, batch,
+  serial-q1 or independent-q1). target_forward_rows records one width per executed forward for
+  that lane. Its sum is verify_rows. A serial-q1 rejection can use just one
+  forward. Five matches plus the bonus use six distinct Q1 forwards. Optional
+  target_forward_expert_ids_by_layer records the 41 layer sets per forward.
+  Whole-round expert unions and shared timings retain their original scope.
+  An independent-q1 lane submits one ordered target ticket for one to six rows.
+  Operator shapes and weight passes require separate physical evidence. strict_q1
+  identifies an independently enabled arithmetic mode and direct_q1_pack binds
+  its manifest and cubin digests. A disabled strict mode carries an explicit null pack.
+  Historical W8 receipts tied to its frozen process and release ELF can
+  identify one forward per lane from the archived implementation and verify_rows.
+  The separate source_bound_verification_policy field records that provenance.
   If elapsed_ms, accepted or expert_ids_by_layer is unavailable, omit it. Its
   metric remains null. An IDs-only trace can omit rounds and prefill_output_ids.
   The final round may be cut
@@ -1294,7 +2042,7 @@ Workloads
   independently dispatched requests. Only expert_batch="fused" on a genuinely
   shared MoE launch permits combining the members' expert sets.
   A multi-slot capacity check also needs a residency object per request with slot,
-  prompt_tokens, start_ns and end_ns on the same server monotonic clock. It describes
+  prompt_tokens, start_ns, end_ns and clock="monotonic_ns_since_trace_open". It describes
   the interval the entire prefilled prompt was resident on its assigned slot.
   Unrecognized trace formats cannot qualify. No global counter or SSE chunk count is substituted.
 
@@ -1320,6 +2068,11 @@ Workloads
   metric, regime (peak or sustained_175w), and workload_sha256 from the measured
   cell summary or startup_workload_sha256. A sustained record also needs
   power_limit_w = 175. Bind the calibration after joining the actual trace.
+  For serial Q1 decode, both referenced reports must contain physical_windows
+  for that cell with serial_forward_coverage for every observed forward and
+  rank, matched CUDA launches and complete physical byte counters. The report
+  also identifies the run, service, trace and original counter export digests. Partial
+  coverage retains the measured request rates and omits the ceiling percentage.
   Point to actual tool output. Each ceiling must measure or derive the floor for
   this exact workload and observed routing, bytes/shape, device grouping, and power.
   Never supply raw GB/s as tok/s. The client cannot independently calibrate hardware.
@@ -1336,18 +2089,24 @@ def main(argv=None):
     mode.add_argument("--compare", type=Path, nargs=3, metavar=("BEFORE", "CANDIDATE", "AFTER"))
     mode.add_argument("--formats", action="store_true")
     mode.add_argument("--prepare", metavar="CELL", help="emit one exact prompt for a CPU-side reference capture")
+    mode.add_argument("--phase2-plan", choices=PHASE2_CASES, help="write one frozen Phase 2 request wave offline")
+    mode.add_argument("--phase2-check", type=Path, metavar="PLAN_JSON", help="check a captured Phase 2 wave offline")
+    parser.add_argument("--streams-dir", type=Path, help="directory containing barrier.json and per-lane SSE/JSON receipts")
+    parser.add_argument("--process", type=Path, help="native PID attestation capture/process.json")
     parser.add_argument("--base-url", help="explicit dedicated loopback /v1 URL for --freeze-pid")
     parser.add_argument("--service", type=Path, help="frozen Hy4 service JSON")
     parser.add_argument("--pid", type=bench_chat.positive_int)
     parser.add_argument("--tokenizer-dir", type=Path)
     parser.add_argument("--profile", choices=PROFILES)
     parser.add_argument("--k", type=int, choices=(0, 5))
+    parser.add_argument("--expect-verification", choices=(*VERIFICATION_POLICIES[0], *VERIFICATION_POLICIES[5]),
+                        help="require this attested service verifier before prompts, or select it in the dry plan")
     parser.add_argument("--leg", choices=LEGS)
     parser.add_argument("--cells")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--rep", type=int, default=0, help="zero-based repetition for --prepare")
     parser.add_argument("--lane", type=int, default=0, help="zero-based user for --prepare")
-    parser.add_argument("--repetitions", type=int, default=MIN_REPS)
+    parser.add_argument("--repetitions", type=int, help="minimum six for measurements, one for a Phase 2 smoke")
     parser.add_argument("--timeout", type=bench_chat.positive_float, default=600)
     parser.add_argument("--trace", type=Path)
     parser.add_argument("--reference", type=Path)
@@ -1355,9 +2114,36 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     try:
-        require(args.repetitions >= MIN_REPS and 0 <= args.seed <= 2**31, "need at least six repetitions and a nonnegative seed")
+        if args.expect_verification:
+            require(args.execute or not any((args.freeze_pid, args.analyze, args.compare, args.formats, args.prepare)),
+                    "--expect-verification applies to collection and dry plans")
+            if args.k is not None:
+                check_verification_policy(args.k, args.expect_verification)
+        require(0 <= args.seed <= 2**31, "expected a benchmark seed between 0 and 2**31")
+        if args.phase2_check or args.phase2_plan:
+            require(args.repetitions in (None, 1), "a Phase 2 smoke is exactly one wave")
+        else:
+            args.repetitions = MIN_REPS if args.repetitions is None else args.repetitions
+            require(args.repetitions >= MIN_REPS, "need at least six independent repetitions")
         if args.formats:
             print(FORMATS)
+        elif args.phase2_check:
+            require(args.streams_dir and args.process and args.trace, "--phase2-check needs --streams-dir, --process and --trace")
+            if args.output:
+                inputs = [args.phase2_check, args.process, args.trace, args.streams_dir / "barrier.json",
+                          *args.streams_dir.glob("lane-*.sse"), *args.streams_dir.glob("lane-*.json")]
+                require(args.output.resolve() not in {p.resolve() for p in inputs}, "preserve the original Phase 2 receipts")
+            result = phase2_check(args.phase2_check, args.streams_dir, args.process, args.trace, args.expect_verification)
+            write_json(args.output, result)
+            return int(not result["smoke_passed"])
+        elif args.phase2_plan:
+            require(args.tokenizer_dir and args.k is not None, "--phase2-plan needs --tokenizer-dir and --k")
+            require(not any((args.pid, args.base_url, args.service, args.cells, args.profile, args.leg)),
+                    "Phase 2 plans use the profile and wave named by --phase2-plan")
+            plan = phase2_plan(args.phase2_plan, args.k, Codec(args.tokenizer_dir), args.seed)
+            if args.expect_verification:
+                plan["expected_verification_policy"] = args.expect_verification
+            write_json(args.output, plan)
         elif args.prepare:
             require(args.profile and args.tokenizer_dir, "--prepare needs --profile and --tokenizer-dir")
             k = args.k or 0
@@ -1383,6 +2169,8 @@ def main(argv=None):
         elif args.analyze:
             run = read_json(args.analyze)
             require(run.get("schema") == SCHEMA and run.get("completed_at_utc"), "incomplete raw Hy4 receipt")
+            validate_service(run["service"], run["service"]["k"])
+            require(run["service_sha256"] == digest(run["service"]), "frozen service digest differs")
             require(not args.output or args.output.resolve() != args.analyze.resolve(), "preserve the original raw receipt")
             enrich(run, args.trace, args.reference)
             if args.metadata:
@@ -1396,11 +2184,15 @@ def main(argv=None):
             return collect(args)
         else:
             require(not args.cells or args.profile, "select a profile with --cells")
-            plan = {p: [asdict(c) for c in choose_cells(p, args.cells, args.k or 0)]
+            ks = [k for k, policies in VERIFICATION_POLICIES.items() if (args.k is None or args.k == k)
+                  and (not args.expect_verification or args.expect_verification in policies)]
+            plan = {p: [asdict(c) for c in choose_cells(p, args.cells, ks[0])]
                     for p in ([args.profile] if args.profile else PROFILES)}
             write_json(args.output, {"dry_run": True, "checkpoint": [MODEL, REVISION],
                                      "tokenizer": [TOKENIZER, TOKENIZER_REV], "profiles": PROFILES,
-                                     "k": [0, 5] if args.k is None else [args.k], "temperatures": TEMPS,
+                                     "k": ks, "temperatures": TEMPS,
+                                     "verification_policies_by_k": {k: [args.expect_verification] if args.expect_verification
+                                                                    else list(VERIFICATION_POLICIES[k]) for k in ks},
                                      "headroom": "Full contexts reserve max_tokens plus 4 verify positions at k=5. Full cold/warm cells use 60 output tokens at k=5 and 64 at k=0.",
                                      "repetitions": args.repetitions, "seed": args.seed, "cells": plan})
     except (KeyError, IndexError, ValueError, TypeError, OSError, ImportError,
