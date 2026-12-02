@@ -612,3 +612,6 @@ fn queue_proposal_trace(
     );
     sizes
 }
+
+#[path = "kv_projection_test.rs"]
+mod kv_projection_test;

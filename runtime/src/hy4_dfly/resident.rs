@@ -378,6 +378,8 @@ pub struct ResidentDfly<'ctx> {
     scratch: Scratch<'ctx>,
     embeddings: Embeddings<'ctx>,
     inverse: DeviceBuffer<'ctx, f32>,
+    #[cfg(test)]
+    kv_projection: Option<kv_projection::Candidate<'ctx>>,
 }
 
 impl<'c> ResidentDfly<'c> {
@@ -500,6 +502,8 @@ impl<'c> ResidentDfly<'c> {
             scratch: Scratch::new(ctx)?,
             embeddings,
             inverse: upload(ctx, stream, &inverse)?,
+            #[cfg(test)]
+            kv_projection: None,
         })
     }
 
@@ -695,7 +699,17 @@ impl<'c> DeviceRun<'_, 'c> {
         let name = format!("{key}.weight");
         let weights = &self.model.params;
         let w = match weights.get(&name) {
-            Some(Parameter::Bf16(w)) => w,
+            Some(Parameter::Bf16(w)) => {
+                #[cfg(test)]
+                if self.model.backend == Backend::CudaOrdered
+                    && let Some(candidate) = &self.model.kv_projection
+                    && let Some(layer) = key.strip_suffix(".self_attn.kv_b_proj")
+                    && kv_projection::eligible([m, n, k])
+                {
+                    return candidate.project(self, layer, x, w, out, m);
+                }
+                w
+            }
             Some(Parameter::Codes(codes)) => {
                 let dst = &self.model.scratch.dequant;
                 if dst.len() < n * k {
@@ -1327,6 +1341,10 @@ impl<'c> DeviceRun<'_, 'c> {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "kv_projection.rs"]
+mod kv_projection;
 
 fn wide_ends(header: &[u64], k: usize) -> Result<[usize; SLOTS], String> {
     let mut ends = [0usize; SLOTS];
