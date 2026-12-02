@@ -64,12 +64,12 @@ def chain(host, layer_ids, projections, a, *, logical=True, gate_only=False):
     return dict(gate=gate, up=up, act=act, down=down, reduce=result)
 
 
-def run_host(binary, root, specs):
+def run_host(binary, root, specs, pack32=False):
     import torch
 
     torch.set_num_threads(3)
     lib = C.CDLL(str(binary.resolve()))
-    host = lib.ordered_expert_host
+    host = lib.singleton_pack32_host if pack32 else lib.ordered_expert_host
     host.argtypes = [C.c_void_p] * 7 + [C.c_int, C.c_int]
     host.restype = None
     for layer in sorted({s["layer"] for s in specs}):

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ordered.cuh"
+#include "singleton_pack32.cuh"
 #include <cmath>
 #include <cstring>
 
@@ -39,6 +40,22 @@ struct Host {
                     std::fma(from_bf(x[1]), from_bf(to_bf(odd)), acc));
   }
 };
+
+struct Pack32Host : Host {
+  static uint32_t load_scales(const uint8_t* s) {
+    uint32_t word;
+    std::memcpy(&word, s, sizeof(word));
+    return word;
+  }
+
+  static float finite_ue4m3(unsigned code) {
+    if (code < 8) return float(code) * 0x1p-9f;
+    const uint32_t word = (code + 960) << 20;
+    float value;
+    std::memcpy(&value, &word, sizeof(value));
+    return value;
+  }
+};
 }
 
 extern "C" void ordered_expert_host(
@@ -65,6 +82,40 @@ extern "C" void ordered_expert_host(
           acc = matrix.segment(row, 0) + matrix.segment(row, 1);
         }
         out[pair * latent + n] = to_bf(acc);
+      }
+    }
+  }
+}
+
+extern "C" void singleton_pack32_host(
+    const uint16_t* x, const uint32_t* w, const uint8_t* s, const float* g, const int* ids,
+    const int* counts, uint16_t* out, int top, int pairs) {
+  #pragma omp parallel for schedule(dynamic, 1)
+  for (int pair = 0; pair < pairs; ++pair) {
+    const int e = ids[pair];
+    if (counts[e] != 1) continue;
+    const auto* row = top == 1 ? x + pair * latent : x;
+    for (int tile = 0; tile < latent / pack32_tile; ++tile) {
+      for (int warp = 0; warp < threads / 32; ++warp) {
+        Pack32Sums partial[32];
+        for (int lane = 0; lane < 32; ++lane)
+          partial[lane] = pack32_dot<Pack32Host>(row, w + size_t(e) * latent * latent / 8,
+                                                 s + size_t(e) * latent * latent / 16,
+                                                 g[2 * e], Pack32Lane(tile, warp, lane));
+        for (int lane = 0; lane < 4; ++lane) {
+          const Pack32Lane layout(tile, warp, lane);
+          auto finish = [&](float Pack32Sums::*first, float Pack32Sums::*second) {
+            float p[4];
+            for (int k = 0; k < 4; ++k) {
+              const int i = lane + 4 * k;
+              p[k] = (partial[i].*first + partial[i + 16].*first)
+                   + (partial[i].*second + partial[i + 16].*second);
+            }
+            return to_bf((p[0] + p[1]) + (p[2] + p[3]));
+          };
+          out[pair * latent + layout.n] = finish(&Pack32Sums::lo0, &Pack32Sums::lo8);
+          out[pair * latent + layout.n + 8] = finish(&Pack32Sums::hi0, &Pack32Sums::hi8);
+        }
       }
     }
   }

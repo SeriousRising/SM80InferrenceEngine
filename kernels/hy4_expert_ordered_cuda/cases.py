@@ -26,6 +26,7 @@ PINS = {
     "repack": "e329ff881ab4f4191288a7e97a690a0bc4bf61bc3111f094acefcce2caa6f828",
 }
 SYMBOL = "hy4_ordered_expert_n64_v1"
+PACK32_SYMBOL = "hy4_singleton_expert_pack32_v1"
 W, TOP, E, CHUNK = 1536, 16, 512, 96
 PROJECTIONS = ("gate", "up", "down")
 GOLD = ("gate", "up", "act", "down", "reduce")

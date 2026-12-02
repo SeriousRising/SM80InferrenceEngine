@@ -3,10 +3,11 @@ import ctypes as C
 import json
 import math
 import statistics
+from time import perf_counter_ns
 
 import numpy as np
 
-from cases import CANARY, E, GOLD, GUARD, RESIDUAL_NAMES, SYMBOL, TOP, W, exact, load_layer
+from cases import CANARY, E, GOLD, GUARD, PACK32_SYMBOL, RESIDUAL_NAMES, SYMBOL, TOP, W, exact, load_layer
 from kernels.hy4_prefill_cuda.w9 import event_pair
 from tools.test_hy4_mla_device import Device
 
@@ -76,7 +77,7 @@ def device_planes(dev, root, layer):
     return resident
 
 
-def measure(dev, events, jobs, warmup, repeat, outputs):
+def measure(dev, events, jobs, warmup, repeat, outputs, *, host_time=False):
     begin, end = events
     order = tuple(jobs)
     warmups, pairs = [], []
@@ -85,12 +86,16 @@ def measure(dev, events, jobs, warmup, repeat, outputs):
     for i in range(warmup + repeat):
         turn = order if (i + dev.ordinal) % 2 == 0 else order[::-1]
         pair = dict(order=turn, ms={}, readbacks={})
+        if host_time:
+            pair["host_ns"] = {}
         (warmups if i < warmup else pairs).append(pair)
         for name in turn:
             stage = "initialize output"
             try:
                 for _, buffer, _, poison in prepared:
                     buffer.write(poison)
+                if host_time:
+                    start_ns = perf_counter_ns()
                 stage = "record start"
                 dev.driver.check(dev.lib.cuEventRecord(begin, None))
                 stage = "submit kernels"
@@ -98,8 +103,12 @@ def measure(dev, events, jobs, warmup, repeat, outputs):
                     run()
                 stage = "record end"
                 dev.driver.check(dev.lib.cuEventRecord(end, None))
+                if host_time:
+                    host = pair["host_ns"][name] = dict(enqueue=perf_counter_ns() - start_ns)
                 stage = "synchronize"
                 dev.driver.check(dev.lib.cuEventSynchronize(end))
+                if host_time:
+                    host["synchronized"] = perf_counter_ns() - start_ns
                 stage = "elapsed time"
                 elapsed = C.c_float()
                 dev.driver.check(dev.lib.cuEventElapsedTime(C.byref(elapsed), begin, end))
@@ -146,7 +155,7 @@ def residual_jobs(dev, weights, a, reduced):
     )
 
 
-def run_case(dev, events, spec, planes, a, warmup, repeat, residual_weights=None):
+def run_case(dev, events, spec, planes, a, warmup, repeat, residual_weights=None, *, pack32=False):
     active = {}
     inputs = ["pre", "ids", "weights"]
     prefix = "prefix_ids" in a
@@ -170,6 +179,8 @@ def run_case(dev, events, spec, planes, a, warmup, repeat, residual_weights=None
         count_ids = np.concatenate((a["prefix_ids"].ravel(), count_ids))
     count_jobs.append(launch(dev, "hy4_fidelity_counts", 1, 1, ptr["ids"], counts.ptr, pairs, int(prefix)))
     expected_counts = np.minimum(np.bincount(count_ids, minlength=E), 2).astype("i4")
+    if pack32 and (prefix or rows != 1 or pairs != TOP or not np.all(expected_counts[count_ids] == 1)):
+        raise ValueError("pack32 requires one row with no prior expert hits")
     jobs = {}
     fixed_act = Guarded(dev, a["act"].shape, a["act"].dtype) if repeat else None
     if fixed_act is not None:
@@ -178,9 +189,15 @@ def run_case(dev, events, spec, planes, a, warmup, repeat, residual_weights=None
                         ptr["gate"], pairs * W, 1)
     reduce = launch(dev, "hy4_reduce", (rows * W + 255) // 256, 1,
                     ptr["up"], ptr["weights"], ptr["reduce"], rows)
+    if pack32 and repeat:
+        fixed_down = Guarded(dev, a["down"].shape, a["down"].dtype)
+        fixed_down.write(a["down"])
+        fixed_reduce = launch(dev, "hy4_reduce", (rows * W + 255) // 256, 1,
+                              fixed_down.ptr, ptr["weights"], ptr["reduce"], rows)
     finish = residual_jobs(dev, residual_weights, a, ptr["reduce"]) if spec.get("residual") else ()
     checks, control = {}, {}
-    for kind, symbol, tile in (("control", "hy4_fidelity_expert", 32), ("candidate", SYMBOL, 64)):
+    candidate = (PACK32_SYMBOL, 32) if pack32 else (SYMBOL, 64)
+    for kind, symbol, tile in (("control", "hy4_fidelity_expert", 32), ("candidate", *candidate)):
         def project(name, x, dst, top):
             return launch(dev, symbol, W // tile, pairs, x, *(buf.ptr for buf in planes[name]),
                           ptr["ids"], counts.ptr, dst, top)
@@ -212,6 +229,9 @@ def run_case(dev, events, spec, planes, a, warmup, repeat, residual_weights=None
         jobs[kind] = {"routed": run, "gate_full_grid": [gate], "up_full_grid": [up]}
         if fixed_act is not None:
             jobs[kind]["down_full_grid"] = [project("down", fixed_act.ptr, ptr["up"], 1)]
+        if pack32 and repeat:
+            jobs[kind]["reduce_full_grid"] = [fixed_reduce]
+            jobs[kind]["routed_residual"] = [*run, *(submit for _, submit, _ in finish)]
 
     times = {}
     passed = all(r["different"] == 0 for scope in checks.values() for r in scope.values())
@@ -225,12 +245,20 @@ def run_case(dev, events, spec, planes, a, warmup, repeat, residual_weights=None
             "up_full_grid": [("up", active["up"], a["up"])],
             "down_full_grid": [("down", active["up"], a["down"])],
         }
+        if pack32:
+            outputs["routed"].append(("counts", counts, expected_counts))
+            outputs["reduce_full_grid"] = [("reduce", active["reduce"], a["reduce"])]
+            outputs["routed_residual"] = outputs["routed"] + [
+                (name, buf, a[name]) for name, _, buf in finish if name != "joined"
+            ]
         for scope in jobs["control"]:
             times[scope] = measure(dev, events, {k: v[scope] for k, v in jobs.items()},
-                                   warmup, repeat, outputs[scope])
+                                   warmup, repeat, outputs[scope], host_time=pack32)
             if not times[scope]["passed"]:
                 return dict(spec, checks=checks, events=times, passed=False)
         exact(fixed_act.read("frozen down input"), a["act"], "frozen down input unchanged")
+        if pack32:
+            exact(fixed_down.read("frozen reduce input"), a["down"], "frozen reduce input unchanged")
     for name in inputs:
         exact(active[name].read(name), a[name], name + " unchanged")
     for name, buffers in planes.items():
@@ -240,11 +268,12 @@ def run_case(dev, events, spec, planes, a, warmup, repeat, residual_weights=None
 
 
 def run_gpu(args, specs, control_names, control_manifest_sha256):
+    symbol = PACK32_SYMBOL if args.singleton_pack32 else SYMBOL
     pins = {args.control: control_manifest_sha256, args.release / "candidate": args.candidate_sha256}
     if args.residual_pack:
         pins[args.residual_pack] = args.residual_sha256
     dev = Device(args.device, args.control, manifest_pins=pins)
-    dev.packs = [(args.control, control_names), (args.release / "candidate", (SYMBOL,))]
+    dev.packs = [(args.control, control_names), (args.release / "candidate", (symbol,))]
     if args.residual_pack:
         dev.packs.append((args.residual_pack, RESIDUAL_NAMES))
     with dev, event_pair(dev) as events:
@@ -253,7 +282,7 @@ def run_gpu(args, specs, control_names, control_manifest_sha256):
         pci = C.create_string_buffer(32)
         dev.driver.check(lib.cuDeviceGetPCIBusId(pci, len(pci), dev.device))
         resources = {}
-        for name in ("hy4_fidelity_expert", SYMBOL):
+        for name in ("hy4_fidelity_expert", symbol):
             spec, fn = dev.functions[name]
             observed = dict(registers=dev.driver.num_registers(fn),
                             smem_bytes=dev.driver.func_attribute(fn, 1),
@@ -269,6 +298,13 @@ def run_gpu(args, specs, control_names, control_manifest_sha256):
         if args.residual_pack:
             header.update(residual_manifest_sha256=args.residual_sha256,
                           l2_bytes=dev.driver.device_attribute(dev.device, 38))
+        if args.singleton_pack32:
+            header["timing"] = dict(
+                cuda_events="same default stream, start before first kernel and end after last",
+                host_enqueue="monotonic nanoseconds, before start event record through end event record",
+                host_synchronized="monotonic nanoseconds, before start event record through end event sync",
+                excluded="initialization, poison writes, BF16 and guard readbacks",
+            )
         print(json.dumps(header), flush=True)
         failed = []
         for layer in sorted({s["layer"] for s in specs}):
@@ -285,7 +321,8 @@ def run_gpu(args, specs, control_names, control_manifest_sha256):
                         if spec.get("residual"):
                             exact(a["ids"], np.asarray([spec["selected_ids"]], "i4"), "selected expert IDs")
                             repeat = args.repeat
-                        result = run_case(dev, events, spec, weight, a, args.warmup, repeat, residual_weights)
+                        result = run_case(dev, events, spec, weight, a, args.warmup, repeat, residual_weights,
+                                          pack32=args.singleton_pack32)
                         print(json.dumps(result), flush=True)
                     if not result["passed"]:
                         failed.append(spec["name"])

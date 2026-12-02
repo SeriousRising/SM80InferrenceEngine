@@ -30,3 +30,14 @@ The private operator bundle includes the portable runner, the pinned W9 cubins, 
 Both implementations run the W9 hit-count, SwiGLU and weighted-reduce kernels. The gate checks all five routed stages against the eager words and reports control-versus-candidate differences separately. It verifies guarded input and output boundaries, original expert indexing and saturation of logical hit counts. The first and last expert in each packed layer also pass through the released CUDA repack and scale permutation and compare byte-for-byte with the supplied matrices.
 
 The timing jobs bracket the complete count, gate, up, SwiGLU, down and reduction sequence. They also bracket each full projection grid separately. Each pair changes implementation order, with the initial order reversed on the second card. A projection-only down interval uses the frozen activation. The timers exclude host loading, router, shared projections and final norm. CUDA parity and timing receipts require an operator run.
+
+## Singleton Marlin experiment
+
+`gate.py --singleton-pack32` selects `hy4_singleton_expert_pack32_v1` in the isolated gate.
+It requires one logical row, 16 distinct routed experts, and the residual fixtures.
+Build with `--build` or compare all eight BF16 stages on CPU with `--host`.
+The default release directory is `.local/hy4-moe/singleton-pack32-sm80-v1`.
+
+The kernel owns four Marlin word groups per CTA. A lane keeps four independent W9 partial sums across K. It consumes two K pairs for two output columns from each packed word. The final shuffle reduces each output in W9's order. The preflight and count checks constrain the experiment to singleton arithmetic.
+
+With events enabled, the gate times the routed chain, each projection, reduction from frozen down output, and the routed chain through residual output. The full routed scopes check counts and all BF16 buffers that survive the in-place chain. The individual intervals check gate and up separately, and the parity pass checks the intermediate joined output. Host intervals capture event and kernel submission and end-event synchronization on the host's monotonic clock.
