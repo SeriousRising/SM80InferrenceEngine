@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import datetime
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 from stage_hy4_packed_consumer_native import R2, stage
@@ -257,6 +258,12 @@ def stage_components(base, plan, out):
     write(component / "inventory.json", {p.relative_to(component).as_posix(): digest(p)
                                         for p in sorted(component.rglob("*")) if p.is_file()})
     seal = digest(component / "inventory.json")
+    preflights = {}
+    for series in plan["selections"]:
+        stdout = subprocess.check_output([sys.executable, "-B", str(payload / "run_packed_wide.py"),
+                                          "--bundle", str(component), "--seal", seal, "--series", series])
+        preflights[series] = bench.sha(stdout)
+    write(payload / "wide-preflight-sha256.json", preflights)
     write(payload / "jobs.json", dict(schema="hy4-w22-qualification/v1", series={
         series: dict(group="cuts", rows=[job_for(series, wide_seal=seal)], min_pause=WIDE_CAP + RESTORE)
         for series in plan["selections"]}))

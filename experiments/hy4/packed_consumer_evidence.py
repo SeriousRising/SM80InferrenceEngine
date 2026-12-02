@@ -101,6 +101,11 @@ def replay(archive, incumbent, *, extension_payload=None, wide_series=None):
             component = extension_payload / "packed-consumer"
             plan = read(component / "wide-plan.json")
             points = plan["selections"][series]["points"]
+            seals = extension_payload / "wide-preflight-sha256.json"
+            inventory = read(extension_payload / "inventory.json")
+            require(digest(seals) == inventory[seals.name]["sha256"]
+                    and digest(dry) == read(seals)[series],
+                    "wide component preflight differs from the sealed binaries and causal geometry")
             preflight = read_rows(dry)
             require(preflight[0]["inventory_sha256"] == digest(component / "inventory.json")
                     and raw[0] == (preflight[0] | {"mode": "cuda"})

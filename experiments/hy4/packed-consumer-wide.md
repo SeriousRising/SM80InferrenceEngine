@@ -12,6 +12,8 @@ The nine-cut archive adds DSA and SWA at past 0, 960 and 4,032, plus DSA at 8,19
 
 ## Component qualification
 
+Staging replays each series on the CPU and seals its full preflight. Acquisition replay verifies that digest before accepting the binary header, per-row visible counts, slab unions and stripe geometry for either card.
+
 The plan binds each new case to an exact past position, query width and head kind from the frozen request. The slab and final-stripe calculation is checked against the archived rank traces and replayed launches. DSA uses synthetic common and per-row spread selections, reversed page IDs, rank-local page strides and poisoned inactive buffers. Before 2,048 visible keys all earlier groups are compulsory and both DSA patterns select the same keys. SWA uses the deterministic wrapped ring. The W12 map and projection, aliased output, CUDA stream and graph timing primitives come from the original packed replay. The cubins retain their release digests.
 
 Each exact case checks raw output and compares six alternating pairs after two warmups. The replay requires both physical cards, the joined W22 acquisition and authenticated handback, and matching raw output hashes for every timing. Promotion requires six wins and disjoint ranges for each stripe, the stripe-summed consumer, and map through consumer on both cards and every applicable pattern. A word mismatch records the failed card and retains the rejected raw files outside the verified inventory. A failed, slower, or missing comparison cannot qualify that head kind. The other head kind can qualify independently.

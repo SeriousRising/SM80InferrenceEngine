@@ -82,6 +82,39 @@ class WidePackedTests(unittest.TestCase):
         self.assertEqual([x["verdict"] for x in report["points"][0]["checks"]], ["win", "win", "win", "miss"])
         self.assertEqual(receipt["geometry"], [dict(past=4096, rows=64, heads=[64])])
 
+    @unittest.skipUnless(find_spec("numpy"), "NumPy required by component replay")
+    def test_matching_corrupt_logs_cannot_replace_the_sealed_preflight(self):
+        from stage_hy4_packed_wide import replay
+
+        series = "packed-wide-10"
+        with TemporaryDirectory() as temporary:
+            archive = Path(temporary)
+            run, payload = archive / "run", archive / "payload"
+            run.mkdir()
+            component = payload / "packed-consumer"
+            component.mkdir(parents=True)
+            point = dict(case="cut-13120-p64-swa", past=13120, rows=64, heads=64)
+            (component / "wide-plan.json").write_text(json.dumps({"selections": {series: {"points": [point]}}}))
+            (component / "inventory.json").write_text("{}")
+            header = dict(mode="dry", inventory_sha256=sha256(b"{}").hexdigest(),
+                          binaries={"packed": {"registers_per_thread": 30}})
+            shape = point | dict(archived_w22_stage_medians_ms=None, slabs=[{"visible": [512] * 64}])
+            footer = dict(complete=True, device_executed=False, cases=1)
+            dry = run / "packed-consumer-preflight.log"
+            def emit(path, records):
+                path.write_text("".join(json.dumps(record) + "\n" for record in records))
+            emit(dry, [header, shape, footer])
+            seals = payload / "wide-preflight-sha256.json"
+            seals.write_text(json.dumps({series: sha256(dry.read_bytes()).hexdigest()}))
+            (payload / "inventory.json").write_text(json.dumps({
+                seals.name: {"sha256": sha256(seals.read_bytes()).hexdigest()}}))
+            for bad_header, bad_shape in ((header | {"binaries": {}}, shape),
+                                          (header, shape | {"slabs": [{"visible": [0] * 64}]})):
+                emit(dry, [bad_header, bad_shape, footer])
+                emit(run / "packed-consumer.log", [bad_header | {"mode": "cuda"}, bad_shape])
+                with self.assertRaisesRegex(ValueError, "sealed binaries and causal geometry"):
+                    replay(archive, {}, extension_payload=payload, wide_series=series)
+
     def test_rejected_words_stay_out_of_the_verified_case_log(self):
         from verify_hy4_packed_consumer import verify
 
