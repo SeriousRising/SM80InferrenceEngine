@@ -253,7 +253,8 @@ def execute(args, variant=PROJECT32, *, probe=None):
         for name,a,stages in fixtures(w8,args.dense,args.case):
             with dev.scope():
                 try:
-                    report = run_case(dev,events,release,traced_consumer,a,stages,args.warmup,args.repeat)
+                    report = run_case(dev, events, release, traced_consumer, a, stages,
+                                      args.warmup, args.repeat, variant)
                 except ValueError as exc:
                     report = dict(passed=False,error=str(exc))
             result["cases"][name] = report

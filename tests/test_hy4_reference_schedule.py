@@ -52,6 +52,47 @@ class ScheduleReference(unittest.TestCase):
         return fixture, target, ScheduledTarget(target)
 
     @pinned_cpu_imports
+    def test_normal_chunk_and_q1_against_resident_hf_with_full_ngram_history(self):
+        import torch
+        from transformers.cache_utils import DynamicCache
+        from hy4_reference_schedule import NormalTarget
+        from unittest.mock import patch
+
+        with torch.inference_mode():
+            f, target, _ = self.fixture()
+            runner = NormalTarget(target)
+            prompt = [4, 10, 0, 9] * 16 + [11, 7, 31]
+            ref_cache = DynamicCache(config=f.model.config)
+            ref_ids, prior = [], None
+            query = prompt[:64]
+            for i in range(4):
+                emit = i > 0
+                ref_ids.extend(query)
+                ids = torch.tensor([query])
+                ngrams = f.model.build_ngram_tokens(torch.tensor([ref_ids]), None)[:, -len(query):]
+                hidden = f.model(input_ids=ids, ngram_tokens=ngrams, engram_mask=ids != 0,
+                                 cache=ref_cache, use_cache=True).last_hidden_state
+                with patch.object(target, "project_logits", wraps=target.project_logits) as head:
+                    result, hidden_sha, logits = runner.advance(prior, query, emit)
+                self.assertEqual(hidden_sha, hashlib.sha256(hidden.contiguous().view(torch.int16).numpy()
+                                                           .astype("<i2", copy=False)).hexdigest())
+                self.assertEqual(result.ngram_tail.tolist(), [ref_ids[-2:]])
+                self.assertEqual(result.cache.get_seq_length(), len(ref_ids))
+                if prior is not None:
+                    self.assertIs(result.cache, prior.cache)
+                prior = result
+                if emit:
+                    head.assert_called_once()
+                    self.assertEqual(tuple(head.call_args.args[0].shape), (1, 1, 32))
+                    expected = f.head(hidden[:, -1:].float())
+                    torch.testing.assert_close(logits, expected, atol=0, rtol=0)
+                    query = [int(expected.argmax())]
+                else:
+                    head.assert_not_called()
+                    self.assertIsNone(logits)
+                    query = prompt[64:]
+
+    @pinned_cpu_imports
     def test_crop_and_fork_against_independently_loaded_full_hf_model(self):
         import torch
         from transformers.cache_utils import DynamicCache

@@ -993,8 +993,10 @@ class RunnerTests(unittest.TestCase):
 
     def test_reuse_kv_prefill_freezes_both_loaded_packs_and_binds_each_request(self):
         artifacts = {**b.pack_artifacts(b.ORDERED_PREFILL, "prefill"), **b.pack_artifacts(b.REUSE_KV_PREFILL, "reuse-kv")}
+        phases = {"version": "hy4-text-rope-cache/v1", "sha256": "a" * 64}
+        artifacts["rope_phase_cache"] = phases["sha256"]
         self.server.frozen.update(verification_policy="batch", fidelity=True, ordered_prefill=True, reuse_kv_prefill=True,
-                                  tiled_prefill=False, artifacts=artifacts)
+                                  tiled_prefill=False, rope_phase_cache=phases, artifacts=artifacts)
         b.write_json(self.frozen, self.server.frozen)
         raw = self.collect()[1]
         self.assertIsNotNone(raw)
@@ -1010,6 +1012,13 @@ class RunnerTests(unittest.TestCase):
             b.enrich(raw, path, None)
         analyze()
         self.assertTrue(all(s["target_mode_trace_sha256"] == raw["trace_sha256"] for s in samples))
+        del rows[0]["rope_phase_cache"]
+        analyze()
+        self.assertEqual(sum(s["target_mode_complete"] for s in samples), 5)
+        rows[0]["rope_phase_cache"] = {**phases, "sha256": "b" * 64}
+        with self.assertRaisesRegex(ValueError, "rope_phase_cache"):
+            analyze()
+        rows[0]["rope_phase_cache"] = phases
         del rows[0]["reuse_kv_prefill_pack"]
         analyze()
         self.assertNotIn("target_mode_trace_sha256", samples[0])

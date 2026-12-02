@@ -54,6 +54,7 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
         packs: temp.0.join("unused-kernels"),
         cublaslt: None,
         parallel_routed_upload: false,
+        prefill_dequant_cache_mib: 0,
         experimental_prefill: false,
         experimental_ordered_prefill: false,
         strict_q1: false,
@@ -98,6 +99,30 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
                 assert_eq!(exact.peak - native.peak, phase_bytes);
                 assert_eq!((exact.weights, exact.cache), (native.weights, native.cache));
             }
+            config.prefill_dequant_cache_mib = 512;
+            let expanded = config.memory_plan(&layout, [74, 74]).unwrap();
+            for (rank, (baseline, candidate)) in with_rope.into_iter().zip(expanded).enumerate() {
+                let draft = if rank == 1 { draft_bytes } else { 0 };
+                let bytes = 512 << 20;
+                assert_eq!(candidate.prefill_dequant_cache_bytes, bytes);
+                assert_eq!(candidate.prefill_dequant_cache_matrices, 6);
+                assert_eq!((candidate.weights, candidate.cache), (baseline.weights, baseline.cache));
+                assert_eq!(candidate.workspaces - baseline.workspaces, bytes);
+                assert_eq!(candidate.peak - baseline.peak, bytes);
+                let (steady, peak) = candidate.with_draft(draft).unwrap();
+                assert_eq!(peak, steady);
+                assert!(peak <= 64 << 30);
+                mock::reset();
+                let ctx = Context::with_driver(mock::driver(), rank as i32).unwrap();
+                mock::set_memory_info((peak - 1) as usize, 64 << 30);
+                baseline.check_free(&ctx, rank, draft).unwrap();
+                let error = candidate.check_free(&ctx, rank, draft).unwrap_err();
+                assert!(error.contains(&format!("rank {rank} needs at least {peak}")));
+                assert_eq!(mock::allocated_bytes(), 0);
+                mock::set_memory_info(peak as usize, 64 << 30);
+                candidate.check_free(&ctx, rank, draft).unwrap();
+            }
+            config.prefill_dequant_cache_mib = 0;
             config.experimental_ordered_prefill = false;
             assert!(config.memory_plan(&layout, [74, 74]).is_err());
             config.rope_phase_cache = None;
@@ -242,6 +267,66 @@ impl CacheIo for NoCopies {
             Err("an empty committed prefix cannot need copies".into())
         }
     }
+}
+
+#[test]
+#[ignore = "requires authenticated layers 0..2 and pinned reuse prefill packs; uses the CUDA mock"]
+fn prefill_dequant_cache_covers_checkpoint_graph_for_indexed_and_sliding_layers() -> Result<(), String> {
+    with_slice(|source, packs, layers| {
+        assert!(layers >= 3);
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).map_err(err)?;
+        let layout = CacheLayout::new(16_384, 16, 0, 6).map_err(err)?;
+        let mut rank = Rank::from_source(
+            &ctx, 0, &layout, 0..3, source, packs, MathMode::ReuseKvPrefillStrictQ1,
+            Blas::with_library(&ctx, cublaslt::mock::library()).map_err(err)?,
+        )?;
+        let mut store = CacheStore::new(layout.clone(), layout.device_bytes()).map_err(err)?;
+        let prompt = [12, 29, 41, 58, 73];
+        let (slot, _) = store.open(&mut NoCopies, 0, &prompt).map_err(err)?;
+        let ticket = store.begin_prefill(&mut NoCopies, slot, &prompt).map_err(err)?;
+        let plan = store.target(ticket).map_err(err)?;
+        let submit = |rank: &mut Rank<'_>| -> Result<_, String> {
+            mock::clear_launches();
+            rank.graph.forward(&rank.dev, &plan, None)?;
+            rank.dev.stream.synchronize().map_err(err)?;
+            Ok(mock::launches())
+        };
+        let mut control = submit(&mut rank)?;
+        let is_dequant = |launch: &mock::LaunchRecord| launch.name == "hy4_fp8_dequant_bf16";
+        let expansions: Vec<_> = control.iter().filter(|l| is_dequant(l)).cloned().collect();
+        assert_eq!(expansions.len(), 6);
+        control.retain(|l| !is_dequant(l));
+        let selected = dequant_cache::Plan::select(source.manifest(), 0..3, 336)?;
+        mock::clear_launches();
+        let before = mock::allocated_bytes();
+        assert_eq!(rank.dev.install_prefill_dequant_cache(&selected)?, 336 << 20);
+        assert_eq!(mock::allocated_bytes() - before, 336 << 20);
+        let cached = mock::launches();
+        assert_eq!(cached.len(), expansions.len());
+        let mut reverse = HashMap::new();
+        for cold in cached {
+            assert!(is_dequant(&cold));
+            let old = expansions.iter().find(|old| old.arguments[0] == cold.arguments[0]).unwrap();
+            assert_eq!((old.arguments[1], &old.arguments[3..], old.grid),
+                (cold.arguments[1], &cold.arguments[3..], cold.grid));
+            assert_ne!(old.arguments[2], cold.arguments[2]);
+            assert!(reverse.insert(cold.arguments[2], old.arguments[2]).is_none());
+        }
+        for _ in 0..2 {
+            let mut launched = submit(&mut rank)?;
+            let mut hits = 0;
+            for l in &mut launched {
+                if l.name == "hy4_ordered_bf16" && let Some(&scratch) = reverse.get(&l.arguments[1]) {
+                    l.arguments[1] = scratch;
+                    hits += 1;
+                }
+            }
+            assert_eq!(hits, reverse.len());
+            assert_eq!(launched, control);
+        }
+        Ok(())
+    })
 }
 
 #[test]

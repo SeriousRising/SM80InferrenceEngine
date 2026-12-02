@@ -1660,7 +1660,11 @@ def enrich(run, trace_path, reference_path):
                 conditions = {k: row[k] for k in ("timing_scope", "routing_capture_in_timing", "target_math",
                                                    "arithmetic", "tiled_prefill", "ordered_prefill", "ordered_prefill_pack",
                                                    "reuse_kv_prefill", "reuse_kv_prefill_pack", "strict_q1", "direct_q1_pack",
-                                                   "dfly2_arithmetic", "nvtx_enabled", "verification_policy") if k in row}
+                                                   "dfly2_arithmetic", "nvtx_enabled", "verification_policy",
+                                                   "rope_phase_cache") if k in row}
+                if "rope_phase_cache" in conditions:
+                    require(conditions["rope_phase_cache"] == run["service"].get("rope_phase_cache"),
+                            "trace rope_phase_cache differs from frozen target mode")
                 if "strict_q1" in conditions or "direct_q1_pack" in conditions:
                     strict = run["service"].get("strict_q1", False)
                     require(("strict_q1" not in conditions or conditions["strict_q1"] is strict)

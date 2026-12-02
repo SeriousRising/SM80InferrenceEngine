@@ -399,6 +399,7 @@ where
                         &eos_ids,
                         &detok_tx,
                         &mut notice_rx,
+                        &dead,
                     )
                 })) {
                     Ok(fatal) => fatal,
@@ -630,6 +631,7 @@ fn run_job(
     eos_ids: &[i64],
     detok: &std_mpsc::Sender<DetokMsg>,
     notices: &mut mpsc::UnboundedReceiver<DetokNotice>,
+    dead: &AtomicBool,
 ) -> bool {
     let Job {
         request,
@@ -702,6 +704,7 @@ fn run_job(
         inflight: _inflight,
     });
     if registered.is_err() {
+        dead.store(true, Ordering::Release);
         let _ = send(Event::Failed(ApiError::internal(
             "detokenization thread is not running",
         )));
@@ -749,6 +752,7 @@ fn run_job(
             // state, Finish is a no-op there and the client already
             // has its Failed event.
             if detok.send(DetokMsg::Finish { id, stop }).is_err() {
+                dead.store(true, Ordering::Release);
                 let _ = send(Event::Failed(ApiError::internal(
                     "detokenization thread is not running",
                 )));
@@ -765,6 +769,7 @@ fn run_job(
                 false
             }
             Some(SerialAbort::DetokGone) => {
+                dead.store(true, Ordering::Release);
                 let _ = send(Event::Failed(ApiError::internal(
                     "detokenization thread is not running",
                 )));
@@ -782,6 +787,7 @@ fn run_job(
             // request's already-queued deltas precede the failure,
             // exactly as the batched worker's `fail_all` does. If the
             // detok thread itself is gone, fail the request directly.
+            dead.store(true, Ordering::Release);
             if detok
                 .send(DetokMsg::FailAll {
                     ids: vec![id],
@@ -1414,6 +1420,7 @@ fn admit_job(
     id: u64,
     engine: &mut dyn BatchedEngine,
     detok: &std_mpsc::Sender<DetokMsg>,
+    dead: &AtomicBool,
 ) -> AdmitOutcome {
     let EncodedJob {
         job,
@@ -1468,6 +1475,7 @@ fn admit_job(
                 inflight: _inflight,
             });
             if registered.is_err() {
+                dead.store(true, Ordering::Release);
                 let error = ApiError::internal("detokenization thread is not running");
                 let _ = engine.cancel(id);
                 let _ = send(Event::Failed(error.clone()));
@@ -1485,6 +1493,7 @@ fn admit_job(
             AdmitOutcome::Rejected
         }
         Err(error) => {
+            dead.store(true, Ordering::Release);
             drop(_inflight);
             let _ = send(Event::Failed(error.clone()));
             AdmitOutcome::Fatal(error)
@@ -1884,6 +1893,7 @@ fn admit_group(
     next_id: &mut u64,
     engine: &mut dyn BatchedEngine,
     detok: &std_mpsc::Sender<DetokMsg>,
+    dead: &AtomicBool,
 ) -> Result<Vec<ActiveJob>, ApiError> {
     // Replies depend on a request's slot and batch row (near-tie rounding),
     // so index order, not arrival order, keeps a group reproducible.
@@ -1933,6 +1943,9 @@ fn admit_group(
     let cached_tokens = match engine.submit_group_cached(submitted, &hints) {
         Ok(cached_tokens) => cached_tokens,
         Err(error) => {
+            if error.status != 400 {
+                dead.store(true, Ordering::Release);
+            }
             for member in &members {
                 let _ = member.job.events.send(Event::Failed(error.clone()));
             }
@@ -2004,6 +2017,7 @@ fn run_batched_loop(
     detok: &std_mpsc::Sender<DetokMsg>,
     notices: &mut mpsc::UnboundedReceiver<DetokNotice>,
     group_wait: Duration,
+    dead: &AtomicBool,
 ) -> bool {
     let mut actives: Vec<ActiveJob> = Vec::new();
     let mut queue: VecDeque<Queued> = VecDeque::new();
@@ -2017,6 +2031,8 @@ fn run_batched_loop(
                       mut rx: mpsc::UnboundedReceiver<Job>,
                       error: ApiError|
      -> bool {
+        // A client can request health as soon as it receives the first terminal error.
+        dead.store(true, Ordering::Release);
         rx.close();
         while let Some(job) = rx.blocking_recv() {
             let _ = job.events.send(Event::Failed(error.clone()));
@@ -2104,7 +2120,7 @@ fn run_batched_loop(
                 Queued::Single(job) => {
                     let id = next_id;
                     next_id += 1;
-                    match admit_job(job.into_encoded(), id, engine, detok) {
+                    match admit_job(job.into_encoded(), id, engine, detok, dead) {
                         AdmitOutcome::Active(active) => actives.push(*active),
                         AdmitOutcome::Rejected => {}
                         AdmitOutcome::Fatal(error) => {
@@ -2114,7 +2130,7 @@ fn run_batched_loop(
                 }
                 Queued::Group { members, .. } => {
                     let encoded = members.into_iter().map(WaitingJob::into_encoded).collect();
-                    match admit_group(encoded, &mut next_id, engine, detok) {
+                    match admit_group(encoded, &mut next_id, engine, detok, dead) {
                         Ok(admitted) => actives.extend(admitted),
                         Err(error) => return fail_fatal(actives, &mut queue, rx, error),
                     }
@@ -2322,6 +2338,7 @@ where
                     &detok_tx,
                     &mut notice_rx,
                     GROUP_WAIT,
+                    &dead,
                 )
             })) {
                 Ok(fatal) => fatal,

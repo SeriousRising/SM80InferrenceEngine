@@ -1,11 +1,12 @@
 //! Device resources shared by the layer, Engram and attention operators.
 use super::super::TensorBuffer;
+use super::dequant_cache;
 use super::kernels::Kernels;
 use crate::cuda::{Blas, Context, DeviceBuffer, Element, KernelArg, Stream};
 use crate::execution_package::{DType, hy4::ReferencePackage};
 use crate::executor::hy4::OrderedDevice;
 use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
-use crate::hy4_cache::{CacheLayout, Span};
+use crate::hy4_cache::{CacheLayout, Span, TargetPlan};
 use crate::hy4_startup as startup;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -15,6 +16,9 @@ pub(super) const BLAS_BYTES: usize = 8 << 20;
 #[cfg(test)]
 #[path = "../../hy4_startup/device_tests.rs"]
 mod startup_tests;
+#[cfg(test)]
+#[path = "dequant_cache_tests.rs"]
+mod dequant_cache_tests;
 // Largest native FP8 projection is the sliding layer gate or output projection.
 pub(super) const DEQUANT_ELEMENTS: usize = 64 * 256 * 3072;
 
@@ -89,6 +93,7 @@ pub(super) fn routed_parameter(name: &str) -> bool {
 struct Weight<'c> {
     shape: Vec<usize>,
     data: TensorBuffer<'c>,
+    prefill_bf16: Option<DeviceBuffer<'c, u16>>,
 }
 
 pub(super) struct Weights<'c>(HashMap<String, Weight<'c>>);
@@ -146,12 +151,19 @@ impl<'c> Weights<'c> {
                     ));
                 }
             };
-            weights.insert(desc.name.clone(), Weight { shape, data });
+            weights.insert(
+                desc.name.clone(),
+                Weight { shape, data, prefill_bf16: None },
+            );
         }
         Ok(Self(weights))
     }
 
     fn get(&self, name: &str, shape: &[usize]) -> Result<&TensorBuffer<'c>, String> {
+        Ok(&self.weight(name, shape)?.data)
+    }
+
+    fn weight(&self, name: &str, shape: &[usize]) -> Result<&Weight<'c>, String> {
         let weight = self
             .0
             .get(name)
@@ -162,7 +174,7 @@ impl<'c> Weights<'c> {
                 weight.shape
             ));
         }
-        Ok(&weight.data)
+        Ok(weight)
     }
 }
 
@@ -321,29 +333,110 @@ impl<'c> RankDevice<'c> {
         n: usize,
         k: usize,
     ) -> Result<(), String> {
+        self.linear_with_cache(base, x, out, rows, n, k, false)
+    }
+
+    pub(super) fn attention_linear(
+        &self,
+        plan: &TargetPlan<'_>,
+        base: &str,
+        x: &DeviceBuffer<'c, u16>,
+        out: &DeviceBuffer<'c, u16>,
+        n: usize,
+        k: usize,
+    ) -> Result<(), String> {
+        let rows = plan.rows().len();
+        let use_cache = rows > 1 && !plan.is_verification() && !self.independent_q1();
+        self.linear_with_cache(base, x, out, rows, n, k, use_cache)
+    }
+
+    pub(super) fn install_prefill_dequant_cache(
+        &mut self,
+        plan: &dequant_cache::Plan<'_>,
+    ) -> Result<u64, String> {
+        if plan.entries.is_empty() {
+            return Ok(0);
+        }
+        let mut buffers = Vec::with_capacity(plan.entries.len());
+        for entry in &plan.entries {
+            let name = format!("{}.weight", entry.base);
+            let expanded = alloc(self.ctx, entry.n, entry.k)
+                .map_err(|e| format!("{name}: allocating Hy4 prefill dequant cache: {e}"))?;
+            buffers.push((entry, name, expanded));
+        }
+        let result = buffers.iter().try_for_each(|(entry, name, expanded)| {
+            let TensorBuffer::U8(codes) = self.weights.get(name, &[entry.n, entry.k])? else {
+                return Err(format!("{name}: expected FP8 codes for prefill dequant cache"));
+            };
+            self.dequantize(entry.base, codes, expanded, entry.n, entry.k)
+        });
+        // Publish only after all expanded buffers are complete. Also drain work
+        // already queued if a later submission failed.
+        let completed = self.stream.synchronize().map_err(err);
+        result.and(completed)?;
+        let mut bytes = 0;
+        for (_, name, expanded) in buffers {
+            bytes += expanded.byte_len() as u64;
+            self.weights
+                .0
+                .get_mut(&name)
+                .expect("validated resident weight")
+                .prefill_bf16 = Some(expanded);
+        }
+        Ok(bytes)
+    }
+
+    fn dequantize(
+        &self,
+        base: &str,
+        codes: &DeviceBuffer<'c, u8>,
+        expanded: &DeviceBuffer<'c, u16>,
+        n: usize,
+        k: usize,
+    ) -> Result<(), String> {
+        require_matrix(expanded, n, k)?;
+        let scales = self.f32(
+            &format!("{base}.weight_scale_inv"),
+            &[n.div_ceil(128), k.div_ceil(128)],
+        )?;
+        self.launch(
+            "hy4_fp8_dequant_bf16",
+            [k.div_ceil(128) as u32, n.div_ceil(32) as u32, 1],
+            &[
+                codes.as_arg(),
+                scales.as_arg(),
+                expanded.as_arg(),
+                (n as i32).into(),
+                (k as i32).into(),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_with_cache(
+        &self,
+        base: &str,
+        x: &DeviceBuffer<'c, u16>,
+        out: &DeviceBuffer<'c, u16>,
+        rows: usize,
+        n: usize,
+        k: usize,
+        use_cache: bool,
+    ) -> Result<(), String> {
         require_matrix(x, rows, k)?;
         require_matrix(out, rows, n)?;
         let name = format!("{base}.weight");
-        let weight = match self.weights.get(&name, &[n, k])? {
+        let resident = self.weights.weight(&name, &[n, k])?;
+        let weight = match &resident.data {
             TensorBuffer::Bf16(weight) => weight,
             TensorBuffer::U8(codes) => {
-                require_matrix(&self.dequant, n, k)?;
-                let scales = self.f32(
-                    &format!("{base}.weight_scale_inv"),
-                    &[n.div_ceil(128), k.div_ceil(128)],
-                )?;
-                self.launch(
-                    "hy4_fp8_dequant_bf16",
-                    [k.div_ceil(128) as u32, n.div_ceil(32) as u32, 1],
-                    &[
-                        codes.as_arg(),
-                        scales.as_arg(),
-                        self.dequant.as_arg(),
-                        (n as i32).into(),
-                        (k as i32).into(),
-                    ],
-                )?;
-                &self.dequant
+                match resident.prefill_bf16.as_ref().filter(|_| use_cache) {
+                    Some(expanded) => expanded,
+                    None => {
+                        self.dequantize(base, codes, &self.dequant, n, k)?;
+                        &self.dequant
+                    }
+                }
             }
             _ => return Err(format!("{base}: unsupported resident projection dtype")),
         };

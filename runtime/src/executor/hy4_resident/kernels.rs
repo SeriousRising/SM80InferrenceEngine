@@ -139,6 +139,17 @@ pub(super) struct Kernels<'c> {
 }
 
 impl<'c> Kernels<'c> {
+    #[cfg(test)]
+    pub(super) fn mock_dequant(ctx: &'c Context, mode: MathMode) -> Self {
+        let name = "hy4_fp8_dequant_bf16";
+        let module = ctx.load_module(b"mock dequant image").unwrap();
+        let function = module.get_function(name).unwrap();
+        Self {
+            functions: HashMap::from([(name, (function, 5))]),
+            mode,
+        }
+    }
+
     pub(super) fn load(ctx: &'c Context, root: &Path, mode: MathMode) -> Result<Self, String> {
         let mut functions = HashMap::new();
         let engram = if mode.ordered() {

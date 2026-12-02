@@ -334,6 +334,7 @@ fn rank_config_and_devices() -> Result<(ResidentConfig, [Context; 2]), String> {
     let rope_phase_cache = crate::executor::hy4_resident::probe_rope_phase_source()?;
     let config = ResidentConfig {
         parallel_routed_upload: false,
+        prefill_dequant_cache_mib: 0,
         ranks: [rank(0)?, rank(1)?],
         checkpoint: env_string("CHECKPOINT")?.into(),
         packs: env_string("PACKS")?.into(),

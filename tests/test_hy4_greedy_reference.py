@@ -55,6 +55,13 @@ class NumericalTarget:
             return prefix + query, self.logits(query)
         return advance
 
+    def normal(self):
+        def advance(prior, query, emit):
+            prefix = prior or []
+            self.cached_calls.append((emit, list(prefix), list(query)))
+            return prefix + query, b.ids_digest(query), self.logits(query[-1:]) if emit else None
+        return advance
+
 
 class GreedyReference(unittest.TestCase):
     def setUp(self):
@@ -76,8 +83,9 @@ class GreedyReference(unittest.TestCase):
                                      "--tokenizer-dir", "fixture", "--output", str(path)]), 0)
         return b.read_json(path)
 
-    def command(self, *extra, prepared=None, run=None, execute=True, stepwise=False):
-        source = ["--stepwise"] if stepwise else ["--run" if run else "--ids", str(run or self.obs)]
+    def command(self, *extra, prepared=None, run=None, execute=True, stepwise=False, normal=False):
+        source = (["--normal-served"] if normal else ["--stepwise"] if stepwise
+                  else ["--run" if run else "--ids", str(run or self.obs)])
         args = ["--prepared", *map(str, prepared or [self.prep]), *source,
                 "--checkpoint", "fixture", "--tokenizer-dir", "fixture", "--output", str(self.output), *extra]
         with (patch.object(b, "Codec", FixtureCodec), patch.object(g, "CpuOracle", return_value=self.target) as opened,
@@ -177,6 +185,49 @@ class GreedyReference(unittest.TestCase):
         self.assertEqual((row["status"], row["generated_ids"], row["completion_tokens"]), ("failed", [7], 1))
         self.assertNotIn("finish_reason", row)
         self.assertIn("read failed", row["error"])
+
+    def test_normal_split_head_and_completed_case_survive_resume(self):
+        def encode(codec, rendered):
+            return [120000, int(b.sha(rendered.encode())[:4], 16), *([31] * 65), 13]
+
+        with patch.object(FixtureCodec, "encode", encode):
+            p0 = self.make_prepared(self.prep, 0)
+            other = self.dir / "second.json"
+            p1 = self.make_prepared(other, 1)
+            inputs = [self.prep, other]
+            _, loads, dry = self.command(normal=True, prepared=inputs, execute=False)
+            self.assertEqual(loads, 0)
+            self.assertEqual([r["prefill_chunk_rows"] for r in dry["cases"]], [[64, 4], [64, 4]])
+            self.assertTrue(all(r["max_tokens"] == 192 and r["max_cached_tokens"] == 259 for r in dry["cases"]))
+            advance = self.target.normal()
+
+            def interrupt(prior, query, emit):
+                if prior is None and query[1] == p1["prompt_ids"][1]:
+                    raise KeyboardInterrupt
+                return advance(prior, query, emit)
+
+            with patch.object(self.target, "normal", return_value=interrupt), self.assertRaises(KeyboardInterrupt):
+                self.command(normal=True, prepared=inputs)
+            self.assertFalse(self.output.exists())
+            seal = self.output.with_suffix(".cases") / (p0["reference_key"] + ".json")
+            original = seal.read_bytes()
+            self.assertEqual(seal.stat().st_mode & 0o777, 0o400)
+            first = json.loads(original)["case"]
+            self.assertEqual(first["generated_ids"], self.ids)
+            self.assertEqual([(c["query_rows"], c["past_tokens"], c["head_rows"]) for c in first["calls"]],
+                             [(64, 0, 0), (4, 64, 1), (1, 68, 1), (1, 69, 1)])
+            self.assertEqual([c["query_ids"] for c in first["calls"][2:]], [[7], [9]])
+            self.assertNotIn("last_row_sha256_le_f32", first["calls"][0])
+            self.assertIsNone(first["calls"][0]["absolute_logit_row"])
+            self.assertTrue(all(len(c["hidden_sha256_le_bf16"]) == 64 for c in first["calls"]))
+            self.target.cached_calls.clear()
+            code, loads, result = self.command("--receipt", str(self.dir / "retry.json"), normal=True, prepared=inputs)
+        self.assertEqual((code, loads, result["verified_cases"]), (0, 1, 2))
+        self.assertEqual(len(self.target.cached_calls), 4)
+        self.assertEqual(seal.read_bytes(), original)
+        reference = b.read_json(self.output)
+        self.assertEqual(reference["cases"], {p0["reference_key"]: self.ids, p1["reference_key"]: self.ids})
+        self.assertEqual(reference["case_receipts"][p0["reference_key"]], b.sha(original))
 
     def test_stepwise_cap_and_nonfinite_query(self):
         calls = []

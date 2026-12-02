@@ -605,11 +605,11 @@ impl<'ctx> Attention<'ctx> {
             rows,
             Q_RANK,
         )?;
-        dev.linear(
+        dev.attention_linear(
+            plan,
             &format!("{name}.q_b_proj"),
             &self.residual,
             &self.q,
-            rows,
             heads * WIDTH,
             Q_RANK,
         )?;
@@ -652,11 +652,11 @@ impl<'ctx> Attention<'ctx> {
             let ring = plan.past().swa_ring(layer).ok_or("missing SWA ring")?;
             (ring, 0, None, None)
         };
-        dev.linear(
+        dev.attention_linear(
+            plan,
             &format!("{name}.linear_gate"),
             x,
             &self.scratch,
-            rows,
             heads * WIDTH,
             3072,
         )?;
@@ -800,11 +800,11 @@ impl<'ctx> Attention<'ctx> {
                 )?;
             }
         }
-        dev.linear(
+        dev.attention_linear(
+            plan,
             &format!("{name}.o_proj"),
             &self.q,
             out,
-            rows,
             3072,
             heads * WIDTH,
         )

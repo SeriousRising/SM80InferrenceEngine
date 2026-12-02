@@ -1,16 +1,39 @@
 """Focused tests for the W12 K-slab experiment."""
 import json
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from kernels.hy4_prefill_cuda.reuse_project32_v1 import CONTROL, work
+from kernels.hy4_prefill_cuda import reuse_project32_v1_device as gate
 from kernels.hy4_prefill_cuda.reuse_project_slab32_v1 import (
-    CAPACITY, CLASSES, SLOTS, SYMBOL, host_probe, probe_inputs, projection_op,
+    CAPACITY, CLASSES, SLAB32, SLOTS, SYMBOL, host_probe, probe_inputs, projection_op,
 )
 
 
 class ProjectSlab32V1(unittest.TestCase):
+    def test_device_entry_passes_the_selected_projection_to_each_case(self):
+        args = SimpleNamespace(bundle=Path("."), w12_packs=Path("."), dense=Path("dense.npz"),
+                               candidate=Path("candidate"), device=0, json=None, case=["trained"],
+                               parity_only=True, warmup=2, repeat=6)
+        dev = Mock()
+        dev.scope.side_effect = nullcontext
+        for selected in (gate.PROJECT32, SLAB32):
+            variant = selected._replace(authenticate=lambda _: "entry")
+            dev.driver.load_modules.return_value = ([], {variant.symbol: ("entry", 1)})
+            with (self.subTest(variant=variant.label), patch.object(gate, "authenticate_w12"),
+                  patch.object(gate, "device", return_value=nullcontext(dev)),
+                  patch.object(gate, "load_functions", side_effect=lambda *_: nullcontext({"hy4_reuse_consume": 1})),
+                  patch.object(gate, "occupancy"), patch.object(gate, "fixtures", return_value=[("trained", {}, {})]),
+                  patch.object(gate, "run_case", autospec=True, return_value={"passed": True}) as case):
+                result = gate.execute(args, variant)
+                self.assertTrue(result["complete"] and result["passed"])
+                self.assertEqual(case.call_args.args[-3:], (2, 6, variant))
+
     def test_dispatch_preserves_w12_grid_and_all_but_the_long_symbol(self):
         for cap in (1, 36, 63, 64, 65, 4112, 65536):
             args = (1, 2, 3, 4, 5, 6, 12, 4112, 64, cap, 30)

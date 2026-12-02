@@ -2145,6 +2145,7 @@ pub(crate) mod mock {
                     "hy4_direct_q1_attention" => (9, &[7, 8]),
                     "hy4_direct_q1_scores" => (10, &[6, 7, 8, 9]),
                     "hy4_ordered_bf16" => (6, &[3, 4, 5]),
+                    "hy4_fp8_dequant_bf16" => (5, &[3, 4]),
                     "hy4_ordered_fp32_head" => (4, &[3]),
                     "hy4_ordered_fp32_batched_head" => (5, &[3, 4]),
                     "hy4_ordered_hc" => (7, &[6]),

@@ -200,6 +200,11 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
         if let Some((_, every)) = &options.cuda_profile {
             identity["cuda_profile_every"] = every.get().into();
         }
+        if let Some(config) = &options.resident
+            && config.prefill_dequant_cache_mib != 0
+        {
+            identity["prefill_dequant_cache_mib"] = config.prefill_dequant_cache_mib.into();
+        }
         options.ordered_prefill.record(&mut identity);
         if options.ordered_prefill == config::OrderedPrefill::ReuseKv {
             identity["packs"] = json!(options.packs);
@@ -345,6 +350,16 @@ fn start(
     }
     if let Some((_, every)) = &options.cuda_profile {
         plan["cuda_profile_every"] = every.get().into();
+    }
+    if let (Some(config), Some(ranks)) = (&options.resident, memory)
+        && config.prefill_dequant_cache_mib != 0
+    {
+        plan["prefill_dequant_cache"] = json!({
+            "capacity_mib_per_rank":config.prefill_dequant_cache_mib,
+            "device_bytes_per_rank":ranks.map(|r| r.prefill_dequant_cache_bytes),
+            "matrices_per_rank":ranks.map(|r| r.prefill_dequant_cache_matrices),
+            "scope":"multirow_prefill",
+        });
     }
     options.ordered_prefill.record(&mut plan);
     if let Some(request) = request {

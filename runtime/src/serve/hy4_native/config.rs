@@ -18,6 +18,8 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --pp-pipeline                 overlap rank 0 of request B with rank 1 of A during decode/verify
                               (default for A and B); --no-pp-pipeline dispatches each slot serially
 --prefill-chunk N             maximum input rows per prefill step (default 64)
+--prefill-dequant-cache-mib N retain up to N MiB per rank of expanded FP8 attention weights
+                              for multirow prefill (default 0, requires both rank manifests)
 --hy4-tiled-prefill           use the experimental SM80 prefill pack (default off)
 --hy4-strict-q1               use experimental direct-Q1 scoring and attention on the ordered backbone (default off)
 --hy4-ordered-prefill         use the W8-pinned multirow scorer and attention with ordered target arithmetic (default off)
@@ -259,6 +261,7 @@ impl Options {
         let (mut context, mut slots, mut batch) = (None, None, None);
         let mut split = DEFAULT_SPLIT;
         let mut prefill_chunk = 64;
+        let mut prefill_dequant_cache_mib: u64 = 0;
         let mut tiled_prefill = false;
         let mut ordered_prefill = false;
         let mut reuse_kv_prefill = false;
@@ -320,6 +323,13 @@ impl Options {
                 "--max-batch" => batch = Some(number(value()?)?),
                 "--pp-split" => split = number(value()?)?,
                 "--prefill-chunk" => prefill_chunk = number(value()?)?,
+                "--prefill-dequant-cache-mib" => {
+                    prefill_dequant_cache_mib = value()?.parse()
+                        .map_err(|_| "invalid --prefill-dequant-cache-mib")?;
+                    if prefill_dequant_cache_mib > (u64::MAX >> 20) {
+                        return Err("--prefill-dequant-cache-mib exceeds the byte range".into());
+                    }
+                }
                 "--prefix-cache" => prefixes = number(value()?)?,
                 "--device0" | "--device1" => {
                     let rank = usize::from(flag == "--device1");
@@ -479,6 +489,9 @@ impl Options {
         if execute && (dry_run || request.is_some()) {
             return Err("--execute conflicts with --dry-run and --validate-request".into());
         }
+        if prefill_dequant_cache_mib != 0 && prefill_chunk < 2 {
+            return Err("--prefill-dequant-cache-mib requires multirow --prefill-chunk".into());
+        }
         if (execute || request.is_some()) && tokenizer.is_none() {
             return Err("supply --tokenizer-dir for serving or request validation".into());
         }
@@ -529,11 +542,12 @@ impl Options {
                 experimental_prefill: tiled_prefill,
                 experimental_ordered_prefill: ordered_prefill.enabled(),
                 reuse_kv_prefill,
+                prefill_dequant_cache_mib,
                 rope_phase_cache,
                 strict_q1,
                 fidelity,
             }),
-            (None, None) if !execute && rope_phase_cache.is_none() => None,
+            (None, None) if !execute && rope_phase_cache.is_none() && prefill_dequant_cache_mib == 0 => None,
             _ => {
                 return Err(
                     "supply both Hy4 rank packages and their trusted manifest digests".into(),

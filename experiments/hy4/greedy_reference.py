@@ -23,6 +23,11 @@ of its own greedy tokens per call on the retained HF DynamicCache. Each call
 uses its original Q-row head. The receipt records progress before each call and
 its argmax afterwards. The final EOS or cap ends the chain.
 
+--normal-served uses cold 64-row prefill chunks, a single FP32 vocabulary row
+on the last chunk and each cached decode, and up to 512 cached inputs. Each
+completed case is sealed in OUTPUT-stem.cases. Resume with the same output and
+a fresh --receipt; completed cases are reused and unfinished cases replay.
+
 Only complete agreeing cases enter the bench_hy4 --reference JSON. Per-case
 receipts include the observed IDs and all conditional argmax IDs, including on
 divergence. Fragments carry case_receipts keyed like cases. Combine overlapping
@@ -52,6 +57,7 @@ from tools.hy4_reference_identity import FULL, RELEASE_SHARDS_SHA256
 EOS = 120025  # text_config.eos_token_id and the native scheduler's stop ID
 METHOD = "cpu-bf16-production-causal-teacher-forced-argmax-v1"
 STEPWISE = "cpu-bf16-production-hf-cached-prefill-q1-greedy-v1"
+NORMAL = "cpu-bf16-production-hf-chunk64-terminal-q1-greedy-v1"
 ERRORS = (ValueError, KeyError, TypeError, IndexError, OSError, RuntimeError, ImportError, MemoryError)
 require = bench.require
 
@@ -212,6 +218,19 @@ class CpuOracle:
 
         return advance
 
+    def normal(self):
+        import torch
+        from tools.hy4_reference_schedule import NormalTarget
+        with torch.inference_mode(), torch.device("cpu"), torch.autocast("cpu", enabled=False):
+            model = NormalTarget(self.target)
+
+        def advance(prior, query, emit):
+            with torch.inference_mode(), torch.device("cpu"), torch.autocast("cpu", enabled=False):
+                state, hidden_sha, logits = model.advance(prior, query, emit)
+                return state, hidden_sha, logits.numpy() if logits is not None else None
+
+        return advance
+
 
 def score(oracle, prompt, ids):
     import numpy as np
@@ -236,21 +255,41 @@ def score(oracle, prompt, ids):
     return result
 
 
-def generate(advance, prompt, cap, row, persist):
+def generate(advance, prompt, cap, row, persist, *, normal=False):
     """The only inputs to the chain are the prepared prompt and its own past argmax IDs."""
     import numpy as np
+    from tools.hy4_reference_schedule import NORMAL_CHUNK
     prior = None
     ids = row["generated_ids"] = []
     calls = row["calls"] = []
-    for i in range(cap):
-        query = [ids[-1]] if i else prompt
-        past = len(prompt) + i - 1 if i else 0
-        call = {"name": f"decode-{i}" if i else "prefill", "past_tokens": past, "query_ids": query,
-                "query_rows": len(query), "absolute_logit_row": past + len(query) - 1, "started_at_utc": bench.utc()}
+    chunk = NORMAL_CHUNK if normal else len(prompt)
+    prefill_calls = (len(prompt) + chunk - 1) // chunk
+    for i in range(prefill_calls + cap - 1):
+        if i < prefill_calls:
+            past = i * chunk
+            query = prompt[past:past + chunk]
+            name = f"prefill-{i}" if normal else "prefill"
+        else:
+            past = len(prompt) + len(ids) - 1
+            query, name = [ids[-1]], f"decode-{len(ids)}"
+        emit = i >= prefill_calls - 1
+        call = {"name": name, "past_tokens": past, "query_ids": query, "query_rows": len(query),
+                "absolute_logit_row": past + len(query) - 1 if emit else None, "started_at_utc": bench.utc()}
+        if normal:
+            call.update(query_ids_sha256=bench.ids_digest(query), head_rows=int(emit))
         calls.append(call)
         persist()
-        prior, logits = advance(prior, query, call["name"])
-        require(logits.shape == (1, len(query), bench.VOCAB) and logits.dtype == np.float32,
+        if normal:
+            prior, hidden_sha, logits = advance(prior, query, emit)
+            call["hidden_sha256_le_bf16"] = hidden_sha
+            if not emit:
+                require(logits is None, "intermediate prefill chunk projected vocabulary logits")
+                call["finished_at_utc"] = bench.utc()
+                persist()
+                continue
+        else:
+            prior, logits = advance(prior, query, name)
+        require(logits.shape == (1, 1 if normal else len(query), bench.VOCAB) and logits.dtype == np.float32,
                 "wrong scheduled target query head shape or precision")
         last = logits[0, -1]
         require(np.isfinite(last).all(), "nonfinite scheduled target logits at emission")
@@ -288,12 +327,16 @@ def memory_available():
     return available
 
 
-def write_new(path, data):
+def write_new(path, data, *, seal=False):
     """Make a complete new artifact visible without replacing evidence from an earlier run."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         try:
             f.write(data)
+            if seal:
+                f.flush()
+                os.fchmod(f.fileno(), 0o400)
+                os.fsync(f.fileno())
             f.close()
             os.link(f.name, path)
         finally:
@@ -304,8 +347,9 @@ def prepare_batch(args, report):
     dry = not args.execute
     pending = []
     require(args.max_rows > 0 and args.threads > 0, "row budget and CPU thread count must be positive")
-    require(args.prepared and (args.run or args.ids or args.stepwise or dry),
-            "supply --prepared and one of --ids, --run or --stepwise")
+    stepwise = args.stepwise or args.normal_served
+    require(args.prepared and (args.run or args.ids or stepwise or dry),
+            "supply --prepared and one of --ids, --run, --stepwise or --normal-served")
     require(not args.ids or len(args.prepared) == 1, "--ids pairs one sequence with one prepared record")
     source = args.run or args.ids
     manual = by_key = None
@@ -345,15 +389,28 @@ def prepare_batch(args, report):
             elif args.ids:
                 ids = observed(case, manual, None, row)
             n = row["input_tokens"] + (len(ids) if ids is not None else case.cell.max_tokens) - 1
-            if args.stepwise:
+            if args.normal_served:
+                from tools.hy4_reference_schedule import NORMAL_CHUNK, NORMAL_LIMIT
+                require(not record.get("expected_cached_tokens") and not record.get("prime_ids"),
+                        "normal reference requires an uncached prompt")
+                require(n <= NORMAL_LIMIT, f"maximum cached prefix {n} exceeds the normal target limit {NORMAL_LIMIT}")
+                prompt_rows = row["input_tokens"]
+                chunks, tail = divmod(prompt_rows, NORMAL_CHUNK)
+                row.update(max_cached_tokens=n, prefill_chunk_rows=[NORMAL_CHUNK]*chunks + ([tail] if tail else []),
+                           decode_query_rows=1, generation_seed=record["parameters"]["seed"])
+                n = min(prompt_rows, NORMAL_CHUNK)
+            elif args.stepwise:
                 from tools.hy4_reference_schedule import LIMIT
                 require(n <= LIMIT, f"maximum cached prefix {n} exceeds the scheduled target limit {LIMIT}")
                 row.update(max_cached_tokens=n, prefill_rows=row["input_tokens"], decode_query_rows=1)
                 n = row["input_tokens"]
-            row.update(forward_rows=n, rows_are_upper_bound=ids is None and not args.stepwise, full_fp32_logits_bytes=n*bench.VOCAB*4,
-                       one_64_head_fp32_attention_matrix_bytes=64*n*n*4)
+            columns = row["max_cached_tokens"] if args.normal_served else n
+            head_rows = 1 if args.normal_served else n
+            row.update(forward_rows=n, rows_are_upper_bound=ids is None and not stepwise,
+                       full_fp32_logits_bytes=head_rows*bench.VOCAB*4,
+                       one_64_head_fp32_attention_matrix_bytes=64*n*columns*4)
             # Pinned eager softmax with FP32 sinks has both its input and output live.
-            floor = max(row["full_fp32_logits_bytes"], 2*64*n*(n+1)*4)
+            floor = max(row["full_fp32_logits_bytes"], 2*64*n*(columns+1)*4)
             row["eager_tensor_memory_floor_bytes"] = floor
             require(n <= args.max_rows, f"{n} eager prefill rows exceed budget {args.max_rows}")
             if not dry:
@@ -382,13 +439,17 @@ def verify_batch(args, pending, report, receipt):
     require(args.checkpoint is not None, "execution requires --checkpoint")
     names = ["reference_hy4.py", "reference_layer0.py", "hy4_reference_target.py", "hy4_reference_weights.py",
              "hy4_reference_identity.py", "hy4_reference_provenance.py"]
-    if args.stepwise:
+    if args.stepwise or args.normal_served:
         from tools.hy4_reference_schedule import CACHE_SOURCES
         names.append("hy4_reference_schedule.py")
         report["transformers_schedule_source_sha256"] = CACHE_SOURCES
     report["source_sha256"] = {str(p.relative_to(ROOT)): bench.file_digest(p) for p in
                                [Path(__file__).resolve(), Path(bench.__file__).resolve(), *(ROOT / "tools" / n for n in names)]}
     report["checkpoint_directory"] = str(args.checkpoint.resolve())
+    if args.normal_served:
+        report["allowed_logical_cpus"] = sorted(os.sched_getaffinity(0))
+        report["available_memory_bytes"] = memory_available()
+        require(report["available_memory_bytes"] >= 4 * 1024**3, "normal inference requires 4 GiB of available host memory")
     bench.write_json(receipt, report)
     oracle = CpuOracle(args.checkpoint, args.threads)
     proof = report["oracle"] = oracle.proof
@@ -396,12 +457,39 @@ def verify_batch(args, pending, report, receipt):
             proof["weight_evidence_sha256"] == RELEASE_SHARDS_SHA256 and proof["shard_count"] == 50,
             "publishing a reference requires authenticated bytes from all 50 pinned shards")
     report["authenticated_at_utc"] = bench.utc()
-    advance = oracle.scheduled() if args.stepwise else None
+    bench.write_json(receipt, report)
+    if args.normal_served:
+        advance = oracle.normal()
+        seals = args.output.with_suffix(".cases")
+        identity = bench.digest([NORMAL, proof, report["source_sha256"], report["transformers_schedule_source_sha256"]])
+        report.update(completed_case_directory=str(seals), case_oracle_sha256=identity)
+    else:
+        advance = oracle.scheduled() if args.stepwise else None
     for prompt, ids, row in pending:
         row.update(status="scoring", forward_started_at_utc=bench.utc())
         bench.write_json(receipt, report)
         try:
-            if args.stepwise:
+            if args.normal_served:
+                path = seals / (row["reference_key"] + ".json")
+                if path.exists():
+                    pin = {}
+                    saved = load_json(path, pin)
+                    case = saved["case"]
+                    require(saved["case_oracle_sha256"] == identity and saved["oracle"] == proof and
+                            case["status"] == "verified" and case["reference_key"] == row["reference_key"] and
+                            case["prepared"]["sha256"] == row["prepared"]["sha256"] and
+                            case["output_ids_sha256"] == bench.ids_digest(bench.token_ids(case["generated_ids"])) and
+                            case["finish_reason"] == ending(case["generated_ids"], row["max_tokens"]),
+                            "existing completed case differs from the current oracle or prepared input")
+                    row.update(case, case_receipt=pin)
+                else:
+                    generate(advance, prompt, row["max_tokens"], row, lambda: bench.write_json(receipt, report), normal=True)
+                    row.update(status="verified", forward_finished_at_utc=bench.utc())
+                    data = json.dumps({"method": NORMAL, "case_oracle_sha256": identity, "oracle": proof, "case": row},
+                                      indent=2, allow_nan=False).encode() + b"\n"
+                    write_new(path, data, seal=True)
+                    row["case_receipt"] = {"path": str(path), "sha256": bench.sha(data)}
+            elif args.stepwise:
                 generate(advance, prompt, row["max_tokens"], row, lambda: bench.write_json(receipt, report))
             else:
                 row.update(score(oracle, prompt, ids))
@@ -409,20 +497,25 @@ def verify_batch(args, pending, report, receipt):
             row["status"] = "verified"
         except ERRORS as err:
             row.update(status="failed", error=str(err))
-        row["forward_finished_at_utc"] = bench.utc()
+        row.setdefault("forward_finished_at_utc", bench.utc())
         bench.write_json(receipt, report)
 
 
 def execute(args):
     dry = not args.execute
+    stepwise = args.stepwise or args.normal_served
     report = {"schema": "hy4-greedy-verification-v1", "method": METHOD, "dry_run": dry, "status": "running",
               "comparison": "emitted IDs at previous rows in one teacher-conditioned CPU prefill",
               "forward_input": "fresh causal attention over the unpadded prompt and all but the final observed ID",
               "stepwise_decode_checked": False, "max_rows": args.max_rows, "cases": [], "errors": []}
-    if args.stepwise:
+    if stepwise:
         report.update(method=STEPWISE, comparison="independent greedy generation on the retained HF DynamicCache",
                       forward_input="unpadded prompt followed only by self-generated one-token queries",
                       stepwise_decode_checked=False, lm_head_schedule="original Q-row head, last query row at every call")
+    if args.normal_served:
+        from tools.hy4_reference_schedule import NORMAL_CHUNK, NORMAL_LIMIT
+        report.update(method=NORMAL, prefill_chunk_size=NORMAL_CHUNK, max_cached_tokens=NORMAL_LIMIT,
+                      lm_head_schedule="one FP32 row on the final prefill chunk and each cached decode")
     receipt = None
     if not dry:
         require(args.output is not None, "execution requires --output")
@@ -443,9 +536,9 @@ def execute(args):
         for row in report["cases"]:
             if row["status"] == "planned":
                 row["status"] = "not_scored"
-    id_field = "generated_ids" if args.stepwise else "teacher_conditioned_argmax_ids"
+    id_field = "generated_ids" if stepwise else "teacher_conditioned_argmax_ids"
     verified = {r["reference_key"]: r[id_field] for r in report["cases"] if r["status"] == "verified"}
-    report["stepwise_decode_checked"] = args.stepwise and bool(verified)
+    report["stepwise_decode_checked"] = stepwise and bool(verified)
     failed = bool(report["errors"] or any("error" in row for row in report["cases"]))
     report["status"] = ("failed" if not verified else "partial") if failed else ("planned" if dry else "verified")
     if dry:
@@ -455,17 +548,19 @@ def execute(args):
         bench.write_json(receipt, report)
         receipt_sha = bench.file_digest(receipt)
         ref_sha = None
-        if verified:
+        if verified and (not args.normal_served or not failed):
+            case_receipts = ({r["reference_key"]: r["case_receipt"]["sha256"] for r in report["cases"]
+                              if r["status"] == "verified"} if args.normal_served else dict.fromkeys(verified, receipt_sha))
             reference = {"schema": "hy4-greedy-reference-v1", "checkpoint": [bench.MODEL, bench.REVISION],
                          "tokenizer": [bench.TOKENIZER, bench.TOKENIZER_REV], "target_head": "native-bf16",
                          "source": f"{report['method']} (receipt SHA-256 {receipt_sha})", "receipt_sha256": receipt_sha,
-                         "case_receipts": dict.fromkeys(verified, receipt_sha),
+                         "case_receipts": case_receipts,
                          "weight_evidence_sha256": RELEASE_SHARDS_SHA256, "cases": verified}
             data = (json.dumps(reference, indent=2) + "\n").encode()
             write_new(args.output, data)
             ref_sha = bench.sha(data)
         print(json.dumps({"status": report["status"], "verified_cases": len(verified), "receipt": str(receipt),
-                          "receipt_sha256": receipt_sha, "reference": str(args.output) if verified else None,
+                          "receipt_sha256": receipt_sha, "reference": str(args.output) if ref_sha else None,
                           "reference_sha256": ref_sha}))
     return int(failed)
 
@@ -477,6 +572,7 @@ def main(argv=None):
     source.add_argument("--ids", type=Path, help="JSON array or single observation object for one prepared record")
     source.add_argument("--run", type=Path, help="bench_hy4 raw/enriched JSON with exact output IDs")
     source.add_argument("--stepwise", action="store_true", help="generate from the prepared prompt with independent cached Q1 decode")
+    source.add_argument("--normal-served", action="store_true", help="generate with cold 64-row chunks and last-row-only FP32 heads")
     p.add_argument("--checkpoint", type=Path, help="complete local 50-shard snapshot")
     p.add_argument("--tokenizer-dir", type=Path, help="pinned Tencent tokenizer and chat template")
     p.add_argument("--threads", type=int, default=3)
@@ -486,7 +582,8 @@ def main(argv=None):
     p.add_argument("--execute", action="store_true")
     args = p.parse_args(argv)
     if not args.prepared and not args.execute and not args.run and not args.ids:
-        print(json.dumps({"dry_run": True, "method": STEPWISE if args.stepwise else METHOD, "max_rows": args.max_rows, "cases": []}))
+        method = NORMAL if args.normal_served else STEPWISE if args.stepwise else METHOD
+        print(json.dumps({"dry_run": True, "method": method, "max_rows": args.max_rows, "cases": []}))
         return 0
     try:
         return execute(args)

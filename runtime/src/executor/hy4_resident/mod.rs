@@ -1,6 +1,7 @@
 //! Checkpoint-native 22/20 PP2 Hy4 target. Each launch advances one store-issued
 //! causal block. The caller commits accepted inputs only after the launch drains.
 mod attention;
+mod dequant_cache;
 mod direct_q1;
 mod device;
 mod independent_q1;
@@ -90,6 +91,8 @@ pub struct ResidentConfig {
     pub strict_q1: bool,
     /// Project each visible key/head once per bounded multirow query tile.
     pub reuse_kv_prefill: bool,
+    /// Per-rank MiB budget for immutable BF16 copies of multirow prefill projections.
+    pub prefill_dequant_cache_mib: u64,
     /// Exact target text phases from a pinned full-domain cache.
     pub rope_phase_cache: Option<RopePhaseSource>,
     /// Select ordered CUDA arithmetic for comparison against the pinned production reference.
@@ -217,6 +220,9 @@ pub struct RankMemory {
     pub weights: u64,
     pub cache: u64,
     pub workspaces: u64,
+    /// Included in workspaces and retained for the worker lifetime.
+    pub prefill_dequant_cache_bytes: u64,
+    pub prefill_dequant_cache_matrices: usize,
     /// Maximum of prepacking and steady-state allocations explicitly owned by this executor.
     /// Driver modules and cuBLASLt internal allocations are excluded.
     pub peak: u64,
@@ -261,6 +267,7 @@ fn memory(
     sms: usize,
     mode: MathMode,
     rope_bytes: u64,
+    prefill_dequant_cache_mib: u64,
 ) -> Result<RankMemory, String> {
     weights_for_rank(manifest, rank)?;
     let rows = layout.max_stage_rows();
@@ -275,6 +282,7 @@ fn memory(
         .map(|r| r.byte_length)
         .sum::<u64>();
     let span = layer_span(rank);
+    let dequant = dequant_cache::Plan::select(manifest, span.clone(), prefill_dequant_cache_mib)?;
     let routed = span.clone().filter(|i| *i != 0).count();
     let weights = native + (routed * MoeLayer::DEVICE_BYTES) as u64;
     let cache = layout.device_bytes()[rank];
@@ -290,6 +298,9 @@ fn memory(
         + device::BLAS_BYTES
         + 2 * device::DEQUANT_ELEMENTS
         + head) as u64 + rope_bytes;
+    let workspaces = workspaces
+        .checked_add(dequant.bytes)
+        .ok_or("Hy4 workspace footprint overflow")?;
     let peak = weights
         .checked_add(
             cache
@@ -302,6 +313,8 @@ fn memory(
         weights,
         cache,
         workspaces,
+        prefill_dequant_cache_bytes: dequant.bytes,
+        prefill_dequant_cache_matrices: dequant.entries.len(),
         peak,
     })
 }
@@ -323,7 +336,10 @@ impl ResidentConfig {
             let package =
                 ReferencePackage::validate_package(mapped.bytes(), &source.manifest_sha256)
                     .map_err(err)?;
-            memory(package.manifest(), rank, layout, sms[rank], mode, rope_bytes)
+            memory(
+                package.manifest(), rank, layout, sms[rank], mode, rope_bytes,
+                self.prefill_dequant_cache_mib,
+            )
         };
         Ok([plan(0)?, plan(1)?])
     }
@@ -368,6 +384,25 @@ impl<'c> Rank<'c> {
         )?;
         if let Some(cache) = phase_cache {
             result.graph.attention.install_phase_cache(&result.dev, cache)?;
+        }
+        if config.prefill_dequant_cache_mib != 0 {
+            // Routed prepacking has already released its temporary device buffers.
+            let selected = dequant_cache::Plan::select(
+                package.manifest(), layer_span(rank), config.prefill_dequant_cache_mib,
+            )?;
+            let actual = startup::timed("prefill_dequant_cache_fill", || {
+                result.dev.install_prefill_dequant_cache(&selected)
+            })?;
+            if actual != plan.prefill_dequant_cache_bytes
+                || selected.entries.len() != plan.prefill_dequant_cache_matrices
+            {
+                return Err("Hy4 prefill dequant cache allocation differed from preflight".into());
+            }
+            println!("{}", serde_json::json!({
+                "event": "hy4_prefill_dequant_cache_loaded", "rank": rank,
+                "capacity_mib": config.prefill_dequant_cache_mib, "device_bytes": actual,
+                "matrices": selected.entries.len(),
+            }));
         }
         Ok((result, package.host_tensors().clone()))
     }

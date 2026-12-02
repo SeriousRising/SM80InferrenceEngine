@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from .hy4_reference_target import Target, TargetState
 
 LIMIT = 128
+NORMAL_CHUNK = 64
+NORMAL_LIMIT = 512
 SCHEMA = "hy4-hf-schedule-v1"
 # Additional sources used by stateful inference at the core oracle's Transformers revision.
 CACHE_SOURCES = {
@@ -106,28 +108,31 @@ def _streaming_model(target):
             super().__init__()
             self.index, self.attention_type = index, c.layer_types[index]
 
-        def forward(self, streams, *, schedule_trace, **kwargs):
-            trace, selections, past = schedule_trace
+        def forward(self, streams, *, schedule_trace=None, **kwargs):
             i = self.index
-            query = streams.shape[1]
             layer = target.layer(i)
+            memory = layer.engram_layer
+            if memory is not None and target.math_contract == "production":
+                valid = kwargs["engram_mask"].unsqueeze(-1)
+                memory.multi_head_embedding.register_forward_pre_hook(
+                    lambda mod, args: (args[0].masked_fill(~valid, -1),))
+            if schedule_trace is None:
+                return layer(streams, **kwargs)
+
+            trace, selections, past = schedule_trace
+            query = streams.shape[1]
             _observe_mask(kwargs["attention_mask"], past, query)
             indexer = layer.self_attn.compressed_indexer
             if indexer is not None:
                 def observe_index(mod, args, mask):
                     selections[i] = _observe_mask(mask, past, query)
                 indexer.register_forward_hook(observe_index)
-            if layer.engram_layer is not None:
-                lookup = layer.engram_layer.multi_head_embedding
-                if target.math_contract == "production":
-                    valid = kwargs["engram_mask"].unsqueeze(-1)
-                    lookup.register_forward_pre_hook(lambda mod, args: (args[0].masked_fill(~valid, -1),))
-
+            if memory is not None:
                 def observe_engram(mod, args, result):
                     ids = args[0]
                     trace[f"layer.{i}.engram_hash_ids"] = ids
                     trace[f"layer.{i}.engram_rows"] = (ids + mod.offsets).masked_fill(ids < 0, -1)
-                lookup.register_forward_hook(observe_engram)
+                memory.multi_head_embedding.register_forward_hook(observe_engram)
             if c.mlp_layer_types[i] == "sparse":
                 def observe_router(mod, args, out):
                     for name, value in zip(("router_logits", "expert_weights", "expert_ids"), out, strict=True):
@@ -206,12 +211,16 @@ class Staged:
         return Committed(state, cache, (*self.prior.calls, call) if self.prior else (call,))
 
 
+def _verify_cache_sources():
+    for name, expected in CACHE_SOURCES.items():
+        path = Path(import_module(f"transformers.{name}").__file__)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"scheduled inference requires the pinned Transformers {name}.py")
+
+
 class ScheduledTarget:
     def __init__(self, target: Target):
-        for name, expected in CACHE_SOURCES.items():
-            path = Path(import_module(f"transformers.{name}").__file__)
-            if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-                raise ValueError(f"scheduled inference requires the pinned Transformers {name}.py")
+        _verify_cache_sources()
         self.target = target
         self.model = _streaming_model(target)
         if any(target.config.layer_types[i] != "indexed_attention" for i in target.draft_layers):
@@ -256,6 +265,49 @@ class ScheduledTarget:
             head = self.target.project_logits(state.outputs["target.hidden"][:, -1:].contiguous())
             logits = torch.cat((state.outputs["target.logits"][:, :-1], head), dim=1)
         return replace(state, outputs={**state.outputs, "target.logits": logits})
+
+
+@dataclass
+class NormalPrefix:
+    cache: DynamicCache
+    ngram_tail: torch.Tensor
+
+
+class NormalTarget:
+    """Advance one cold request in place through the pinned HF model."""
+
+    def __init__(self, target: Target):
+        _verify_cache_sources()
+        self.target = target
+        self.model = _streaming_model(target)
+
+    def advance(self, prior: NormalPrefix | None, query: list[int], emit: bool):
+        import torch
+        from transformers.cache_utils import DynamicCache
+
+        c = self.target.config
+        past = prior.cache.get_seq_length() if prior is not None else 0
+        total = past + len(query)
+        if not 1 <= len(query) <= NORMAL_CHUNK or total > min(NORMAL_LIMIT, c.max_position_embeddings):
+            raise ValueError("normal inference exceeds the short-context or query limit")
+        with torch.inference_mode():
+            rows = self.target.begin(query)
+            cache = prior.cache if prior is not None else DynamicCache(config=c)
+            ids = torch.cat((prior.ngram_tail, rows.tokens), dim=1) if prior is not None else rows.tokens
+            ngrams = self.model.build_ngram_tokens(ids, None)[:, -len(query):]
+            out = self.model(inputs_embeds=rows.streams[:, :, 0], use_cache=True, cache=cache,
+                             ngram_tokens=ngrams, engram_mask=rows.tokens != c.engram_pad_id)
+            if out.cache is not cache or any(cache.get_seq_length(i) != total for i in range(c.num_hidden_layers)):
+                raise ValueError("HF cache did not retain every query row")
+            keep = c.engram_max_ngram_size - 1
+            tail = ids[:, max(0, ids.shape[1] - keep):].clone()
+            hidden = out.last_hidden_state
+            if hidden.dtype != torch.bfloat16:
+                raise ValueError("normal inference requires BF16 normalized hidden states")
+            bits = hidden.contiguous().view(torch.int16).numpy().astype("<i2", copy=False)
+            hidden_sha = hashlib.sha256(bits).hexdigest()
+            logits = self.target.project_logits(hidden[:, -1:].contiguous()) if emit else None
+            return NormalPrefix(cache, tail), hidden_sha, logits
 
 
 def save_case(path, state, calls, role, terminal=False, *, pending_anchor=None):
