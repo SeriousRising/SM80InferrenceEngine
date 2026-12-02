@@ -24,6 +24,7 @@ class QualificationTests(unittest.TestCase):
     def test_wave_clock_places_the_worker_inside_the_operator_window(self):
         ns = 1_000_000_000
         record = {"launch_monotonic_ns": ns, "owners_released_monotonic_ns": 21 * ns,
+                  "first_health_monotonic_ns": 2 * ns, "native_start_unix_ns": 100 * ns + 2000,
                   "native_listener_ready_unix_ns": 101 * ns}
         row = {"utc": "1970-01-01T00:01:50+00:00", "monotonic_ns": 11 * ns,
                "gpu_rows": [["0", "P0", 50, 100, 175], ["1", "P0", 50, 100, 175]],
@@ -34,11 +35,41 @@ class QualificationTests(unittest.TestCase):
             boundary = root / "before.json"
             profile_b.write(boundary, row)
             bounds = (99 * ns, 121 * ns)
-            self.assertEqual(ingestion.wave_boundary(evidence, boundary, bounds, record, 105 * ns),
+            clock = ingestion.WorkerClock.from_worker(record, [])
+            self.assertEqual(ingestion.wave_boundary(evidence, boundary, bounds, record, 105 * ns, clock),
                              (11.0, 110 * ns))
-            for window, previous in (((99 * ns, 115 * ns), 105 * ns), (bounds, 111 * ns)):
-                with self.assertRaisesRegex(ValueError, "wave UTC chronology or worker lifetime"):
-                    ingestion.wave_boundary(evidence, boundary, window, record, previous)
+            self.assertTrue(clock.legacy_guard_coverage(record, bounds))
+            with self.assertRaisesRegex(ValueError, "guarded operator window"):
+                clock.legacy_guard_coverage(record, (99 * ns, 115 * ns))
+            with self.assertRaisesRegex(ValueError, "wave UTC chronology"):
+                ingestion.wave_boundary(evidence, boundary, bounds, record, 111 * ns, clock)
+
+    def test_sequential_utc_read_retains_uncertainty_at_guard_edges(self):
+        ns = 1_000_000_000
+        true_offset = 100 * ns
+        record = {"launch_monotonic_ns": ns, "owners_released_monotonic_ns": 21 * ns,
+                  "first_health_monotonic_ns": 3 * ns, "native_start_unix_ns": 101 * ns + 150000,
+                  "native_listener_ready_unix_ns": 103 * ns - 100000}
+        legacy = ingestion.WorkerClock.from_worker(record, [])
+        legacy.constrain(3 * ns, 11 * ns + 14500, 111 * ns)
+        self.assertFalse(legacy.legacy_guard_coverage(record, (101 * ns - 5000, 122 * ns)))
+        self.assertFalse(legacy.legacy_guard_coverage(record, (100 * ns, 121 * ns - 10000)))
+        with self.assertRaisesRegex(ValueError, "chronology"):
+            bad = ingestion.WorkerClock.from_worker({**record, "native_start_unix_ns": 92 * ns}, [])
+            bad.constrain(3 * ns, 11 * ns + 14500, 111 * ns)
+        # Fresh windows bracket UTC with monotonic reads on each side of the worker.
+        stamps = [(ns - 5100, ns - 4900, 101 * ns - 5000), (22 * ns, 22 * ns + 600, 122 * ns)]
+        clock = ingestion.WorkerClock.from_worker(record, stamps)
+        clock.constrain(3 * ns, 11 * ns + 14500, 111 * ns)
+        self.assertLessEqual(clock.minimum, true_offset)
+        self.assertGreaterEqual(clock.maximum, true_offset)
+        with self.assertRaisesRegex(ValueError, "same-boot guarded operator window"):
+            ingestion.WorkerClock.from_worker(record, [stamps[0], (21 * ns - 10100, 21 * ns - 9900, 121 * ns - 10000)])
+
+    def test_one_exclusive_worker_per_boot_across_acquisitions(self):
+        ingestion.exclusive_lifetimes([("boot-a", 5, 10), ("boot-b", 5, 10), ("boot-a", 10, 13)])
+        with self.assertRaisesRegex(ValueError, "exclusive GPU lifetimes overlap"):
+            ingestion.exclusive_lifetimes([("boot-a", 101, 1001), ("boot-a", 100, 1000)])
 
     def test_owner_journal_binds_both_cards_to_the_worker_through_readiness(self):
         cards = [["0", "first"], ["1", "second"]]

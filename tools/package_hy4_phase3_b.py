@@ -30,8 +30,16 @@ B_EXTENDED_INVENTORY = "54b6ef33bf78866492f006fb787db18059c2363582738019f1e8429b
 B_EXTENDED_MATRIX = "54a612f75e9b2ac47f3047774dfb1d315518adb6b87083ff671985d6bba0de96"
 B_LEGACY_INVENTORY = "e6674984903c8726e5b8d47ed41cc7cfe902d1494cd33a4f4e82ad331a603a1f"
 B_LEGACY_MATRIX = "c48c3514379b2ed5e27e3eab9bd01015ab25ca0ab79bbd8018107ca2902294b0"
+GROUPED_CLOCK = "window/grouped-domains-v5-clock"
+GROUPED_CLOCK_INVENTORY = "3d82cc0f10a8880ea2a6ab493ea421197ee0160d9d464b3e22ef29f5d8325b76"
+CLOCK_PINS = {
+    GROUPED_INVENTORY: GROUPED_CLOCK_INVENTORY,
+    B_INVENTORY: "1da6dd466fed9078a9a46011a072b462a0b0510eb7ea469b068180b36b83f357",
+    B_EXTENDED_INVENTORY: "107598649913d55d35bd1dea010e356009e5cc54089d8b5a790dab7aa2fda4d3",
+}
 B_PINS = {B_INVENTORY: B_MATRIX, B_EXTENDED_INVENTORY: B_EXTENDED_MATRIX,
-          B_LEGACY_INVENTORY: B_LEGACY_MATRIX}
+          B_LEGACY_INVENTORY: B_LEGACY_MATRIX, CLOCK_PINS[B_INVENTORY]: B_MATRIX,
+          CLOCK_PINS[B_EXTENDED_INVENTORY]: B_EXTENDED_MATRIX}
 B_WIDTHS = ("c1", "c1-to-c4", "c8", "c16")
 HISTORICAL_CPU_ATTEMPT = "w16-cpu-reference/attempt-02.receipt.json"
 HISTORICAL_CPU_PIN = "beec89fb2057c2f644ee620bc9a757405c1e57c3508d30043cf9589fc3a97be8"
@@ -246,16 +254,56 @@ def build(root, codec, dest, *, extended=False):
     return pin
 
 
+def add_guard_clock(root, dest):
+    """Derive an acquisition package while retaining the original W17 plan and ELF."""
+    payload = root / "payload"
+    original = bench.file_digest(payload / "inventory.json")
+    bench.require(original in (B_EXTENDED_INVENTORY, B_INVENTORY, GROUPED_INVENTORY),
+                  "expected a released Profile B or grouped acquisition")
+    members = bench.read_json(checked(payload, "inventory.json", original))
+    dest.mkdir(mode=0o700)
+    shutil.copy2(checked(root, "launch.py", LAUNCH), dest / "launch.py")
+    to = dest / "payload"
+    for name, entry in members.items():
+        source = checked(payload, name, entry["sha256"])
+        target = to / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if name == "remote.py":
+            text = source.read_text()
+            for old, new in (("import roster\n", "import roster\nfrom phase3_clock import timestamp\n"),
+                             ('"started_utc": guard.utc()', '**timestamp("started_utc")'),
+                             ('"finished_utc": guard.utc()', '**timestamp("finished_utc")')):
+                bench.require(old in text, "unexpected W22 guard timestamp writer")
+                text = text.replace(old, new)
+            target.write_text(text)
+            shutil.copymode(source, target)
+            entry["sha256"] = bench.file_digest(target)
+        else:
+            shutil.copy2(source, target)
+    helper = to / "phase3_clock.py"
+    shutil.copy2(Path(__file__).resolve().parents[1] / "experiments/hy4/phase3_clock.py", helper)
+    members[helper.name] = {"sha256": bench.file_digest(helper), "executable": False, "group": "common"}
+    write(to / "inventory.json", dict(sorted(members.items())))
+    pin = bench.file_digest(to / "inventory.json")
+    bench.require(pin == CLOCK_PINS[original], "guest clock package does not reproduce its release")
+    (dest / "inventory.sha256").write_text(pin + "  payload/inventory.json\n")
+    return pin
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--extended", action="store_true", help="stage original greedy and temperature 0.9 cells")
+    parser.add_argument("--clock-source", type=Path, help="add guest clock brackets to an existing original package")
     args = parser.parse_args(argv)
     archive = args.archive_root.resolve()
     dest = args.output.resolve()
     os.umask(0o077)
-    pin = build(archive / GROUPED, bench.Codec(archive / "hy4-serve-language"), dest, extended=args.extended)
+    if args.clock_source:
+        pin = add_guard_clock(args.clock_source.resolve(), dest)
+    else:
+        pin = build(archive / GROUPED, bench.Codec(archive / "hy4-serve-language"), dest, extended=args.extended)
     print(f"Profile B inventory SHA-256 {pin}")
     return subprocess.run([sys.executable, "-B", str(dest / "launch.py"), "--desktop-root", str(archive.parent)],
                           check=False).returncode

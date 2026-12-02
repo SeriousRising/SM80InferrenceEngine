@@ -73,3 +73,14 @@ MATRIX_SHA=$(cut -d ' ' -f1 "$EXT/payload/domains/matrix.sha256")
 ```
 
 Repeat `--profile-b-bundle` for any original temperature-0.6 package in use, and `--profile-b-run` for each corresponding acquisition. Replay chooses the pinned bundle using the handback manifest. Add `--profile-b-cpu-attempt` and `--profile-b-cpu-attempt-sha256` when the supplemental CPU receipt is available. Rerun assembly with `--check` against the same inputs. A greedy cell can publish ordinary HTTP metrics when every lane matches an authenticated independent reply in IDs, UTF-8 bytes and finish reason across all six waves. Missing replies leave qualification null. Native route, sampler, slot residency and hardware counters require separate observers.
+
+## Record worker and guard timestamps on the same boot
+
+For a new acquisition, add guest clock readings to the original Profile B or grouped v4 package. The generated package uses the frozen executable, wire bodies and matrix and runs desktop preflight.
+
+```sh
+"$PY" -B tools/package_hy4_phase3_b.py --archive-root "$C/.local" \
+  --clock-source "$EXT" --output "$P/profile-b-extended-clock"
+```
+
+The guest brackets each guard timestamp with two monotonic readings and records its boot ID. Replay checks worker launch and GPU release directly against those readings and checks exclusive worker lifetimes across acquisitions. For older packages, replay bounds the wall-to-monotonic conversion using native startup, external health and idle observations. If the uncertainty covers a guard edge, the original samples stay available and the affected metrics remain open.

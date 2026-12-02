@@ -1,6 +1,6 @@
 """Replay retained W17 Phase 3 captures and add independently qualified cells."""
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -14,7 +14,8 @@ from tools import bench_hy4 as bench, bench_hy4_domains as public
 from tools.assemble_hy4_baseline import Archive, distribution, observation, process_record
 from tools.hy4_reference_identity import FULL, RELEASE_SHARDS_SHA256
 from tools.package_hy4_phase3_b import (
-    B_EXTENDED_MATRIX, B_PINS, ELF, GROUPED, GROUPED_INVENTORY, GROUPED_MATRIX, HISTORICAL_CPU_ATTEMPT,
+    B_EXTENDED_MATRIX, B_PINS, CLOCK_PINS, ELF, GROUPED, GROUPED_CLOCK, GROUPED_CLOCK_INVENTORY,
+    GROUPED_INVENTORY, GROUPED_MATRIX, HISTORICAL_CPU_ATTEMPT,
     HISTORICAL_CPU_PIN, ORIGINAL, ORIGINAL_MATRIX, cpu_prepared, greedy_cases, original_cells,
 )
 
@@ -308,6 +309,65 @@ def operator_window(evidence, run, remote, job, bounds, complete):
     return (bounds[0], finished), True
 
 
+def guard_clocks(evidence, run, job, boot, observed_exit):
+    records = [("takeover.json", "started_utc")]
+    if observed_exit:
+        records.append((job["label"] + "-exit.json", "finished_utc"))
+    records.append(("cleanup.json", "finished_utc"))
+    stamps = []
+    for filename, field in records:
+        row = evidence.load(run / "run" / filename)
+        clock = row["clock"]
+        before, after = clock["before_ns"], clock["after_ns"]
+        require(clock["name"] == "CLOCK_MONOTONIC" and str(UUID(clock["boot_id"])) == boot
+                and type(before) is int and type(after) is int and 0 < before <= after
+                and (not stamps or stamps[-1][1] <= before), "invalid same-boot guard timestamps")
+        stamps.append((before, after, unix_ns(utc(row[field]))))
+    return stamps
+
+
+@dataclass
+class WorkerClock:
+    """Constraints on realtime minus monotonic time over one worker's lifetime."""
+
+    minimum: int
+    maximum: int
+    previous_ns: int
+
+    @classmethod
+    def from_worker(cls, record, stamps):
+        start, ready, release = (record["launch_monotonic_ns"], record["first_health_monotonic_ns"],
+                                 record["owners_released_monotonic_ns"])
+        # Process launch precedes native startup. Listener readiness precedes the external health response.
+        clock = cls(record["native_listener_ready_unix_ns"] - ready, record["native_start_unix_ns"] - start, ready)
+        if stamps:
+            require(stamps[0][1] <= start <= ready < release <= stamps[1][0],
+                    "worker lifetime falls outside the same-boot guarded operator window")
+        for before, after, wall in stamps:
+            clock.constrain(before, after, wall)
+        return clock
+
+    def constrain(self, before, after, wall):
+        # ISO UTC is truncated to microseconds and is read between the two monotonic bounds.
+        self.minimum = max(self.minimum, wall - after)
+        self.maximum = min(self.maximum, wall + 999 - before)
+        require(self.minimum <= self.maximum, "inconsistent native startup, health and guest clock chronology")
+
+    def legacy_guard_coverage(self, record, bounds):
+        launch, release = record["launch_monotonic_ns"], record["owners_released_monotonic_ns"]
+        possible_min = max(self.minimum, bounds[0] - launch)
+        possible_max = min(self.maximum, bounds[1] + 999 - release)
+        require(possible_min <= possible_max, "worker lifetime falls outside the guarded operator window")
+        return bounds[0] + 999 <= launch + self.minimum and release + self.maximum <= bounds[1]
+
+
+def exclusive_lifetimes(intervals):
+    ordered = sorted(intervals)
+    require(all(a_boot != b_boot or a_stop <= b_start
+                for (a_boot, _, a_stop), (b_boot, b_start, _) in zip(ordered, ordered[1:])),
+            "same-boot exclusive GPU lifetimes overlap")
+
+
 def check_owners(raw, argv, pid, ticks, cards, launch, ready, release):
     previous = launch
     first_full = last_full = None
@@ -428,7 +488,7 @@ def verify_leg(evidence, leg, stage, required, complete):
     return receipt["sha256"]
 
 
-def wave_boundary(evidence, path, bounds, process, previous_utc):
+def wave_boundary(evidence, path, bounds, process, previous_utc, clock):
     row = evidence.load(path)
     health = row["health"]
     cards = row["gpu_rows"]
@@ -436,14 +496,12 @@ def wave_boundary(evidence, path, bounds, process, previous_utc):
     mono = row["monotonic_ns"]
     require(health["status"] == "ok" and health["busy"] is False and health["inflight"] == 0
             and [gpu[0] for gpu in cards] == ["0", "1"] and all(float(gpu[4]) == 175 for gpu in cards)
-            and type(mono) is int and process["native_listener_ready_unix_ns"] <= wall <= bounds[1],
+            and type(mono) is int and process["native_listener_ready_unix_ns"] <= wall + 999 and wall <= bounds[1],
             "wave boundary has a busy listener or wrong GPU ordinals or power")
-    # The VM records UTC (microsecond precision) and CLOCK_MONOTONIC at each idle boundary.
-    # Project both ends of the same worker's lifetime from that pair onto the guard clock.
-    offset = wall - mono
-    require(previous_utc <= wall and bounds[0] <= offset + process["launch_monotonic_ns"] + 999
-            and offset + process["owners_released_monotonic_ns"] <= bounds[1] + 999,
-            "wave UTC chronology or worker lifetime falls outside the guarded operator window")
+    require(previous_utc <= wall + 999 and clock.previous_ns <= mono, "wave UTC chronology or worker lifetime reversed")
+    # The older idle writer reads UTC first. The previous boundary (or health) preceded that read.
+    clock.constrain(clock.previous_ns, mono, wall)
+    clock.previous_ns = mono
     return mono / 1e9, wall
 
 
@@ -603,6 +661,9 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
         return capture, []
     selection = evidence.load(selection_path)
     bounds, observed_exit = operator_window(evidence, run, remote, job, bounds, complete)
+    stamps = guard_clocks(evidence, run, job, boot, observed_exit) if inventory_pin in CLOCK_PINS.values() else []
+    if stamps:
+        capture.update(boot_id=boot, takeover_monotonic_ns=stamps[0][0], cleanup_monotonic_ns=stamps[-1][1])
     stages = matrix["selections"][series]
     names = dict.fromkeys(name for stage in stages for name in stage["workloads"])
     require(selection["select"] == series and selection["plan_sha256"] == matrix_pin
@@ -629,6 +690,7 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
 
         process, record = process_window(evidence, leg, stage, matrix, remote / "payload/domains",
                                          remote_root / stage_id, rig, boot, bounds)
+        clock = WorkerClock.from_worker(record, stamps)
         process_id = f"W17-phase3-{handoff_id}/{stage_id}"
         require(process_id not in report["processes"], "same physical evidence supplied twice")
         report["processes"][process_id] = record
@@ -680,12 +742,12 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
                 relative = path.relative_to(leg).as_posix()
                 observed_waves.add(relative)
                 require(sealed is None or relative in sealed, "unsealed completed wave")
-                before, last_utc = wave_boundary(evidence, wave / "before.json", bounds, record, last_utc)
+                before, last_utc = wave_boundary(evidence, wave / "before.json", bounds, record, last_utc, clock)
                 after_path = wave / "after.json"
                 bounded = after_path.is_file()
                 after = release
                 if bounded:
-                    after, last_utc = wave_boundary(evidence, after_path, bounds, record, last_utc)
+                    after, last_utc = wave_boundary(evidence, after_path, bounds, record, last_utc, clock)
                 require(last <= before < after <= release and (bounded or sealed is None),
                         "wave idle boundaries overlap, fall outside the process or are incomplete")
                 last_owned = record["last_owned_sample_monotonic_ns"] / 1e9
@@ -726,9 +788,19 @@ def replay_capture(report, evidence, run, campaign, refs, codec):
                             cell["missing_reason"] += " Each greedy request also needs a matching independent CPU reply."
         require(observed_waves == {path.relative_to(leg).as_posix() for path in leg.glob("*/*/wave.json")},
                 "unknown completed wave in the physical capture")
-        if not grouped and observed_exit:
+        covered = bool(stamps) or clock.legacy_guard_coverage(record, bounds)
+        record["acquisition_clock"] = {"basis": "same-boot guard" if stamps else "bounded UTC conversion",
+                                       "offset_range_ns": [clock.minimum, clock.maximum],
+                                       "lifetime_verified": covered}
+        arm["ready"] = arm["ready"] and covered
+        if not grouped and observed_exit and covered:
             for name, oid in arm["observations"].items():
                 install_metrics(report, "B", name, stage["k"], [oid])
+        if not covered:
+            for name in arm["observations"]:
+                cell = report["original_matrix"].get(stage["profile"], {}).get(name)
+                if cell is not None and cell["metrics"] is None:
+                    cell["missing_reason"] = "The legacy guest clock readings cannot resolve the worker's guard boundary."
     return capture, arms
 
 
@@ -766,10 +838,15 @@ def ingest(report, archive, args):
     try:
         references = independent_replies(evidence, domains, matrix, works, args.cpu_attempt, args.cpu_attempt_sha256)
         codec = bench.Codec(archive.root / "hy4-serve-language") if args.grouped_run or args.profile_b_bundle else None
-        grouped = (payload, domains, matrix, jobs, GROUPED_INVENTORY, GROUPED_MATRIX, works)
+        grouped = {GROUPED_INVENTORY: (payload, domains, matrix, jobs, GROUPED_INVENTORY, GROUPED_MATRIX, works)}
         grouped_captures, grouped_arms = [], []
         for run in args.grouped_run:
-            capture, arms = replay_capture(report, evidence, run, grouped, references, codec)
+            pin = evidence.load(run / "locations.json")["manifest_sha256"]
+            if pin == GROUPED_CLOCK_INVENTORY and pin not in grouped:
+                clock_plan = plan(evidence, archive.root / GROUPED_CLOCK, pin, GROUPED_MATRIX)
+                grouped[pin] = (*clock_plan, pin, GROUPED_MATRIX, works)
+            require(pin in grouped, "unknown grouped Phase 3 inventory")
+            capture, arms = replay_capture(report, evidence, run, grouped[pin], references, codec)
             grouped_captures.append(capture)
             grouped_arms.extend(arms)
         if grouped_arms:
@@ -816,7 +893,8 @@ def ingest(report, archive, args):
             pin = evidence.load(run / "locations.json")["manifest_sha256"]
             require(pin in b_campaigns, "Profile B acquisition has no matching pinned bundle")
             campaign = b_campaigns[pin]
-            capture, arms = replay_capture(report, evidence, run, campaign, b_refs if campaign is extended else {}, codec)
+            capture, arms = replay_capture(report, evidence, run, campaign,
+                                           b_refs if campaign[5] == B_EXTENDED_MATRIX else {}, codec)
             profile_b_captures.append(capture)
             b_arms.extend(arms)
         if b_campaigns:
@@ -834,7 +912,11 @@ def ingest(report, archive, args):
             report["profile_b_concurrency_campaign"] = campaign_report
         epochs = [arm["epoch"] for arm in grouped_arms + b_arms]
         require(len(epochs) == len(set(epochs)), "same process epoch appears in multiple physical captures")
+        exclusive_lifetimes((r["boot_id"], r["launch_monotonic_ns"], r["owners_released_monotonic_ns"])
+                            for r in (arm["record"] for arm in grouped_arms + b_arms))
         windows = sorted(grouped_captures + profile_b_captures, key=lambda capture: capture["takeover_unix_ns"])
+        exclusive_lifetimes((c["boot_id"], c["takeover_monotonic_ns"], c["cleanup_monotonic_ns"])
+                            for c in windows if "takeover_monotonic_ns" in c)
         require(len({c["work_id"] for c in windows}) == len(windows)
                 and all(a["restored_unix_ns"] <= b["takeover_unix_ns"] for a, b in zip(windows, windows[1:])),
                 "duplicate or overlapping exclusive GPU acquisitions")
