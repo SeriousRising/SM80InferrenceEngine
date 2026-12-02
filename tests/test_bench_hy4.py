@@ -298,6 +298,8 @@ class RunnerTests(unittest.TestCase):
                             frozen[field] = {"extra_tensor_workspace_bytes_per_rank": [0, 0], **pins}
                             frozen["artifacts"] = {f"{field}/manifest.json": pins["manifest_sha256"],
                                                    f"{field}/{image}": pins["cubin_sha256"]}
+                            if field == b.PACK32_FIELD:
+                                frozen["artifacts"]["moe/fidelity.cubin"] = pins["w9_fidelity_cubin_sha256"]
                         instance = {"instance_id": "cpu", "process_epoch": "test/7/100", "launch_argv_sha256": b.digest(argv[1:])}
                         b.write_json(process_path, {"frozen": frozen, "instance": instance, "argv": argv})
                         with contextlib.redirect_stderr(io.StringIO()) as stderr:
@@ -1658,6 +1660,17 @@ class RunnerTests(unittest.TestCase):
                 _, summary = b.decode_trace(measured, sample, run)
                 self.assertEqual(summary[b.PACK32_DISPATCHES], totals)
                 self.assertEqual(summary["rounds"][0][b.PACK32_FORWARDS], [counts] * len(widths))
+                witness = self.directory / "pack32-joined.jsonl"
+                joined = {**run, "cells": [{"waves": [{"samples": [sample]}]}]}
+                witness.write_text(json.dumps(measured) + "\n")
+                b.enrich(joined, witness, None)
+                self.assertTrue(sample["target_mode_complete"])
+                self.assertEqual(sample["singleton_selector_states"], {b.PACK32_FIELD: "selected"})
+                self.assertEqual(sample["trace"][b.PACK32_DISPATCHES], totals)
+                missing_identity = {key: v for key, v in measured.items() if key != b.PACK32_FIELD}
+                witness.write_text(json.dumps(missing_identity) + "\n")
+                b.enrich(joined, witness, None)
+                self.assertFalse(sample["target_mode_complete"])
                 for changed in (
                     {b.PACK32_DISPATCHES: counts[::-1]},
                     {"rounds": [step | {b.PACK32_FORWARDS: [counts[::-1]] * len(widths)}]},
