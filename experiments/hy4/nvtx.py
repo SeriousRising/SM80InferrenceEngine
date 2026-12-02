@@ -55,6 +55,7 @@ def prefill_modes(run):
         "reuse_kv_prefill_pack": bench.REUSE_KV_PREFILL if reuse else None,
         "ordered_prefill": ordered,
         "ordered_prefill_pack": bench.ORDERED_PREFILL if ordered else None,
+        **({"arithmetic": "ordered-fidelity" if service["fidelity"] else "native"} if "fidelity" in service else {}),
     }
 
 
@@ -320,6 +321,7 @@ def systems(db, tables, pid, instance, devices, expected, forward_shapes=None, p
     rejected, totals, linked = Counter(), {}, defaultdict(list)
     forward_events = defaultdict(Counter)
     forward_kernels = defaultdict(list)
+    kernel_profiles = defaultdict(dict)
     hashes = {}
     scopes = scope_rows(db, tables, pid, instance, devices, expected, rejected, forward_shapes, prefill_config)
     if scopes:
@@ -332,9 +334,14 @@ def systems(db, tables, pid, instance, devices, expected, forward_shapes=None, p
                 rejected["device activity missing correlation fields"] += 1
                 continue
             kernel = table in KERNELS
+            names = " LEFT JOIN StringIds kn ON kn.id=g.demangledName" if (
+                kernel and "demangledName" in cols and "StringIds" in tables
+            ) else ""
+            name = "kn.value" if names else "NULL"
             sql = (
-                f"SELECT g.*,g.rowid AS source_row,u.matches,u.tid,u.a,u.b,u.name AS api_name FROM {table} g "
-                "LEFT JOIN hy4_unique u ON u.corr=g.correlationId AND u.process=(g.globalPid >> 24) "
+                f"SELECT g.*,g.rowid AS source_row,u.matches,u.tid,u.a,u.b,u.name AS api_name,"
+                f"{name} AS kernel_name FROM {table} g "
+                f"LEFT JOIN hy4_unique u ON u.corr=g.correlationId AND u.process=(g.globalPid >> 24){names} "
                 "WHERE ((g.globalPid >> 24) & 16777215)=? ORDER BY g.start"
             )
             for e in db.execute(sql, (pid,)):
@@ -367,6 +374,13 @@ def systems(db, tables, pid, instance, devices, expected, forward_shapes=None, p
                 if kernel:
                     row["linked_kernel_events"] += 1
                     append_interval(linked[key], e["start"], e["end"])
+                    if e["kernel_name"]:
+                        grid = tuple(e[a] for a in ("gridX", "gridY", "gridZ") if a in cols)
+                        block = tuple(e[a] for a in ("blockX", "blockY", "blockZ") if a in cols)
+                        fidx = forward[0] if forward is not None else None
+                        profile = kernel_profiles[key].setdefault((fidx, e["kernel_name"], grid, block), [0, 0])
+                        profile[0] += 1
+                        profile[1] += e["end"] - e["start"]
                 else:
                     require(
                         "bytes" in cols and type(e["bytes"]) is int and e["bytes"] >= 0, "missing CUDA transfer extent"
@@ -396,6 +410,14 @@ def systems(db, tables, pid, instance, devices, expected, forward_shapes=None, p
         if obs:
             row["joined_evidence_sha256"] = hashes[key].hexdigest()
             row["kernel_busy_ns"] = sum(b - a for a, b in linked[key])
+        if kernel_profiles[key]:
+            row["kernel_profiles"] = [
+                {"target_forward_index": fidx, "kernel": name, "grid": grid or None,
+                 "block": block or None, "launches": launches, "summed_kernel_ns": elapsed}
+                for (fidx, name, grid, block), (launches, elapsed) in sorted(
+                    kernel_profiles[key].items(), key=lambda item: -item[1][1]
+                )
+            ]
         if obs.get("linked_transfer_events"):
             row["transfer_extent_evidence"] = "measured bytes on launch-correlated device copy/memset records"
         widths = (forward_shapes or {}).get((key[0], key[1])) if key[2] == "verify" else None

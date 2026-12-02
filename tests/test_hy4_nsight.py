@@ -311,13 +311,15 @@ class NsightTest(unittest.TestCase):
                                      domainId INTEGER,eventType INTEGER,text TEXT,textId INTEGER);
             CREATE TABLE StringIds(id INTEGER PRIMARY KEY,value TEXT);
             CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(start INTEGER,end INTEGER,globalTid INTEGER,correlationId INTEGER,nameId INTEGER);
-            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start INTEGER,end INTEGER,globalPid INTEGER,deviceId INTEGER,correlationId INTEGER);
+            CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start INTEGER,end INTEGER,globalPid INTEGER,deviceId INTEGER,correlationId INTEGER,
+                                                    demangledName INTEGER,gridX INTEGER,gridY INTEGER,gridZ INTEGER,
+                                                    blockX INTEGER,blockY INTEGER,blockZ INTEGER);
             CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(start INTEGER,end INTEGER,globalPid INTEGER,deviceId INTEGER,correlationId INTEGER,bytes INTEGER,copyKind INTEGER);
             """)
             tid = (pid << 24) | 37
             db.executemany(
                 "INSERT INTO StringIds VALUES (?,?)",
-                [(19, label("a", 1)), (20, "cuLaunchKernel"), (21, "cuMemcpyDtoDAsync_v2")],
+                [(19, label("a", 1)), (20, "cuLaunchKernel"), (21, "cuMemcpyDtoDAsync_v2"), (22, "hy4_bf16")],
             )
             schedule = [("a", 0, 1, 40, 120), ("a", 1, 6, 125, 185), ("b", 0, 11, 100, 150), ("b", 1, 16, 186, 215)]
             for corr, (rid, rank, start, ga, gb) in enumerate(schedule, 1):
@@ -329,7 +331,7 @@ class NsightTest(unittest.TestCase):
                     "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?,?,?,?,20)", (start + 1, start + 2, tid, corr)
                 )
                 db.execute(
-                    "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,?)",
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,?,22,1536,1,1,128,1,1)",
                     (ga, gb, pid << 24, devices[rank], corr),
                 )
             # Activity happens well after the host push/pop. Correlate to the enqueue.
@@ -344,7 +346,8 @@ class NsightTest(unittest.TestCase):
                 (44, tid, 3),
             ]:
                 db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (2,3,?,?,20)", (thread, corr))
-                db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (55,60,?,?,?)", (pid << 24, dev, corr))
+                db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES "
+                           "(55,60,?,?,?,22,1536,1,1,128,1,1)", (pid << 24, dev, corr))
             db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (3,4,?,43,20)", (tid,))
             db.execute("UPDATE CUPTI_ACTIVITY_KIND_RUNTIME SET start=3,end=6 WHERE correlationId=44")
         result = n.systems(path, pid, devices, ("inst", expected))["request_or_round_attribution"]
@@ -367,6 +370,10 @@ class NsightTest(unittest.TestCase):
         steps = checked["work"][0]["target_forwards"]
         self.assertEqual(steps[1]["kernel_busy_ns"], 80)
         self.assertEqual(steps[1]["CUPTI_ACTIVITY_KIND_MEMCPY/kind=8"], 8192)
+        self.assertEqual(checked["work"][0]["kernel_profiles"], [
+            {"target_forward_index": 1, "kernel": "hy4_bf16", "grid": (1536, 1, 1),
+             "block": (128, 1, 1), "launches": 1, "summed_kernel_ns": 80},
+        ])
         self.assertIsNone(steps[0]["kernel_busy_ns"])
         self.assertIsNone(steps[1]["counter_bytes"])
         self.assertEqual(checked["paired_verify_kernel_overlap_ns"], {"pair": 25})
@@ -443,7 +450,9 @@ class NsightTest(unittest.TestCase):
         val = {"instance_id": "inst", "rank": 0, "device": 3, "group_id": "pair", "work": [["a", 0, "verify"]]}
         text = lambda d: n.nvtx.PREFIX + json.dumps(d)
         self.assertEqual(n.nvtx.decode(text(val), "inst", [3, 1], expected), ("a", 0, "verify", 0))
-        config = n.nvtx.prefill_modes({"service": {"ordered_prefill": True, "reuse_kv_prefill": True}})
+        config = n.nvtx.prefill_modes(
+            {"service": {"fidelity": True, "ordered_prefill": True, "reuse_kv_prefill": True}}
+        )
         prefill = {**val, "group_id": None, "work": [["a", None, "prefill"]]}
         for label in (prefill, {**prefill, **config}):
             self.assertEqual(
@@ -458,6 +467,10 @@ class NsightTest(unittest.TestCase):
                 expected,
                 None,
                 config,
+            )
+        with self.assertRaisesRegex(ValueError, "prefill configuration"):
+            n.nvtx.launch_scope(
+                text({**prefill, **config, "arithmetic": "native"}), "inst", [3, 1], expected, None, config
             )
         for replacement in (
             {"rank": True},

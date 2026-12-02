@@ -78,6 +78,7 @@ class LocalService:
     def __init__(self):
         self.posts = []
         self.generated = {}
+        self.phase2_record = None
         self.fault = None
         self.barrier = None
         self.codec = FixtureCodec()
@@ -104,6 +105,15 @@ class LocalService:
                 self.wfile.write(json.dumps({"data": [entry]}).encode())
 
             def do_POST(self):
+                if self.path == "/tokenize" and fixture.phase2_record is not None:
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    text = body["messages"][0]["content"]
+                    tokens = fixture.codec.encode(fixture.codec.render(text))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"tokens": tokens}).encode())
+                    return
                 if self.path != "/v1/chat/completions":
                     self.send_error(404)
                     return
@@ -111,7 +121,9 @@ class LocalService:
                 rid = self.headers["X-Request-Id"]
                 fixture.posts.append((rid, body))
                 text = body["messages"][0]["content"]
-                if match := re.search(r"triangular numbers T\((\d+)\)", text):
+                if fixture.phase2_record is not None:
+                    answer = text.splitlines()[0]
+                elif match := re.search(r"triangular numbers T\((\d+)\)", text):
                     n = int(match[1])
                     answer = ", ".join(str((n+i)*(n+i+1)//2) for i in range(14))
                 elif match := re.search(r"ascending order from (\d+)", text):
@@ -127,6 +139,9 @@ class LocalService:
                 else:
                     answer = "ELM" if "Say ELM." in text else "OAK"
                 ids = fixture.codec.encode(answer)
+                if fixture.phase2_record is not None:
+                    ids = [1]
+                    fixture.phase2_record(body, "response-" + rid, ids)
                 if fixture.fault == "missing_ids":
                     # Mimic a different valid tokenization of the same first visible text.
                     ids[0] = (ids[0]+1) % b.VOCAB
@@ -341,6 +356,57 @@ class RunnerTests(unittest.TestCase):
                           partial["trace_joins"], partial["completed_waves"]), (16,15,14,14,0))
         self.assertIsNone(partial["residency"]["all_full_prompts_overlap"])
         self.assertTrue(any("before [DONE]" in e for e in partial["lanes"][1]["errors"]))
+
+    def test_phase2_execution_captures_wire_bytes_and_preserves_partial_streams(self):
+        plan = b.phase2_plan("A-short", 5, self.server.codec, 17)
+        plan_path = self.directory / "plan.json"
+        trace = self.directory / "native.jsonl"
+        b.write_json(plan_path, plan)
+        trace.write_text("")
+        argv = ["sm80-serve", "hy4", "--execute", "--profile", "A", "--hy4-verify", "serial-q1",
+                "--dfly2-package", "p", "--dfly2-manifest-sha256", "a"*64, "--dfly2-cubin", "c",
+                "--dfly2-cubin-sha256", "b"*64]
+        identity = {"instance_id": "fixture", "process_epoch": "test/7/100", "launch_argv_sha256": b.digest(argv[1:])}
+        service = {**self.server.frozen, **plan["geometry"], "name": "sm80-serve hy4", "provider": "sm80-native",
+                   "verification_policy": "serial-q1", "argv_sha256": b.digest(b.comparable_argv(argv))}
+        lock = threading.Lock()
+        def record(body, rid, ids):
+            i = body["seed"] - plan["seed"]
+            case = plan["requests"][i]
+            row = {"schema": "hy4-rounds-v1", "instance_id": "fixture", "response_id": rid, "k": 5,
+                   "prompt_ids_sha256": case["prompt_ids_sha256"], "seed": body["seed"],
+                   "verification_policy": "serial-q1", "checkpoint_revision": b.REVISION, "expert_scope": "request",
+                   "prefill_output_ids": ids, "output_ids": ids, "prefill_proposal_count": 0, "rounds": [],
+                   "residency": {"clock": "monotonic_ns_since_trace_open", "slot": i,
+                                 "prompt_tokens": case["input_tokens"], "start_ns": 50+i, "end_ns": 100+i}}
+            with lock, trace.open("a") as stream:
+                stream.write(json.dumps(row) + "\n")
+        self.server.phase2_record = record
+        self.server.barrier = threading.Barrier(5)
+        process = {"frozen": service, "instance": identity, "argv": argv}
+        def run(name, digest):
+            output = self.directory / name
+            with mock.patch.object(b, "phase2_process", return_value=(process, trace)), contextlib.redirect_stderr(io.StringIO()):
+                code = b.main(["--phase2-execute", str(plan_path), "--pid", "7", "--base-url", self.server.base_url,
+                               "--plan-sha256", digest, "--streams-dir", str(output), "--timeout", "5"])
+            return code, output
+        code, out = run("wrong-hash", "0"*64)
+        self.assertNotEqual(code, 0)
+        self.assertFalse(out.exists())
+        self.assertFalse(self.server.posts)
+        code, out = run("complete", b.file_digest(plan_path))
+        self.assertEqual(code, 0)
+        result = b.read_json(out/"summary.json")
+        self.assertEqual((result["exact_answers"], result["trace_joins"], result["residency"]["common_overlap_ns"]), (5,5,46))
+        self.assertEqual(b.read_json(out/"trace-source.json")["matching_records"], 5)
+        self.assertEqual((out/"plan.json").read_bytes(), plan_path.read_bytes())
+        self.server.fault = "partial"
+        code, out = run("partial", b.file_digest(plan_path))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(b.read_json(out/"summary.json")["completed_streams"], 0)
+        self.assertEqual(b.read_json(out/"lane-00.json")["state"], "incomplete")
+        self.assertIn(b"data:", (out/"lane-00.sse").read_bytes())
+        self.assertNotIn(b"[DONE]", (out/"lane-00.sse").read_bytes())
 
     def test_production_ports_wrong_model_provider_pins_and_k_never_receive_prompts(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -619,6 +685,23 @@ class RunnerTests(unittest.TestCase):
 
         frozen, instance = snapshot()
         b.validate_service(frozen, 5)
+        (cwd/"phases.bin").write_bytes(b"rotary test bytes")
+        phase_pin = b.sha(b"rotary test bytes")
+        phase_flags = ("--hy4-rope-cache", "phases.bin", "--hy4-rope-cache-sha256", phase_pin)
+        with self.assertRaisesRegex(ValueError, "ordered target"):
+            snapshot(*phase_flags)
+        with self.assertRaisesRegex(ValueError, "launch digest"):
+            snapshot("--hy4-fidelity", *phase_flags[:-1], "0"*64)
+        with_phases, _ = snapshot("--hy4-fidelity", *phase_flags, "--hy4-parallel-routed-upload")
+        self.assertTrue(with_phases["parallel_routed_upload"])
+        self.assertEqual(with_phases["artifacts"]["rope_phase_cache"], phase_pin)
+        b.validate_service(with_phases, 5)
+        contract = b.target_trace_contract(with_phases)
+        self.assertTrue(b.trace_has_contract(contract, contract))
+        self.assertFalse(b.trace_has_contract({**contract, "rope_phase_cache": None}, contract))
+        self.assertFalse(b.trace_has_contract(contract, b.target_trace_contract(frozen)))
+        with self.assertRaisesRegex(ValueError, "phase-cache pin"):
+            b.validate_service({**with_phases, "artifacts": frozen["artifacts"]}, 5)
         self.assertEqual((frozen["max_context"], frozen["slots"], frozen["max_batch"]), b.PROFILES["B"])
         self.assertIs(frozen["fidelity"], False)
         self.assertIs(frozen["tiled_prefill"], False)

@@ -11,6 +11,7 @@ Use --expect-verification to check the configured verifier before sending a prom
 The choices are plain-q1 at k0 and batch, serial-q1 or independent-q1 at k5.
 Write one offline Phase 2 wave using B-short, A-short, 1M-50 or 1M-99:
   python3 tools/bench_hy4.py --phase2-plan B-short --k 5 --tokenizer-dir DIR --output PLAN.json
+  python3 tools/bench_hy4.py --phase2-execute PLAN.json --plan-sha256 SHA --pid PID --base-url http://127.0.0.1:18431/v1 --streams-dir NEW_DIR --timeout 3600
   python3 tools/bench_hy4.py --phase2-check PLAN.json --streams-dir LEG/short-capacity --process LEG/capture/process.json --trace LEG/rounds.jsonl --expect-verification serial-q1 --output CHECK.json
   python3 tools/bench_hy4.py --prepare decode-math-greedy --profile A --tokenizer-dir DIR --output .local/prompt.json
   python3 tools/bench_hy4.py --analyze .local/before.json --trace .local/rounds.jsonl --reference .local/oracle.json --metadata .local/measurements.json --output .local/before-checked.json
@@ -26,6 +27,7 @@ from array import array
 from bisect import bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
@@ -34,6 +36,8 @@ import json
 import math
 from pathlib import Path
 import re
+import signal
+import socket
 import statistics
 import sys
 import tempfile
@@ -219,6 +223,14 @@ def check_prefill_packs(service):
 
 
 def check_target_variant(service):
+    phases = service.get("rope_phase_cache")
+    if phases is not None:
+        require(isinstance(phases, dict) and set(phases) == {"sha256", "version"}
+                and phases["version"] == "hy4-text-rope-cache/v1" and isinstance(phases["sha256"], str)
+                and re.fullmatch("[0-9a-f]{64}", phases["sha256"])
+                and service.get("fidelity") is True
+                and service.get("artifacts", {}).get("rope_phase_cache") == phases["sha256"],
+                "invalid ordered rotary phase-cache pin")
     if service.get("verification_policy") == "independent-q1" or service.get("strict_q1"):
         check_verification_policy(service["k"], service.get("verification_policy"))
         require(service.get("binary_sha256") not in PRE_INDEPENDENT_ELFS,
@@ -237,6 +249,8 @@ def check_target_variant(service):
 def target_trace_contract(service):
     check_target_variant(service)
     required = {}
+    if service.get("rope_phase_cache"):
+        required["rope_phase_cache"] = service["rope_phase_cache"]
     if service.get("reuse_kv_prefill"):
         check_prefill_packs(service)
         required.update(ordered_prefill=True, ordered_prefill_pack=ORDERED_PREFILL, reuse_kv_prefill=True,
@@ -250,7 +264,8 @@ def target_trace_contract(service):
 
 
 def trace_has_contract(record, contract):
-    return all(key in record and type(record[key]) is type(v) and record[key] == v for key, v in contract.items())
+    return (record.get("rope_phase_cache") == contract.get("rope_phase_cache")
+            and all(key in record and type(record[key]) is type(v) and record[key] == v for key, v in contract.items()))
 
 
 def comparable_argv(argv):
@@ -300,6 +315,14 @@ def process_info(pid, url, procfs=Path("/proc")):
     ordered = reuse or "--hy4-ordered-prefill" in argv
     fidelity = ordered or "--hy4-fidelity" in argv or "--hy4-strict-q1" in argv
     artifacts = {}
+    phase_cache = None
+    if "--hy4-rope-cache" in argv or "--hy4-rope-cache-sha256" in argv:
+        require(argv[1] == "hy4" and fidelity and "--hy4-rope-cache" in argv and "--hy4-rope-cache-sha256" in argv,
+                "rotary phase cache requires ordered target math and a detached SHA-256")
+        actual = file_digest(path("--hy4-rope-cache"))
+        require(actual == flag("--hy4-rope-cache-sha256"), "rotary phase file differs from the launch digest")
+        phase_cache = {"sha256": actual, "version": "hy4-text-rope-cache/v1"}
+        artifacts["rope_phase_cache"] = actual
     if argv[1] == "hy4-replay":
         k, shape = 0, (int(flag("--max-context", 128)), 1, 1)
     else:
@@ -379,6 +402,10 @@ def process_info(pid, url, procfs=Path("/proc")):
               "max_context": int(shape[0]), "slots": int(shape[1]), "max_batch": int(shape[2])}
     if reuse or frozen["binary_sha256"] not in PRE_INDEPENDENT_ELFS:
         frozen["reuse_kv_prefill"] = reuse
+    if phase_cache is not None:
+        frozen["rope_phase_cache"] = phase_cache
+    if "--hy4-parallel-routed-upload" in argv:
+        frozen["parallel_routed_upload"] = True
     return frozen, instance
 
 
@@ -419,7 +446,7 @@ def opener():
     return request.build_opener(request.ProxyHandler({}), bench_chat.NoRedirects())
 
 
-def attest(frozen, pid, timeout):
+def attest(frozen, pid, timeout, *, require_http_instance=False):
     validate_service(frozen, frozen["k"])
     instance = None
     observed = frozen
@@ -447,8 +474,8 @@ def attest(frozen, pid, timeout):
         require(digest(entry.get("hy4_benchmark")) == digest(frozen),
                 "model listing lacks frozen pins and k. Supply --pid locally.")
         instance = {"instance_id": entry.get("instance_id")}
-    elif "instance_id" in listing[0]:
-        require(listing[0]["instance_id"] == instance["instance_id"], "PID and HTTP instance identities disagree")
+    elif require_http_instance or "instance_id" in listing[0]:
+        require(listing[0].get("instance_id") == instance["instance_id"], "PID and HTTP instance identities disagree")
     require(isinstance(instance["instance_id"], str) and instance["instance_id"], "missing live service instance ID")
     return observed, instance
 
@@ -851,11 +878,24 @@ def phase2_identity(plan, process, expected_policy):
     for case in cases:
         require(sha(wire_bytes(case["body"])) == case["request_sha256"] and case["body"]["model"] == service["model"],
                 "changed planned request")
+        cell = Cell("slot-smoke", "slot-smoke", lanes=requested, max_tokens=32)
+        params = generation(cell, plan["seed"] + case["lane"])
+        reserve = verify_reserve(plan["k"], cell.max_tokens)
+        require(plan["verify_reserve_tokens"] == reserve and type(case["input_tokens"]) is int and
+                0 < case["input_tokens"] <= service["max_context"] - cell.max_tokens - reserve, "invalid Phase 2 headroom")
         if plan["profile"] != "1M":
             answer, prompt = short_slot_prompt(plan["profile"], case["lane"])
-            cell = Cell("slot-smoke", "slot-smoke", lanes=requested, max_tokens=32)
-            expected = wire_body(service["model"], prompt, generation(cell, plan["seed"] + case["lane"]))
-            require(case["expected_answer"] == answer and case["body"] == expected, "unexpected short-slot workload")
+        else:
+            pct = int(plan["case"].split("-")[1])
+            name = f"needle-{service['max_context']}-{pct}"
+            answer = "HY-" + digest([plan["seed"], name, 0, 0])[12:24].upper()
+            prompt = case["body"]["messages"][0]["content"]
+            require(isinstance(prompt, str) and prompt.count(answer) == 1 and
+                    case["input_tokens"] + cell.max_tokens + reserve == service["max_context"] and
+                    type(case["needle_token_index"]) is int and abs(case["needle_token_index"] / case["input_tokens"] - pct/100) < .01,
+                    "full-context needle, measured position or headroom differs from the plan")
+        require(case["expected_answer"] == answer and case["body"] == wire_body(service["model"], prompt, params),
+                "unexpected Phase 2 body or answer")
     return service, instance, policy, requested
 
 
@@ -952,6 +992,9 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
                 except (TypeError, KeyError, ValueError) as exc:
                     row["errors"].append(str(exc))
     finish_groups(groups)
+    for rid in samples.keys() - joined:
+        for _, row in samples[rid]:
+            row["errors"].append("no matching request in the native trace")
     spans = [r["residency"] for r in lanes if r.get("residency")]
     issues = []
     try:
@@ -964,6 +1007,9 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
     passed = (not issues and client_common is not None and client_common > 0 and overlap["all_full_prompts_overlap"] is True and
               all(not r["errors"] and r["exact_answer"] is True and r["submitted"] and r["trace_joined"] for r in lanes))
     return {"schema": "hy4-phase2-check-v1", "case": plan["case"], "profile": plan["profile"], "k": plan["k"],
+            "full_context_exercised": plan["profile"] == "1M" and passed,
+            "requested_prompt_tokens_by_lane": [c["input_tokens"] for c in plan["requests"]],
+            "needle_token_indices": [c["needle_token_index"] for c in plan["requests"]],
             "verification_policy": policy, **instance, "service_sha256": digest(service), "process_sha256": file_digest(process_path),
             "plan_sha256": file_digest(plan_path), "barrier_sha256": file_digest(barrier_path), "trace_sha256": trace_hash.hexdigest(),
             "barrier_parties": requested, "barrier_released_monotonic_ns": released, "submitted": sum(r["submitted"] for r in lanes),
@@ -981,6 +1027,243 @@ def wire_body(model, prompt, params):
 
 def wire_bytes(body):
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def phase2_process(args):
+    url = service_url(args.base_url)
+    parts = parse.urlsplit(url)
+    require(parts.scheme == "http" and parts.hostname == "127.0.0.1", "Phase 2 needs the native loopback HTTP listener")
+    require(not (args.process and args.service), "select a prior PID capture or a frozen service")
+    prior = read_json(args.process) if args.process else None
+    frozen = prior["frozen"] if prior else (read_json(args.service) if args.service else process_info(args.pid, url)[0])
+    require(frozen["base_url"] == url and frozen["name"] == "sm80-serve hy4" and frozen["provider"] == "sm80-native"
+            and frozen["model"] == SERVED_ID, "wrong frozen Hy4 listener, provider or model")
+    observed, identity = attest(frozen, args.pid, min(args.timeout, 10), require_http_instance=True)
+    proc = Path("/proc") / str(args.pid)
+    argv = (proc / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
+    require(digest(argv[1:]) == identity["launch_argv_sha256"] and "--execute" in argv and "--mock-engine" not in argv,
+            "executing PID argv differs from attestation")
+    if prior:
+        require(prior["instance"] == identity and prior["argv"] == argv, "running process differs from prior epoch or argv")
+    trace = None
+    if "--round-trace" in argv:
+        name = Path(argv[argv.index("--round-trace")+1])
+        trace = (proc / "root" / name.relative_to("/") if name.is_absolute() else proc / "cwd" / name).resolve(strict=True)
+    if args.trace:
+        require(trace and args.trace.samefile(trace), "--trace differs from the native PID's round log")
+    return {"frozen": observed, "instance": identity, "argv": argv}, trace
+
+
+class Phase2Transport:
+    """Close every in-flight client socket on the wave deadline or operator interruption."""
+    def __init__(self, url, timeout):
+        self.port = parse.urlsplit(url).port
+        self.deadline = time.monotonic() + timeout
+        self.sockets = set()
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.reason = None
+
+    def cancel(self, reason):
+        with self.lock:
+            if self.reason is None:
+                self.reason = reason
+            self.stopped.set()
+            sockets = tuple(self.sockets)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # An already-finished response can close while cancellation is delivered.
+
+    @contextmanager
+    def post(self, path, data, client_id, accept):
+        remaining = self.deadline - time.monotonic()
+        require(remaining > 0 and not self.stopped.is_set(), self.reason or "wave deadline expired")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=remaining)
+        sock = None
+        try:
+            conn.connect()
+            sock = conn.sock
+            with self.lock:
+                require(not self.stopped.is_set(), self.reason)
+                self.sockets.add(sock)
+            conn.request("POST", path, data, {"Content-Type": "application/json", "Accept": accept, "X-Request-Id": client_id})
+            with conn.getresponse() as reply:
+                require(reply.status == 200, f"{path} returned HTTP {reply.status}")
+                require(reply.headers.get_content_type() == accept, f"{path} returned the wrong content type")
+                yield reply
+        finally:
+            with self.lock:
+                self.sockets.discard(sock)
+            conn.close()
+
+
+def capture_sse_lines(reply, raw):
+    pending = bytearray()
+    while chunk := reply.read1(65536):
+        raw.write(chunk)  # Preserve all received bytes, including an unterminated last frame.
+        pending.extend(chunk)
+        start = 0
+        while (end := pending.find(b"\n", start)) >= 0:
+            yield bytes(pending[start:end+1])
+            start = end+1
+        del pending[:start]
+    if pending:
+        yield bytes(pending)
+
+
+def collect_phase2_rounds(source, offset, destination, responses, wait):
+    found = set()
+    deadline = time.monotonic() + wait
+    info = {"source": str(source) if source else None, "start_byte": offset, "end_byte": offset,
+            "source_segment_sha256": None, "matching_records": 0, "incomplete_tail_bytes": 0}
+    with destination.open("xb") as dst:
+        if source is None:
+            return info
+        h = hashlib.sha256()
+        with source.open("rb") as src:
+            src.seek(offset)
+            while True:
+                at = src.tell()
+                line = src.readline()
+                if line.endswith(b"\n"):
+                    h.update(line)
+                    info["end_byte"] = src.tell()
+                    record = json.loads(line)
+                    if record.get("response_id") in responses:
+                        dst.write(line)
+                        found.add(record["response_id"])
+                        info["matching_records"] += 1
+                    continue
+                info["incomplete_tail_bytes"] = len(line)
+                if found == responses or time.monotonic() >= deadline:
+                    break
+                src.seek(at)
+                time.sleep(min(.05, max(0, deadline-time.monotonic())))
+        info["source_segment_sha256"] = h.hexdigest()
+    return info
+
+
+def phase2_execute(args):
+    require(args.pid and args.base_url and args.streams_dir and re.fullmatch("[a-f0-9]{64}", args.plan_sha256 or ""),
+            "--phase2-execute needs --plan-sha256, --pid, --base-url and a new --streams-dir")
+    data = args.phase2_execute.read_bytes()
+    require(sha(data) == args.plan_sha256, "frozen Phase 2 plan SHA-256 differs")
+    plan = json.loads(data)
+    process, source = phase2_process(args)
+    svc, instance, _, n = phase2_identity(plan, process, args.expect_verification)
+    require(args.k is None or args.k == plan["k"], "requested k differs from the frozen plan")
+    require(args.profile is None or args.profile == plan["profile"], "requested profile differs from the frozen plan")
+    destination = args.streams_dir
+    destination.mkdir(parents=True, exist_ok=False)
+    materialized, captured_process = destination / "plan.json", destination / "process.json"
+    materialized.write_bytes(data)
+    write_json(captured_process, process)
+    transport = Phase2Transport(svc["base_url"], args.timeout)
+    barrier_data = {"parties": n, "instance_id": instance["instance_id"], "plan_sha256": args.plan_sha256,
+                    "started_at_utc": utc(), "released_monotonic_ns": None, "submissions": []}
+    rows = [{"lane": c["lane"], "expected": c["expected_answer"], "request": c["body"], "state": "planned",
+             "request_sha256": c["request_sha256"], "client_id": uuid.uuid4().hex} for c in plan["requests"]]
+    packets = [wire_bytes(r["request"]) for r in rows]
+    barrier_path = destination / "barrier.json"
+
+    def save_lane(r):
+        write_json(destination / f"lane-{r['lane']:02d}.json", r)
+
+    def release():
+        barrier_data.update(released_monotonic_ns=time.monotonic_ns(), released_at_utc=utc())
+        write_json(barrier_path, barrier_data)
+
+    gate = threading.Barrier(n, action=release)
+    def cancel(reason):
+        transport.cancel(reason)
+        gate.abort()
+
+    failures = (ValueError, TypeError, KeyError, OSError, http.client.HTTPException, threading.BrokenBarrierError)
+    def tokenize_lane(r):
+        try:
+            i = r["lane"]
+            with transport.post("/tokenize", packets[i], r["client_id"], "application/json") as reply:
+                ids = token_ids(json.load(reply)["tokens"])
+            r.update(prompt_ids=ids, prompt_ids_sha256=ids_digest(ids))
+            require(len(ids) == plan["requests"][i]["input_tokens"] and r["prompt_ids_sha256"] == plan["requests"][i]["prompt_ids_sha256"],
+                    "native /tokenize IDs differ from frozen lane")
+            r["state"] = "tokenized"
+        except failures as exc:
+            r.update(state="tokenization_failed", error=str(exc) or type(exc).__name__)
+            cancel("a lane failed native prompt verification")
+        finally:
+            save_lane(r)
+
+    def complete_lane(r):
+        try:
+            i = r["lane"]
+            gate.wait(timeout=max(.001, transport.deadline - time.monotonic()))
+            with (destination / f"lane-{i:02d}.sse").open("xb", buffering=0) as raw:
+                r.update(client_start_monotonic_ns=time.monotonic_ns(), started_at_utc=utc(), state="submitted")
+                with transport.post("/v1/chat/completions", packets[i], r["client_id"], "text/event-stream") as reply:
+                    response = stream(capture_sse_lines(reply, raw), svc["model"])
+            r.update(response=response, state="completed", exact_answer=answer_ok("exact", r["expected"], response["content"]))
+        except failures as exc:
+            r.update(state="incomplete", error=transport.reason or str(exc) or type(exc).__name__)
+        finally:
+            if "client_start_monotonic_ns" in r:
+                r.update(client_end_monotonic_ns=time.monotonic_ns(), completed_at_utc=utc())
+            save_lane(r)
+
+    offset = source.stat().st_size if source else 0
+    for row in rows:
+        save_lane(row)
+    write_json(barrier_path, barrier_data)
+    errors = []
+    timer = threading.Timer(args.timeout, cancel, ("wave deadline expired",))
+    timer.daemon = True
+    timer.start()
+    pool = ThreadPoolExecutor(max_workers=n)
+    old_term = None
+    if threading.current_thread() is threading.main_thread():
+        def interrupt(signum, frame):
+            raise KeyboardInterrupt
+        old_term = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        list(pool.map(tokenize_lane, rows))
+        if not transport.stopped.is_set():
+            require(phase2_process(args)[0] == process, "Hy4 process changed during tokenization")
+            list(pool.map(complete_lane, rows))
+    except KeyboardInterrupt:
+        cancel("client interrupted")
+    except failures as exc:
+        errors.append(str(exc))
+        cancel("phase 2 wave aborted")
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+        timer.cancel()
+        if old_term is not None:
+            signal.signal(signal.SIGTERM, old_term)
+    if transport.reason:
+        errors.append(transport.reason)
+    try:
+        require(phase2_process(args)[0] == process, "Hy4 process changed during the wave")
+    except failures as exc:
+        errors.append(f"final process attestation: {exc}")
+    barrier_data.update(completed_at_utc=utc(), client_abort_reason=transport.reason, server_work_cancellation_confirmed=None,
+                        errors=errors, submissions=[{"lane": r["lane"], "start_ns": r.get("client_start_monotonic_ns"),
+                                                    "end_ns": r.get("client_end_monotonic_ns"),
+                                                    "response_id": r.get("response", {}).get("response_id")} for r in rows])
+    write_json(barrier_path, barrier_data)
+    trace = destination / "rounds.jsonl"
+    ids = {r["response"]["response_id"] for r in rows if r.get("response")}
+    try:
+        origin = collect_phase2_rounds(source, offset, trace, ids, 0 if transport.stopped.is_set() else args.trace_wait)
+        write_json(destination / "trace-source.json", origin)
+    except (OSError, ValueError) as exc:
+        barrier_data["errors"].append(f"native trace capture: {exc}")
+        write_json(barrier_path, barrier_data)
+        trace.touch(exist_ok=True)
+    result = phase2_check(materialized, destination, captured_process, trace, args.expect_verification)
+    write_json(destination / "summary.json", result)
+    return int(not result["smoke_passed"])
 
 
 def prepare_request(frozen, prompt, params, lane):
@@ -2029,6 +2312,9 @@ Workloads
   Operator shapes and weight passes require separate physical evidence. strict_q1
   identifies an independently enabled arithmetic mode and direct_q1_pack binds
   its manifest and cubin digests. A disabled strict mode carries an explicit null pack.
+  reuse_kv_prefill enables an ordered KV-reuse path for true multirow prefill.
+  ordered_prefill_pack and reuse_kv_prefill_pack identify both loaded images.
+  The launch configuration and the request's actual kernel activity have separate evidence.
   Historical W8 receipts tied to its frozen process and release ELF can
   identify one forward per lane from the archived implementation and verify_rows.
   The separate source_bound_verification_policy field records that provenance.
@@ -2090,7 +2376,11 @@ def main(argv=None):
     mode.add_argument("--formats", action="store_true")
     mode.add_argument("--prepare", metavar="CELL", help="emit one exact prompt for a CPU-side reference capture")
     mode.add_argument("--phase2-plan", choices=PHASE2_CASES, help="write one frozen Phase 2 request wave offline")
+    mode.add_argument("--phase2-execute", type=Path, metavar="PLAN_JSON", help="submit one prepared wave to the attested native process")
     mode.add_argument("--phase2-check", type=Path, metavar="PLAN_JSON", help="check a captured Phase 2 wave offline")
+    parser.add_argument("--plan-sha256", help="detached digest of the prepared Phase 2 requests")
+    parser.add_argument("--trace-wait", type=bench_chat.positive_float, default=10,
+                        help="seconds to wait for native round records after a Phase 2 wave")
     parser.add_argument("--streams-dir", type=Path, help="directory containing barrier.json and per-lane SSE/JSON receipts")
     parser.add_argument("--process", type=Path, help="native PID attestation capture/process.json")
     parser.add_argument("--base-url", help="explicit dedicated loopback /v1 URL for --freeze-pid")
@@ -2120,13 +2410,17 @@ def main(argv=None):
             if args.k is not None:
                 check_verification_policy(args.k, args.expect_verification)
         require(0 <= args.seed <= 2**31, "expected a benchmark seed between 0 and 2**31")
-        if args.phase2_check or args.phase2_plan:
+        if args.phase2_check or args.phase2_plan or args.phase2_execute:
             require(args.repetitions in (None, 1), "a Phase 2 smoke is exactly one wave")
         else:
             args.repetitions = MIN_REPS if args.repetitions is None else args.repetitions
             require(args.repetitions >= MIN_REPS, "need at least six independent repetitions")
         if args.formats:
             print(FORMATS)
+        elif args.phase2_execute:
+            require(not any((args.cells, args.leg, args.reference, args.metadata, args.output, args.tokenizer_dir)),
+                    "the Phase 2 plan selects the workload; --streams-dir holds its receipts")
+            return phase2_execute(args)
         elif args.phase2_check:
             require(args.streams_dir and args.process and args.trace, "--phase2-check needs --streams-dir, --process and --trace")
             if args.output:
