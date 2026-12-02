@@ -14,7 +14,7 @@ The original trained-KV-owned 14K run sampled five normal prefill ticket geometr
 | 8,128 | 64 | 96 | 295.150 ms | 60 | 257.775 ms | 552.924 ms |
 | 13,952 | 48 | 192 | 236.040 ms | 60 | 196.000 ms | 432.040 ms |
 
-At 8,128 past tokens, the sampled ticket took 3,318.802 ms. The matching normal ticket took 3,316.601 ms. Consume was 16.66% of sampled wall time. KV projection accounted for another 812.273 ms. One matched ticket contributes each wall time. The capture does not attribute the remaining wall interval to individual kernels.
+At 8,128 past tokens, the sampled ticket took 3,318.802 ms. The matching normal ticket took 3,316.604 ms. Consume was 16.66% of sampled wall time. KV projection accounted for another 812.273 ms. One matched ticket contributes each wall time. The capture does not attribute the remaining wall interval to individual kernels.
 
 | Rank and type | Layers | Calls | Consume | Visible keys per query | Union per slab | Head-key pairs |
 |---|---:|---:|---:|---|---|---:|
