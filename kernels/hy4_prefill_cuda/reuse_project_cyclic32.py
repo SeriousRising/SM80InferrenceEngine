@@ -119,7 +119,7 @@ def slabs_for(past, rows, heads, selected):
         yield Slab(first, count, cap, stride, stripe, slots, compact)
 
 
-def w22_cases(root):
+def w22_cases(root, include=None):
     probe_file = root / "w22" / "component_probe.py"
     spec = importlib.util.spec_from_file_location("w22_component_probe", probe_file)
     probe = importlib.util.module_from_spec(spec)
@@ -134,6 +134,8 @@ def w22_cases(root):
     if len(pairs) != 21 or any(v.keys() != {0, 1} for v in pairs.values()):
         raise ValueError("expected the same 21 W22 geometries on both cards")
     for (depth, past, rows, pattern), measured in pairs.items():
+        if include is not None and not include(depth, past, rows, pattern):
+            continue
         selected = None if pattern == "swa" else probe.score_inputs(past, rows, pattern)[-1]
         heads = 64 if selected is None else 32
         slabs = list(slabs_for(past, rows, heads, selected))
