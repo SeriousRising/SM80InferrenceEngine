@@ -2,6 +2,10 @@
 
 ## December 2 Hy4 Flash on VM131
 
+W22 measured ordinary single-request decode on the same release under both draft policies. Across six four-token requests per policy, plain k0 emitted 2.927 tokens/s after first content and serial k5 emitted 2.460 tokens/s. Their median full response times were 5.526 s and 5.803 s. Both produced the same four IDs. Separate diagnostic runs attributed about 171 ms per target forward to rank 0 and 157 ms to rank 1. Serial k5 used three target forwards and three five-draw blocks per request and accepted one of 15 proposals. A draft block took 95.69 ms on the GPU, including 70.09 ms in its five-layer backbone.
+
+Both physical cards also completed 34 KV projection cases plus the raw adversarial check. Cyclic32 ran on 26 of the 34 geometries and lowered both projection and map-through-consume medians on both cards in all 26. At synthetic 1M P64 with 65,440 selected positions per slab, the full component median fell from 547.21 to 448.65 ms on card 0 and from 540.99 to 447.15 ms on card 1. With 2,076 selected positions, it fell from 63.94 to 61.10 ms and from 64.69 to 61.43 ms. Trained HTTP impact remains open.
+
 Four fresh Profile A processes on serving ELF `e1406716` ran the same cold serial-Q1 workloads at split 22. Each process ran six one-request waves, six two-request waves, one cold32 chain and one upstream Q36 prompt. The selectors were tested independently. All 24 two-request waves had positive common residency on distinct slots, with a minimum of 1.621 s. Every measured reply matched its expected IDs, UTF-8 bytes, finish reason and speculative decisions. The original Qwen service passed authenticated model discovery and chat at 16:13 UTC.
 
 | Normal HTTP wall time | Baseline before | Ordered prefill | Strict Q1 KV expansion | Baseline after |
