@@ -66,6 +66,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
                               (Linux, requires --hy4-parallel-routed-upload, default off)
 --hy4-overlap-rank-host-verify  authenticate rank 1 host files during rank 0 loading (default off)
 --hy4-nvtx                    emit per-request CUDA launch ranges for Nsight (requires libnvToolsExt.so.1)
+--hy4-coarse-phases FILE      capture native C1 phases with --round-trace and --no-pp-pipeline
 --hy4-cuda-profile FILE       create a native CUDA event profile at a new path (default off)
 --hy4-cuda-profile-every N    select about one in N dispatches for event timing (default 16)
 --trace-experts               record actual MoE routing during verification (requires --round-trace)
@@ -235,6 +236,7 @@ pub(super) struct Options {
     pub overlap_rank_host_verify: bool,
     pub nvtx: bool,
     pub cuda_profile: Option<(PathBuf, NonZeroU32)>,
+    pub coarse_phases: Option<PathBuf>,
     pub experts: bool,
 }
 
@@ -303,6 +305,7 @@ impl Options {
         let mut offset_routed_readers = false;
         let mut overlap_rank_host_verify = false;
         let mut nvtx = false;
+        let mut coarse_phases = None;
         let (mut cuda_profile, mut cuda_profile_every) = (None, None);
         let mut experts = false;
         let (mut context, mut slots, mut batch) = (None, None, None);
@@ -482,6 +485,7 @@ impl Options {
                 "--hy4-offset-routed-readers" => offset_routed_readers = true,
                 "--hy4-overlap-rank-host-verify" => overlap_rank_host_verify = true,
                 "--hy4-nvtx" => nvtx = true,
+                "--hy4-coarse-phases" => coarse_phases = Some(PathBuf::from(value()?)),
                 "--hy4-cuda-profile" => cuda_profile = Some(PathBuf::from(value()?)),
                 "--hy4-cuda-profile-every" => {
                     cuda_profile_every = Some(
@@ -680,6 +684,19 @@ impl Options {
         {
             return Err("--hy4-dfly-correction-graph requires the pinned ordered k5 package and cubin with strict serial-q1 verification".into());
         }
+        if let Some(path) = &coarse_phases {
+            if path.as_os_str().is_empty() || trace.as_ref() == Some(path)
+                || startup_trace.as_ref() == Some(path) || trace.is_none()
+                || cuda_profile.is_some() || nvtx || experts
+            {
+                return Err("--hy4-coarse-phases needs a separate output file and --round-trace, without dispatch, NVTX or route capture".into());
+            }
+            if pipeline || overlap_prefill || prefixes != 0
+                || !matches!(verification, VerificationPolicy::PlainQ1 | VerificationPolicy::SerialQ1)
+            {
+                return Err("--hy4-coarse-phases requires serial submissions, cold prefixes and plain-k0 or serial-k5".into());
+            }
+        }
         match (proposal_head, proposal_head_digest) {
             (None, None) => {}
             (Some(dir), Some(sha)) if is_sha256(&sha) => {
@@ -786,6 +803,7 @@ impl Options {
             overlap_rank_host_verify,
             nvtx,
             cuda_profile,
+            coarse_phases,
             experts,
         })
     }

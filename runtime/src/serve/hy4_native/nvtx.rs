@@ -2,7 +2,7 @@
 //! submissions with device activity. The unprofiled scheduler specializes both traits to ().
 use super::config::OrderedPrefill;
 use super::trace::{group_id, response_id};
-use crate::cuda::{DynamicLibrary, profile};
+use crate::cuda::{DynamicLibrary, profile::{self, coarse}};
 use crate::hy4_cache::Slot;
 use serde_json::json;
 use std::ffi::{CString, c_char, c_int, c_void};
@@ -62,6 +62,9 @@ pub(super) trait RankRanges {
     const ENABLED: bool;
     type Guard;
     fn enter(&self, rank: usize) -> Self::Guard;
+    fn host(&self, _name: &'static str) -> Option<coarse::HostSpan> {
+        None
+    }
     fn enter_prefill(&self, rank: usize, _rows: usize, _start: usize) -> Self::Guard {
         self.enter(rank)
     }
@@ -122,6 +125,10 @@ impl RankRanges for Labels {
         self.enter_scope(rank, None)
     }
 
+    fn host(&self, name: &'static str) -> Option<coarse::HostSpan> {
+        coarse::host_for(self.cuda.as_ref().filter(|_| coarse::enabled()).map(|s| Rc::clone(&s[0])), name)
+    }
+
     fn enter_prefill(&self, rank: usize, rows: usize, start: usize) -> RankGuard {
         self.enter_scope(rank, Some((rows, start)))
     }
@@ -143,6 +150,9 @@ pub(super) trait Profiling {
     fn attach(&mut self, slot: Slot, worker_id: u64);
     fn work(&self, slot: Slot, phase: Phase, group: Option<u64>) -> Result<Self::Work, String>;
     fn advance(&mut self, slot: Slot);
+    fn wall(&self, _slot: Slot, _name: &'static str) -> Option<coarse::HostSpan> {
+        None
+    }
 }
 
 impl Profiling for () {
@@ -216,6 +226,7 @@ impl Profiling for RequestRanges {
             .ok_or("profiled submission without an attached request generation")?;
         let (index, name) = match phase {
             Phase::Prefill => (None, "prefill"),
+            Phase::FirstProposal if coarse::enabled() => (None, "initial_proposal"),
             Phase::FirstProposal => (None, "next_proposal"),
             Phase::Verify { .. } => (Some(request.round), "verify"),
             Phase::NextProposal => (Some(request.round), "next_proposal"),
@@ -282,6 +293,24 @@ impl Profiling for RequestRanges {
             )
         });
         Ok(Labels { nvtx, cuda })
+    }
+
+    fn wall(&self, slot: Slot, name: &'static str) -> Option<coarse::HostSpan> {
+        if self.cuda.is_none() || !coarse::enabled() {
+            return None;
+        }
+        let request = self.slots[slot.index()].as_ref().filter(|req| req.slot == slot)?;
+        coarse::host_for(Some(Rc::new(profile::Scope {
+            response_id: Rc::clone(&request.id),
+            group_id: None,
+            slot: slot.index(),
+            rank: 0,
+            phase: name,
+            round: (name == "round_wall").then_some(request.round),
+            forward_index: None,
+            rows: None,
+            prefill_start: None,
+        })), name)
     }
 
     fn advance(&mut self, slot: Slot) {

@@ -1094,6 +1094,8 @@ pub(crate) mod mock {
         node_indices: HashMap<usize, usize>,
         graph_launches: Vec<usize>,
         elapsed_times: std::collections::VecDeque<f32>,
+        timed_events: Option<HashMap<usize, (usize, usize)>>,
+        timed_operations: Vec<Vec<Operation>>,
     }
 
     impl State {
@@ -1302,6 +1304,18 @@ pub(crate) mod mock {
 
     pub(crate) fn clear_graph_launches() {
         STATE.with(|state| state.borrow_mut().graph_launches.clear());
+    }
+
+    pub(crate) const TIMED_OPERATION_MS: f32 = 0.000_01;
+
+    pub(crate) fn calibrate_events() {
+        STATE.with(|state| {
+            state.borrow_mut().timed_events = Some(HashMap::new());
+        });
+    }
+
+    pub(crate) fn timed_operations() -> Vec<Vec<Operation>> {
+        STATE.with(|state| std::mem::take(&mut state.borrow_mut().timed_operations))
     }
 
     pub(crate) fn queue_elapsed_times(times_ms: impl IntoIterator<Item = f32>) {
@@ -1556,10 +1570,14 @@ pub(crate) mod mock {
         let result = record(Operation::EventRecord);
         if result == 0 {
             STATE.with(|state| {
-                state.borrow_mut().stream_log.push(StreamOp::Record {
-                    stream: stream as usize,
-                    event: event as usize,
-                })
+                let mut state = state.borrow_mut();
+                let position = state.calls.len();
+                let stream = stream as usize;
+                let event = event as usize;
+                if let Some(events) = &mut state.timed_events {
+                    events.insert(event, (stream, position));
+                }
+                state.stream_log.push(StreamOp::Record { stream, event });
             });
             let event_result = check_resource(event as usize);
             if event_result != 0 {
@@ -1596,9 +1614,22 @@ pub(crate) mod mock {
             if second_result != 0 {
                 return second_result;
             }
-            let ms = STATE
-                .with(|state| state.borrow_mut().elapsed_times.pop_front())
-                .unwrap_or(1.25);
+            let ms = STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let Some(events) = &state.timed_events else {
+                    return state.elapsed_times.pop_front().unwrap_or(1.25);
+                };
+                let (first_stream, start) = events[&(first as usize)];
+                let (last_stream, end) = events[&(second as usize)];
+                assert_eq!(first_stream, last_stream);
+                let work: Vec<_> = state.calls[start..end].iter().copied().filter(|op| {
+                    matches!(op, Operation::LaunchKernel | Operation::CopyHostToDevice
+                        | Operation::CopyDeviceToHost | Operation::CopyDeviceToDevice | Operation::CopyPeer)
+                }).collect();
+                let ms = work.len() as f32 * TIMED_OPERATION_MS;
+                state.timed_operations.push(work);
+                ms
+            });
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *elapsed = ms };
         }

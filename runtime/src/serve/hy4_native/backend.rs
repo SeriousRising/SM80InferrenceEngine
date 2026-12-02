@@ -296,6 +296,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         result: Result<(Decision, R), String>,
         work: &P::Work,
     ) -> Result<R, ApiError> {
+        let _timing = work.host("cache_commit");
         match result {
             Ok((decision, value)) => {
                 self.commit_attempts = self.commit_attempts.wrapping_add(1);
@@ -323,6 +324,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         next: Option<i64>,
         work: &'a P::Work,
     ) -> Result<PrefillTicket<'a, P::Work>, ApiError> {
+        let _timing = work.host("prefill_stage");
         let started = self.trace.as_ref().map(Trace::nanos);
         let past = self.cache.committed(slot).map_err(internal)?.len();
         let ticket = self
@@ -381,9 +383,11 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         let step = self.begin_prefill(slot, ids, next, work)?;
         let result = (|| {
             let plan = self.cache.target(step.ticket).map_err(|e| e.to_string())?;
-            let logits = self
-                .target
-                .forward(&plan, step.head(), false, |_, rank| step.enter(rank))?;
+            let logits = {
+                let _timing = work.host("target_wall");
+                self.target.forward(&plan, step.head(), false, |_, rank| step.enter(rank))?
+            };
+            let _timing = work.host("prefill_sample");
             step.sample(&logits, &self.session(slot).sampler)
         })();
         let counts = self.target.last_ordered_expert_dispatches();
@@ -586,6 +590,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         group: Option<u64>,
     ) -> Result<Vec<i32>, ApiError> {
         let work = self.profiling.work(slot, phase, group).map_err(internal)?;
+        let _timing = work.host("proposal_wall");
         let sampling = *self.session(slot).sampler.sampling();
         let ticket = self.cache.begin_draft(slot).map_err(internal)?;
         let block = self
@@ -614,6 +619,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         next: Option<i64>,
         want_drafts: bool,
     ) -> Result<(i32, Vec<i32>), ApiError> {
+        let _timing = self.profiling.wall(slot, "prefill_wall");
         let anchor = self.prefill(slot, ids, next)?;
         self.prefill_proposal(slot, anchor, next, want_drafts)
     }
@@ -650,6 +656,7 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
     }
     fn attach_request(&mut self, slot: Slot, id: u64, prompt: &[i64], sampling: Sampling) {
         self.profiling.attach(slot, id);
+        let _timing = self.profiling.wall(slot, "request_attach");
         // The common scheduler only arms sampled requests. Hy4 greedy requests
         // can also carry penalties and must start with this reply's own history.
         if sampling.is_greedy() {
@@ -664,6 +671,7 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
     }
     fn finish_request(&mut self, slot: Slot) -> Result<(), ApiError> {
         self.check_healthy()?;
+        let _timing = self.profiling.wall(slot, "request_finish");
         let record = self.session_mut(slot).trace.take();
         let k = self.draft_count();
         let logged = match (self.trace.as_mut(), record) {

@@ -184,7 +184,7 @@ NATIVE_VALUE_FLAGS = frozenset("""
     --profile --max-context --slots --max-batch --pp-split --prefill-chunk --prefill-dequant-cache-mib
     --prefix-cache --device0 --device1 --rank0-package --rank1-package --rank0-manifest-sha256
     --rank1-manifest-sha256 --dfly2-package --dfly2-manifest-sha256 --dfly2-cubin --dfly2-cubin-sha256
-    --dfly2-arithmetic --round-trace --startup-trace --hy4-cuda-profile --hy4-cuda-profile-every
+    --dfly2-arithmetic --round-trace --startup-trace --hy4-cuda-profile --hy4-cuda-profile-every --hy4-coarse-phases
     --instance-id --dfly-k --mtp --hy4-verify --checkpoint-dir --packs --kernels --cublaslt
     --tokenizer-dir --validate-request --listen --model --temperature --top-p --top-k
     --default-max-tokens --max-queued --thinking --hy4-rope-cache --hy4-rope-cache-sha256 --backend
@@ -728,7 +728,7 @@ def comparable_argv(argv):
     for name, value in native_launch_options(argv[2:]).items():
         result.append(name)
         if value is not None:
-            result.append("<per-launch value>" if name in ("--round-trace", "--startup-trace", "--instance-id") else value)
+            result.append("<per-launch value>" if name in ("--round-trace", "--startup-trace", "--instance-id", "--hy4-coarse-phases") else value)
     return result
 
 
@@ -1276,13 +1276,14 @@ def completion_length_ok(result, cap):
     return result["completion_tokens"] <= cap and (result["finish_reason"] != "length" or result["completion_tokens"] == cap)
 
 
-def stream(lines, model, first_content=lambda: None):
+def stream(lines, model, first_content=lambda: None, *, finished=lambda: None):
     response_id = finish = usage = None
     content, ids = [], []
     have_ids = False
     first_at = None
     for event in bench_chat.sse_events(lines):
         if event == "[DONE]":
+            finished()
             require(finish in ("stop", "length") and first_at is not None, "incomplete or empty completion")
             require(isinstance(usage, dict), "missing final token usage")
             prompt_n = count(usage.get("prompt_tokens"), "prompt_tokens")
@@ -1638,7 +1639,7 @@ class Phase2Transport:
                 pass  # An already-finished response can close while cancellation is delivered.
 
     @contextmanager
-    def post(self, path, data, client_id, accept):
+    def post(self, path, data, client_id, accept, *, before_send=lambda: None):
         remaining = self.deadline - time.monotonic()
         require(remaining > 0 and not self.stopped.is_set(), self.reason or "wave deadline expired")
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=remaining)
@@ -1649,6 +1650,7 @@ class Phase2Transport:
             with self.lock:
                 require(not self.stopped.is_set(), self.reason)
                 self.sockets.add(sock)
+            before_send()
             conn.request("POST", path, data, {"Content-Type": "application/json", "Accept": accept, "X-Request-Id": client_id})
             with conn.getresponse() as reply:
                 require(reply.status == 200, f"{path} returned HTTP {reply.status}")
@@ -1660,9 +1662,10 @@ class Phase2Transport:
             conn.close()
 
 
-def capture_sse_lines(reply, raw):
+def capture_sse_lines(reply, raw, *, received=lambda: None):
     pending = bytearray()
     while chunk := reply.read1(65536):
+        received()
         raw.write(chunk)  # Preserve all received bytes, including an unterminated last frame.
         pending.extend(chunk)
         start = 0

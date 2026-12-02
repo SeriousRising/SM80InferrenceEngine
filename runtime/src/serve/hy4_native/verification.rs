@@ -116,6 +116,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             .profiling
             .work(lane.slot, phase, group)
             .map_err(internal)?;
+        let _timing = work.host("verify_stage");
         let drafts: Vec<_> = inputs[1..].iter().map(|&t| t as u32).collect();
         let ticket = self
             .cache
@@ -143,6 +144,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         let inputs = lane.next_inputs();
         let index = lane.outcome.emitted.len();
         let result = (|| {
+            let _timing = step.work.host("verify_decision");
             if logits.len() != inputs.len() * VOCAB {
                 return Err("wrong number of verification head rows".into());
             }
@@ -179,6 +181,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             Ok((decision, (emitted, matched, replaced, next)))
         })();
         let (emitted, matched, replaced, next) = self.settle(step.ticket, result, &step.work)?;
+        let _timing = step.work.host("host_commit");
         // KV, selected groups, tail hidden, and sampler history all consume the same input prefix.
         // In serial mode this is the sole Q1 input. The drawn token remains pending.
         self.session_mut(lane.slot)
@@ -285,6 +288,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
                 .target(a.ticket)
                 .map_err(|e| e.to_string())
                 .and_then(|plan| {
+                    let _timing = a.work.host("target_wall");
                     self.target
                         .forward(&plan, HeadRows::All, independent, |_, rank| {
                             a.work.enter(rank)
@@ -320,6 +324,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         let mut output = Vec::with_capacity(inputs.len());
         let capture = self.trace.as_ref().is_some_and(|t| t.experts);
         for pair in inputs.chunks(if self.pipeline { 2 } else { 1 }) {
+            let wall = self.profiling.wall(pair[0].slot, "round_wall");
             let started = self.trace.as_ref().map(|_| Instant::now());
             let group = (pair.len() == 2 && (P::Work::ENABLED || started.is_some())).then(|| {
                 self.group += 1;
@@ -347,8 +352,9 @@ impl<T: Target, P: Profiling> Backend<T, P> {
                         self.propose(lane.slot, next, Phase::NextProposal, group)?;
                 }
             }
-            if let Some(started) = started {
-                let ms = started.elapsed().as_secs_f64() * 1e3;
+            let elapsed_ms = started.map(|started| started.elapsed().as_secs_f64() * 1e3);
+            drop(wall);
+            if let Some(ms) = elapsed_ms {
                 let timing = if let Some(group) = group {
                     let ids: Vec<_> = lanes
                         .iter()

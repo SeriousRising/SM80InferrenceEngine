@@ -2015,6 +2015,8 @@ fn run_batched_loop(
     group_wait: Duration,
     dead: &AtomicBool,
 ) -> bool {
+    use crate::cuda::profile::coarse;
+    let capture_handoff = coarse::enabled();
     let mut actives: Vec<ActiveJob> = Vec::new();
     let mut queue: VecDeque<Queued> = VecDeque::new();
     let mut next_id: u64 = 1;
@@ -2219,7 +2221,13 @@ fn run_batched_loop(
             let _ = detok.send(DetokMsg::Fail { id, error });
         }
         for (id, tokens) in batches {
-            if detok.send(DetokMsg::Tokens { id, tokens }).is_err() {
+            let captured = capture_handoff.then(|| tokens.clone());
+            let start = capture_handoff.then(coarse::monotonic_ns);
+            let sent = detok.send(DetokMsg::Tokens { id, tokens });
+            if let (Some(start), Some(tokens), Ok(())) = (start, captured, &sent) {
+                coarse::token_handoff(id, &tokens, start, coarse::monotonic_ns());
+            }
+            if sent.is_err() {
                 return fail_fatal(
                     actives,
                     &mut queue,

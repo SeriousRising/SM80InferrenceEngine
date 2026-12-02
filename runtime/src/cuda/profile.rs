@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
+pub(crate) mod coarse;
+
 pub(crate) const DEFAULT_EVERY: NonZeroU32 = NonZeroU32::new(16).unwrap();
 const MAX_CELLS: usize = 512;
 const MAX_PAIRS: usize = 512;
@@ -59,30 +61,37 @@ pub(crate) struct Session {
     writer: BufWriter<File>,
     path: PathBuf,
     bytes: usize,
+    max_bytes: usize,
     stopped: bool,
-    every: NonZeroU32,
+    every: Option<NonZeroU32>,
     devices: [i32; 2],
 }
 
 impl Session {
+    fn flag(every: Option<NonZeroU32>) -> &'static str {
+        if every.is_some() { "--hy4-cuda-profile" } else { "--hy4-coarse-phases" }
+    }
+
     pub(crate) fn prepare(
         path: &Path,
-        every: NonZeroU32,
+        every: impl Into<Option<NonZeroU32>>,
         instance: &str,
         contexts: [&Context; 2],
         packs: &[(&str, Option<&Value>)],
     ) -> std::result::Result<Self, String> {
+        let every = every.into();
         let devices = contexts.map(|ctx| ctx.device_info().ordinal);
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path)
-            .map_err(|err| format!("--hy4-cuda-profile {}: {err}", path.display()))?;
+            .map_err(|err| format!("{} {}: {err}", Self::flag(every), path.display()))?;
         let mut session = Self {
             writer: BufWriter::new(file),
             path: path.to_owned(),
             bytes: 0,
+            max_bytes: if every.is_some() { MAX_LOG_BYTES } else { 8 * 1024 * 1024 },
             stopped: false,
             every,
             devices,
@@ -94,30 +103,39 @@ impl Session {
             setup_probe_ns[rank] = start.elapsed().as_nanos() as u64;
             if let Err(err) = result {
                 let error = format!(
-                    "--hy4-cuda-profile rank {rank} device {}: {err}",
-                    devices[rank]
+                    "{} rank {rank} device {}: {err}",
+                    Self::flag(every), devices[rank]
                 );
                 session.emit(json!({"record":"unavailable","rank":rank,"device":devices[rank],"error":error}));
                 return Err(error);
             }
         }
-        let mut header = json!({"record":"header","schema":"hy4.cuda_profile.v1","instance_id":instance,
-            "pid":std::process::id(),"devices":devices,"every":every.get(),"setup_probe_ns":setup_probe_ns,
-            "max_cells_per_stream":MAX_CELLS,"max_event_pairs_per_stream":MAX_PAIRS,
-            "max_log_bytes":MAX_LOG_BYTES});
+        let mut header = json!({"record":"header","instance_id":instance,
+            "pid":std::process::id(),"devices":devices,"setup_probe_ns":setup_probe_ns,
+            "max_log_bytes":session.max_bytes});
+        if let Some(every) = every {
+            header["schema"] = "hy4.cuda_profile.v1".into();
+            header["every"] = every.get().into();
+            header["max_cells_per_stream"] = MAX_CELLS.into();
+            header["max_event_pairs_per_stream"] = MAX_PAIRS.into();
+        } else {
+            header["schema"] = "hy4.coarse_phases.v2".into();
+            header["host_clock"] = coarse::clock_identity().map_err(|e| format!("{}: {e}", Self::flag(every)))?;
+            header["max_pending_per_stream"] = coarse::MAX_PENDING.into();
+        }
         for (field, identity) in packs {
             if let Some(identity) = identity {
                 header[*field] = (*identity).clone();
             }
         }
         session.write(header)
-            .map_err(|err| format!("--hy4-cuda-profile {}: {err}", path.display()))?;
+            .map_err(|err| format!("{} {}: {err}", Self::flag(every), path.display()))?;
         Ok(session)
     }
 
     pub(crate) fn activate(mut self) -> std::result::Result<SessionGuard, String> {
         self.write(json!({"record":"ready"}))
-            .map_err(|err| format!("--hy4-cuda-profile {}: {err}", self.path.display()))?;
+            .map_err(|err| format!("{} {}: {err}", Self::flag(self.every), self.path.display()))?;
         SESSION.with_borrow_mut(|session| {
             if session.is_some() {
                 return Err("CUDA profiling is already active on the worker".into());
@@ -129,7 +147,7 @@ impl Session {
 
     fn write(&mut self, value: Value) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(&value)?;
-        if self.bytes + line.len() + 1 > MAX_LOG_BYTES - 128 {
+        if self.bytes + line.len() + 1 > self.max_bytes - 128 {
             line = br#"{"record":"stopped","reason":"log_byte_limit","coverage_incomplete":true}"#
                 .to_vec();
             self.stopped = true;
@@ -147,8 +165,8 @@ impl Session {
         {
             self.stopped = true;
             eprintln!(
-                "--hy4-cuda-profile {} stopped: {error}",
-                self.path.display()
+                "{} {} stopped: {error}",
+                Self::flag(self.every), self.path.display()
             );
         }
     }
@@ -299,6 +317,7 @@ struct Batch {
 #[derive(Default)]
 pub(super) struct Recorder {
     batches: VecDeque<(u64, Batch)>,
+    coarse: VecDeque<(u64, coarse::Sample)>,
     active_cells: usize,
     active_pairs: usize,
     spare: Vec<Pair>,
@@ -316,11 +335,11 @@ impl StreamInner {
         submit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let profile = SESSION.with_borrow(|s| {
-            s.as_ref().filter(|s| !s.stopped).map(|s| {
-                (
-                    s.every,
+            s.as_ref().filter(|s| !s.stopped).and_then(|s| {
+                Some((
+                    s.every?,
                     s.devices.iter().position(|&d| d == self.context.ordinal),
-                )
+                ))
             })
         });
         let Some((every, rank)) = profile else {
@@ -436,6 +455,12 @@ impl StreamInner {
         let Some(recorder) = state.as_mut() else {
             return;
         };
+        while recorder.coarse.front().is_some_and(|(id, _)| *id <= through) {
+            let (_, sample) = recorder.coarse.pop_front().expect("front exists");
+            if let Some(pair) = sample.reclaim(self, result) {
+                recorder.spare.push(pair);
+            }
+        }
         let driver = &self.context.driver;
         let mut cells = Vec::new();
         while recorder

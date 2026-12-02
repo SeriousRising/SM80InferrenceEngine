@@ -24,7 +24,7 @@ mod tests;
 mod startup_probe;
 
 use super::hy4::{HIDDEN, LAYERS, ResidentSplit, RopePhaseCache, RopePhaseSource, STREAMS, VOCAB};
-use crate::cuda::{Blas, Context, DeviceBuffer, PinnedBuffer, Stream};
+use crate::cuda::{Blas, Context, DeviceBuffer, PinnedBuffer, Stream, profile::{self, coarse}};
 use crate::execution_package::{
     ExecutionPackage, ExecutionShape, Manifest,
     hy4::{ReferencePackage, RoutedUpload},
@@ -602,6 +602,7 @@ impl<'c> Head<'c> {
         let mut logits = Vec::new();
         logits.try_reserve_exact(elements).map_err(err)?;
         for first in (0..rows).step_by(self.tile) {
+            let head = coarse::device(&dev.stream, "target_head", Some(first));
             let m = (rows - first).min(self.tile);
             dev.stream
                 .copy_device_bytes(
@@ -659,9 +660,17 @@ impl<'c> Head<'c> {
                     )
                     .map_err(err)?;
             }
-            dev.stream
-                .copy_to_host_range_len(&self.logits, 0, &self.download, m * VOCAB)
-                .map_err(err)?;
+            drop(head);
+            {
+                let _timing = coarse::device(&dev.stream, "target_logits_d2h", Some(first));
+                dev.stream
+                    .copy_to_host_range_len_async(&self.logits, 0, &self.download, m * VOCAB)
+                    .map_err(err)?;
+            }
+            {
+                let _timing = coarse::host("target_logits_fence");
+                dev.stream.record_event().map_err(err)?.synchronize().map_err(err)?;
+            }
             let block = &self.download.as_slice().map_err(err)?[..m * VOCAB];
             if CHECK_FINITE && !block.iter().all(|v| v.is_finite()) {
                 return Err("non-finite native BF16-head logits".into());
@@ -698,9 +707,15 @@ impl<'c> Transfer<'c> {
         if elements == 0 || elements > source.len() || elements > dest.len() {
             return Err("invalid Hy4 rank handoff extent".into());
         }
+        let scope = coarse::scope();
+        let _wall = coarse::host_for(scope.clone(), "handoff_wall");
         match self {
             Self::Peer => {
-                source_stream.synchronize().map_err(err)?;
+                {
+                    let _fence = coarse::host_for(scope.clone(), "handoff_source_fence");
+                    source_stream.synchronize().map_err(err)?;
+                }
+                let _timing = coarse::device_for(dest_stream, scope.clone(), "handoff_peer", None);
                 dest_stream
                     .copy_peer_range(source, source_ctx, 0, dest, 0, elements)
                     .map_err(err)?;
@@ -709,16 +724,26 @@ impl<'c> Transfer<'c> {
                 if elements > from.len() || elements > to.len() {
                     return Err("Hy4 host handoff exceeds pinned staging".into());
                 }
-                source_stream
-                    .copy_to_host_range_len(source, 0, from, elements)
-                    .map_err(err)?;
-                to.as_mut_slice().map_err(err)?[..elements]
-                    .copy_from_slice(&from.as_slice().map_err(err)?[..elements]);
+                {
+                    let _timing = coarse::device_for(source_stream, scope.clone(), "handoff_d2h", None);
+                    source_stream.copy_to_host_range_len_async(source, 0, from, elements).map_err(err)?;
+                }
+                {
+                    let _fence = coarse::host_for(scope.clone(), "handoff_source_fence");
+                    source_stream.record_event().map_err(err)?.synchronize().map_err(err)?;
+                }
+                {
+                    let _copy = coarse::host_for(scope.clone(), "handoff_host_copy");
+                    to.as_mut_slice().map_err(err)?[..elements]
+                        .copy_from_slice(&from.as_slice().map_err(err)?[..elements]);
+                }
+                let _timing = coarse::device_for(dest_stream, scope.clone(), "handoff_h2d", None);
                 dest_stream
                     .copy_from_host_prefix_async(to, dest, elements)
                     .map_err(err)?;
             }
         }
+        let _fence = coarse::host_for(scope, "handoff_destination_fence");
         dest_stream.synchronize().map_err(err)
     }
 }
@@ -1160,12 +1185,19 @@ impl<'c> ResidentTarget<'c> {
             return Err("Hy4 rank 1 has an unconsumed handoff".into());
         }
         self.start_trace(&[plan.ticket()]);
-        let layers = {
+        let (layers, scope) = {
             let _scope = enter(plan.ticket(), 0);
-            self.rank_layers(0, plan, observe)
+            let _timing = coarse::device(&self.ranks[0].dev.stream, "target_rank0", None);
+            (self.rank_layers(0, plan, observe), coarse::scope())
         };
-        let result = layers.and_then(|()| self.transfer(plan.rows().len()));
-        self.drained(result)?;
+        let result = layers.and_then(|()| {
+            let _handoff_scope = scope.as_ref().map(|s| profile::enter(s.clone()));
+            self.transfer(plan.rows().len())
+        });
+        {
+            let _fence = coarse::host_for(scope, "target_rank0_drain");
+            self.drained(result)?;
+        }
         self.pending = Some(plan.ticket());
         Ok(())
     }
@@ -1190,11 +1222,18 @@ impl<'c> ResidentTarget<'c> {
             return Err("rank 1 handoff does not belong to this target ticket".into());
         }
         self.pending = None;
-        let result = {
+        let (result, scope) = {
             let _scope = enter(plan.ticket(), 1);
-            self.rank_layers(1, plan, observe)
-                .and_then(|()| self.logits::<CHECK_FINITE>(plan, which))
+            let layers = {
+                let _timing = coarse::device(&self.ranks[1].dev.stream, "target_rank1", None);
+                self.rank_layers(1, plan, observe)
+            };
+            (
+                layers.and_then(|()| self.logits::<CHECK_FINITE>(plan, which)),
+                coarse::scope(),
+            )
         };
+        let _fence = coarse::host_for(scope, "target_rank1_drain");
         self.drained(result)
     }
 

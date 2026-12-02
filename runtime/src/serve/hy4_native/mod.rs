@@ -1,6 +1,8 @@
 //! Checked admission and OpenAI serving for the pinned two-rank Hy4 resident target.
 mod backend;
 mod config;
+#[cfg(test)]
+mod coarse_tests;
 mod nvtx;
 mod trace;
 pub(super) use trace::response_id;
@@ -243,6 +245,9 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
                 "cubin":d.cubin,"cubin_sha256":d.cubin_sha256,"arithmetic":d.arithmetic()})),
             "tokenizer_dir":options.tokenizer,
         });
+        if options.coarse_phases.is_some() {
+            identity["coarse_phases"] = true.into();
+        }
         if let Some((_, every)) = &options.cuda_profile {
             identity["cuda_profile_every"] = every.get().into();
         }
@@ -481,6 +486,9 @@ fn start(
             "extra_pinned_bytes":0, "extra_device_peak_bytes":0
         });
     }
+    if options.coarse_phases.is_some() {
+        plan["coarse_phases_requested"] = true.into();
+    }
     if let Some((_, every)) = &options.cuda_profile {
         plan["cuda_profile_every"] = every.get().into();
     }
@@ -553,9 +561,11 @@ fn start(
         let cuda_profile = options
             .cuda_profile
             .as_ref()
+            .map(|(path, every)| (path, Some(*every)))
+            .or_else(|| options.coarse_phases.as_ref().map(|path| (path, None)))
             .map(|(path, every)| {
                 crate::cuda::profile::Session::prepare(
-                    path, *every, &instance, ctx,
+                    path, every, &instance, ctx,
                     &[
                         ("ordered_projection_prefill", projection_identity.as_ref()),
                         ("ordered_projection_q1", projection_q1_identity.as_ref()),

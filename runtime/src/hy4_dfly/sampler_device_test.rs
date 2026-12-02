@@ -77,7 +77,7 @@ fn native_sampler() {
             .unwrap();
             stream.synchronize().unwrap();
         }
-        let words = read_record(&ctx, &stream, &proposal, &sampling).unwrap();
+        let words = read_record(&ctx, &stream, &proposal, &sampling, || {}).unwrap();
         let actual = unpack(&words, at, &sampling).unwrap();
         for (p, q) in expected.iter().zip(actual) {
             different_draws += usize::from(p.token != q.token);
@@ -143,7 +143,7 @@ fn native_full_sampler() {
             .unwrap();
             stream.synchronize().unwrap();
         }
-        let words = read_record(&ctx, &stream, &proposal, &sampling).unwrap();
+        let words = read_record(&ctx, &stream, &proposal, &sampling, || {}).unwrap();
         let actual = unpack(&words, 1, &sampling).unwrap();
         witness.check(&actual, &target);
         eprintln!(
@@ -201,7 +201,7 @@ fn native_full_sampler() {
             .unwrap();
             stream.synchronize().unwrap();
         }
-        let words = read_record(&ctx, &stream, &proposal, &sampling).unwrap();
+        let words = read_record(&ctx, &stream, &proposal, &sampling, || {}).unwrap();
         assert_eq!(
             words.len(),
             WIDE_HEADER + 2 * expected.iter().map(|p| p.q.len()).sum::<usize>()

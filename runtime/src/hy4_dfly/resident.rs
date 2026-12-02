@@ -9,7 +9,7 @@ use super::{
 };
 use crate::cuda::{
     Blas, CaptureMode, CaptureStatus, Context, DeviceBuffer, Element, Function, GraphExec,
-    KernelArg, LaunchConfig, Stream,
+    KernelArg, LaunchConfig, Stream, profile::coarse,
 };
 use crate::execution_package::DType;
 use crate::executor::e1::f32_to_bf16;
@@ -574,10 +574,19 @@ impl<'c> ResidentDfly<'c> {
             head: target.rank1_head(),
         };
         let result = device.propose(&inputs, anchor, sampling, None, None);
+        let _fence = coarse::host("dfly_drain");
         stream
             .synchronize()
             .map_err(|e| format!("failed to drain DFly rank-1 stream: {e}"))?;
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_proposal_ids(&self, tokens: [u64; SLOTS]) {
+        crate::cuda::ffi::mock::queue_download_contents(
+            self.scratch.proposal.raw_address(),
+            tokens.into_iter().flat_map(u64::to_le_bytes).collect(),
+        );
     }
 
     fn bf(&self, key: &str) -> Result<&DeviceBuffer<'c, u16>, String> {
@@ -1121,6 +1130,8 @@ impl<'c> DeviceRun<'_, 'c> {
             .as_mut_slice()
             .map_err(err)?
             .copy_from_slice(&input.prefix.pages);
+        let block = coarse::device(self.stream, "dfly_block", None);
+        let backbone = coarse::device(self.stream, "dfly_backbone", None);
         self.stream
             .copy_from_host_prefix_async(&pages, &s.pages, pages.len())
             .map_err(err)?;
@@ -1213,17 +1224,24 @@ impl<'c> DeviceRun<'_, 'c> {
                 self.activation(&s.hidden, 0, BLOCK, HIDDEN)?,
             );
         }
+        drop(backbone);
         let mut corrected = Vec::new();
         let mut logits = Vec::new();
 
         for i in 0..SLOTS {
+            let correction = coarse::device(self.stream, "dfly_correction", Some(i));
             if i != 0 {
                 self.embedding(teacher.map(|tokens| tokens[i - 1]), i - 1, i)?;
             }
             self.correct(i + 1)?;
-            self.model
-                .ordered_head
-                .launch(self.stream, &s.head_input, input.head, &s.logits)?;
+            drop(correction);
+            {
+                let _head = coarse::device(self.stream, "dfly_head", Some(i));
+                self.model
+                    .ordered_head
+                    .launch(self.stream, &s.head_input, input.head, &s.logits)?;
+            }
+            let draw = coarse::device(self.stream, "dfly_draw", Some(i));
             DeviceSampler {
                 stream: self.stream,
                 kernels: &self.model.kernels,
@@ -1233,6 +1251,7 @@ impl<'c> DeviceRun<'_, 'c> {
                 weights: &s.weights,
             }
             .choose(i, (at + i + 1) as u64, &sampling)?;
+            drop(draw);
             if trace.is_some() {
                 self.launch(
                     "dfly_confidence",
@@ -1255,7 +1274,7 @@ impl<'c> DeviceRun<'_, 'c> {
                 logits.extend_from_slice(l.as_slice().map_err(err)?);
             }
         }
-        let packed = read_record(self.model.ctx, self.stream, &s.proposal, &sampling)?;
+        let packed = read_record(self.model.ctx, self.stream, &s.proposal, &sampling, || drop(block))?;
         let proposals = unpack(&packed, at, &sampling)?;
         if let Some(tr) = trace {
             let greedy_ids = (0..SLOTS)
@@ -1330,6 +1349,7 @@ fn read_record<'c>(
     stream: &Stream<'c>,
     source: &DeviceBuffer<'c, u64>,
     s: &Sampling,
+    before_fence: impl FnOnce(),
 ) -> Result<Vec<u64>, String> {
     let wide = !s.is_greedy() && s.top_k as usize > TOP_K_MAX;
     let n = if s.is_greedy() {
@@ -1340,7 +1360,15 @@ fn read_record<'c>(
         NARROW_WORDS
     };
     let header = ctx.allocate_pinned::<u64>(n).map_err(err)?;
-    stream.copy_to_host_range(source, 0, &header).map_err(err)?;
+    {
+        let _timing = coarse::device(stream, "dfly_record_d2h", Some(0));
+        stream.copy_to_host_range_len_async(source, 0, &header, n).map_err(err)?;
+    }
+    before_fence();
+    {
+        let _fence = coarse::host("dfly_record_fence");
+        stream.record_event().map_err(err)?.synchronize().map_err(err)?;
+    }
     let mut words = header.as_slice().map_err(err)?.to_vec();
     if wide {
         let ends = wide_ends(&words, s.top_k as usize)?;
