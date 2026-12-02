@@ -397,6 +397,9 @@ def device_case(dev, funcs, case, ordinal, *, trace, repeats=0, baseline_first=T
                 p(upload(case.pooled[case.past // 4:])), p(alloc(score_bytes)),
                 i(case.past), i(rows), i(groups), i(stride))
         score_ptr, ids_ptr = args[5].value, alloc(ids_bytes)
+        # Pageable HtoD can return after staging while DMA is still pending.
+        # The nonblocking scorer stream does not wait for the default stream.
+        dev.call("cuCtxSynchronize", [])
 
         def score(name, width, *extra):
             dev.launch(funcs[name], ((rows + 3) // 4, (groups + width - 1) // width, 1),
@@ -428,8 +431,12 @@ def device_case(dev, funcs, case, ordinal, *, trace, repeats=0, baseline_first=T
             w8_ids = dev.read(ids_ptr, rows * BUDGET, np.int32).reshape(rows, BUDGET)
         candidate = run("candidate", 32)
         checks["scores_vs_w8"] = report_words(candidate, w8)
+        if trace:
+            checks["candidate_causal_mask"] = report_words(candidate[~live], np.full_like(masked, -np.inf))
         if case.scores is not None:
             checks["w8_scores_vs_oracle"] = report_words(w8, case.scores)
+            if trace:
+                checks["candidate_scores_vs_oracle"] = report_words(candidate, case.scores)
         selected = finite and bool(np.isfinite(candidate[live]).all())
         if selected:
             dev.fill(ids_ptr, ids_bytes, 0xa5)
@@ -439,32 +446,44 @@ def device_case(dev, funcs, case, ordinal, *, trace, repeats=0, baseline_first=T
             wanted_ids = case.ids if case.ids is not None else selected_ids(w8, case.own)
             checks["selected_vs_w8"] = report_words(candidate_ids, w8_ids)
             checks["w8_selected_vs_oracle"] = report_words(w8_ids, wanted_ids)
+            if trace and case.ids is not None:
+                checks["candidate_selected_vs_oracle"] = report_words(candidate_ids, case.ids)
 
         if trace:
             paths_ptr = alloc(test_paths.nbytes)
+            dot_shape = (rows, HEADS, groups)
+            dot_live = np.broadcast_to(live[:, None, :], dot_shape)
+            dot_count = rows * HEADS * groups
             dot_views = {}
-            for name, width, released in (("w8_trace", 16, w8), ("candidate_trace", 32, candidate)):
-                # Masked dots are outside the trace ABI. Different live sentinels
-                # expose a missing zero store, even if both images omit it.
-                seed = np.zeros((rows, HEADS, groups), np.uint32)
-                seed.transpose(0, 2, 1)[live] = 0xa5a5a5a5 if name == "w8_trace" else 0x5a5a5a5a
-                dots_ptr = upload(seed)
+            for arm, width, released, poison in (("w8", 16, w8, 0x7f800001),
+                                                ("candidate", 32, candidate, 0xff800001)):
+                name = arm + "_trace"
+                dots_ptr = alloc(dot_count * 4)
+                # Distinct signaling NaNs cannot be produced by the dot arithmetic.
+                # Seed on the scorer stream so a late copy cannot clobber a store.
+                dev.call("cuMemsetD32Async", [p, C.c_uint, C.c_size_t, C.c_void_p],
+                         dots_ptr, poison, dot_count, dev.stream)
                 dev.fill(score_ptr, score_bytes, 0xa5)
                 extras = (p(dots_ptr),)
-                if name == "candidate_trace":
+                if arm == "candidate":
                     dev.fill(paths_ptr, test_paths.nbytes, 0xa5)
                     extras += (p(paths_ptr),)
                 score(name, width, *extras)
                 dev.sync()
                 scored = dev.read(score_ptr, rows * groups, np.float32).reshape(rows, groups)
                 checks[name + "_vs_release"] = report_words(scored, released)
-                dot_views[name] = dev.read(dots_ptr, rows * HEADS * groups, np.float32).reshape(
-                    rows, HEADS, groups)
+                dots = dev.read(dots_ptr, dot_count, np.float32).reshape(dot_shape)
+                dot_views[arm] = dots[dot_live]
+                missed = dot_views[arm].view(np.uint32) == poison
+                checks[arm + "_live_dot_writes"] = report_words(missed, np.zeros_like(missed))
+                untouched = dots.view(np.uint32)[~dot_live]
+                checks[arm + "_masked_dots"] = report_words(untouched, np.full_like(untouched, poison))
             paths = dev.read(paths_ptr, test_paths.size, np.uint32).reshape(test_paths.shape)
             checks["tile_paths"] = report_words(paths, test_paths)
-            checks["dots_vs_w8"] = report_words(dot_views["candidate_trace"], dot_views["w8_trace"])
+            checks["dots_vs_w8"] = report_words(dot_views["candidate"], dot_views["w8"])
             if case.dots is not None:
-                checks["w8_dots_vs_hf"] = report_words(dot_views["w8_trace"], case.dots)
+                checks["w8_dots_vs_hf"] = report_words(dot_views["w8"], case.dots[dot_live])
+                checks["candidate_dots_vs_hf"] = report_words(dot_views["candidate"], case.dots[dot_live])
 
         emit(mode="parity", ordinal=ordinal, case=case.name, past=case.past, rows=rows,
              groups=groups, stride_groups=stride, checks=checks, live_nonfinite=int((~np.isfinite(w8[live])).sum()),
