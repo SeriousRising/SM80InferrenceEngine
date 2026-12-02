@@ -596,10 +596,10 @@ def capture(evidence, path, bundle, references, loopback):
         record["observed_until_monotonic_ns"] = witnessed
         if "native_start_unix_ns" in record:
             clock = WorkerClock.from_worker(record, stamps)
+            interval_covered = clock.legacy_guard_coverage(record, bounds)
             if stamps:
                 covered = bool(stop and exit_record)
             else:
-                interval_covered = clock.legacy_guard_coverage(record, bounds)
                 covered = bool(exit_record and interval_covered)
             observed_until = max(observed_until, witnessed + clock.minimum)
     if record and stop and record.get("last_owned_sample_monotonic_ns") is not None:
@@ -826,9 +826,23 @@ def ingest(report, archive, args):
     require(all(a.get("observed_until_unix_ns", a["restored_unix_ns"]) <= b["takeover_unix_ns"]
                 for a, b in zip(windows, windows[1:])), "overlapping guarded W17 context acquisitions")
     exclusive_lifetimes(lifetimes)
-    exclusive_lifetimes((c["boot_id"], c["takeover_monotonic_ns"],
-                         c.get("observed_until_monotonic_ns") or c["cleanup_monotonic_ns"])
-                        for c in windows if "takeover_monotonic_ns" in c)
+    guarded_spans = []
+    for window in windows:
+        if "takeover_monotonic_ns" in window:
+            guarded_spans.append((window["boot_id"], window["takeover_monotonic_ns"],
+                                  window.get("observed_until_monotonic_ns") or window["cleanup_monotonic_ns"]))
+            continue
+        # An older guard may lack a monotonic takeover stamp. Its own workers still
+        # put a lower bound on the interval during which the acquisition held both cards.
+        root = Path(window["source"]).parent
+        bounds_by_boot = defaultdict(list)
+        for worker in report["processes"].values():
+            end = worker.get("observed_until_monotonic_ns") or worker.get("owners_released_monotonic_ns")
+            if worker.get("boot_id") and end is not None and Path(worker["source"]).is_relative_to(root):
+                bounds_by_boot[worker["boot_id"]].append((worker["launch_monotonic_ns"], end))
+        for boot, spans in bounds_by_boot.items():
+            guarded_spans.append((boot, min(start for start, _ in spans), max(end for _, end in spans)))
+    exclusive_lifetimes(guarded_spans)
     install_medians(report, qualified)
     full_needles = [oid for name, cell in report["original_matrix"]["1M"].items()
                     if name.startswith("needle-1048576-") for oid in cell["observation_ids"] if oid in singles]
