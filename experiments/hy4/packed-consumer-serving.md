@@ -47,7 +47,9 @@ Each HTTP arm starts a fresh process on the same ELF, with the original 80-shape
 
 HTTP replay joins each native worker's PID, boot, launch arguments and two-card owner journal to the guarded operator interval. Missing evidence leaves an incomplete report with zero qualified triplets and any replayed arms. The cut-extension replay requires its own inventory and all nine timed cases on each card. The original 444-file archive remains available through the historical replay mode.
 
-Public `bench_hy4.py --analyze` reports selected, fallback and insufficient packed coverage per request and cell when the selector is enabled. A cell needs a verified packed launch on every measured request to qualify its aggregate. The report keeps individual request results and timings.
+Public `bench_hy4.py --analyze` reports per-request launch coverage. Enabled requests record selected or fallback. Disabled controls with measured zero launches record baseline. A missing ticket counter leaves that request incomplete and retains the other results. A selected cell needs a verified packed launch on every measured request to qualify its aggregate.
+
+The packed HTTP client records request submission, first parsed content and stream completion on the same VM monotonic clock. Each observation includes a bracketed UTC reading and boot ID. Replay recomputes the reported durations and checks that the process start tick falls in the recorded Linux process-creation interval. An incomplete series reports its individually replayable requests in each arm.
 
 The HTTP job cap is 19,350 seconds and 61,440 MiB per GPU. The component job cap is 600 seconds and 2,048 MiB per GPU. The W22 guard adds 765 seconds for restoration to either reservation, requires the pinned incumbent and both 175 W cards, and restores authenticated Qwen before it replays the run. The two job reservations are 20,115 and 1,365 seconds, respectively. Select `14K-50` or `packed-cuts` in an approved window using the pinned incumbent launcher. [Shared-rig execution handoff](../../docs/execution.md)
 

@@ -2,6 +2,19 @@
 
 ## December 2 Hy4 Flash on VM131
 
+On the same two-card Hy4 release, adding strict single-query KV expansion to the 80-shape ordered prefill path cut median completion time on all four short workloads. Every arm used serial k5, the same executable, and zero prefix cache. Six waves per workload in three fresh processes produced 90 measured requests. Every reply matched its expected token IDs, UTF-8 bytes, finish reason and speculative decisions. Both requests held distinct full-prompt slots together in all 18 concurrent waves, for at least 1.587 s. Qwen passed authenticated model discovery and chat at 19:34:55 UTC.
+
+| Median HTTP wall time | Ordered prefill before | Ordered prefill and Q1 expansion | Ordered prefill after |
+|---|---:|---:|---:|
+| One four-token request | 2.324 s | 1.842 s | 2.332 s |
+| Two concurrent requests | 6.684 s | 4.488 s | 6.685 s |
+| Cold32 through EOS | 14.960 s | 7.537 s | 14.968 s |
+| 36-token prompt | 1.633 s | 1.442 s | 1.631 s |
+
+The concurrent wave completed 3.119 output tokens/s, up from 2.095. Its last lane received first content at about 3.00 s in all three arms. Cold32 is an output-fidelity control. Its independent continuation is a refusal on the original prompt asking for `OAK`. The original retrieval cell still lacks a qualifying response.
+
+The DFly2 draft backbone also passed its isolated two-card test. Across five layers at 38–40 rows, the summed projection medians fell from 13.71–14.54 ms to 0.717–0.729 ms. Each card replayed 12 full proposal cases across four prefixes and three sampling modes. Nine additional synthetic prefill attention cases per card also passed word checks. Packed attention won all six paired intervals in each timing scope across all 18 card cases. The full path from the KV map through attention sped up 1.30–1.99×. Normal HTTP measurements for these two changes remain open.
+
 The frozen W17 Profile B single-client greedy workload passed with both draft policies. Each policy served the same six JSON requests with zero cache and matched all 408 independent CPU output IDs, the UTF-8 replies and the finish reasons. Plain k0 had median first content of 10.387 s, completion of 57.094 s and 1.413 output tokens/s after first content. Serial k5 measured 10.529 s, 58.721 s and 1.370 tokens/s. This fills both policies in one of the 70 original workload cells. Qwen passed authenticated model discovery and chat after each run, most recently at 18:55:11 UTC. [Frozen baseline](baselines/hy4-flash-baseline-cmp170hx.json)
 
 W22 measured ordinary single-request decode on the same release under both draft policies. Across six four-token requests per policy, plain k0 emitted 2.927 tokens/s after first content and serial k5 emitted 2.460 tokens/s. Their median full response times were 5.526 s and 5.803 s. Both produced the same four IDs. Separate diagnostic runs attributed about 171 ms per target forward to rank 0 and 157 ms to rank 1. Serial k5 used three target forwards and three five-draw blocks per request and accepted one of 15 proposals. A draft block took 95.69 ms on the GPU, including 70.09 ms in its five-layer backbone.
