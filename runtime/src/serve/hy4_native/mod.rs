@@ -109,6 +109,10 @@ impl Target for Device<'_> {
     fn take_routing_trace(&mut self, ticket: crate::hy4_cache::Ticket) -> Option<Vec<Vec<u16>>> {
         self.target.take_routing_trace(ticket)
     }
+    fn last_score_dispatches(&self) -> [crate::executor::hy4_resident::ScoreDispatches; 2] {
+        self.target.last_score_dispatches()
+    }
+
     fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
         self.target.last_ordered_expert_dispatches()
     }
@@ -218,6 +222,7 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
             "arithmetic":options.arithmetic(), "prefill_chunk":options.prefill_chunk,
             "verification_policy":options.verification.name(), "tiled_prefill":options.tiled_prefill,
             "parallel_routed_upload":options.parallel_routed_upload,
+            "offset_routed_readers":options.offset_routed_readers,
             "overlap_rank_host_verify":options.overlap_rank_host_verify,
             "nvtx":options.nvtx, "round_trace":options.trace.is_some(), "trace_experts":options.experts,
             "strict_q1":options.strict_q1, "direct_q1_pack":config::direct_q1_pins(options.strict_q1),
@@ -241,6 +246,9 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
             identity["prefill_dequant_cache_mib"] = config.prefill_dequant_cache_mib.into();
         }
         options.ordered_prefill.record(&mut identity);
+        if let Some(source) = &options.index_scores {
+            identity["index_scores_v1"] = source.identity();
+        }
         if let Some(source) = &options.ordered_ihc {
             identity["ordered_ihc"] = source.identity();
         }
@@ -306,6 +314,12 @@ fn start(
             crate::executor::hy4_resident::validate_reuse_prefill_packs(root)
         })?;
     }
+    if options.index_scores.is_some() {
+        let root = options.packs.as_deref().ok_or("--hy4-index-scores-v1 requires --packs DIR")?;
+        startup::timed("index_score_controls_validation", || {
+            crate::executor::hy4_resident::validate_index_score_controls(root)
+        })?;
+    }
     let nvtx = options.nvtx.then(nvtx::Nvtx::load).transpose()?;
     let arithmetic = options.arithmetic();
     let draft_arithmetic = options.draft.as_ref().map(config::DraftConfig::arithmetic);
@@ -360,12 +374,13 @@ fn start(
         .transpose()?;
     let host_memory = memory.map(|ranks| -> Result<_, String> {
         use crate::executor::hy4_resident::{
-            PARALLEL_ROUTED_EXTRA_HOST_BYTES, RANK_HOST_OVERLAP_STACK_BYTES,
+            OFFSET_ROUTED_EXTRA_STACK_BYTES, PARALLEL_ROUTED_EXTRA_HOST_BYTES, RANK_HOST_OVERLAP_STACK_BYTES,
         };
         let mapped = ranks.map(|r| r.host_weights);
         let pinned = ranks.map(|r| r.host_pinned);
         let staging = crate::host_tensors::DEVICE_PREVERIFY_MAX_INFLIGHT_BYTES
             + usize::from(options.parallel_routed_upload) * PARALLEL_ROUTED_EXTRA_HOST_BYTES
+            + usize::from(options.offset_routed_readers) * OFFSET_ROUTED_EXTRA_STACK_BYTES
             + usize::from(options.overlap_rank_host_verify) * RANK_HOST_OVERLAP_STACK_BYTES;
         let planned = mapped.into_iter().sum::<u64>() + pinned.into_iter().sum::<u64>()
             + staging as u64;
@@ -442,11 +457,14 @@ fn start(
     plan["rank_layer_spans"] = json!(rank_layer_spans);
     plan["host_allocation_plan"] = json!(host_memory);
     if options.parallel_routed_upload {
+        let extra_stacks = usize::from(options.offset_routed_readers)
+            * crate::executor::hy4_resident::OFFSET_ROUTED_EXTRA_STACK_BYTES;
         plan["parallel_routed_upload"] = json!({
-            "extra_host_batch_and_stack_bytes":crate::executor::hy4_resident::PARALLEL_ROUTED_EXTRA_HOST_BYTES,
+            "extra_host_batch_and_stack_bytes":crate::executor::hy4_resident::PARALLEL_ROUTED_EXTRA_HOST_BYTES + extra_stacks,
             "extra_pinned_bytes":0, "extra_device_peak_bytes":0
         });
     }
+    plan["offset_routed_readers"] = json!(options.offset_routed_readers);
     if options.overlap_rank_host_verify {
         plan["overlap_rank_host_verify"] = json!({
             "coordinator_stack_bytes":crate::executor::hy4_resident::RANK_HOST_OVERLAP_STACK_BYTES,
@@ -468,6 +486,10 @@ fn start(
         });
     }
     options.ordered_prefill.record(&mut plan);
+    let index_scores_identity = options.index_scores.as_ref().map(|s| s.identity());
+    if let Some(identity) = &index_scores_identity {
+        plan["index_scores_v1"] = identity.clone();
+    }
     let ihc_identity = options.ordered_ihc.as_ref().map(|s| s.identity());
     if let Some(identity) = &ihc_identity {
         plan["ordered_ihc"] = identity.clone();
@@ -528,6 +550,7 @@ fn start(
                         ("ordered_head_singleton", head_identity.as_ref()),
                         ("dfly_proposal_head", proposal_head_identity.as_ref()),
                         ("ordered_ihc", ihc_identity.as_ref()),
+                        ("index_scores_v1", index_scores_identity.as_ref()),
                     ],
                 )
             })
@@ -539,6 +562,7 @@ fn start(
                 options.ordered_expert_prefill.as_ref(),
                 options.ordered_head.as_ref(),
                 options.ordered_ihc.as_ref(),
+                options.index_scores.as_ref(),
             )
         })?;
         let draft = if let Some(draft) = options.draft {
@@ -584,7 +608,7 @@ fn start(
                 ).map(|trace| trace.with_experiment_packs(
                     projection_identity, projection_q1_identity, expansion_identity, expert_identity,
                     head_identity, ihc_identity,
-                ).with_dfly_proposal_head(proposal_head_identity))
+                ).with_dfly_proposal_head(proposal_head_identity).with_index_scores(index_scores_identity))
             })
             .transpose()?;
         if config.parallel_routed_upload || config.overlap_rank_host_verify {

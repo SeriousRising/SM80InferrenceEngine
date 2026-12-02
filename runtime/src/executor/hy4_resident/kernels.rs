@@ -2,6 +2,7 @@
 use super::super::manifest::{KernelManifest, KernelSpec, verify_cubins};
 use super::MathMode;
 use super::device::err;
+use super::index_scores;
 use crate::cuda::{Context, Function, KernelArg, LaunchConfig, Stream};
 use std::{collections::HashMap, path::Path};
 
@@ -133,9 +134,31 @@ pub fn validate_reuse_prefill_packs(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn validate_index_score_controls(root: &Path) -> Result<(), String> {
+    for (pack, manifest_pin, entries, name) in [
+        (super::prefill::ORDERED_PACK, super::ORDERED_PREFILL_MANIFEST_SHA256,
+            super::prefill::ABI, index_scores::W8),
+        ("mla", "50d33d0f8ec2473e409812723c2b56de83c7be2ed5508f424200ba170dd97648",
+            MLA, index_scores::SELECT),
+        ("mla_fidelity", "a03c65ac3a07b09ed49fedde339af8afc7eecc34906a7cc16907483cc730199a",
+            super::attention::FIDELITY_ABI, index_scores::POOL),
+    ] {
+        let dir = root.join(pack);
+        let manifest = super::prefill::pinned_manifest(&dir, manifest_pin)?;
+        let specs = required_entries(&manifest, &dir, entries)?;
+        let control = specs.into_iter().find(|spec| spec.name == name).expect("control ABI");
+        if !index_scores::matches_control(name, &control.sha256) {
+            return Err(format!("Hy4 tiled index scores control differs for {name}"));
+        }
+        verify_cubins(&dir, [control]).map_err(err)?;
+    }
+    Ok(())
+}
+
 pub(super) struct Kernels<'c> {
     functions: HashMap<&'static str, (Function<'c>, usize)>,
     pub(super) mode: MathMode,
+    pub(super) score_controls_pinned: bool,
 }
 
 impl<'c> Kernels<'c> {
@@ -147,11 +170,13 @@ impl<'c> Kernels<'c> {
         Self {
             functions: HashMap::from([(name, (function, 5))]),
             mode,
+            score_controls_pinned: false,
         }
     }
 
     pub(super) fn load(ctx: &'c Context, root: &Path, mode: MathMode) -> Result<Self, String> {
         let mut functions = HashMap::new();
+        let mut score_controls = 0;
         let engram = if mode.ordered() {
             "engram_fidelity"
         } else {
@@ -191,6 +216,7 @@ impl<'c> Kernels<'c> {
                         e.insert(ctx.load_module(&images[&spec.cubin].0).map_err(err)?)
                     }
                 };
+                score_controls += usize::from(index_scores::matches_control(name, &spec.sha256));
                 functions.insert(
                     name,
                     (
@@ -200,7 +226,7 @@ impl<'c> Kernels<'c> {
                 );
             }
         }
-        Ok(Self { functions, mode })
+        Ok(Self { functions, mode, score_controls_pinned: score_controls == 3 })
     }
 
     pub(super) fn launch(

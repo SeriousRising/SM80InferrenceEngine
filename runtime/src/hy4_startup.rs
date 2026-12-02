@@ -66,6 +66,11 @@ pub(crate) fn observer() -> Option<Observer> {
     CURRENT.with_borrow(|lane| lane.as_ref().map(|l| l.observer.clone()))
 }
 
+pub(crate) fn inherit_scope() -> impl FnOnce() -> Option<Scope> + Send {
+    let lane = CURRENT.with_borrow(Clone::clone);
+    move || lane.map(|l| l.observer.enter(l.name))
+}
+
 #[inline]
 pub(crate) fn enabled() -> bool {
     CURRENT.with_borrow(Option::is_some)
@@ -95,11 +100,14 @@ impl Drop for Timer {
             let end = Instant::now();
             record(|counts, lane, origin| {
                 let t = counts.timings.entry((lane, self.0)).or_default();
+                let start_ns = (begin - origin).as_nanos() as u64;
                 if t.calls == 0 {
-                    t.first_ns = (begin - origin).as_nanos() as u64;
+                    t.first_ns = start_ns;
+                } else {
+                    t.first_ns = t.first_ns.min(start_ns);
                 }
                 t.calls += 1;
-                t.last_ns = (end - origin).as_nanos() as u64;
+                t.last_ns = t.last_ns.max((end - origin).as_nanos() as u64);
                 t.wall_ns += (end - begin).as_nanos() as u64;
             });
         }

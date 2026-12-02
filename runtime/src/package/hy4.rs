@@ -384,11 +384,24 @@ fn routed_plane(tensor: &DeviceTensorDescriptor) -> bool {
         )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoutedUpload {
+    Serial,
+    Parallel,
+    OffsetReaders,
+}
+
+impl RoutedUpload {
+    pub(crate) fn parallel(self) -> bool {
+        self != Self::Serial
+    }
+}
+
 /// Owns the checked external files alongside the manifest that describes them.
 pub struct ReferencePackage<'a> {
     package: ValidatedPackage<'a>,
     external: Arc<HostTensors>,
-    parallel_routed_upload: bool,
+    routed_upload: RoutedUpload,
 }
 
 pub(crate) struct HostVerifiedPackage<'a, 'p> {
@@ -400,7 +413,7 @@ impl<'a> HostVerifiedPackage<'a, '_> {
     pub(crate) fn verify_device_ranges(self) -> Result<ReferencePackage<'a>, HostTensorError> {
         let tensors = &self.source.manifest().device_tensors;
         let include = |t: &DeviceTensorDescriptor| {
-            !self.source.parallel_routed_upload || !routed_plane(t)
+            !self.source.routed_upload.parallel() || !routed_plane(t)
         };
         startup::timed("device_preverify_read_sha", || {
             verify_device_ranges(&self.source.external, tensors, include)
@@ -454,7 +467,7 @@ impl<'a> ReferencePackage<'a> {
         manifest_sha256: &str,
         checkpoint: &Path,
     ) -> Result<Self, HostTensorError> {
-        Self::open_for_routed_upload(bytes, manifest_sha256, checkpoint, false)
+        Self::open_for_routed_upload(bytes, manifest_sha256, checkpoint, RoutedUpload::Serial)
     }
 
     /// The resident loader must authenticate every deferred routed plane in the bytes
@@ -463,9 +476,9 @@ impl<'a> ReferencePackage<'a> {
         bytes: &'a [u8],
         manifest_sha256: &str,
         checkpoint: &Path,
-        parallel_routed_upload: bool,
+        routed_upload: RoutedUpload,
     ) -> Result<Self, HostTensorError> {
-        Self::verify_host(bytes, manifest_sha256, checkpoint, parallel_routed_upload, false)?
+        Self::verify_host(bytes, manifest_sha256, checkpoint, routed_upload, false)?
             .verify_device_ranges()
     }
 
@@ -473,12 +486,12 @@ impl<'a> ReferencePackage<'a> {
         bytes: &'a [u8],
         manifest_sha256: &str,
         checkpoint: &'p Path,
-        parallel_routed_upload: bool,
+        routed_upload: RoutedUpload,
         track_startup: bool,
     ) -> Result<HostVerifiedPackage<'a, 'p>, HostTensorError> {
         let package = Self::validate_package(bytes, manifest_sha256)?;
         let m = package.manifest();
-        if parallel_routed_upload
+        if routed_upload.parallel()
             && matches!(m.shape, ExecutionShape::Hy4Flash(s) if s.part == Part::Dfly2)
         {
             return Err(HostTensorError::Package(invalid(
@@ -486,7 +499,7 @@ impl<'a> ReferencePackage<'a> {
             )));
         }
         let external = startup::timed("host_map_open_verify", || {
-            if parallel_routed_upload || track_startup {
+            if routed_upload.parallel() || track_startup {
                 HostTensors::open_with_startup_identities(
                     &m.host_tensors,
                     &m.device_tensors,
@@ -505,7 +518,7 @@ impl<'a> ReferencePackage<'a> {
             source: Self {
                 package,
                 external: Arc::new(external),
-                parallel_routed_upload,
+                routed_upload,
             },
             checkpoint,
         })
@@ -560,7 +573,7 @@ impl<'a> ReferencePackage<'a> {
         Ok(Self {
             package,
             external: Arc::new(external),
-            parallel_routed_upload: false,
+            routed_upload: RoutedUpload::Serial,
         })
     }
 
@@ -568,8 +581,8 @@ impl<'a> ReferencePackage<'a> {
         self.package.manifest()
     }
 
-    pub(crate) fn parallel_routed_upload(&self) -> bool {
-        self.parallel_routed_upload
+    pub(crate) fn routed_upload(&self) -> RoutedUpload {
+        self.routed_upload
     }
 
     /// Share the verified, read-only mappings with host embedding and Engram consumers.

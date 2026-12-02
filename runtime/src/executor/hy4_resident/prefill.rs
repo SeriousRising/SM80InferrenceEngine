@@ -1,5 +1,5 @@
 //! Optional multi-query SM80 path over the cache store's immutable ticket.
-use super::RankDevice;
+use super::{RankDevice, index_scores};
 use crate::cuda::DeviceBuffer;
 use crate::executor::manifest::KernelManifest;
 use crate::hy4_cache::{Buffer, GROUP, INDEX_BYTES, KV_BYTES, PAGE, Span, TargetPlan};
@@ -30,12 +30,11 @@ pub(super) fn pinned_manifest(dir: &Path, expected: &str) -> Result<KernelManife
     KernelManifest::parse_any(&text).map_err(super::device::err)
 }
 
-const INDEX_SCORES: &str = "hy4_prefill_index_scores";
 const SWA: &str = "hy4_prefill_swa";
 const DSA: &str = "hy4_prefill_dsa";
 pub(super) const ABI: &[(&str, &str)] = &[
     (
-        INDEX_SCORES,
+        index_scores::W8,
         "query:*bf16 head_weights:*bf16 pooled:*bf16 pages:*i32 newly_pooled:*bf16 scores:*fp32 past:i32 rows:i32 groups:i32 page_stride_groups:i32",
     ),
     (
@@ -106,26 +105,44 @@ pub(super) fn index_scores<'c>(
     {
         return Err("invalid Hy4 prefill index score buffer or empty group range".into());
     }
-    let new = match plan.write_pooled(layer) {
-        Some(span) => dev.cache_arg(span)?,
-        None => 0u64.into(),
-    };
-    dev.launch(
-        INDEX_SCORES,
-        [rows.div_ceil(4) as u32, groups.div_ceil(16) as u32, 1],
-        &[
-            query.as_arg(),
-            head_weights.as_arg(),
-            dev.cache_arg(physical.pooled)?,
-            dev.cache_arg(pages)?,
-            new,
-            dev.cache_arg(output)?,
-            (past as i32).into(),
-            (rows as i32).into(),
-            (groups as i32).into(),
-            stride(physical.pooled_stride, INDEX_BYTES, PAGE / GROUP)?.into(),
-        ],
-    )
+    let fresh = plan.write_pooled(layer);
+    let stride = stride(physical.pooled_stride, INDEX_BYTES, PAGE / GROUP)?;
+    let args = [
+        query.as_arg(),
+        head_weights.as_arg(),
+        dev.cache_arg(physical.pooled)?,
+        dev.cache_arg(pages)?,
+        match fresh {
+            Some(span) => dev.cache_arg(span)?,
+            None => 0u64.into(),
+        },
+        dev.cache_arg(output)?,
+        (past as i32).into(),
+        (rows as i32).into(),
+        (groups as i32).into(),
+        stride.into(),
+    ];
+    let prefill = !plan.is_verification() && !dev.independent_q1() && dev.fidelity();
+    let candidate = dev.index_scores.as_ref().filter(|_| {
+        prefill
+            && index_scores::eligible(dev.rank, past, rows, groups, stride)
+            && fresh.is_some_and(|s| s.bytes == ((groups - past / GROUP) * INDEX_BYTES) as u64)
+    });
+    if let Some(candidate) = candidate {
+        candidate.launch(&dev.stream, rows, groups, &args)?;
+    } else {
+        dev.launch(index_scores::W8, [rows.div_ceil(4) as u32, groups.div_ceil(16) as u32, 1], &args)?;
+    }
+    if prefill {
+        let mut counts = dev.score_dispatches.get();
+        if candidate.is_some() {
+            counts.candidate += 1;
+        } else {
+            counts.w8 += 1;
+        }
+        dev.score_dispatches.set(counts);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

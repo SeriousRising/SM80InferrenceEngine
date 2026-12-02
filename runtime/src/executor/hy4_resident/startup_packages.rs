@@ -1,5 +1,5 @@
 use super::RankSource;
-use crate::execution_package::hy4::ReferencePackage;
+use crate::execution_package::hy4::{ReferencePackage, RoutedUpload};
 use crate::host_tensors::{MappedFile, OpenedFileIdentity};
 use crate::hy4_startup as startup;
 use std::path::Path;
@@ -10,7 +10,7 @@ pub(crate) const RANK_HOST_OVERLAP_STACK_BYTES: usize = 256 * 1024;
 pub(super) fn load_pair<R>(
     sources: &[RankSource; 2],
     checkpoint: &Path,
-    parallel_routed: bool,
+    routed_upload: RoutedUpload,
     overlap: bool,
     mut load: impl FnMut(usize, &ReferencePackage<'_>) -> Result<R, String>,
 ) -> Result<([R; 2], Option<OpenedFileIdentity>), String> {
@@ -23,7 +23,7 @@ pub(super) fn load_pair<R>(
         file0.bytes(),
         &sources[0].manifest_sha256,
         checkpoint,
-        parallel_routed,
+        routed_upload,
         overlap,
     )
     .and_then(|package| package.verify_device_ranges())
@@ -49,7 +49,7 @@ pub(super) fn load_pair<R>(
                             file.bytes(),
                             &sources[1].manifest_sha256,
                             checkpoint,
-                            parallel_routed,
+                            routed_upload,
                             true,
                         )
                         .map_err(|e| e.to_string())
@@ -86,7 +86,7 @@ pub(super) fn load_pair<R>(
                 file1.bytes(),
                 &sources[1].manifest_sha256,
                 checkpoint,
-                parallel_routed,
+                routed_upload,
             )
         };
         let package1 = package1.map_err(|e| error1(e.to_string()))?;

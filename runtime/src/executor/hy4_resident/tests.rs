@@ -59,6 +59,7 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
         packs: temp.0.join("unused-kernels"),
         cublaslt: None,
         parallel_routed_upload: false,
+        offset_routed_readers: false,
         overlap_rank_host_verify: false,
         prefill_dequant_cache_mib: 0,
         experimental_prefill: false,

@@ -8,14 +8,20 @@ use crate::cuda::{
     Context, DeviceBuffer, Element, Function, KernelArg, LaunchConfig, PinnedBuffer, Stream,
     SyncEvent,
 };
-use crate::execution_package::{DType, Layout, hy4::ReferencePackage};
+use crate::execution_package::{
+    DType, Layout,
+    hy4::{ReferencePackage, RoutedUpload},
+};
 use crate::executor::hy4::load_ordered_norm;
 use crate::executor::manifest::{KernelManifest, KernelSpec, verify_cubins};
 use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
 use crate::hy4_startup as startup;
 use sha2::{Digest, Sha256};
-use std::sync::mpsc::sync_channel;
-use std::{borrow::Cow, collections::HashMap, error::Error, os::unix::fs::FileExt, path::Path};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::{
+    borrow::Cow, collections::HashMap, error::Error, fs::File, os::fd::AsRawFd, os::unix::fs::FileExt,
+    path::Path,
+};
 
 const H: usize = 3072;
 const L: usize = 1536;
@@ -419,12 +425,12 @@ impl<'a> Plane<'a> {
         })
     }
 
-    fn read(&self, offset: usize, dst: &mut [u8], hash: &mut Sha256) -> std::io::Result<()> {
+    fn read(&self, file: &File, offset: usize, dst: &mut [u8], hash: &mut Sha256) -> std::io::Result<()> {
         let _time = startup::span("moe_plane_read_sha");
-        self.source
-            .file
-            .read_exact_at(dst, self.source.offset + offset as u64)?;
-        hash.update(dst);
+        startup::timed("moe_plane_pread", || {
+            file.read_exact_at(dst, self.source.offset + offset as u64)
+        })?;
+        startup::timed("moe_plane_sha", || hash.update(dst));
         Ok(())
     }
 }
@@ -438,8 +444,9 @@ impl RoutedPlanes<'_> {
     fn read(&self, first: usize, dst: &mut [u8], hashes: &mut [Sha256; 2]) -> std::io::Result<()> {
         let (raw_w, raw_s) = dst.split_at_mut(LOAD_EXPERTS * CODE_BYTES);
         self.weights
-            .read(first * CODE_BYTES, raw_w, &mut hashes[0])?;
-        self.scales.read(first * SCALE_BYTES, raw_s, &mut hashes[1])
+            .read(self.weights.source.file, first * CODE_BYTES, raw_w, &mut hashes[0])?;
+        self.scales
+            .read(self.scales.source.file, first * SCALE_BYTES, raw_s, &mut hashes[1])
     }
 
     fn verify(&self, hashes: [Sha256; 2], prefix: &str) -> Result<(), String> {
@@ -464,6 +471,83 @@ impl RoutedPlanes<'_> {
             drop_device_range_page_cache(&p.source);
         }
     }
+}
+
+enum RoutedReader<'a, 'p> {
+    Projection(&'a RoutedPlanes<'p>),
+    Plane {
+        plane: &'a Plane<'p>,
+        file: File,
+        expert_bytes: usize,
+    },
+}
+
+type Batch = Box<[u8]>;
+type BatchQueue = (Receiver<Batch>, SyncSender<Batch>);
+
+impl<'a, 'p> RoutedReader<'a, 'p> {
+    fn plane(plane: &'a Plane<'p>, expert_bytes: usize, name: &str) -> Checked<Self> {
+        // A dup would share readahead state, and reopening the path could select another inode.
+        let fd = plane.source.file.as_raw_fd();
+        let file = File::open(format!("/proc/self/fd/{fd}"))
+            .map_err(|e| format!("opening Hy4 routed plane reader for {name}: {e}"))?;
+        Ok(Self::Plane { plane, file, expert_bytes })
+    }
+
+    fn produce(
+        self,
+        name: &str,
+        publish: SyncSender<Batch>,
+        recycle: Receiver<Batch>,
+    ) -> Result<(), String> {
+        let batch_bytes = match self {
+            Self::Projection(_) => STAGING_BYTES,
+            Self::Plane { expert_bytes, .. } => LOAD_EXPERTS * expert_bytes,
+        };
+        let mut batch = vec![0; batch_bytes].into_boxed_slice();
+        let mut hashes = [Sha256::new(), Sha256::new()];
+        for first in (0..E).step_by(LOAD_EXPERTS) {
+            match &self {
+                Self::Projection(planes) => planes.read(first, &mut batch, &mut hashes),
+                Self::Plane { plane, file, expert_bytes } => plane.read(
+                    file, first * expert_bytes, &mut batch, &mut hashes[0],
+                ),
+            }
+            .map_err(|e| format!("reading Hy4 expert planes for {name}: {e}"))?;
+            let last = first + LOAD_EXPERTS == E;
+            if last {
+                match self {
+                    Self::Projection(planes) => planes.verify(hashes, name)?,
+                    Self::Plane { plane, .. } => {
+                        let [hash, _] = hashes;
+                        if hash.finalize()[..] != plane.digest {
+                            return Err(format!("Hy4 expert plane SHA-256 mismatch for {name}"));
+                        }
+                    }
+                }
+                let _ = startup::timed("parallel_routed_publish", || publish.send(batch));
+                return Ok(());
+            }
+            if startup::timed("parallel_routed_publish", || publish.send(batch)).is_err() {
+                return Ok(());
+            }
+            match startup::timed("parallel_routed_recycle_wait", || recycle.recv()) {
+                Ok(returned) => batch = returned,
+                Err(_) => return Ok(()),
+            }
+        }
+        unreachable!("nonempty routed plane")
+    }
+}
+
+fn copy_routed_batch((ready, recycle): &BatchQueue, dst: &mut [u8], more: bool) -> Checked<()> {
+    let batch = startup::timed("parallel_routed_batch_wait", || ready.recv())?;
+    startup::timed("parallel_routed_staging_copy", || dst.copy_from_slice(&batch));
+    if more {
+        recycle.send(batch)
+            .map_err(|_| "Hy4 routed reader stopped before recycling its batch")?;
+    }
+    Ok(())
 }
 
 fn checked_bytes<'p>(
@@ -623,7 +707,8 @@ impl<'ctx> Loader<'_, 'ctx> {
     ) -> Checked<[Projection<'ctx>; 3]> {
         let names = PROJECTIONS.map(|part| format!("{prefix}.experts.{part}"));
         let [gate, up, down] = &names;
-        if !source.parallel_routed_upload() {
+        let mode = source.routed_upload();
+        if !mode.parallel() {
             return Ok([
                 self.packed(source, gate)?,
                 self.packed(source, up)?,
@@ -637,51 +722,45 @@ impl<'ctx> Loader<'_, 'ctx> {
         ];
         let planes = [wg, wu, wd];
         let projections = [gate, up, down];
+        let split = mode == RoutedUpload::OffsetReaders;
+        let mut inputs = Vec::with_capacity(PROJECTIONS.len() * if split { 2 } else { 1 });
+        for (planes, name) in planes.iter().zip(&names) {
+            if split {
+                inputs.push((RoutedReader::plane(&planes.weights, CODE_BYTES, name)?, name.as_str()));
+                inputs.push((RoutedReader::plane(&planes.scales, SCALE_BYTES, name)?, name.as_str()));
+            } else {
+                inputs.push((RoutedReader::Projection(planes), name.as_str()));
+            }
+        }
         let _stage = startup::span("parallel_routed_repack");
         std::thread::scope(|scope| -> Checked<()> {
-            let mut channels = Vec::with_capacity(PROJECTIONS.len());
-            let mut readers = Vec::with_capacity(PROJECTIONS.len());
-            for (planes, name) in planes.iter().zip(&names) {
+            let mut channels = Vec::with_capacity(inputs.len());
+            let mut readers = Vec::with_capacity(inputs.len());
+            for (reader, name) in inputs {
                 let (send, ready) = sync_channel(1);
                 let (recycle, reuse) = sync_channel(1);
+                let enter = startup::inherit_scope();
                 readers.push(
                     std::thread::Builder::new()
                         .stack_size(READER_STACK_BYTES)
-                        .spawn_scoped(scope, move || -> Result<(), String> {
-                            let mut batch = vec![0; STAGING_BYTES].into_boxed_slice();
-                            let mut hashes = [Sha256::new(), Sha256::new()];
-                            // The reader cannot change a batch while the CUDA owner copies it.
-                            for first in (0..E).step_by(LOAD_EXPERTS) {
-                                planes.read(first, &mut batch, &mut hashes).map_err(|e| {
-                                    format!("reading Hy4 expert planes for {name}: {e}")
-                                })?;
-                                if first + LOAD_EXPERTS == E {
-                                    planes.verify(hashes, name)?;
-                                    let _ = send.send(batch);
-                                    return Ok(());
-                                }
-                                if send.send(batch).is_err() {
-                                    return Ok(());
-                                }
-                                match reuse.recv() {
-                                    Ok(returned) => batch = returned,
-                                    Err(_) => return Ok(()),
-                                }
-                            }
-                            unreachable!("nonempty routed plane")
+                        .spawn_scoped(scope, move || {
+                            let _scope = enter();
+                            reader.produce(name, send, reuse)
                         })?,
                 );
                 channels.push((ready, recycle));
             }
             let repacked = (|| -> Checked<()> {
                 for first in (0..E).step_by(LOAD_EXPERTS) {
-                    for ((ready, recycle), projection) in channels.iter().zip(&projections) {
-                        let batch = startup::timed("parallel_routed_batch_wait", || ready.recv())?;
-                        self.staging.as_mut_slice()?.copy_from_slice(&batch);
-                        if first + LOAD_EXPERTS < E {
-                            recycle.send(batch).map_err(
-                                |_| "Hy4 routed reader stopped before recycling its batch",
-                            )?;
+                    let more = first + LOAD_EXPERTS < E;
+                    for (index, projection) in projections.iter().enumerate() {
+                        let staging = self.staging.as_mut_slice()?;
+                        if split {
+                            let (codes, scales) = staging.split_at_mut(LOAD_EXPERTS * CODE_BYTES);
+                            copy_routed_batch(&channels[2 * index], codes, more)?;
+                            copy_routed_batch(&channels[2 * index + 1], scales, more)?;
+                        } else {
+                            copy_routed_batch(&channels[index], staging, more)?;
                         }
                         self.repack(projection, first)?;
                     }
@@ -728,6 +807,8 @@ impl<'ctx> MoeLayer<'ctx> {
     pub(super) const PREPACK_EXTRA_DEVICE_BYTES: usize = STAGING_BYTES;
     pub(crate) const PARALLEL_ROUTED_EXTRA_HOST_BYTES: usize =
         PROJECTIONS.len() * (STAGING_BYTES + READER_STACK_BYTES);
+    pub(crate) const OFFSET_ROUTED_EXTRA_STACK_BYTES: usize =
+        PROJECTIONS.len() * READER_STACK_BYTES;
 
     pub(super) fn load(
         ctx: &'ctx Context,
@@ -1321,6 +1402,61 @@ impl<'ctx> MoeLayer<'ctx> {
 mod tests {
     use super::*;
     use crate::cuda::{CaptureMode, ffi::mock};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offset_reader_authenticates_before_publishing_its_last_batch() {
+        use crate::executor::cuda_pack_test::TempDir;
+
+        let dir = TempDir::new("hy4-offset-reader");
+        let path = dir.0.join("plane");
+        let mut data = vec![0xab; 13];
+        let payload: Vec<u8> = (0..E).map(|i| (i ^ (i >> 8)) as u8).collect();
+        data.extend(&payload);
+        for (label, length, digest) in [
+            ("good", data.len(), Sha256::digest(&payload).into()),
+            ("bad digest", data.len(), [0; 32]),
+            ("short pread", data.len() - 1, Sha256::digest(&payload).into()),
+        ] {
+            std::fs::write(&path, &data[..length]).unwrap();
+            let file = File::open(&path).unwrap();
+            let plane = Plane {
+                source: DeviceRangeSource {
+                    file: &file,
+                    path: &path,
+                    offset: 13,
+                    byte_length: E,
+                    is_device_only_file: true,
+                },
+                digest,
+            };
+            let input = RoutedReader::plane(&plane, 1, label).unwrap();
+            std::thread::scope(|scope| {
+                let (send, ready) = sync_channel(1);
+                let (recycle, reuse) = sync_channel(1);
+                let reader = scope.spawn(move || input.produce(label, send, reuse));
+                let queue = (ready, recycle);
+                let mut batch = [0; LOAD_EXPERTS];
+                for (i, expected) in payload.chunks_exact(LOAD_EXPERTS).enumerate() {
+                    let more = i + 1 < E / LOAD_EXPERTS;
+                    let read = copy_routed_batch(&queue, &mut batch, more);
+                    if more || label == "good" {
+                        read.unwrap();
+                        assert_eq!(batch, expected, "{label} batch {i}");
+                    } else {
+                        assert!(read.is_err(), "{label} published the last batch");
+                    }
+                }
+                drop(queue);
+                let result = reader.join().unwrap();
+                match label {
+                    "good" => result.unwrap(),
+                    "bad digest" => assert!(result.unwrap_err().contains("SHA-256 mismatch")),
+                    _ => assert!(result.unwrap_err().contains("reading Hy4 expert planes")),
+                }
+            });
+        }
+    }
 
     #[test]
     #[ignore = "set HY4_MOE_PACK to the offline-built pack directory"]

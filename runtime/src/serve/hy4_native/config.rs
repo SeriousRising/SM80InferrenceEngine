@@ -25,6 +25,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --hy4-strict-q1               use experimental direct-Q1 scoring and attention on the ordered backbone (default off)
 --hy4-q1-expand-kv DIR        use the sealed SM80 expansion for selected strict Q1 visible counts (default off)
 --hy4-ordered-prefill         use the W8-pinned multirow scorer and attention with ordered target arithmetic (default off)
+--hy4-index-scores-v1 DIR     use the sealed tiled scorer for eligible ordered prefill chunks (default off)
 --hy4-ordered-projection-prefill DIR  use the W18 SM80 BF16 image for allowlisted multirow prefill
 --hy4-ordered-projection-allowlist FILE  exact (M,N,K,FP8) shapes from W18 qualification
 --hy4-ordered-ihc-v1 DIR                 use the sealed SM80 iHC image for singleton ordered target decode (default off)
@@ -60,6 +61,8 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --round-trace FILE            create a request-linked JSONL trace at a new path
 --startup-trace FILE          create a JSONL receipt for startup host timings and authenticated file passes
 --hy4-parallel-routed-upload  verify and stage routed NVFP4 planes in parallel (default off)
+--hy4-offset-routed-readers   use an independent ascending pread stream for each routed plane
+                              (Linux, requires --hy4-parallel-routed-upload, default off)
 --hy4-overlap-rank-host-verify  authenticate rank 1 host files during rank 0 loading (default off)
 --hy4-nvtx                    emit per-request CUDA launch ranges for Nsight (requires libnvToolsExt.so.1)
 --hy4-cuda-profile FILE       create a native CUDA event profile at a new path (default off)
@@ -205,6 +208,7 @@ pub(super) struct Options {
     pub projection_prefill: Option<crate::executor::hy4_resident::ProjectionPrefillSource>,
     pub projection_q1: Option<crate::executor::hy4_resident::ProjectionQ1Source>,
     pub ordered_head: Option<crate::executor::hy4_resident::OrderedHeadSingletonSource>,
+    pub index_scores: Option<crate::executor::hy4_resident::IndexScoresSource>,
     pub ordered_ihc: Option<crate::executor::hy4_resident::ordered_ihc::OrderedIhcSource>,
     pub q1_expand: Option<crate::executor::hy4_resident::Q1ExpandSource>,
     pub ordered_expert_prefill: Option<crate::executor::hy4_resident::OrderedExpertPrefillSource>,
@@ -226,6 +230,7 @@ pub(super) struct Options {
     pub trace: Option<PathBuf>,
     pub startup_trace: Option<PathBuf>,
     pub parallel_routed_upload: bool,
+    pub offset_routed_readers: bool,
     pub overlap_rank_host_verify: bool,
     pub nvtx: bool,
     pub cuda_profile: Option<(PathBuf, NonZeroU32)>,
@@ -277,6 +282,7 @@ impl Options {
         let mut trace = None;
         let mut startup_trace = None;
         let mut parallel_routed_upload = false;
+        let mut offset_routed_readers = false;
         let mut overlap_rank_host_verify = false;
         let mut nvtx = false;
         let (mut cuda_profile, mut cuda_profile_every) = (None, None);
@@ -294,6 +300,7 @@ impl Options {
         let mut proposal_head = None;
         let mut proposal_head_digest = None;
         let mut ordered_ihc = None;
+        let mut index_scores = None;
         let mut reuse_kv_prefill = false;
         let mut strict_q1 = false;
         let mut q1_expand = None;
@@ -335,6 +342,11 @@ impl Options {
             match flag.as_str() {
                 "--hy4-tiled-prefill" => tiled_prefill = true,
                 "--hy4-ordered-prefill" => ordered_prefill = true,
+                "--hy4-index-scores-v1" => {
+                    if index_scores.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-index-scores-v1 at most once".into());
+                    }
+                }
                 "--hy4-ordered-expert-prefill" | "--hy4-ordered-expert-prefill-w22" => {
                     use crate::executor::hy4_resident::OrderedExpertWidths;
                     let widths = if flag.ends_with("-w22") { OrderedExpertWidths::W22 } else { OrderedExpertWidths::W20 };
@@ -447,6 +459,7 @@ impl Options {
                 "--round-trace" => trace = Some(PathBuf::from(value()?)),
                 "--startup-trace" => startup_trace = Some(PathBuf::from(value()?)),
                 "--hy4-parallel-routed-upload" => parallel_routed_upload = true,
+                "--hy4-offset-routed-readers" => offset_routed_readers = true,
                 "--hy4-overlap-rank-host-verify" => overlap_rank_host_verify = true,
                 "--hy4-nvtx" => nvtx = true,
                 "--hy4-cuda-profile" => cuda_profile = Some(PathBuf::from(value()?)),
@@ -607,6 +620,9 @@ impl Options {
         if execute && (checkpoint.is_none() || packs.is_none()) {
             return Err("serving requires --checkpoint-dir and --packs".into());
         }
+        if offset_routed_readers && (!parallel_routed_upload || !cfg!(target_os = "linux")) {
+            return Err("--hy4-offset-routed-readers requires Linux and --hy4-parallel-routed-upload".into());
+        }
         if experts && trace.is_none() {
             return Err("--trace-experts requires --round-trace".into());
         }
@@ -677,6 +693,13 @@ impl Options {
             Some(dir) if fidelity => Some(crate::executor::hy4_resident::ordered_ihc::OrderedIhcSource::open(&dir)?),
             Some(_) => return Err("--hy4-ordered-ihc-v1 requires ordered target arithmetic".into()),
         };
+        let index_scores = match index_scores {
+            None => None,
+            Some(dir) if ordered_prefill.enabled() => {
+                Some(crate::executor::hy4_resident::IndexScoresSource::open(&dir)?)
+            }
+            Some(_) => return Err("--hy4-index-scores-v1 requires --hy4-ordered-prefill or --hy4-reuse-kv-prefill".into()),
+        };
         let resident = match (left.source(0)?, right.source(1)?) {
             (Some(left), Some(right)) => Some(ResidentConfig {
                 ranks: [left, right],
@@ -685,6 +708,7 @@ impl Options {
                 packs: packs.clone().unwrap_or_default(),
                 cublaslt,
                 parallel_routed_upload,
+                offset_routed_readers,
                 overlap_rank_host_verify,
                 experimental_prefill: tiled_prefill,
                 experimental_ordered_prefill: ordered_prefill.enabled(),
@@ -714,6 +738,7 @@ impl Options {
             projection_q1,
             ordered_head,
             ordered_ihc,
+            index_scores,
             q1_expand,
             ordered_expert_prefill,
             strict_q1,
@@ -734,6 +759,7 @@ impl Options {
             trace,
             startup_trace,
             parallel_routed_upload,
+            offset_routed_readers,
             overlap_rank_host_verify,
             nvtx,
             cuda_profile,

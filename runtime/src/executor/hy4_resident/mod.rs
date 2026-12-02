@@ -5,6 +5,7 @@ mod dequant_cache;
 mod direct_q1;
 mod device;
 mod independent_q1;
+mod index_scores;
 mod kernels;
 mod layer;
 mod moe;
@@ -26,7 +27,7 @@ use super::hy4::{HIDDEN, LAYERS, ResidentSplit, RopePhaseCache, RopePhaseSource,
 use crate::cuda::{Blas, Context, DeviceBuffer, PinnedBuffer, Stream};
 use crate::execution_package::{
     ExecutionPackage, ExecutionShape, Manifest,
-    hy4::ReferencePackage,
+    hy4::{ReferencePackage, RoutedUpload},
 };
 #[cfg(test)]
 use crate::execution_package::hy4::Part;
@@ -46,6 +47,8 @@ use std::sync::Arc;
 /// Native BF16 execution with checkpoint FP32 IndexPool normalization gains.
 pub const MATH_VERSION: &str = "hy4-serving-v1";
 pub use direct_q1::{DIRECT_Q1_CUBIN_SHA256, DIRECT_Q1_MANIFEST_SHA256};
+pub(crate) use index_scores::{IndexScoresSource, ScoreDispatches};
+pub(crate) use kernels::validate_index_score_controls;
 pub(crate) use ordered_expert_prefill::{OrderedExpertPrefillSource, OrderedExpertWidths};
 pub(crate) use ordered_projection_prefill::{ProjectionPrefillSource, ProjectionQ1Source};
 pub(crate) use ordered_head_singleton::OrderedHeadSingletonSource;
@@ -97,6 +100,7 @@ pub struct ResidentConfig {
     pub cublaslt: Option<PathBuf>,
     /// Verify routed planes from the exact bounded batches sent to CUDA.
     pub parallel_routed_upload: bool,
+    pub offset_routed_readers: bool,
     pub overlap_rank_host_verify: bool,
     /// Explicitly enable the optional tiled attention and IndexPool prefill pack.
     pub experimental_prefill: bool,
@@ -173,6 +177,7 @@ pub enum HeadRows {
 pub(crate) struct PairedForward {
     pub logits: [Vec<f32>; 2],
     pub ordered_expert_dispatches: [[usize; 2]; 2],
+    pub score_dispatches: [[ScoreDispatches; 2]; 2],
 }
 
 #[cfg(test)]
@@ -385,6 +390,7 @@ struct Rank<'c> {
 }
 
 pub(crate) const PARALLEL_ROUTED_EXTRA_HOST_BYTES: usize = MoeLayer::PARALLEL_ROUTED_EXTRA_HOST_BYTES;
+pub(crate) const OFFSET_ROUTED_EXTRA_STACK_BYTES: usize = MoeLayer::OFFSET_ROUTED_EXTRA_STACK_BYTES;
 
 impl<'c> Rank<'c> {
     #[allow(clippy::too_many_arguments)]
@@ -451,7 +457,7 @@ impl<'c> Rank<'c> {
         if span.is_empty() || span.start < assigned.start || span.end > assigned.end {
             return Err(format!("Hy4 rank {rank} graph span {span:?} is outside {assigned:?}"));
         }
-        if source.parallel_routed_upload()
+        if source.routed_upload().parallel()
             && !matches!(source.manifest().shape, ExecutionShape::Hy4Flash(s)
                 if s.first_layer as usize == span.start && s.last_layer as usize + 1 == span.end)
         {
@@ -757,6 +763,7 @@ impl<'c> ResidentTarget<'c> {
         ordered_expert: Option<&OrderedExpertPrefillSource>,
         ordered_head: Option<&OrderedHeadSingletonSource>,
         ordered_ihc: Option<&ordered_ihc::OrderedIhcSource>,
+        index_scores: Option<&IndexScoresSource>,
     ) -> Result<Self, String> {
         if projection.is_none()
             && projection_q1.is_none()
@@ -764,6 +771,7 @@ impl<'c> ResidentTarget<'c> {
             && ordered_expert.is_none()
             && ordered_head.is_none()
             && ordered_ihc.is_none()
+            && index_scores.is_none()
         {
             return Self::load_with_draft(ctx, config, layout, rank1_draft_bytes);
         }
@@ -782,6 +790,9 @@ impl<'c> ResidentTarget<'c> {
         }
         if ordered_ihc.is_some() && !mode.ordered() {
             return Err("Hy4 ordered iHC requires ordered target arithmetic".into());
+        }
+        if index_scores.is_some() && !(mode.ordered() && mode.tiled_rows(64)) {
+            return Err("Hy4 tiled index scores requires the W8 ordered prefill scorer".into());
         }
         let singleton_head = ordered_head.map(|source| {
             startup::timed("ordered_head_singleton_load", || source.load(ctx[1]))
@@ -815,6 +826,14 @@ impl<'c> ResidentTarget<'c> {
                 Ok(())
             })?;
         }
+        if let Some(source) = index_scores {
+            startup::timed("index_scores_load", || -> Result<(), String> {
+                for rank in &mut target.ranks {
+                    rank.dev.install_index_scores(source)?;
+                }
+                Ok(())
+            })?;
+        }
         target.head.singleton = singleton_head;
         if let Some(kernels) = projections {
             for (rank, kernels) in target.ranks.iter_mut().zip(kernels) {
@@ -837,6 +856,10 @@ impl<'c> ResidentTarget<'c> {
             }
         }
         Ok(target)
+    }
+
+    pub(crate) fn last_score_dispatches(&self) -> [ScoreDispatches; 2] {
+        self.ranks.each_ref().map(|rank| rank.dev.score_dispatches.get())
     }
 
     pub(crate) fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
@@ -880,10 +903,16 @@ impl<'c> ResidentTarget<'c> {
             startup::timed("rope_phase_cache_authenticate", || RopePhaseCache::open(source, &config.checkpoint))
         }).transpose()?;
         let rows = layout.max_stage_rows();
+        let routed_upload = match (config.parallel_routed_upload, config.offset_routed_readers) {
+            (true, true) if cfg!(target_os = "linux") => RoutedUpload::OffsetReaders,
+            (true, false) => RoutedUpload::Parallel,
+            (false, false) => RoutedUpload::Serial,
+            (_, true) => return Err("offset routed readers require Linux and parallel routed upload".into()),
+        };
         let ([(first, host), (second, host1)], startup_rank1_package) = startup_packages::load_pair(
             &config.ranks,
             &config.checkpoint,
-            config.parallel_routed_upload,
+            routed_upload,
             config.overlap_rank_host_verify,
             |rank, source| {
                 Rank::load(
@@ -1287,6 +1316,7 @@ impl<'c> ResidentTarget<'c> {
             }
             // Each rank resets this counter when it starts the next ticket.
             let counts_a = self.last_ordered_expert_dispatches();
+            let scores_a = self.last_score_dispatches();
             {
                 let _scope = enter(b.ticket(), 0);
                 self.rank_layers(0, b, |d, i, v| observe(b, d, i, v))?;
@@ -1304,6 +1334,7 @@ impl<'c> ResidentTarget<'c> {
             Ok(PairedForward {
                 logits: [out_a, out_b],
                 ordered_expert_dispatches: [counts_a, self.last_ordered_expert_dispatches()],
+                score_dispatches: [scores_a, self.last_score_dispatches()],
             })
         })();
         self.drained(result)

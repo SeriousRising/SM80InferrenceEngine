@@ -1,4 +1,14 @@
 use super::*;
+
+fn probe_routed_upload(parallel: bool) -> RoutedUpload {
+    if !parallel {
+        RoutedUpload::Serial
+    } else if std::env::var_os("SM80_HY4_OFFSET_ROUTED_READERS").is_some() {
+        RoutedUpload::OffsetReaders
+    } else {
+        RoutedUpload::Parallel
+    }
+}
 use crate::cuda::{cublaslt, ffi::mock};
 use crate::hy4_startup::Receipt;
 use serde_json::{Value, json};
@@ -25,7 +35,7 @@ fn with_slice<T>(
         qep.bytes(),
         &digest,
         Path::new(&checkpoint),
-        parallel,
+        probe_routed_upload(parallel),
     )
     .map_err(err)?;
     let expected = [Part::Rank0, Part::Rank1][rank];
@@ -45,6 +55,7 @@ fn load_mock_rank<'a>(
     source: &ReferencePackage<'_>,
     packs: &Path,
     span: Range<usize>,
+    mode: MathMode,
 ) -> Result<Rank<'a>, String> {
     let blas = Blas::with_library(ctx, cublaslt::mock::library()).map_err(err)?;
     let layout = CacheLayout::new(16_384, 16, 0, 6).map_err(err)?;
@@ -55,7 +66,7 @@ fn load_mock_rank<'a>(
         span,
         source,
         packs,
-        MathMode::Native,
+        mode,
         blas,
     )
 }
@@ -125,7 +136,7 @@ fn staged_rank_startup_receipt() -> Result<(), String> {
             }
             let ctx = Context::with_driver(mock::driver(), 0).map_err(err)?;
             let layers = span.len();
-            let _rank = load_mock_rank(&ctx, rank, source, packs, span)?;
+            let _rank = load_mock_rank(&ctx, rank, source, packs, span, MathMode::Native)?;
             let ranges: u64 = source
                 .manifest()
                 .device_tensors
@@ -196,7 +207,7 @@ fn retries_parallel_routed_upload_after_repack_failure() -> Result<(), String> {
         cublaslt::mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).map_err(err)?;
         mock::fail_once(mock::Operation::LaunchKernel);
-        let Err(error) = load_mock_rank(&ctx, rank, source, packs, span.clone()) else {
+        let Err(error) = load_mock_rank(&ctx, rank, source, packs, span.clone(), MathMode::Native) else {
             panic!("failed repack reported a loaded rank");
         };
         let layer = span.start.max(1);
@@ -211,7 +222,7 @@ fn retries_parallel_routed_upload_after_repack_failure() -> Result<(), String> {
                 .any(|copy| copy.bytes == MoeLayer::PREPACK_EXTRA_DEVICE_BYTES)
         );
         mock::clear_uploads();
-        let rank = load_mock_rank(&ctx, rank, source, packs, span)?;
+        let rank = load_mock_rank(&ctx, rank, source, packs, span, MathMode::Native)?;
         assert!(!mock::launches().is_empty());
         drop(rank);
         Ok(())
@@ -235,7 +246,7 @@ fn rejects_routed_source_replacement_after_open() -> Result<(), String> {
         mock::reset();
         cublaslt::mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).map_err(err)?;
-        let Err(error) = load_mock_rank(&ctx, rank, source, packs, span) else {
+        let Err(error) = load_mock_rank(&ctx, rank, source, packs, span, MathMode::Native) else {
             panic!("changed checkpoint reported a loaded rank");
         };
         assert!(
@@ -266,12 +277,22 @@ fn staged_rank_pair_startup_receipt() -> Result<(), String> {
     let overlap = std::env::var_os("SM80_HY4_OVERLAP_RANK_HOST_VERIFY").is_some();
     let expect_overlap = std::env::var_os("SM80_HY4_EXPECT_RANK_HOST_OVERLAP").is_some();
     let digest_copies = std::env::var_os("SM80_HY4_STARTUP_COPY_DIGESTS").is_some();
+    let ordered = std::env::var_os("HY4_RESIDENT_ORDERED_PREFILL").is_some();
+    let mode = MathMode::select(false, false, ordered, false, false)?;
+    let scores = std::env::var_os("HY4_RESIDENT_INDEX_SCORES")
+        .map(|path| IndexScoresSource::open(Path::new(&path)))
+        .transpose()?;
+    if scores.is_some() {
+        validate_index_score_controls(&packs)?;
+    }
     let fault = std::env::var("SM80_HY4_STARTUP_PAIR_FAULT").unwrap_or_default();
     let receipt = Receipt::create(
         &output,
         json!({
             "entry_point":"rank startup with CPU CUDA driver mock",
             "overlap_rank_host_verify":overlap, "parallel_routed_upload":true,
+            "offset_routed_readers":probe_routed_upload(true) == RoutedUpload::OffsetReaders,
+            "ordered_prefill":ordered, "index_scores_v1":scores.as_ref().map(IndexScoresSource::identity),
             "rank_manifest_sha256":sources.each_ref().map(|s| &s.manifest_sha256),
             "copy_digests":digest_copies,
         }),
@@ -288,7 +309,7 @@ fn staged_rank_pair_startup_receipt() -> Result<(), String> {
     let mut owners = Vec::new();
     let result = {
         let _scope = receipt.observer.enter("worker");
-        startup_packages::load_pair(&sources, &checkpoint, true, overlap, |rank, source| {
+        startup_packages::load_pair(&sources, &checkpoint, probe_routed_upload(true), overlap, |rank, source| {
             let _stage = startup::span("mock_owner_load");
             owners.push(rank);
             let ExecutionShape::Hy4Flash(shape) = source.manifest().shape else {
@@ -299,7 +320,7 @@ fn staged_rank_pair_startup_receipt() -> Result<(), String> {
                 mock::fail_once(mock::Operation::LaunchKernel);
             }
             let span = shape.first_layer as usize..shape.last_layer as usize + 1;
-            let loaded = load_mock_rank(&ctx[rank], rank, source, &packs, span)?;
+            let loaded = load_mock_rank(&ctx[rank], rank, source, &packs, span, mode)?;
             if rank == 0 && fault == "rank1-checkpoint-replace" {
                 let path = checkpoint.join("model-nonexpert-08.safetensors");
                 assert!(path.symlink_metadata().map_err(err)?.is_symlink());
@@ -308,7 +329,7 @@ fn staged_rank_pair_startup_receipt() -> Result<(), String> {
             }
             Ok((loaded, source.host_tensors().clone()))
         })
-        .and_then(|(ranks, opened)| {
+        .and_then(|(mut ranks, opened)| {
             if fault == "rank1-package-replace" {
                 let path = &sources[1].package;
                 std::fs::rename(path, path.with_extension("previous")).map_err(err)?;
@@ -317,8 +338,11 @@ fn staged_rank_pair_startup_receipt() -> Result<(), String> {
             if let Some(file) = opened {
                 file.verify().map_err(err)?;
             }
-            for (_, host) in &ranks {
+            for (rank, host) in &mut ranks {
                 host.verify_startup_identities().map_err(err)?;
+                if let Some(source) = &scores {
+                    rank.dev.install_index_scores(source)?;
+                }
             }
             Ok(())
         })

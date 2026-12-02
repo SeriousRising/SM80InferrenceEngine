@@ -2,6 +2,7 @@
 use super::super::TensorBuffer;
 use super::dequant_cache;
 use super::kernels::Kernels;
+use super::index_scores::{IndexScores, IndexScoresSource, ScoreDispatches};
 use super::ordered_ihc::OrderedIhc;
 use super::ordered_projection_prefill::{ProjectionPrefill, ProjectionQ1};
 use super::q1_expand::Q1Expand;
@@ -12,7 +13,7 @@ use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
 use crate::hy4_cache::{CacheLayout, Span, TargetPlan};
 use crate::hy4_startup as startup;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 use std::os::unix::fs::FileExt;
 
 pub(super) const BLAS_BYTES: usize = 8 << 20;
@@ -197,6 +198,8 @@ pub(super) struct RankDevice<'ctx> {
     pub(super) projection_prefill: Option<ProjectionPrefill<'ctx>>,
     pub(super) projection_q1: Option<ProjectionQ1<'ctx>>,
     pub(super) q1_expand: Option<Q1Expand<'ctx>>,
+    pub(super) index_scores: Option<IndexScores<'ctx>>,
+    pub(super) score_dispatches: Cell<ScoreDispatches>,
     // Set by the checked single-ticket verification scope on this CUDA thread.
     pub(super) independent_q1: bool,
     pub(super) workspace: DeviceBuffer<'ctx, u8>,
@@ -258,6 +261,8 @@ impl<'c> RankDevice<'c> {
             projection_prefill: None,
             projection_q1: None,
             q1_expand: None,
+            index_scores: None,
+            score_dispatches: Cell::default(),
             independent_q1: false,
             workspace,
             cache,
@@ -267,6 +272,14 @@ impl<'c> RankDevice<'c> {
             weights,
             kernels,
         })
+    }
+
+    pub(super) fn install_index_scores(&mut self, source: &IndexScoresSource) -> Result<(), String> {
+        if !self.kernels.score_controls_pinned {
+            return Err(format!("Hy4 tiled index scores requires pinned W8 score, pool and selector on rank {}", self.rank));
+        }
+        self.index_scores = Some(source.load(self.ctx)?);
+        Ok(())
     }
 
     pub(super) fn bf16(

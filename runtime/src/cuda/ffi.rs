@@ -1933,6 +1933,7 @@ pub(crate) mod mock {
                     Some("hy4_ordered_bf16_small_v1") => (32, 36, 0),
                     Some("hy4_q1_expand_kv_v1") => (128, 61, 24832),
                     Some("hy4_ordered_expert_n64_v1") => (128, 32, 256),
+                    Some("hy4_index_scores_v1") => (128, 63, 49152),
                     Some("hy4_ordered_fp32_head_singleton_v1") => (128, 30, 0),
                     _ => (1024, 128, 0),
                 };
@@ -2165,7 +2166,7 @@ pub(crate) mod mock {
                     "hy4_reuse_positions" => (7, &[2, 3, 4, 5, 6]),
                     "hy4_reuse_project" => (11, &[6, 7, 8, 9, 10]),
                     "hy4_reuse_consume" => (17, &[9, 10, 11, 12, 13, 14, 15, 16]),
-                    "hy4_fidelity_index_scores" => (10, &[6, 7, 8, 9]),
+                    "hy4_fidelity_index_scores" | "hy4_prefill_index_scores" | "hy4_index_scores_v1" => (10, &[6, 7, 8, 9]),
                     "hy4_index_select" => (5, &[2, 3, 4]),
                     "hy4_fidelity_expand_kv" => (4, &[3]),
                     "hy4_q1_expand_kv_v1" => (5, &[3, 4]),

@@ -587,3 +587,124 @@ fn ordered_head_singleton_changes_only_normal_fp32_singleton_dispatch() -> Resul
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires authenticated L0..2/L41 slices, the R4 release and frozen W22 prompt IDs; uses the CUDA mock"]
+fn index_scores_replace_only_the_paged_score_launch() -> Result<(), String> {
+    use super::super::index_scores::{ENTRY, POOL, SELECT, W8};
+
+    struct UnmaterializedPrefix;
+    impl CacheIo for UnmaterializedPrefix {
+        fn copy(&mut self, _: &[CopyOp]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let source = IndexScoresSource::open(Path::new(&env_string("INDEX_SCORES")?))?;
+    let packs = env_string("PACKS")?;
+    validate_index_score_controls(Path::new(&packs))?;
+    let fixtures = [
+        ("PREFILL_PROMPT_IDS", 14000, "bbfd229873149c6390b5ec903dcc2c2c9017cae1ba58bd4490dc994269996dbe"),
+        ("PREFILL_81K_IDS", 81000, "14af140311adf2045da641f380242022b6899aaeb4bcb19e897ba00e6ca5e879"),
+    ];
+    let layout = CacheLayout::new(1_048_576, 1, 0, 64).map_err(err)?;
+    let reuse = checkpoint_gate::mode()?.reuse_kv_prefill();
+    with_rank_pair(layout, |mut target, mut store| {
+        mock::set_function_registers(ENTRY, 62);
+        assert!(target.ranks[0].dev.install_index_scores(&source).is_err());
+        assert!(target.ranks[0].dev.index_scores.is_none());
+        mock::set_function_registers(ENTRY, 63);
+        for (key, len, digest) in fixtures {
+            let raw = fs::read(env_string(key)?).map_err(err)?;
+            assert_eq!(raw.len(), len * 4);
+            let actual: String = <sha2::Sha256 as sha2::Digest>::digest(&raw)
+                .iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(actual, digest);
+            let ids: Vec<_> = raw.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            let first_scored = len / 64 * 64 - 128;
+            let mut control = Vec::new();
+            for on in [false, true, false] {
+                let bytes = mock::allocated_bytes();
+                for rank in &mut target.ranks {
+                    rank.dev.index_scores = None;
+                    if on {
+                        rank.dev.install_index_scores(&source)?;
+                    }
+                }
+                assert_eq!(mock::allocated_bytes(), bytes);
+                let (slot, _) = store.open(&mut UnmaterializedPrefix, 0, &ids).map_err(err)?;
+                for end in (64..=first_scored).step_by(64) {
+                    let ticket = store.begin_prefill(&mut UnmaterializedPrefix, slot, &ids[end - 64..end]).map_err(err)?;
+                    store.finish(&mut UnmaterializedPrefix, ticket, Decision::Prefill).map_err(err)?;
+                }
+                let mut observed = Vec::new();
+                for (i, tokens) in ids[first_scored..].chunks(64).enumerate() {
+                    let past = first_scored + i * 64;
+                    let ticket = store.begin_prefill(&mut target, slot, tokens).map_err(err)?;
+                    mock::clear_launches();
+                    let mut starts = Vec::new();
+                    target.forward_scoped(&store.target(ticket).map_err(err)?, HeadRows::None, |t, rank| {
+                        assert_eq!(t, ticket);
+                        starts.push((rank, mock::launches().len()));
+                    })?;
+                    let mut launches = mock::launches();
+                    assert_eq!(starts.len(), 2);
+                    starts.push((2, launches.len()));
+                    let selected = on && (len == 14000 && past >= 13888 || len == 81000 && tokens.len() == 64);
+                    let expected = [2, 1].map(|n| ScoreDispatches {
+                        w8: if selected { 0 } else { n },
+                        candidate: if selected { n } else { 0 },
+                    });
+                    assert_eq!(target.last_score_dispatches(), expected);
+                    for pair in starts.windows(2) {
+                        let rank = pair[0].0;
+                        let ops = &mut launches[pair[0].1..pair[1].1];
+                        let mut scores = 0;
+                        let groups = (past + tokens.len()) / 4;
+                        for j in 1..ops.len() - 1 {
+                            let score = &ops[j];
+                            if !matches!(score.name.as_str(), W8 | ENTRY) {
+                                continue;
+                            }
+                            scores += 1;
+                            assert_eq!(ops[j - 1].name, POOL);
+                            assert_eq!(ops[j + 1].name, SELECT);
+                            assert_eq!(score.name, if selected { ENTRY } else { W8 });
+                            assert_eq!(score.block, [128, 1, 1]);
+                            assert_eq!(score.shared_memory_bytes, 0);
+                            assert_eq!(score.arguments[6..], [past as u64, tokens.len() as u64, groups as u64, [112, 80][rank]]);
+                            assert!(score.arguments[..6].iter().all(|&v| v != 0));
+                            assert_eq!(ops[j + 1].arguments[0], score.arguments[5]);
+                            assert_eq!(score.grid, [
+                                tokens.len().div_ceil(4) as u32,
+                                groups.div_ceil(if selected { 32 } else { 16 }) as u32, 1,
+                            ]);
+                            ops[j].name = W8.into();
+                            ops[j].grid[1] = groups.div_ceil(16) as u32;
+                        }
+                        assert_eq!(scores, [2, 1][rank]);
+                        assert_eq!(ops.iter().any(|op| op.name == "hy4_reuse_consume"), reuse);
+                    }
+                    observed.push(launches);
+                    store.finish(&mut target, ticket, Decision::Prefill).map_err(err)?;
+                }
+                for drafts in [&[][..], &[23, 24, 25, 26][..]] {
+                    let ticket = store.begin_verify(&mut target, slot, 22, drafts).map_err(err)?;
+                    mock::clear_launches();
+                    target.forward_scoped(&store.target(ticket).map_err(err)?, HeadRows::None, |_, _| ())?;
+                    assert_eq!(target.last_score_dispatches(), [ScoreDispatches::default(); 2]);
+                    assert!(!mock::launches().iter().any(|op| op.name == ENTRY));
+                    observed.push(mock::launches());
+                    store.discard(ticket).map_err(err)?;
+                }
+                assert_eq!(store.cancel(slot).map_err(err)?, crate::hy4_cache::Cancellation::Released);
+                if control.is_empty() {
+                    control = observed;
+                } else {
+                    assert_eq!(observed, control);
+                }
+            }
+        }
+        target.drain()
+    })
+}

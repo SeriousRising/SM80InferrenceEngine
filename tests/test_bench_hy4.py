@@ -392,6 +392,32 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(all_ok["completed_waves"], 1)
         self.assertFalse(all_ok["ceiling_95_qualified"])
 
+        field = b.INDEX_SCORE_FIELD
+        pins, image, _ = b.TARGET_SELECTIONS[field]
+        launch = [*argv, "--hy4-ordered-prefill", b.INDEX_SCORE_FLAG, "score-pack",
+                  "--hy4-parallel-routed-upload", "--hy4-offset-routed-readers"]
+        score_service = {**service, field: pins, "ordered_prefill": True, "fidelity": True, "tiled_prefill": False,
+                         "parallel_routed_upload": True, "offset_routed_readers": True,
+                         "argv_sha256": b.digest(b.comparable_argv(launch)),
+                         "artifacts": {**b.INDEX_SCORE_CONTROLS, **b.pack_artifacts(b.ORDERED_PREFILL, "prefill"),
+                                       f"{field}/manifest.json": pins["manifest_sha256"],
+                                       f"{field}/{image}": pins["cubin_sha256"]}}
+        score_process = self.directory / "score-process.json"
+        b.write_json(score_process, {"frozen": score_service, "argv": launch,
+                                     "instance": {**instance, "launch_argv_sha256": b.digest(launch[1:])}})
+        zeros = [{"w8": 0, "candidate": 0}] * 2
+        rows = [{**record, **b.target_trace_contract(score_service), "prefill_forwards": [
+            {"ticket": 1, "past": 0, "rows": case["input_tokens"], "index_scores_by_rank": zeros}
+        ]} for record, case in zip(records, cases)]
+        checked = check(rows, score_process)
+        self.assertTrue(checked["smoke_passed"], checked["lanes"][0]["errors"])
+        self.assertEqual(checked[field], pins)
+        self.assertEqual(checked["lanes"][0]["trace"]["index_scores_by_rank"], zeros)
+        del rows[0][field]
+        self.assertFalse(check(rows, score_process)["lanes"][0]["trace_joined"])
+        with self.assertRaisesRegex(ValueError, "offset routed readers"):
+            b.check_launch_target(b.serving_launch_options(launch[:-1]), score_service)
+
         for mode, pack, identity in (("ordered_prefill", "ordered_prefill_pack", b.ORDERED_PREFILL),
                                      ("strict_q1", "direct_q1_pack", b.DIRECT_Q1),
                                      ("reuse_kv_prefill", "reuse_kv_prefill_pack", b.REUSE_KV_PREFILL)):
@@ -919,9 +945,10 @@ class RunnerTests(unittest.TestCase):
             self.assertTrue(direct["strict_q1"] and direct["fidelity"])
             b.validate_service(direct, 5)
             for field, (pins, filename, selector) in b.TARGET_SELECTIONS.items():
-                with self.subTest(field=field), mock.patch.dict(
-                    pins, manifest_sha256=b.sha(b"manifest"), cubin_sha256=b.sha(b"image")
-                ):
+                with self.subTest(field=field), contextlib.ExitStack() as fixtures:
+                    fixtures.enter_context(mock.patch.dict(
+                        pins, manifest_sha256=b.sha(b"manifest"), cubin_sha256=b.sha(b"image")
+                    ))
                     directory = cwd / field
                     directory.mkdir()
                     (directory / "manifest.json").write_bytes(b"manifest")
@@ -933,6 +960,25 @@ class RunnerTests(unittest.TestCase):
                             options = ["--hy4-verify", "serial-q1", b.ORDERED_HEAD_FLAG, field]
                         elif field == b.ORDERED_IHC_FIELD:
                             options = ["--hy4-ordered-ihc-v1", field]
+                        elif field == b.INDEX_SCORE_FIELD:
+                            fixtures.enter_context(mock.patch.dict(b.ORDERED_PREFILL,
+                                manifest_sha256=b.sha(b"score manifest"), cubin_sha256=b.sha(b"score w8")))
+                            score_files = b.pack_artifacts(b.ORDERED_PREFILL, "prefill")
+                            folder = cwd / "packs" / b.ORDERED_PREFILL["pack"]
+                            folder.mkdir()
+                            fixtures.callback(folder.rmdir)
+                            for name, data in zip(score_files, (b"score manifest", b"score w8"), strict=True):
+                                path = cwd / "packs" / name
+                                path.write_bytes(data)
+                                fixtures.callback(path.unlink)
+                            controls = {k: v for k, v in score_files.items() if k.endswith(".cubin")}
+                            for pack, name in (("mla", "indexpool.cubin"), ("mla_fidelity", "fidelity.cubin")):
+                                path = cwd / "packs" / pack / name
+                                path.write_bytes(pack.encode())
+                                fixtures.callback(path.unlink)
+                                controls[f"{pack}/{name}"] = b.file_digest(path)
+                            fixtures.enter_context(mock.patch.object(b, "INDEX_SCORE_CONTROLS", controls))
+                            options = ["--hy4-ordered-prefill", b.INDEX_SCORE_FLAG, field]
                         else:
                             options = ["--hy4-ordered-expert-prefill", field]
                     elif field == "ordered_projection_prefill":
@@ -1369,6 +1415,35 @@ class RunnerTests(unittest.TestCase):
             self.analyze(run, trace_fields=conditions)
         checked = self.analyze(run, trace_fields={**conditions, b.ORDERED_EXPERT_DISPATCHES: []})
         self.assertTrue(checked["measurement_qualified"])
+
+    def test_raw_collection_accepts_selected_index_scores_before_trace_join(self):
+        field = b.INDEX_SCORE_FIELD
+        pins, image, _ = b.TARGET_SELECTIONS[field]
+        service = self.server.frozen
+        service.update(ordered_prefill=True, fidelity=True, tiled_prefill=False)
+        service[field] = pins
+        service["artifacts"] = {**b.INDEX_SCORE_CONTROLS, **b.pack_artifacts(b.ORDERED_PREFILL, "prefill"),
+                                f"{field}/manifest.json": pins["manifest_sha256"],
+                                f"{field}/{image}": pins["cubin_sha256"]}
+        b.write_json(self.frozen, service)
+        rc, run = self.collect(cell="cold-32")
+        self.assertEqual(rc, 0)
+        cell = run["summary"]["cold-32"]
+        self.assertEqual(cell["errors"], [])
+        self.assertIn("request-linked IndexPool scorer dispatch counts", cell["missing"])
+        self.assertFalse(run["measurement_qualified"])
+        conditions = b.target_trace_contract(service)
+        zeros = [{"w8": 0, "candidate": 0}] * 2
+        forwards = [{"ticket": 1, "past": 0, "rows": 32, "index_scores_by_rank": zeros}]
+        checked = self.analyze(run, trace_fields={**conditions, "prefill_forwards": forwards})
+        self.assertTrue(checked["measurement_qualified"])
+        for sample in b.sample_iter(checked):
+            self.assertEqual(sample["trace"]["index_scores_by_rank"], zeros)
+        with self.assertRaisesRegex(ValueError, "do not cover the prompt suffix"):
+            self.analyze(run, trace_fields={**conditions, "prefill_forwards": []})
+        del conditions[field]
+        with self.assertRaisesRegex(ValueError, "trace index score release differs"):
+            self.analyze(run, trace_fields={**conditions, "prefill_forwards": forwards})
 
     def test_collect_and_analyze_w22_dispatches_for_cold32_and_14k_at_each_split(self):
         field, dispatch = b.ORDERED_EXPERT_FIELD, b.ORDERED_EXPERT_DISPATCHES
@@ -1989,6 +2064,38 @@ class PinnedTokenizerTests(unittest.TestCase):
                     self.assertGreater(end, marker)
                 if c.kind == "warm" and c.depth >= 64:
                     self.assertEqual(len(p.ids)-64, b.prefix_length(p.ids, p.prime.ids)//64*64)
+
+
+class IndexScoreDispatchTests(unittest.TestCase):
+    def test_committed_scores_bind_both_ranks_to_the_matching_geometry(self):
+        field = b.INDEX_SCORE_FIELD
+        service = {"ordered_prefill": True, field: b.INDEX_SCORES}
+        def step(ticket, past, rows, candidate):
+            return {"ticket": ticket, "past": past, "rows": rows, "index_scores_by_rank": [
+                {"w8": 0 if candidate else n, "candidate": n if candidate else 0} for n in (7, 5)]}
+        for prefix, tail, tail_candidate in ((13824, 48, True), (80832, 40, False)):
+            with self.subTest(end=prefix+128+tail):
+                first = prefix > 14000
+                forwards = [step(1, prefix, 64, first), step(2, prefix+64, 64, True),
+                            step(3, prefix+128, tail, tail_candidate)]
+                trace = {field: b.INDEX_SCORES, "prefill_forwards": forwards}
+                self.assertEqual(b.checked_index_score_dispatches(trace, service),
+                                 [{"w8": 7, "candidate": 14}, {"w8": 5, "candidate": 10}])
+                forwards[2]["index_scores_by_rank"].reverse()
+                with self.assertRaisesRegex(ValueError, "unexpected prefill scorer"):
+                    b.checked_index_score_dispatches(trace, service)
+        with self.assertRaisesRegex(ValueError, "differs from frozen launch"):
+            b.checked_index_score_dispatches({}, service)
+
+    def test_disabled_and_missing_counters_stay_distinct(self):
+        service = {"ordered_prefill": True}
+        self.assertIsNone(b.checked_index_score_dispatches({}, service))
+        trace = {"prefill_forwards": [{"ticket": 1, "past": 13888, "rows": 64, "index_scores_by_rank": [
+            {"w8": 7, "candidate": 0}, {"w8": 5, "candidate": 0}]}]}
+        self.assertEqual(b.checked_index_score_dispatches(trace, service), trace["prefill_forwards"][0]["index_scores_by_rank"])
+        trace["prefill_forwards"][0]["index_scores_by_rank"][0] = {"w8": 0, "candidate": 7}
+        with self.assertRaisesRegex(ValueError, "unexpected prefill scorer"):
+            b.checked_index_score_dispatches(trace, service)
 
 
 if __name__ == "__main__":

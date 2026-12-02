@@ -63,6 +63,7 @@ pub(super) struct Trace {
     ordered_head: Option<serde_json::Value>,
     dfly_proposal_head: Option<serde_json::Value>,
     ordered_ihc: Option<serde_json::Value>,
+    index_scores: Option<serde_json::Value>,
     q1_expand: Option<serde_json::Value>,
     ordered_expert: Option<serde_json::Value>,
     strict_q1: bool,
@@ -98,6 +99,7 @@ pub(super) struct PrefillForward {
     pub start_ns: u64,
     pub elapsed_ns: u64,
     pub launches_by_rank: [usize; 2],
+    pub index_scores_by_rank: [crate::executor::hy4_resident::ScoreDispatches; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pair: Option<PrefillPair>,
 }
@@ -159,6 +161,7 @@ impl Trace {
             ordered_head: None,
             dfly_proposal_head: None,
             ordered_ihc: None,
+            index_scores: None,
             q1_expand: None,
             ordered_expert: None,
             strict_q1,
@@ -194,6 +197,11 @@ impl Trace {
 
     pub fn with_dfly_proposal_head(mut self, identity: Option<Value>) -> Self {
         self.dfly_proposal_head = identity;
+        self
+    }
+
+    pub fn with_index_scores(mut self, identity: Option<Value>) -> Self {
+        self.index_scores = identity;
         self
     }
 
@@ -250,6 +258,9 @@ impl Trace {
             "nvtx_enabled":nvtx_enabled,"nvtx_clock":nvtx_enabled.then_some("profiler_capture"),
             "residency":{"clock":"monotonic_ns_since_trace_open","slot":request.slot,"prompt_tokens":request.prompt_tokens,"start_ns":start_ns,"end_ns":self.nanos()}});
         self.ordered_prefill.record(&mut record);
+        if let Some(identity) = &self.index_scores {
+            record["index_scores_v1"] = identity.clone();
+        }
         if let Some(identity) = &self.ordered_ihc {
             record["ordered_ihc"] = identity.clone();
         }

@@ -18,8 +18,9 @@ fn with_full_mock_split(
         let package = packages.join(format!("rank{rank}.ref.qep"));
         let digest = fs::read_to_string(package.with_extension("qep.manifest.sha256")).map_err(err)?;
         let mapped = MappedFile::open(&package).map_err(err)?;
+        let upload = if parallel_routed_upload { RoutedUpload::Parallel } else { RoutedUpload::Serial };
         let source = ReferencePackage::open_for_routed_upload(
-            mapped.bytes(), digest.trim(), &checkpoint, parallel_routed_upload,
+            mapped.bytes(), digest.trim(), &checkpoint, upload,
         ).map_err(err)?;
         weights_for_rank(source.manifest(), rank, split)?;
         let ctx = &contexts[rank];

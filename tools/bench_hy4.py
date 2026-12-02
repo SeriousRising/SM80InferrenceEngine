@@ -140,7 +140,17 @@ PROPOSAL_HEAD = {
     "extra_tensor_workspace_bytes_per_rank": [0, 0],
 }
 SINGLETON_SELECTIONS = (ORDERED_HEAD_FIELD, ORDERED_IHC_FIELD, PROPOSAL_HEAD_FIELD)
+INDEX_SCORE_FIELD = "index_scores_v1"
+INDEX_SCORE_FLAG = "--hy4-index-scores-v1"
+INDEX_SCORES = json.loads((ROOT / "runtime/src/package/hy4_index_scores_v1.json").read_text())
+INDEX_SCORE_LAYERS = (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41)
+INDEX_SCORE_CONTROLS = {
+    "mla/indexpool.cubin": INDEX_SCORES["baseline_select_cubin_sha256"],
+    "mla_fidelity/fidelity.cubin": INDEX_SCORES["baseline_pool_cubin_sha256"],
+    "prefill_faithful/prefill-d315dbef2bc46385.cubin": INDEX_SCORES["baseline_score_cubin_sha256"],
+}
 TARGET_SELECTIONS = {
+    INDEX_SCORE_FIELD: (INDEX_SCORES, "candidate.cubin", None),
     ORDERED_IHC_FIELD: (ORDERED_IHC, "candidate.cubin", None),
     ORDERED_EXPERT_FIELD: (ORDERED_EXPERT, "ordered.cubin", None),
     ORDERED_HEAD_FIELD: (ORDERED_HEAD, "head.cubin", None),
@@ -150,6 +160,7 @@ TARGET_SELECTIONS = {
 }
 TRACE_SELECTIONS = (*TARGET_SELECTIONS, PROPOSAL_HEAD_FIELD)
 TARGET_PACK_FLAGS = {
+    INDEX_SCORE_FIELD: (INDEX_SCORE_FLAG,),
     ORDERED_HEAD_FIELD: (ORDERED_HEAD_FLAG,),
     ORDERED_IHC_FIELD: (ORDERED_IHC_FLAG,),
     "ordered_projection_prefill": ("--hy4-ordered-projection-prefill", "--hy4-ordered-projection-allowlist"),
@@ -159,6 +170,7 @@ TARGET_PACK_FLAGS = {
 NATIVE_SWITCHES = frozenset("""
     --execute --dry-run --hy4-tiled-prefill --hy4-ordered-prefill --hy4-reuse-kv-prefill
     --hy4-strict-q1 --hy4-fidelity --hy4-parallel-routed-upload --hy4-overlap-rank-host-verify
+    --hy4-offset-routed-readers
     --hy4-nvtx --trace-experts --model-card-sampling --pp-pipeline --pp-pipeline-decode
     --pp-pipeline-mtp --no-pp-pipeline --pp-overlap-prefill
 """.split())
@@ -553,7 +565,9 @@ def check_target_variant(service):
                 and service.get("fidelity") is True
                 and (field not in ("ordered_projection_q1", ORDERED_HEAD_FIELD)
                      or service.get("verification_policy") in ("plain-q1", "serial-q1"))
-                and (field != "q1_expand_kv" or service.get("strict_q1") is True),
+                and (field != "q1_expand_kv" or service.get("strict_q1") is True)
+                and (field != INDEX_SCORE_FIELD or (service.get("ordered_prefill") is True
+                     and all(artifacts.get(name) == pin for name, pin in INDEX_SCORE_CONTROLS.items()))),
                 f"invalid frozen {field} identity")
     require(("ordered_expert_prefill_chunk" in service) == needs_ordered_expert_forwards(service),
             "frozen prefill chunk lacks its W22 ordered expert selector")
@@ -585,6 +599,8 @@ def target_trace_contract(service):
     required = {field: service[field] for field in TRACE_SELECTIONS if service.get(field) is not None}
     if service.get("rope_phase_cache"):
         required["rope_phase_cache"] = service["rope_phase_cache"]
+    if service.get(INDEX_SCORE_FIELD) is not None:
+        required.update(ordered_prefill=True, ordered_prefill_pack=ORDERED_PREFILL)
     if service.get("reuse_kv_prefill"):
         check_prefill_packs(service)
         required.update(ordered_prefill=True, ordered_prefill_pack=ORDERED_PREFILL, reuse_kv_prefill=True,
@@ -646,6 +662,9 @@ def check_launch_target(options, service):
                 "frozen W22 ordered expert prefill chunk disagrees with launch")
     for field, enabled in launch_target_math(options).items():
         require(service.get(field, False) is enabled, f"frozen {field} disagrees with the native launch")
+    require(service.get("offset_routed_readers", False) is ("--hy4-offset-routed-readers" in options)
+            and (not service.get("offset_routed_readers") or "--hy4-parallel-routed-upload" in options),
+            "frozen offset routed readers disagree with the native launch")
     phase = service.get("rope_phase_cache")
     require(("--hy4-rope-cache" in options) == ("--hy4-rope-cache-sha256" in options) == (phase is not None),
             "frozen rope_phase_cache disagrees with the native launch")
@@ -757,6 +776,10 @@ def process_info(pid, url, procfs=Path("/proc")):
         selected["ordered_projection_q1"] = selected_target_pack(
             "ordered_projection_q1", path("--hy4-ordered-projection-q1-v1"),
             None, artifacts)
+    if INDEX_SCORE_FLAG in options:
+        require(argv[1] == "hy4" and ordered, "tiled index scores requires ordered Hy4 prefill")
+        selected[INDEX_SCORE_FIELD] = selected_target_pack(
+            INDEX_SCORE_FIELD, path(INDEX_SCORE_FLAG), None, artifacts)
     if ORDERED_HEAD_FLAG in options:
         require(argv[1] == "hy4" and fidelity, "ordered singleton head requires ordered Hy4 serving")
         selected[ORDERED_HEAD_FIELD] = selected_target_pack(
@@ -862,6 +885,9 @@ def process_info(pid, url, procfs=Path("/proc")):
         frozen["rope_phase_cache"] = phase_cache
     if "--hy4-parallel-routed-upload" in options:
         frozen["parallel_routed_upload"] = True
+    if "--hy4-offset-routed-readers" in options:
+        require("--hy4-parallel-routed-upload" in options, "offset routed readers require parallel routed upload")
+        frozen["offset_routed_readers"] = True
     if split != 22:
         frozen["pp_split"] = split
     frozen.update(selected)
@@ -894,6 +920,9 @@ def validate_service(frozen, k):
     for field in ("fidelity", "tiled_prefill", "ordered_prefill", "reuse_kv_prefill", "strict_q1", "nvtx", "startup_trace"):
         if field in frozen:
             require(type(frozen[field]) is bool, f"invalid frozen {field}")
+    require(type(frozen.get("offset_routed_readers", False)) is bool
+            and (not frozen.get("offset_routed_readers") or frozen.get("parallel_routed_upload") is True),
+            "frozen offset routed readers require parallel routed upload")
     if "device_ordinals" in frozen:
         devices = frozen["device_ordinals"]
         require(isinstance(devices, list) and len(devices) == 2 and
@@ -1472,7 +1501,7 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
                     record_singleton_selections(record, service, row)
                     for field, state in row.get("singleton_selector_states", {}).items():
                         require(state != "missing", f"request trace is missing selected {field}")
-                    _, trace = decode_trace(record, row, for_trace)
+                    _, trace = decode_trace(record, {**row, "input_tokens": case["input_tokens"]}, for_trace)
                     require(trace is not None, "missing request round accounting")
                     require(trace_has_contract(record, target_contract), "missing request target arithmetic or direct pack state")
                     for field in ("ordered_prefill", "strict_q1", "reuse_kv_prefill", "tiled_prefill"):
@@ -1520,6 +1549,7 @@ def phase2_check(plan_path, directory, process_path, trace_path, expected_policy
             "requested_prompt_tokens_by_lane": [c["input_tokens"] for c in plan["requests"]],
             "needle_token_indices": [c["needle_token_index"] for c in plan["requests"]],
             "verification_policy": policy, **instance, "service_sha256": digest(service), "process_sha256": file_digest(process_path),
+            **({INDEX_SCORE_FIELD: service[INDEX_SCORE_FIELD]} if service.get(INDEX_SCORE_FIELD) else {}),
             **{field: service.get(field) for field in SINGLETON_SELECTIONS
                if field in service or any(field in lane.get("singleton_selector_states", {}) for lane in lanes)},
             "plan_sha256": file_digest(plan_path), "barrier_sha256": file_digest(barrier_path), "trace_sha256": trace_hash.hexdigest(),
@@ -1958,6 +1988,49 @@ def target_forwards(r, policy, rows, emitted, whole):
     return widths, [list(map(len, f)) if f is not None else None for f in forwards], whole
 
 
+def checked_index_score_dispatches(row, service, sample=None):
+    """Bind the actual score launches to each committed prefill ticket and rank."""
+    selected = service.get(INDEX_SCORE_FIELD)
+    require(row.get(INDEX_SCORE_FIELD) == selected, "trace index score release differs from frozen launch")
+    forwards = row.get("prefill_forwards", [])
+    require(isinstance(forwards, list) and all(isinstance(step, dict) for step in forwards),
+            "invalid prefill forwards")
+    recorded = [step for step in forwards if "index_scores_by_rank" in step]
+    if not recorded and selected is None:
+        return None  # Historical archives did not record the scorer.
+    require(len(recorded) == len(forwards) and "prefill_forwards" in row, "missing prefill score counters")
+    split = service.get("pp_split", 22)
+    dsa0 = sum(layer < split for layer in INDEX_SCORE_LAYERS)
+    totals = [{"w8": 0, "candidate": 0} for _ in range(2)]
+    sample = sample or {}
+    prompt_end = sample.get("input_tokens")
+    previous_ticket, previous_end = 0, sample.get("cached_tokens")
+    for step in recorded:
+        past, rows, ticket = step["past"], step["rows"], step["ticket"]
+        require(type(past) is int and past >= 0 and type(rows) is int and rows > 0
+                and past + rows <= (prompt_end or 1048576) and type(ticket) is int and ticket > previous_ticket
+                and (previous_end is None or past == previous_end), "invalid prefill score ticket geometry")
+        previous_ticket, previous_end = ticket, past + rows
+        groups = previous_end // 4
+        score = service.get("ordered_prefill") is True and rows > 1 and previous_end > 2048
+        candidate = bool(selected and score and past % 64 == 0
+                         and (rows == 64 and selected["p64_group_range"][0] <= groups <= selected["p64_group_range"][1]
+                              or [rows, groups] in selected["tail_rows_groups"]))
+        counts = step["index_scores_by_rank"]
+        require(isinstance(counts, list) and len(counts) == 2, "invalid index score rank counters")
+        for rank, layers in enumerate((dsa0, len(INDEX_SCORE_LAYERS) - dsa0)):
+            chosen = candidate and layers * 16 == selected["pooled_page_strides_by_rank"][rank]
+            expected = {"w8": layers if score and not chosen else 0, "candidate": layers if chosen else 0}
+            observed = counts[rank]
+            require(isinstance(observed, dict) and all(type(value) is int for value in observed.values())
+                    and observed == expected, f"unexpected prefill scorer at {past}+{rows} on rank {rank}")
+            for key in expected:
+                totals[rank][key] += observed[key]
+    require(prompt_end is None or previous_end == prompt_end,
+            "prefill score tickets do not cover the prompt suffix")
+    return totals
+
+
 def decode_trace(row, s, run):
     """Only the linear DFly2 verify path. Group-wide and process-wide counters cannot populate these fields."""
     require(row.get("schema") == "hy4-rounds-v1" and row.get("instance_id") == run["instance_id"]
@@ -1997,6 +2070,7 @@ def decode_trace(row, s, run):
         require(policy is None, "legacy batch executable predates the trace verification policy")
         require(service.get("verification_policy") in (None, "batch" if row["k"] else "plain-q1"),
                 "legacy batch executable disagrees with frozen verification policy")
+    score_dispatches = checked_index_score_dispatches(row, service, s)
     if row.get("rounds") is None:
         return ids, None
     prefix = token_ids(row["prefill_output_ids"])
@@ -2052,6 +2126,7 @@ def decode_trace(row, s, run):
         emitted.extend(committed)
     require(emitted == ids, "rounds do not account for the complete emitted ID sequence")
     return ids, {"rounds": rounds, "verification_policy": policy, "prefill_output_tokens": len(prefix),
+                 **({"index_scores_by_rank": score_dispatches} if score_dispatches is not None else {}),
                  "source_bound_verification_build": LEGACY_BATCH_BUILD if source_bound else None,
                  "prefill_proposal_count": prefill_proposals,
                  "round_count": len(rounds), "mean_accepted_proposals": mean_field(rounds, "accepted"),
@@ -2560,6 +2635,8 @@ def summarize_run(run):
                         issues.add(str(exc))
                 elif service.get(ORDERED_EXPERT_FIELD) is not None:
                     missing.add("request-linked ordered expert dispatch counts")
+                if service.get(INDEX_SCORE_FIELD) is not None and "index_scores_by_rank" not in (s.get("trace") or {}):
+                    missing.add("request-linked IndexPool scorer dispatch counts")
                 if target_contract and (s.get("target_mode_complete") is not True or not run.get("trace_sha256")
                         or s.get("target_mode_trace_sha256") != run["trace_sha256"]):
                     missing.add("request-linked verification policy, target arithmetic and enabled pack pins")

@@ -1,3 +1,4 @@
+use crate::executor::hy4_resident::ScoreDispatches;
 use super::super::engine::{BatchBackend, BatchPrefillInput, BatchPrefillOutcome, MtpRoundOutcome};
 use super::super::openai::ApiError;
 use super::config::VerificationPolicy;
@@ -49,6 +50,9 @@ pub(super) trait Target: CacheIo {
         enter: impl FnMut(usize) -> G,
     ) -> Result<(), String>;
     fn restored_head(&mut self, past: &Committed<'_>) -> Result<Vec<f32>, String>;
+    fn last_score_dispatches(&self) -> [ScoreDispatches; 2] {
+        [ScoreDispatches::default(); 2]
+    }
     fn last_ordered_expert_dispatches(&self) -> [usize; 2] {
         [0, 0]
     }
@@ -340,6 +344,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         step: PrefillTicket<'_, P::Work>,
         token: Result<i32, String>,
         counts: [usize; 2],
+        scores: [ScoreDispatches; 2],
         pair: Option<PrefillPair>,
     ) -> Result<i32, ApiError> {
         let token = self.settle(
@@ -358,6 +363,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
                     start_ns,
                     elapsed_ns,
                     launches_by_rank: counts,
+                    index_scores_by_rank: scores,
                     pair,
                 });
             }
@@ -381,7 +387,8 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             step.sample(&logits, &self.session(slot).sampler)
         })();
         let counts = self.target.last_ordered_expert_dispatches();
-        self.finish_prefill(step, result, counts, None)
+        let scores = self.target.last_score_dispatches();
+        self.finish_prefill(step, result, counts, scores, None)
     }
 
     fn prefill(&mut self, slot: Slot, ids: &[i64], next: Option<i64>) -> Result<i32, ApiError> {
@@ -528,9 +535,9 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         let sample = result.and_then(|forward| {
             let l = left.sample(&forward.logits[0], &self.session(a.slot).sampler)?;
             let r = right.sample(&forward.logits[1], &self.session(b.slot).sampler)?;
-            Ok(([l, r], forward.ordered_expert_dispatches))
+            Ok(([l, r], forward.ordered_expert_dispatches, forward.score_dispatches))
         });
-        let (tokens, counts) = match sample {
+        let (tokens, counts, scores) = match sample {
             Ok(output) => output,
             Err(error) => {
                 let l = self.cache.discard(left.ticket);
@@ -555,7 +562,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         {
             let end = step.past + step.rows;
             let work = step.work;
-            self.finish_prefill(step, Ok(tokens[lane]), counts[lane], timing)?;
+            self.finish_prefill(step, Ok(tokens[lane]), counts[lane], scores[lane], timing)?;
             if self.session(input.slot).retain_at.last() == Some(&end) {
                 self.retain_prefill_cut(input.slot, work)?;
             }

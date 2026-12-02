@@ -33,3 +33,36 @@ bash /path/to/frozen/run-ordinal-1.sh
 In a held physical window, the operator can add `--execute` to each command. The job checks the W21 device UUID and SM count, runs four frozen W8 trace cases and seven boundary cases, including a safe query with one pooled key that requires separate rounding, then compares all final scores and IDs before timing each long case. `--parity-only` exits after the short gates. Each complete job covers 14K, 244K and 1M for P64 and the actual terminal chunk, using W21 common and spread operands and its reversed physical page mapping. It captures two separate measurements, scoring alone and scoring followed by the same selector. Both arms share inputs and output buffers. CUDA events run inside separately captured graphs with two warmups and seven alternating samples per arm by default. After every graph interval, the runner verifies that arm’s raw score words and, for the combined graph, its selected IDs before the next arm can reuse the outputs. The JSONL stream records each verified interval and any interrupted pair. Graph setup, buffer initialization, readback and parity checks are outside the timed interval.
 
 The long-context input distributions are synthetic. The traced trained fixtures are short. Physical parity and speed, dispatch integration, and the contribution to trained long-context HTTP prefill require separate evidence.
+
+## Native ordered prefill
+
+Pass `--hy4-index-scores-v1 DIR` to `sm80-serve hy4` with
+`--hy4-ordered-prefill` or `--hy4-reuse-kv-prefill`. Point `DIR` at the
+physically qualified R4 `manifest.json` and untraced `candidate.cubin`.
+The dry run checks these files and the W8 score, pool and selector controls.
+The worker verifies the loaded controls and candidate function attributes
+before becoming ready.
+
+The candidate writes into the existing FP32 score span using BF16 queries,
+head weights and pooled keys from the current paged cache ticket. W8 selection
+uses that same span. With W12 enabled, its union, projection and consume kernels
+run as before. Candidate dispatch requires a page-aligned cut and a pooled page
+stride of 112 groups on rank 0 or 80 groups on rank 1. Eligible shapes have 64
+rows and 3,488 to 262,144 groups, or one of the measured tail pairs (48 rows,
+3,500 groups), (32, 61,000), (28, 262,135). W8 handles the other tiled shapes.
+Singleton and verify forwards keep their existing dispatch.
+
+R4 compared synthetic P64 scopes at 3,504, 61,008 and 262,144 groups on both
+cards. The serving range interpolates those scopes and includes the final full
+P64 chunk at 3,488 groups in the frozen 14K workload. The 14K triplet includes
+that chunk, the measured 48-row tail and a W8-only predecessor. The 81K triplet
+covers intermediate P64 chunks and a 40-row W8 tail. These are serving
+qualification cases. R4's synthetic timings do not establish a serving speedup.
+
+The request round trace records successful scorer dispatches by rank on each
+committed prefill ticket. `tools/bench_hy4.py` checks the selected release,
+control image pins and actual counts. The W22 operator can package
+`experiments/hy4/index_scores_triplet.py` beside the frozen W22 `long21.py`,
+`native_campaign.py`, `native_window.py`, projection pack, phase cache and
+request plans. The runner defaults to CPU admission and authenticates a
+detached campaign SHA-256. Use the existing exclusive W22 guard for live runs.
