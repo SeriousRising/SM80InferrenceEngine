@@ -24,7 +24,15 @@ constexpr int INDEX_DIM = 128;
 constexpr int INDEX_HEADS = 16;
 
 constexpr float ATTN_SCALE = 0.0625f;              // 1 / sqrt(192 + 64)
+constexpr float LOG2E = 1.44269504088896340736f;   // log2(e)
+constexpr float ATTN_SCALE_LOG2E = ATTN_SCALE * LOG2E;
 constexpr float INDEX_SCALE = 0.02209708691207961f; // 1 / sqrt(16 * 128)
+
+__device__ __forceinline__ float fast_exp2f(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 
 __device__ __forceinline__ bf16 rounded(float x) {
     return __float2bfloat16_rn(x);
@@ -132,6 +140,22 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
 __device__ __forceinline__ float warp_reduce_sum(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_reduce_max_16(float v) {
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_reduce_sum_16(float v) {
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
         v += __shfl_xor_sync(0xffffffffu, v, offset);
     }
     return v;

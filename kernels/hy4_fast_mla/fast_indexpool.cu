@@ -10,15 +10,7 @@ __device__ __forceinline__ unsigned score_order(float value) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
-}  // namespace
-
-// 5. hy4_index_scores_paged_fast
-// Same ABI as hy4_index_scores_paged.
-// Grid: (ceil(G/16), Q, 1) (also works identically with legacy (ceil(G/4), Q, 1) or any gridDim.x >= 1),
-// Block: 128 threads (4 warps).
-// Caches all 16 query heads [16, 128] BF16 (4 KB) + pre-scaled head weights in __shared__ once per CTA
-// and loads each 128-dim BF16 group key in a single coalesced uint2 warp transaction (4 BF16s/lane).
-extern "C" __global__ __launch_bounds__(threads) void hy4_index_scores_paged_fast(
+__device__ __forceinline__ void run_index_scores_paged(
     const bf16* __restrict__ query,
     const bf16* __restrict__ head_weights,
     const bf16* __restrict__ pooled,
@@ -28,18 +20,13 @@ extern "C" __global__ __launch_bounds__(threads) void hy4_index_scores_paged_fas
     int past,
     int n_groups,
     int page_stride_groups,
-    int query_offset) {
+    int query_offset,
+    int g_start,
+    int g_end) {
     const int q = blockIdx.y;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-
-    if (n_groups <= 0) return;
-
-    const int groups_per_cta = (n_groups + int(gridDim.x) - 1) / int(gridDim.x);
-    const int g_start = int(blockIdx.x) * groups_per_cta;
-    const int g_end = min(n_groups, g_start + groups_per_cta);
-    if (g_start >= g_end) return;
 
     const int own = (past + query_offset + q) / pool;
     float* score_row = scores + size_t(q) * n_groups;
@@ -105,13 +92,7 @@ extern "C" __global__ __launch_bounds__(threads) void hy4_index_scores_paged_fas
     }
 }
 
-// 6. hy4_index_select_fast
-// Same ABI as hy4_index_select.
-// Grid: (Q, 1, 1), Block: 128 threads (4 warps).
-// Preserves exact 4-pass radix histogram cutoff, then replaces the serial single-thread compaction
-// loop with a parallel 128-thread compaction that deterministically selects the lowest-g ties and
-// produces bit-identical output (including ascending group order and out[top] = own).
-extern "C" __global__ __launch_bounds__(threads) void hy4_index_select_fast(
+__device__ __forceinline__ void run_index_select(
     const float* __restrict__ scores,
     int* __restrict__ selected,
     int past,
@@ -245,15 +226,101 @@ extern "C" __global__ __launch_bounds__(threads) void hy4_index_select_fast(
     }
 }
 
-// 7. hy4_index_pool_fast
-// Exact fast replacement for hy4_index_pool (kernels/hy4_indexer_cuda/indexpool.cu:15-49).
-// Grid: (new_complete_groups, 1, 1), Block: 128 threads (4 warps).
-// Cooperatively loads all 4 BF16 keys [4, 128] once into __shared__ float sh_buf[4][128] (2 KiB),
-// caches each lane's 4 float4 key slices in registers, then streams w_value[d, 0..127] and
-// w_gate[d, 0..127] with 100% coalesced float4 warp loads (32 lanes x 16B = 512B/row, 32 rows/warp).
-// Reduces 4 value + 4 gate dot products via warp_sum into __shared__, then each thread d=0..127
-// computes exact softmax with ape, weighted sum, RMSNorm, and RoPE on d >= 64.
-extern "C" __global__ __launch_bounds__(threads, 8) void hy4_index_pool_fast(
+}  // namespace
+
+// 5. hy4_index_scores_paged_fast
+// Same ABI as hy4_index_scores_paged.
+// Grid: (ceil(G/16), Q, 1) (also works identically with legacy (ceil(G/4), Q, 1) or any gridDim.x >= 1),
+// Block: 128 threads (4 warps).
+// Caches all 16 query heads [16, 128] BF16 (4 KB) + pre-scaled head weights in __shared__ once per CTA
+// and loads each 128-dim BF16 group key in a single coalesced uint2 warp transaction (4 BF16s/lane).
+extern "C" __global__ __launch_bounds__(threads) void hy4_index_scores_paged_fast(
+    const bf16* __restrict__ query,
+    const bf16* __restrict__ head_weights,
+    const bf16* __restrict__ pooled,
+    const int* __restrict__ pages,
+    const bf16* __restrict__ newly_pooled,
+    float* __restrict__ scores,
+    int past,
+    int n_groups,
+    int page_stride_groups,
+    int query_offset) {
+    if (n_groups <= 0) return;
+
+    const int groups_per_cta = (n_groups + int(gridDim.x) - 1) / int(gridDim.x);
+    const int g_start = int(blockIdx.x) * groups_per_cta;
+    const int g_end = min(n_groups, g_start + groups_per_cta);
+    if (g_start >= g_end) return;
+
+    run_index_scores_paged(
+        query, head_weights, pooled, pages, newly_pooled, scores,
+        past, n_groups, page_stride_groups, query_offset, g_start, g_end);
+}
+
+// 5b. hy4_index_scores_paged_meta_fast
+// Zero-recapture CUDA-Graph variant of hy4_index_scores_paged_fast: reads past = past_ptr[0]
+// on GPU, derives n_groups = (past + rows) / pool, and uses a fixed 16-group tile per CTA so
+// bucketed gridDim.x >= ceil(n_groups / 16) preserves exact 1-to-1 group coverage with instant
+// early-exit for unused CTAs.
+// Grid: (ceil(max_groups_bucket / 16), Q, 1), Block: 128 threads (4 warps).
+extern "C" __global__ __launch_bounds__(threads) void hy4_index_scores_paged_meta_fast(
+    const bf16* __restrict__ query,
+    const bf16* __restrict__ head_weights,
+    const bf16* __restrict__ pooled,
+    const int* __restrict__ pages,
+    const bf16* __restrict__ newly_pooled,
+    float* __restrict__ scores,
+    const int32_t* __restrict__ past_ptr,
+    int rows,
+    int page_stride_groups,
+    int query_offset) {
+    const int past = past_ptr[0];
+    const int n_groups = (past + rows) / pool;
+    if (n_groups <= 0) return;
+
+    const int g_start = int(blockIdx.x) * 16;
+    const int g_end = min(n_groups, g_start + 16);
+    if (g_start >= g_end) return;
+
+    run_index_scores_paged(
+        query, head_weights, pooled, pages, newly_pooled, scores,
+        past, n_groups, page_stride_groups, query_offset, g_start, g_end);
+}
+
+// 6. hy4_index_select_fast
+// Same ABI as hy4_index_select.
+// Grid: (Q, 1, 1), Block: 128 threads (4 warps).
+// Preserves exact 4-pass radix histogram cutoff, then replaces the serial single-thread compaction
+// loop with a parallel 128-thread compaction that deterministically selects the lowest-g ties and
+// produces bit-identical output (including ascending group order and out[top] = own).
+extern "C" __global__ __launch_bounds__(threads) void hy4_index_select_fast(
+    const float* __restrict__ scores,
+    int* __restrict__ selected,
+    int past,
+    int n_groups,
+    int budget) {
+    run_index_select(scores, selected, past, n_groups, budget);
+}
+
+// 6b. hy4_index_select_meta_fast
+// Zero-recapture CUDA-Graph variant of hy4_index_select_fast: reads past = past_ptr[0] on GPU
+// and derives n_groups = (past + rows) / pool. For short context (past + q < budget * pool),
+// top == own || top == 0 hits the instant fast path without dereferencing scores.
+// Grid: (Q, 1, 1), Block: 128 threads (4 warps).
+extern "C" __global__ __launch_bounds__(threads) void hy4_index_select_meta_fast(
+    const float* __restrict__ scores,
+    int* __restrict__ selected,
+    const int32_t* __restrict__ past_ptr,
+    int rows,
+    int budget) {
+    const int past = past_ptr[0];
+    const int n_groups = (past + rows) / pool;
+    run_index_select(scores, selected, past, n_groups, budget);
+}
+
+namespace {
+
+__device__ __forceinline__ void run_index_pool(
     const bf16* __restrict__ keys,
     const float* __restrict__ w_value,
     const float* __restrict__ w_gate,
@@ -367,4 +434,45 @@ extern "C" __global__ __launch_bounds__(threads, 8) void hy4_index_pool_fast(
         out = rotated(normalized + (d & ~1), d & 1, group_cos[phase], group_sin[phase]);
     }
     pooled[size_t(g) * index_dim + d] = out;
+}
+
+}  // namespace
+
+// 7. hy4_index_pool_fast
+// Exact fast replacement for hy4_index_pool (kernels/hy4_indexer_cuda/indexpool.cu:15-49).
+// Grid: (new_complete_groups, 1, 1), Block: 128 threads (4 warps).
+// Cooperatively loads all 4 BF16 keys [4, 128] once into __shared__ float sh_buf[4][128] (2 KiB),
+// caches each lane's 4 float4 key slices in registers, then streams w_value[d, 0..127] and
+// w_gate[d, 0..127] with 100% coalesced float4 warp loads (32 lanes x 16B = 512B/row, 32 rows/warp).
+// Reduces 4 value + 4 gate dot products via warp_sum into __shared__, then each thread d=0..127
+// computes exact softmax with ape, weighted sum, RMSNorm, and RoPE on d >= 64.
+extern "C" __global__ __launch_bounds__(threads, 8) void hy4_index_pool_fast(
+    const bf16* __restrict__ keys,
+    const float* __restrict__ w_value,
+    const float* __restrict__ w_gate,
+    const float* __restrict__ ape,
+    const float* __restrict__ norm,
+    const float* __restrict__ group_cos,
+    const float* __restrict__ group_sin,
+    bf16* __restrict__ pooled,
+    float eps) {
+    run_index_pool(keys, w_value, w_gate, ape, norm, group_cos, group_sin, pooled, eps);
+}
+
+// 7b. hy4_index_pool_indirect_fast
+// Zero-recapture CUDA-Graph variant of hy4_index_pool_fast: dereferences keys = (const bf16*)keys_ptr_slot[0]
+// on GPU so DSA index pooling stays inside ONE captured graph even as pool_input advances across cache positions.
+// Grid: (new_complete_groups, 1, 1), Block: 128 threads (4 warps).
+extern "C" __global__ __launch_bounds__(threads, 8) void hy4_index_pool_indirect_fast(
+    const uint64_t* __restrict__ keys_ptr_slot,
+    const float* __restrict__ w_value,
+    const float* __restrict__ w_gate,
+    const float* __restrict__ ape,
+    const float* __restrict__ norm,
+    const float* __restrict__ group_cos,
+    const float* __restrict__ group_sin,
+    bf16* __restrict__ pooled,
+    float eps) {
+    const bf16* keys = reinterpret_cast<const bf16*>(static_cast<uintptr_t>(keys_ptr_slot[0]));
+    run_index_pool(keys, w_value, w_gate, ape, norm, group_cos, group_sin, pooled, eps);
 }

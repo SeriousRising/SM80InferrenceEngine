@@ -59,8 +59,14 @@ The default prints a checked allocation plan without opening CUDA or a socket.
                               enable the five-token rank-1 DFly2 proposer and target verification
 --dfly2-arithmetic ordered|tensor-core    DFly2 uses ordered arithmetic by default;
                               tensor-core selects the experimental proposal backend
+--hy4-draft-vocab-limit N     lossless pruned DFly2 W8A16 draft head size (0 = full 120832 vocab;
+                              when > 0 must be 128-aligned, e.g. 16384 or 32768; requires --hy4-fast-decode
+                              and --dfly2-arithmetic tensor-core)
+--hy4-draft-vocab-file FILE   optional JSON token ID list for --hy4-draft-vocab-limit (flat array or {"ids":[...]})
 --device0 N --device1 N       distinct CUDA ordinals (defaults 0 and 1)
 --cublaslt FILE               optional cuBLASLt library
+--cublaslt-tuning FILE        load and validate pre-tuned cuBLASLt BF16 GEMM algorithms from a static JSON table
+--save-cublaslt-tuning FILE   autotune Hy4 BF16 GEMM shapes on rank 0 at startup and save the tuning JSON atomically
 --tokenizer-dir DIR           pinned tokenizer.json, tokenizer_config.json and chat_template.jinja
 --dfly-k 0|5                  target-only or five draft tokens (defaults from the supplied artifacts)
 --hy4-verify MODE             k5 verification: batch (default) uses one multirow target call;
@@ -233,6 +239,8 @@ pub(super) struct Options {
     pub overlap_prefill: bool,
     pub devices: [i32; 2],
     pub resident: Option<ResidentConfig>,
+    pub cublaslt_tuning: Option<PathBuf>,
+    pub save_cublaslt_tuning: Option<PathBuf>,
     pub packs: Option<PathBuf>,
     pub draft: Option<DraftConfig>,
     pub verification: VerificationPolicy,
@@ -259,7 +267,67 @@ pub(super) struct DraftConfig {
     pub proposal_head: Option<crate::hy4_dfly::proposal_head::ProposalHeadSource>,
     pub kv_projection: Option<crate::hy4_dfly::KvProjectionSource>,
     pub correction_graph: bool,
+    pub vocab_ids: Option<Vec<i32>>,
     tensor_core: bool,
+}
+
+fn load_draft_vocab_ids(limit: usize, file: Option<&std::path::Path>) -> Result<Option<Vec<i32>>, String> {
+    use crate::executor::hy4::VOCAB;
+    if limit == 0 && file.is_none() {
+        return Ok(None);
+    }
+    if limit != 0 && (limit > VOCAB || !limit.is_multiple_of(128)) {
+        return Err(format!(
+            "--hy4-draft-vocab-limit must be 0 or a 128-aligned value in 128..={VOCAB}"
+        ));
+    }
+    let ids: Vec<i32> = if let Some(path) = file {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("reading --hy4-draft-vocab-file {}: {e}", path.display()))?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("parsing --hy4-draft-vocab-file {}: {e}", path.display()))?;
+        let arr = parsed
+            .as_array()
+            .or_else(|| parsed.get("ids").and_then(|v| v.as_array()))
+            .or_else(|| parsed.get("token_ids").and_then(|v| v.as_array()))
+            .ok_or("--hy4-draft-vocab-file must be a JSON array of token IDs or {\"ids\": [...]}")?;
+        let mut ids = Vec::with_capacity(if limit > 0 { limit } else { arr.len() });
+        let take = if limit > 0 {
+            if arr.len() < limit {
+                return Err(format!(
+                    "--hy4-draft-vocab-file has {} IDs, fewer than --hy4-draft-vocab-limit {limit}",
+                    arr.len()
+                ));
+            }
+            limit
+        } else {
+            arr.len()
+        };
+        for item in &arr[..take] {
+            let v = item
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .filter(|&n| (0..VOCAB as i32).contains(&n))
+                .ok_or_else(|| format!("invalid token id {item} in --hy4-draft-vocab-file"))?;
+            ids.push(v);
+        }
+        if ids.is_empty() || ids.len() > VOCAB || !ids.len().is_multiple_of(128) {
+            return Err(format!(
+                "--hy4-draft-vocab-file length {} must be a 128-aligned value in 128..={VOCAB}",
+                ids.len()
+            ));
+        }
+        let mut seen = vec![false; VOCAB];
+        for &id in &ids {
+            if std::mem::replace(&mut seen[id as usize], true) {
+                return Err(format!("duplicate token id {id} in --hy4-draft-vocab-file"));
+            }
+        }
+        ids
+    } else {
+        (0..limit as i32).collect()
+    };
+    Ok(Some(ids))
 }
 
 impl DraftConfig {
@@ -356,8 +424,11 @@ impl Options {
         let (mut draft, mut draft_cubin, mut draft_count) = (Package::default(), None, None);
         let mut draft_cubin_sha256 = None;
         let mut draft_tensor_core = None;
+        let mut draft_vocab_limit: usize = 0;
+        let mut draft_vocab_file: Option<PathBuf> = None;
         let mut verification = None;
         let (mut checkpoint, mut packs, mut cublaslt) = (None, None, None);
+        let (mut cublaslt_tuning, mut save_cublaslt_tuning) = (None, None);
         let (mut rope_path, mut rope_digest) = (None, None);
         let (mut tokenizer, mut request) = (None, None);
         let mut listen = SocketAddr::from(([127, 0, 0, 1], 18431));
@@ -530,6 +601,12 @@ impl Options {
                         }
                     });
                 }
+                "--hy4-draft-vocab-limit" => draft_vocab_limit = number(value()?)?,
+                "--hy4-draft-vocab-file" => {
+                    if draft_vocab_file.replace(PathBuf::from(value()?)).is_some() {
+                        return Err("supply --hy4-draft-vocab-file at most once".into());
+                    }
+                }
                 "--round-trace" => trace = Some(PathBuf::from(value()?)),
                 "--startup-trace" => startup_trace = Some(PathBuf::from(value()?)),
                 "--hy4-parallel-routed-upload" => parallel_routed_upload = true,
@@ -565,6 +642,24 @@ impl Options {
                 "--checkpoint-dir" => checkpoint = Some(PathBuf::from(value()?)),
                 "--packs" | "--kernels" => packs = Some(PathBuf::from(value()?)),
                 "--cublaslt" => cublaslt = Some(PathBuf::from(value()?)),
+                "--cublaslt-tuning" => {
+                    let path = PathBuf::from(value()?);
+                    if path.as_os_str().is_empty() {
+                        return Err("--cublaslt-tuning requires a nonempty file path".into());
+                    }
+                    if cublaslt_tuning.replace(path).is_some() {
+                        return Err("supply --cublaslt-tuning at most once".into());
+                    }
+                }
+                "--save-cublaslt-tuning" => {
+                    let path = PathBuf::from(value()?);
+                    if path.as_os_str().is_empty() {
+                        return Err("--save-cublaslt-tuning requires a nonempty file path".into());
+                    }
+                    if save_cublaslt_tuning.replace(path).is_some() {
+                        return Err("supply --save-cublaslt-tuning at most once".into());
+                    }
+                }
                 "--tokenizer-dir" => tokenizer = Some(PathBuf::from(value()?)),
                 "--validate-request" => request = Some(PathBuf::from(value()?)),
                 "--listen" => listen = value()?.parse().map_err(|_| "invalid --listen IP:port")?,
@@ -742,9 +837,19 @@ impl Options {
             (Some(package), Some(manifest_sha256), Some(cubin), Some(cubin_sha256))
                 if draft_count.is_none_or(|n| n == crate::hy4_dfly::SLOTS)
                     && is_sha256(&manifest_sha256) && is_sha256(&cubin_sha256) =>
-                Some(DraftConfig { source: RankSource { package, manifest_sha256 }, cubin, cubin_sha256: cubin_sha256.to_ascii_lowercase(), tensor_core: draft_tensor_core.unwrap_or(false), proposal_head: None, kv_projection: None, correction_graph }),
+                Some(DraftConfig { source: RankSource { package, manifest_sha256 }, cubin, cubin_sha256: cubin_sha256.to_ascii_lowercase(), tensor_core: draft_tensor_core.unwrap_or(false), proposal_head: None, kv_projection: None, correction_graph, vocab_ids: None }),
             _ => return Err("DFly2 requires its package, --dfly2-manifest-sha256, SM80 cubin and --dfly2-cubin-sha256, with --dfly-k 5 if specified".into()),
         };
+        if draft_vocab_limit != 0 || draft_vocab_file.is_some() {
+            let Some(draft_cfg) = draft.as_mut().filter(|d| d.tensor_core && fast_decode) else {
+                return Err(
+                    "--hy4-draft-vocab-limit/--hy4-draft-vocab-file requires DFly2 with --hy4-fast-decode and --dfly2-arithmetic tensor-core"
+                        .into(),
+                );
+            };
+            draft_cfg.vocab_ids =
+                load_draft_vocab_ids(draft_vocab_limit, draft_vocab_file.as_deref())?;
+        }
         let verification = match (draft.is_some(), verification) {
             (true, policy) => policy.unwrap_or(VerificationPolicy::Batch),
             (false, None) => VerificationPolicy::PlainQ1,
@@ -887,6 +992,8 @@ impl Options {
             overlap_prefill,
             devices,
             resident,
+            cublaslt_tuning,
+            save_cublaslt_tuning,
             packs,
             draft,
             verification,
@@ -958,5 +1065,121 @@ mod dfly_proposal_head_tests {
             ])
             .contains("requires ordinary ordered k5")
         );
+    }
+
+    #[test]
+    fn draft_vocab_limit_and_file_validation() {
+        use crate::hy4_dfly::proposal_head::{DRAFT_CUBIN, DRAFT_MANIFEST};
+        let parse = |args: &[&str]| Options::parse(args.iter().map(|s| (*s).into()).collect());
+        let base = [
+            "--dfly2-package",
+            "dfly2.ref.qep",
+            "--dfly2-manifest-sha256",
+            DRAFT_MANIFEST,
+            "--dfly2-cubin",
+            "dfly-serving-v1.cubin",
+            "--dfly2-cubin-sha256",
+            DRAFT_CUBIN,
+            "--dfly2-arithmetic",
+            "tensor-core",
+            "--hy4-fast-decode",
+        ];
+        // Default: None (full vocab)
+        let default_opt = parse(&base).unwrap();
+        assert!(default_opt.draft.unwrap().vocab_ids.is_none());
+
+        // Valid 128-aligned prefix limit
+        let mut args: Vec<&str> = base.to_vec();
+        args.extend(["--hy4-draft-vocab-limit", "16384"]);
+        let pruned = parse(&args).unwrap();
+        let ids = pruned.draft.unwrap().vocab_ids.unwrap();
+        assert_eq!(ids.len(), 16384);
+        assert_eq!(ids[0], 0);
+        assert_eq!(ids[16383], 16383);
+
+        // Unaligned limit rejected
+        let mut bad = base.to_vec();
+        bad.extend(["--hy4-draft-vocab-limit", "1000"]);
+        assert!(parse(&bad).is_err());
+
+        // Missing --hy4-fast-decode rejected
+        assert!(parse(&["--hy4-draft-vocab-limit", "16384"]).is_err());
+
+        // JSON file support (flat array)
+        let file = std::env::temp_dir().join(format!(
+            "hy4-draft-vocab-cfg-{}.json",
+            std::process::id()
+        ));
+        let payload: Vec<i32> = (0..256).map(|i| 10 + i * 2).collect();
+        std::fs::write(&file, serde_json::to_string(&payload).unwrap()).unwrap();
+        let file_s = file.to_string_lossy().into_owned();
+        let mut with_file: Vec<&str> = base.to_vec();
+        with_file.extend(["--hy4-draft-vocab-file", &file_s, "--hy4-draft-vocab-limit", "128"]);
+        let parsed = parse(&with_file);
+        let _ = std::fs::remove_file(&file);
+        let ids = parsed.unwrap().draft.unwrap().vocab_ids.unwrap();
+        assert_eq!(ids.len(), 128);
+        assert_eq!(ids[0], 10);
+        assert_eq!(ids[127], 10 + 127 * 2);
+    }
+
+    #[test]
+    fn cublaslt_tuning_and_save_flags_parse_and_validate() {
+        let parse = |args: &[&str]| Options::parse(args.iter().map(|s| (*s).into()).collect());
+
+        // Default: both off (zero startup autotune overhead).
+        let default_opt = parse(&[]).unwrap();
+        assert!(default_opt.cublaslt_tuning.is_none());
+        assert!(default_opt.save_cublaslt_tuning.is_none());
+
+        // Static tuning load flag.
+        let loaded = parse(&["--cublaslt-tuning", "/tmp/hy4-tuning.json"]).unwrap();
+        assert_eq!(
+            loaded.cublaslt_tuning.as_deref(),
+            Some(std::path::Path::new("/tmp/hy4-tuning.json"))
+        );
+        assert!(loaded.save_cublaslt_tuning.is_none());
+
+        // Standalone startup autotune + save flag.
+        let saved = parse(&["--save-cublaslt-tuning", "/tmp/hy4-out.json"]).unwrap();
+        assert!(saved.cublaslt_tuning.is_none());
+        assert_eq!(
+            saved.save_cublaslt_tuning.as_deref(),
+            Some(std::path::Path::new("/tmp/hy4-out.json"))
+        );
+
+        // Both flags together (incremental autotune on top of existing static table).
+        let both = parse(&[
+            "--cublaslt-tuning",
+            "/tmp/hy4-in.json",
+            "--save-cublaslt-tuning",
+            "/tmp/hy4-out.json",
+        ])
+        .unwrap();
+        assert_eq!(
+            both.cublaslt_tuning.as_deref(),
+            Some(std::path::Path::new("/tmp/hy4-in.json"))
+        );
+        assert_eq!(
+            both.save_cublaslt_tuning.as_deref(),
+            Some(std::path::Path::new("/tmp/hy4-out.json"))
+        );
+
+        // Duplicates, empty paths, and missing values rejected.
+        for bad in [
+            &["--cublaslt-tuning"][..],
+            &["--save-cublaslt-tuning"],
+            &["--cublaslt-tuning", ""],
+            &["--save-cublaslt-tuning", ""],
+            &["--cublaslt-tuning", "a.json", "--cublaslt-tuning", "b.json"],
+            &[
+                "--save-cublaslt-tuning",
+                "a.json",
+                "--save-cublaslt-tuning",
+                "b.json",
+            ],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 }

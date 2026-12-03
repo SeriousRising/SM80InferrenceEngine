@@ -51,6 +51,10 @@ pub(crate) fn enter(scope: Rc<Scope>) -> ScopeGuard {
     ScopeGuard(SCOPE.replace(Some(scope)))
 }
 
+pub(crate) fn is_active() -> bool {
+    SESSION.with_borrow(|s| s.as_ref().is_some_and(|s| !s.stopped && s.every.is_some()))
+}
+
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
         SCOPE.replace(self.0.take());
@@ -541,3 +545,41 @@ impl StreamInner {
 #[cfg(test)]
 #[path = "profile_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod is_active_tests {
+    use super::*;
+    use crate::cuda::ffi::mock;
+
+    #[test]
+    fn profile_is_active_defaults_false_and_tracks_kernel_profile_session() {
+        assert!(!is_active());
+        mock::reset();
+        let a = Context::with_driver(mock::driver(), 0).unwrap();
+        let b = Context::with_driver(mock::driver(), 1).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "hy4-cuda-profile-is-active-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        // Coarse phases (every = None) does NOT activate per-kernel profile bypass.
+        {
+            let _guard = Session::prepare(&path, None, "mock", [&a, &b], &[])
+                .unwrap()
+                .activate()
+                .unwrap();
+            assert!(!is_active());
+        }
+        let _ = std::fs::remove_file(&path);
+        // Per-kernel profile (every = Some) activates is_active(), then clears on drop.
+        {
+            let _guard = Session::prepare(&path, NonZeroU32::new(1).unwrap(), "mock", [&a, &b], &[])
+                .unwrap()
+                .activate()
+                .unwrap();
+            assert!(is_active());
+        }
+        assert!(!is_active());
+        let _ = std::fs::remove_file(&path);
+    }
+}

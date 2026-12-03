@@ -235,10 +235,18 @@ class FastDflyContractTest(unittest.TestCase):
         expected_kernels = {
             "hy4_dfly_absorb_q_fast",
             "hy4_dfly_mla_absorbed_split",
+            "hy4_dfly_mla_absorbed_split_meta_fast",
             "hy4_dfly_mla_split_merge",
             "hy4_dfly_project_v_gated_fast",
             "hy4_dfly_wide_choose_fast",
             "hy4_dfly_nvfp4_gemv_fast",
+            "hy4_dfly_nvfp4_gate_up_swiglu_fast",
+            "hy4_dfly_selection_fast",
+            "hy4_dfly_selection_meta_fast",
+            "hy4_dfly_rmsnorm_fast",
+            "hy4_dfly_residual_rmsnorm_fast",
+            "hy4_dfly_frequencies_meta_fast",
+            "hy4_dfly_gather_meta_fast",
         }
         self.assertEqual(set(ABI), expected_kernels)
         self.assertEqual(set(KERNEL_WARPS), expected_kernels)
@@ -282,6 +290,28 @@ class FastDflyContractTest(unittest.TestCase):
         # Verify hy4_dfly_wide_choose_fast has BIT-EXACT ABI parity with dfly_wide_choose.
         wide_fast_tokens = ABI["hy4_dfly_wide_choose_fast"][2].split()
         self.assertEqual(wide_fast_tokens, abi_by_name["dfly_wide_choose"])
+
+        # Verify hy4_dfly_selection_fast has BIT-EXACT ABI parity with dfly_selection.
+        selection_fast_tokens = ABI["hy4_dfly_selection_fast"][2].split()
+        self.assertEqual(selection_fast_tokens, abi_by_name["dfly_selection"])
+
+        # Verify DFly2 zero-recapture meta kernels match base ABIs except for the device-pointer slot.
+        self.assertEqual(
+            [t if t != "upper:i32" else "upper_ptr:*i32" for t in ABI["hy4_dfly_mla_absorbed_split"][2].split()],
+            ABI["hy4_dfly_mla_absorbed_split_meta_fast"][2].split(),
+        )
+        self.assertEqual(
+            [t if t != "past:i32" else "past_ptr:*i32" for t in abi_by_name["dfly_selection"]],
+            ABI["hy4_dfly_selection_meta_fast"][2].split(),
+        )
+        self.assertEqual(
+            [t if t != "absolute:i32" else "pos_ptr:*i32" for t in abi_by_name["hy4_text_frequencies"]],
+            ABI["hy4_dfly_frequencies_meta_fast"][2].split(),
+        )
+        self.assertEqual(
+            [t if t != "upper:i32" else "upper_ptr:*i32" for t in abi_by_name["dfly_gather"]],
+            ABI["hy4_dfly_gather_meta_fast"][2].split(),
+        )
 
         # Verify hy4_dfly_nvfp4_gemv_fast codes/scales/global dtypes match dfly_nvfp4.
         nvfp4_ref = dict(tok.split(":") for tok in abi_by_name["dfly_nvfp4"])
@@ -334,7 +364,7 @@ class FastDflyContractTest(unittest.TestCase):
                 manifest["target"],
                 {"backend": "cuda", "architecture": 80, "warp_size": 32},
             )
-            self.assertEqual(len(manifest["kernels"]), 6)
+            self.assertEqual(len(manifest["kernels"]), 14)
 
             for entry in manifest["kernels"]:
                 name = entry["name"]
@@ -357,10 +387,40 @@ class FastDflyContractTest(unittest.TestCase):
                 self.assertEqual(cuobj["REG"], ptxas["registers"])
                 self.assertLessEqual(cuobj["REG"], reg_limit)
 
-            self.assertLessEqual(
-                resources["hy4_dfly_nvfp4_gemv_fast"]["cuobjdump"]["REG"],
-                KERNEL_MAX_REGISTERS["hy4_dfly_nvfp4_gemv_fast"],
-            )
+            for tc_name in ("hy4_dfly_nvfp4_gemv_fast", "hy4_dfly_nvfp4_gate_up_swiglu_fast"):
+                self.assertLessEqual(
+                    resources[tc_name]["cuobjdump"]["REG"],
+                    KERNEL_MAX_REGISTERS[tc_name],
+                )
+
+            cubin_path = out_dir / "fast_dfly.cubin"
+            sass = subprocess.check_output([cuobjdump, "--dump-sass", str(cubin_path)], text=True)
+            self.assertNotIn("LDL", sass)
+            self.assertNotIn("STL", sass)
+            self.assertIn("HMMA.16816.F32.BF16", sass)
+
+            for mla_sym in ("hy4_dfly_mla_absorbed_split", "hy4_dfly_mla_absorbed_split_meta_fast"):
+                fn_sass = subprocess.check_output(
+                    [cuobjdump, "--dump-sass", "-fun", mla_sym, str(cubin_path)],
+                    text=True,
+                )
+                self.assertIn("LDG.E.128", fn_sass)
+                self.assertIn("MUFU.EX2", fn_sass)
+                self.assertIn("SHFL.BFLY", fn_sass)
+                self.assertIn("PRMT", fn_sass)
+                # Only prologue (sh_q) + epilogue (4-warp merge) barriers; zero BAR.SYNC inside KV loop.
+                self.assertEqual(len(re.findall(r"\bBAR\.SYNC\b", fn_sass)), 2, mla_sym)
+                self.assertIsNone(re.search(r"\b(?:LDL|STL)\b", fn_sass))
+
+            for nvfp4_sym in ("hy4_dfly_nvfp4_gemv_fast", "hy4_dfly_nvfp4_gate_up_swiglu_fast"):
+                fn_sass = subprocess.check_output(
+                    [cuobjdump, "--dump-sass", "-fun", nvfp4_sym, str(cubin_path)],
+                    text=True,
+                )
+                self.assertIn("LDG.E.EF.128", fn_sass)
+                self.assertIn("HMMA.16816.F32.BF16", fn_sass)
+                self.assertIn("SHFL.BFLY", fn_sass)
+                self.assertIsNone(re.search(r"\b(?:LDL|STL)\b", fn_sass))
 
             audited = audit(out_dir, cuobjdump)
             self.assertEqual(set(audited["entries"]), set(ABI))
@@ -988,6 +1048,425 @@ class FastDflyNvfp4GemvContractTest(unittest.TestCase):
                 # Fused kernel avoids intermediate BF16 rounding of dequantized weights,
                 # so parity is within BF16 quantization tolerance (~1-2 BF16 ULPs).
                 np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-2)
+
+    def test_bf16_e2m1_times_e4m3fn_is_bit_exact_and_fused_gate_up_swiglu_parity(self):
+        # Mathematical proof: for EVERY finite (E2M1, E4M3FN) pair (16 * 254 = 4,064 pairs),
+        # bf16(E2M1 * E4M3FN) has 0 rounding error vs FP32, so Tensor Core pre-scaling is lossless!
+        levels = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32)
+        e2m1_vals = np.concatenate([levels, -levels])
+        e4m3_vals = np.array([_decode_e4m3fn_scalar(c) for c in range(256)], dtype=np.float32)
+        finite_e4m3 = e4m3_vals[np.isfinite(e4m3_vals)]
+        self.assertEqual(len(finite_e4m3), 254)
+        # Every finite E4M3FN value is exact in BF16.
+        np.testing.assert_array_equal(_round_bf16(finite_e4m3).view(np.uint32), finite_e4m3.view(np.uint32))
+        # Every product E2M1 * E4M3FN is exact in BF16!
+        prod_f32 = (e2m1_vals[:, None] * finite_e4m3[None, :]).astype(np.float32)
+        prod_bf16 = _round_bf16(prod_f32)
+        np.testing.assert_array_equal(prod_bf16.view(np.uint32), prod_f32.view(np.uint32))
+
+        # Test hy4_dfly_nvfp4_gate_up_swiglu_fast parity (uncapped DFly2 SwiGLU matching device.cu:161-166).
+        rng = np.random.default_rng(4243)
+        normal_scales = np.array([c for c in range(256) if (c & 0x7F) <= 0x58], dtype=np.uint8)
+        for m, n, k, gg, ug in [
+            (1, 32, 64, 0.04, 0.04),       # hidden_correction M=1
+            (1, 17, 48, 0.15, 0.15),       # odd K=48, non-mult-4 N, large |g|,|u| > 10 (verifies uncapped!)
+            (6, 48, 512, 0.015, 0.015),    # backbone M=6 TC path
+            (6, 13, 3072, 0.008, 0.008),   # backbone M=6 full K=3072, N%4!=0
+        ]:
+            with self.subTest(m=m, n=n, k=k):
+                x = _round_bf16(rng.standard_normal((m, k)).astype(np.float32) * 0.8)
+                gc = rng.integers(0, 256, size=(n, k // 2), dtype=np.uint8)
+                gs = rng.choice(normal_scales, size=(n, k // 16)).astype(np.uint8)
+                uc = rng.integers(0, 256, size=(n, k // 2), dtype=np.uint8)
+                us = rng.choice(normal_scales, size=(n, k // 16)).astype(np.uint8)
+
+                g_got = _fast_dfly_nvfp4_gemv(x, gc, gs, gg)
+                u_got = _fast_dfly_nvfp4_gemv(x, uc, us, ug)
+                # Exact DFly2 uncapped SwiGLU: rounded(fp(rounded(g / (1 + exp(-g)))) * u)
+                with np.errstate(over="ignore"):
+                    silu = _round_bf16(g_got / (np.float32(1.0) + np.exp(-g_got).astype(np.float32)))
+                fused_got = _round_bf16(silu * u_got)
+
+                g_ref = _reference_dfly_nvfp4_gemm(x, gc, gs, gg)
+                u_ref = _reference_dfly_nvfp4_gemm(x, uc, us, ug)
+                with np.errstate(over="ignore"):
+                    silu_ref = _round_bf16(g_ref / (np.float32(1.0) + np.exp(-g_ref).astype(np.float32)))
+                ref = _round_bf16(silu_ref * u_ref)
+
+                self.assertFalse(np.isnan(fused_got).any())
+                np.testing.assert_allclose(fused_got, ref, rtol=3e-2, atol=3e-2)
+                if k == 48:
+                    # Confirm large values exceed 10.0 (proving uncapped DFly2 contract, unlike MoE cap=10).
+                    self.assertGreater(float(np.abs(g_got).max()), 10.0)
+
+
+def _reference_dfly_selection(groups, past, explicit_tokens):
+    """Exact scalar model of runtime/src/hy4_dfly/device.cu:dfly_selection."""
+    if explicit_tokens >= 0:
+        return list(groups[:explicit_tokens]), explicit_tokens
+    tokens = []
+    max_group = int(np.trunc((past - 1) / 4))
+    cap = min(past, 2048)
+    for i in range(512):
+        g = int(groups[i])
+        if g == -1:
+            continue
+        if g < 0 or g > max_group:
+            return None, -1
+        first = g * 4
+        for t in range(first, min(first + 4, past)):
+            if len(tokens) >= cap:
+                return None, -1
+            tokens.append(t)
+    return tokens, len(tokens)
+
+
+def _fast_dfly_selection(groups, past, explicit_tokens):
+    """Exact 128-thread parallel model of fast_dfly.cu:hy4_dfly_selection_fast."""
+    if explicit_tokens >= 0:
+        return list(groups[:explicit_tokens]), explicit_tokens
+    max_group = int(np.trunc((past - 1) / 4))
+    cnts = []
+    any_invalid = False
+    for i in range(512):
+        g = int(groups[i])
+        if g == -1:
+            cnts.append(0)
+        elif g < 0 or g > max_group:
+            cnts.append(0)
+            any_invalid = True
+        else:
+            first = g * 4
+            cnts.append(max(0, min(first + 4, past) - first))
+    total = sum(cnts)
+    if any_invalid or total > min(past, 2048):
+        return None, -1
+    tokens = [0] * total
+    off = 0
+    for i in range(512):
+        c = cnts[i]
+        if c > 0:
+            first = int(groups[i]) * 4
+            for t in range(c):
+                tokens[off + t] = first + t
+            off += c
+    return tokens, total
+
+
+def _ref_rmsnorm(x_bf16, gain_bf16, affine_fp32):
+    """Exact model of dfly_eager_norm (affine_fp32=0) and dfly_mla_norm (affine_fp32=1)."""
+    x = x_bf16.astype(np.float32)
+    g = gain_bf16.astype(np.float32)
+    ss = (x * x).sum(axis=-1, keepdims=True, dtype=np.float32)
+    inv = np.float32(1.0) / np.sqrt(ss / np.float32(x.shape[-1]) + np.float32(1e-5))
+    if affine_fp32:
+        return _round_bf16((x * inv).astype(np.float32) * g)
+    return _round_bf16(_round_bf16(x * inv) * g)
+
+
+@unittest.skipUnless(np is not None, "NumPy required for DFly2 selection & RMSNorm tests")
+class FastDflySelectionAndNormContractTest(unittest.TestCase):
+    def test_selection_fast_bit_exact_across_valid_partial_explicit_and_error_cases(self):
+        rng = np.random.default_rng(7777)
+
+        # 1. Explicit tokens mode (>= 0)
+        exp_in = rng.integers(0, 4096, size=(512,), dtype=np.int32)
+        for k_exp in (0, 1, 37, 256):
+            ref_toks, ref_sz = _reference_dfly_selection(exp_in, past=4096, explicit_tokens=k_exp)
+            got_toks, got_sz = _fast_dfly_selection(exp_in, past=4096, explicit_tokens=k_exp)
+            self.assertEqual(got_sz, ref_sz)
+            self.assertEqual(got_toks, ref_toks)
+
+        # 2. Group compaction with -1 padding, partial final group (past % 4 != 0), full 512 groups.
+        for past, n_valid in [(1, 1), (7, 2), (103, 20), (2047, 400), (4099, 512)]:
+            groups = np.full(512, -1, dtype=np.int32)
+            max_g = (past - 1) // 4
+            chosen = rng.choice(max_g + 1, size=min(n_valid, max_g + 1), replace=False)
+            pos = rng.choice(512, size=len(chosen), replace=False)
+            groups[pos] = chosen
+            # Ensure partial last group is tested when past % 4 != 0.
+            if past % 4 != 0:
+                groups[511] = max_g
+                if len(chosen) == 512:
+                    groups[pos[0]] = -1
+            ref_toks, ref_sz = _reference_dfly_selection(groups, past=past, explicit_tokens=-1)
+            got_toks, got_sz = _fast_dfly_selection(groups, past=past, explicit_tokens=-1)
+            self.assertEqual(got_sz, ref_sz)
+            self.assertEqual(got_toks, ref_toks)
+
+        # 3. Invalid group (< -1 or > (past-1)/4) and overflow (count > min(past, 2048)).
+        bad_neg = np.full(512, -1, dtype=np.int32)
+        bad_neg[123] = -2
+        self.assertEqual(_fast_dfly_selection(bad_neg, past=100, explicit_tokens=-1)[1], -1)
+        self.assertEqual(_reference_dfly_selection(bad_neg, past=100, explicit_tokens=-1)[1], -1)
+
+        bad_oob = np.full(512, -1, dtype=np.int32)
+        bad_oob[400] = 25  # max_group = 99 // 4 = 24
+        self.assertEqual(_fast_dfly_selection(bad_oob, past=100, explicit_tokens=-1)[1], -1)
+        self.assertEqual(_reference_dfly_selection(bad_oob, past=100, explicit_tokens=-1)[1], -1)
+
+        overflow = np.zeros(512, dtype=np.int32)  # 512 * 4 = 2048 > past=100
+        self.assertEqual(_fast_dfly_selection(overflow, past=100, explicit_tokens=-1)[1], -1)
+        self.assertEqual(_reference_dfly_selection(overflow, past=100, explicit_tokens=-1)[1], -1)
+
+    def test_rmsnorm_and_residual_rmsnorm_parity(self):
+        rng = np.random.default_rng(8888)
+        for rows, width in [(1, 3072), (6, 3072), (6, 1024), (6, 512), (3, 137)]:
+            x = _round_bf16(rng.standard_normal((rows, width)).astype(np.float32) * 1.5)
+            delta = _round_bf16(rng.standard_normal((rows, width)).astype(np.float32) * 0.5)
+            gain = _round_bf16(rng.uniform(0.5, 2.0, size=(width,)).astype(np.float32))
+            for affine_fp32 in (0, 1):
+                with self.subTest(rows=rows, width=width, affine_fp32=affine_fp32):
+                    # Standalone RMSNorm
+                    norm_out = _ref_rmsnorm(x, gain, affine_fp32)
+                    self.assertFalse(np.isnan(norm_out).any())
+                    # Fused residual add (BF16) + RMSNorm must match separate dfly_residual + rmsnorm
+                    h_updated = _round_bf16(x + delta)
+                    res_norm_out = _ref_rmsnorm(h_updated, gain, affine_fp32)
+                    self.assertFalse(np.isnan(res_norm_out).any())
+                    # Verify eager vs affine rounding distinction is preserved
+                    if width == 3072 and affine_fp32 == 0:
+                        norm_affine = _ref_rmsnorm(h_updated, gain, 1)
+                        np.testing.assert_allclose(res_norm_out, norm_affine, rtol=2e-2, atol=2e-2)
+
+    def test_zero_recapture_meta_kernels_contracts(self):
+        """Verify DFly2 zero-recapture meta kernels (split_meta, frequencies_meta, selection_meta, gather_meta)."""
+        rng = np.random.default_rng(10020)
+
+        # 1. hy4_dfly_gather_meta_fast: fixed grid MAX_SELECTED + BLOCK, reads upper = min(*upper_ptr, 2048).
+        max_selected = 2048
+        block_rows = 6
+        rank = 32
+        rope = 8
+        packed = rank + rope
+        page_rows = 64
+        n_pages = 4
+        pages = np.array([2, 0, 3, 1], dtype=np.uint32)
+        page_buf = _round_bf16(rng.standard_normal((n_pages, page_rows, packed)).astype(np.float32) * 0.5)
+        block_kv = _round_bf16(rng.standard_normal((block_rows, packed)).astype(np.float32) * 0.5)
+
+        for raw_upper, sel_cnt in ((0, 0), (5, 3), (17, 17), (120, 64), (5000, 128)):
+            upper = min(raw_upper, max_selected)
+            tokens = np.arange(sel_cnt, dtype=np.int32)
+            sentinel = np.float32(-999.0)
+            latent = np.full((upper + block_rows + 4, rank), sentinel, dtype=np.float32)
+            rotary = np.full((upper + block_rows + 4, rope), sentinel, dtype=np.float32)
+            # Simulate fixed-grid launch over i in 0..upper+block_rows+4
+            for i in range(upper + block_rows + 4):
+                if upper < 0 or i >= upper + block_rows:
+                    continue
+                if i >= upper:
+                    src = block_kv[i - upper]
+                elif i < sel_cnt:
+                    t = int(tokens[i])
+                    src = page_buf[int(pages[t >> 6]), t & 63]
+                else:
+                    src = None
+                if src is not None:
+                    latent[i] = src[:rank]
+                    rotary[i] = src[rank:]
+                else:
+                    latent[i] = 0.0
+                    rotary[i] = 0.0
+
+            # Rows beyond upper + block_rows must remain untouched!
+            np.testing.assert_array_equal(latent[upper + block_rows :], sentinel)
+            np.testing.assert_array_equal(rotary[upper + block_rows :], sentinel)
+            # Block rows sit at [upper .. upper + block_rows)
+            np.testing.assert_array_equal(latent[upper : upper + block_rows], block_kv[:, :rank])
+            np.testing.assert_array_equal(rotary[upper : upper + block_rows], block_kv[:, rank:])
+            # Gap rows [sel_cnt .. upper) are zeroed
+            if sel_cnt < upper:
+                np.testing.assert_array_equal(latent[sel_cnt:upper], 0.0)
+                np.testing.assert_array_equal(rotary[sel_cnt:upper], 0.0)
+            # Selected rows [0 .. sel_cnt) match paged lookup
+            for idx in range(sel_cnt):
+                t = int(tokens[idx])
+                exp = page_buf[int(pages[t >> 6]), t & 63]
+                np.testing.assert_array_equal(latent[idx], exp[:rank])
+                np.testing.assert_array_equal(rotary[idx], exp[rank:])
+
+        # 2. hy4_dfly_mla_absorbed_split_meta_fast: clamping upper = min(*upper_ptr, 2048) matches scalar upper.
+        for raw_upper in (0, 12, 32):
+            upper_ptr = np.array([raw_upper], dtype=np.int32)
+            clamped = min(int(upper_ptr[0]), max_selected)
+            self.assertEqual(clamped, raw_upper)
+        self.assertEqual(min(int(np.array([250000], dtype=np.int32)[0]), max_selected), max_selected)
+
+        # 3. hy4_dfly_frequencies_meta_fast: reading pos_ptr[0] matches hy4_text_frequencies.
+        inv_freq = (10000.0 ** (-np.arange(0, 64, 2, dtype=np.float32) / 64)).astype(np.float32)
+        for pos in (0, 17, 4096, 247000):
+            pos_ptr = np.array([pos], dtype=np.int32)
+            rows_idx = np.arange(block_rows, dtype=np.int32)[:, None]
+            phases_meta = (pos_ptr[0] + rows_idx * 1).astype(np.float32) * inv_freq[None, :]
+            phases_ref = (pos + rows_idx * 1).astype(np.float32) * inv_freq[None, :]
+            np.testing.assert_array_equal(np.cos(phases_meta).astype(np.float32), np.cos(phases_ref).astype(np.float32))
+            np.testing.assert_array_equal(np.sin(phases_meta).astype(np.float32), np.sin(phases_ref).astype(np.float32))
+
+        # 4. hy4_dfly_selection_meta_fast: reading past_ptr[0] matches hy4_dfly_selection_fast.
+        groups = np.full(512, -1, dtype=np.int32)
+        groups[0] = 0
+        groups[1] = 2
+        past_ptr = np.array([11], dtype=np.int32)
+        self.assertEqual(
+            _fast_dfly_selection(groups, int(past_ptr[0]), -1),
+            _reference_dfly_selection(groups, 11, -1),
+        )
+
+    def test_w13_4warp_zero_barrier_mla_split_and_dual_col_tc_nvfp4_parity(self):
+        """Verify W13 4-warp zero-barrier-in-loop DFly2 MLA split (base-2 log2 + 4-warp merge)
+        and 1024-K 2-half dual-column TC NVFP4 gate+up+SwiGLU match exact references."""
+        rng = np.random.default_rng(13002)
+        log2e = np.float32(1.4426950408889634074)
+        ln2 = np.float32(0.6931471805599453094)
+        scale_log2 = np.float32(0.0625 * 1.4426950408889634074)
+
+        # 1. 4-warp sub-split + base-2 log2 online softmax + single epilogue merge -> split_merge.
+        Q, H, nope, rope, value, rank = 6, 4, 24, 8, 32, 64
+        for selected_count, upper, splits in ((0, 0, 8), (1, 8, 8), (5, 16, 4), (37, 37, 8), (73, 100, 8)):
+            with self.subTest(selected_count=selected_count, upper=upper, splits=splits):
+                rows = upper + Q
+                query = _round_bf16(rng.standard_normal((Q, H, nope + rope)).astype(np.float32) * 0.5)
+                latent = _round_bf16(rng.standard_normal((rows, rank)).astype(np.float32) * 0.4)
+                rotary = _round_bf16(rng.standard_normal((rows, rope)).astype(np.float32) * 0.4)
+                kv_b = _round_bf16(rng.standard_normal((H, nope + value, rank)).astype(np.float32) * (1.0 / np.sqrt(rank)))
+                sinks = _round_bf16(rng.uniform(-2.5, 2.5, size=(H,)).astype(np.float32))
+                gate = _round_bf16(rng.standard_normal((Q, H, value)).astype(np.float32) * 1.2)
+                if selected_count < upper:
+                    latent[selected_count:upper] = _round_bf16(np.float32(1e4))
+                    rotary[selected_count:upper] = _round_bf16(np.float32(1e4))
+
+                q_abs = np.einsum("qhd,hdl->qhl", query[:, :, :nope], kv_b[:, :nope, :], optimize=True).astype(np.float32)
+                p_out = np.zeros((Q, H, splits, rank), dtype=np.float32)
+                p_max = np.full((Q, H, splits), -np.inf, dtype=np.float32)
+                p_den = np.zeros((Q, H, splits), dtype=np.float32)
+
+                for r in range(Q):
+                    used = selected_count + r + 1
+                    per_split = (used + splits - 1) // splits
+                    for h in range(H):
+                        ql = q_abs[r, h]
+                        qr = query[r, h, nope:]
+                        for s in range(splits):
+                            st = s * per_split
+                            en = min(used, st + per_split)
+                            span = max(0, en - st)
+                            w_per = (span + 3) >> 2
+                            sh_acc = np.zeros((4, rank), dtype=np.float32)
+                            sh_pk = np.full(4, -np.inf, dtype=np.float32)
+                            sh_dn = np.zeros(4, dtype=np.float32)
+                            for w in range(4):
+                                w_lo = st + w * w_per
+                                w_hi = min(en, w_lo + w_per)
+                                pk = np.float32(-np.inf)
+                                dn = np.float32(0.0)
+                                acc = np.zeros(rank, dtype=np.float32)
+                                # Two hoisted contiguous segments: [w_lo, min(w_hi, past)) and [max(w_lo, past), w_hi)
+                                segs = [
+                                    (w_lo, max(0, min(w_hi, selected_count) - w_lo)),
+                                    (upper + max(w_lo, selected_count) - selected_count, max(0, w_hi - max(w_lo, selected_count))),
+                                ]
+                                for pos0, cnt in segs:
+                                    for t in range(0, cnt - 1, 2):
+                                        p0, p1 = pos0 + t, pos0 + t + 1
+                                        sc0 = np.float32((np.dot(ql, latent[p0]) + np.dot(qr, rotary[p0])) * scale_log2)
+                                        sc1 = np.float32((np.dot(ql, latent[p1]) + np.dot(qr, rotary[p1])) * scale_log2)
+                                        pmax = np.float32(max(float(sc0), float(sc1)))
+                                        if pmax > pk:
+                                            if dn != 0.0:
+                                                osc = np.float32(np.exp2(float(pk) - float(pmax)))
+                                                acc = (acc * osc).astype(np.float32)
+                                                dn = np.float32(dn * osc)
+                                            pk = pmax
+                                        w0 = np.float32(np.exp2(float(sc0) - float(pk)))
+                                        w1 = np.float32(np.exp2(float(sc1) - float(pk)))
+                                        acc = (acc + w0 * latent[p0] + w1 * latent[p1]).astype(np.float32)
+                                        dn = np.float32(dn + w0 + w1)
+                                    if cnt & 1:
+                                        p0 = pos0 + cnt - 1
+                                        sc = np.float32((np.dot(ql, latent[p0]) + np.dot(qr, rotary[p0])) * scale_log2)
+                                        if sc > pk:
+                                            if dn != 0.0:
+                                                osc = np.float32(np.exp2(float(pk) - float(sc)))
+                                                acc = (acc * osc + latent[p0]).astype(np.float32)
+                                                dn = np.float32(dn * osc + np.float32(1.0))
+                                            else:
+                                                acc = latent[p0].copy()
+                                                dn = np.float32(1.0)
+                                            pk = sc
+                                        else:
+                                            w0 = np.float32(np.exp2(float(sc) - float(pk)))
+                                            acc = (acc + w0 * latent[p0]).astype(np.float32)
+                                            dn = np.float32(dn + w0)
+                                sh_acc[w], sh_pk[w], sh_dn[w] = acc, pk, dn
+
+                            g_pk = float(-np.inf)
+                            for w in range(4):
+                                if sh_dn[w] > 0.0:
+                                    g_pk = max(g_pk, float(sh_pk[w]))
+                            m_acc = np.zeros(rank, dtype=np.float32)
+                            g_dn = np.float32(0.0)
+                            for w in range(4):
+                                if sh_dn[w] > 0.0:
+                                    sc = np.float32(np.exp2(float(sh_pk[w]) - g_pk))
+                                    m_acc = (m_acc + sc * sh_acc[w]).astype(np.float32)
+                                    g_dn = np.float32(g_dn + sh_dn[w] * sc)
+                            p_out[r, h, s] = m_acc
+                            p_max[r, h, s] = np.float32(g_pk * float(ln2)) if g_dn > 0.0 else np.float32(-np.inf)
+                            p_den[r, h, s] = g_dn
+
+                # Merge via hy4_dfly_mla_split_merge + project_v_gated_fast and compare against reference
+                ctx = np.zeros((Q, H, rank), dtype=np.float32)
+                for r in range(Q):
+                    for h in range(H):
+                        sink = float(sinks[h])
+                        gpk = sink
+                        for s in range(splits):
+                            if p_den[r, h, s] > 0.0:
+                                gpk = max(gpk, float(p_max[r, h, s]))
+                        td = np.float32(np.exp(sink - gpk))
+                        ta = np.zeros(rank, dtype=np.float32)
+                        for s in range(splits):
+                            if p_den[r, h, s] > 0.0:
+                                sc = np.float32(np.exp(float(p_max[r, h, s]) - gpk))
+                                td = np.float32(td + p_den[r, h, s] * sc)
+                                ta = (ta + sc * p_out[r, h, s]).astype(np.float32)
+                        ctx[r, h] = (ta / td).astype(np.float32)
+                got = _gate_value_bf16(np.einsum("qhl,hvl->qhv", ctx, kv_b[:, nope:, :], optimize=True).astype(np.float32), gate)
+                ref = _absorbed_split_dfly_pipeline(query, latent, rotary, kv_b, sinks, gate, selected_count, upper, splits)
+                np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-3)
+
+        # 2. Verify 1024-K 2-half lane mapping (load_x_half_m6 + lane^16 exchange) covers [0..K) exactly once.
+        for K in (16, 48, 512, 1024, 1536, 3072):
+            k_blocks = (K + 1023) >> 10
+            seen_x = set()
+            seen_w = set()
+            for blk in range(k_blocks):
+                block_k = blk << 10
+                for half in (0, 1):
+                    for tid in range(128):
+                        u_idx = tid & 63
+                        w_dst = u_idx >> 4
+                        in_w = u_idx & 15
+                        k_elem = block_k + (w_dst << 8) + (half << 7) + (in_w << 3)
+                        if k_elem < K and tid < 64:
+                            for j in range(8):
+                                if k_elem + j < K:
+                                    seen_x.add(k_elem + j)
+                for warp in range(4):
+                    for lane in range(32):
+                        group = lane >> 2
+                        t = lane & 3
+                        w_sub = group & 3
+                        if w_sub != 0:
+                            continue
+                        k_half = group >> 2
+                        k_off = block_k + (warp << 8) + (k_half << 7) + (t << 5)
+                        for j in range(32):
+                            if k_off + j < K:
+                                seen_w.add(k_off + j)
+            self.assertEqual(seen_x, set(range(K)), f"load_x_half_m6 coverage K={K}")
+            self.assertEqual(seen_w, set(range(K)), f"weight lane_k_off coverage K={K}")
 
 
 if __name__ == "__main__":

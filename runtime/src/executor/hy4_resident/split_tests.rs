@@ -39,6 +39,7 @@ fn with_full_mock_split(
         ranks: [first, second],
         transfer: Transfer::Peer,
         peer_event: contexts[0].sync_event().map_err(err)?,
+        peer_event_r1: contexts[1].sync_event().map_err(err)?,
         prefill_codec: PrefillCodec::Off,
         pending: None,
         trace_enabled: false,

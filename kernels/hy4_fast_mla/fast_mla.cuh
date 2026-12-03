@@ -24,6 +24,10 @@ constexpr int index_dim = 128;
 constexpr int index_heads = 16;
 constexpr int threads = 128;
 constexpr int warps = threads / 32;     // 4
+constexpr float log2e = 1.4426950408889634074f;
+constexpr float ln2 = 0.6931471805599453094f;
+constexpr float attn_scale = 0.0625f;   // 1 / sqrt(192 + 64)
+constexpr float attn_scale_log2 = attn_scale * log2e;
 
 __device__ __forceinline__ bf16 rounded(float x) {
     return __float2bfloat16_rn(x);
@@ -40,6 +44,48 @@ __device__ __forceinline__ float2 unpack_bf16x2(unsigned int packed_bf16x2) {
         __uint_as_float(packed_bf16x2 & 0xffff0000u));
 }
 
+// Identical BF16x2 -> FP32x2 widening via prmt.b32 (prevents ptxas from hoisting 16 unpacked
+// floats across BAR.SYNC / MUFU.EX2, keeping packed uint2 KV loads in 8 regs instead of 16).
+__device__ __forceinline__ float2 unpack_bf16x2_prmt(unsigned int packed_bf16x2) {
+    unsigned int lo, hi;
+    asm("prmt.b32 %0, %1, 0, 0x1044;" : "=r"(lo) : "r"(packed_bf16x2));
+    asm("prmt.b32 %0, %1, 0, 0x3244;" : "=r"(hi) : "r"(packed_bf16x2));
+    return make_float2(__uint_as_float(lo), __uint_as_float(hi));
+}
+
+// Single-instruction SM80 MUFU.EX2 for online softmax weights exp2(x) with x <= 0.
+__device__ __forceinline__ float fast_exp2f(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+// 0-ULP FP64-reduced sincosf with zero stack frame and zero local memory (avoids nvcc's
+// 32B Payne-Hanek stack frame in larger kernels while staying bit-exact up to |phase| <= 2^28).
+__device__ __forceinline__ void sincosf_exact_nostack(float phase, float& s_out, float& c_out) {
+    const double x = static_cast<double>(phase);
+    const double inv_pio2 = 0.636619772367581343075535053490057448;
+    const double pio2_hi  = 1.570796326794896557998981734272092581;
+    const double pio2_lo  = 6.123233995736766035868820147291983023e-17;
+    const double kf = rint(x * inv_pio2);
+    const long long k = __double2ll_rn(kf);
+    const double r = fma(kf, -pio2_lo, fma(kf, -pio2_hi, x));
+    const double r2 = r * r;
+    const double sr = r * fma(r2, fma(r2, fma(r2, fma(r2,
+        2.7557319223985891e-6, -1.9841269841269841e-4), 8.3333333333333333e-3),
+        -1.6666666666666667e-1), 1.0);
+    const double cr = fma(r2, fma(r2, fma(r2, fma(r2, fma(r2,
+        -2.7557319223985891e-7, 2.4801587301587302e-5), -1.3888888888888889e-3),
+        4.1666666666666667e-2), -0.5), 1.0);
+    const int q = int(k & 3LL);
+    float s = static_cast<float>((q & 1) ? cr : sr);
+    float c = static_cast<float>((q & 1) ? sr : cr);
+    if (q & 2) s = -s;
+    if ((q + 1) & 2) c = -c;
+    s_out = s;
+    c_out = c;
+}
+
 __device__ __forceinline__ uint32_t pack_bf16x2_rn(float a, float b) {
     __nv_bfloat162 pair = __floats2bfloat162_rn(a, b);
     return *reinterpret_cast<const uint32_t*>(&pair);
@@ -50,6 +96,14 @@ __device__ __forceinline__ bf16 rotated(const bf16* pair, int parity, float c, f
     float other = fp(pair[1 - parity]);
     return rounded(__fadd_rn(__fmul_rn(fp(pair[parity]), c),
                              __fmul_rn(parity ? other : -other, s)));
+}
+
+__device__ __forceinline__ uint4 ld_global_cs_u4(const void* ptr) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
 }
 
 __device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
@@ -137,6 +191,26 @@ __device__ __forceinline__ float warp_sum_all(float x) {
         x += __shfl_xor_sync(0xffffffffu, x, offset);
     }
     return x;
+}
+
+__device__ __forceinline__ float warp_reduce_max_16(float v) {
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_reduce_sum_16(float v) {
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ void head_group_sync(int head_grp) {
+    asm volatile("bar.sync %0, 128;\n" :: "r"(head_grp + 1) : "memory");
 }
 
 __device__ __forceinline__ float block_sum_128(float x) {

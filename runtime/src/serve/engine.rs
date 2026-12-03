@@ -2338,6 +2338,10 @@ impl EngineContexts {
         Ok([a, b])
     }
 
+    pub(super) fn slots_mut(&mut self) -> [&mut Option<Context>; 2] {
+        [&mut self.rank0, &mut self.rank1]
+    }
+
     pub(super) fn sm80_pair(&mut self, ordinals: [i32; 2]) -> Result<[&Context; 2], String> {
         let [left, right] = ordinals;
         let rank0 = self
@@ -3498,6 +3502,21 @@ pub struct BatchPrefillOutcome {
     pub drafts: Vec<i32>,
 }
 
+/// One request's input for continuous cross-step pipelined plain decode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchDecodeInput<S: Copy> {
+    pub slot: S,
+    pub token: i64,
+    pub forced: Option<i32>,
+}
+
+/// One request's outcome from continuous cross-step pipelined plain decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchDecodeOutcome {
+    pub next_token: i32,
+    pub replaced: Option<i32>,
+}
+
 /// The two-rank operations the scheduler needs, abstracted so the
 /// scheduler is testable against a deterministic fake. Implementations
 /// must leave no pending executor step behind when they return an
@@ -3828,6 +3847,42 @@ pub trait BatchBackend {
     /// before any prefill step, so no executor step is ever pending
     /// across a prefill.
     fn mtp_pipeline_drain(&mut self) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
+        Ok(Vec::new())
+    }
+
+    /// Continuous cross-step A/B pipelining for plain (`draft_count() == 0`) decode:
+    /// when true, `BatchedScheduler` partitions active decoding requests into two
+    /// balanced groups and alternates submitting them to [`Self::decode_step_pipelined`]
+    /// so GPU 0 (current group) overlaps continuously with GPU 1 (previous group) across
+    /// decode steps without a per-step pipeline bubble. Default off.
+    fn decode_pipeline_enabled(&self) -> bool {
+        false
+    }
+
+    /// Whether a plain-decode group is currently staged on rank 0 waiting for its
+    /// rank-1 completion.
+    fn decode_pipeline_pending(&self) -> bool {
+        false
+    }
+
+    /// Stages `inputs` on rank 0 while finishing the previously staged group on rank 1
+    /// and returning the previously staged group's outcomes in its submission order.
+    /// On an opening call when nothing is staged, launches `inputs` on rank 0 and
+    /// returns an empty `Vec`. Every slot in `inputs` must be disjoint from any
+    /// currently staged group.
+    fn decode_step_pipelined(
+        &mut self,
+        inputs: &[BatchDecodeInput<Self::Slot>],
+    ) -> Result<Vec<BatchDecodeOutcome>, ApiError> {
+        let _ = inputs;
+        Err(ApiError::internal(
+            "batched backend has no continuous decode pipeline",
+        ))
+    }
+
+    /// Finishes the last staged plain-decode group on rank 1 and returns its outcomes
+    /// in submission order (empty when nothing is staged).
+    fn decode_pipeline_drain(&mut self) -> Result<Vec<BatchDecodeOutcome>, ApiError> {
         Ok(Vec::new())
     }
 }
@@ -7028,6 +7083,12 @@ pub struct BatchedScheduler<B: BatchBackend> {
     /// has no event channel); flushed at the next `step`, ahead of
     /// that step's own events, so per-request order is preserved.
     queued_events: Vec<BatchEvent>,
+    /// Request IDs of the plain-decode group currently staged in-flight on
+    /// GPU 0 (`backend.decode_pipeline_pending()`). Empty when nothing is staged.
+    staged_decode_ids: Vec<u64>,
+    /// Alternates which half of the active decoding window opens the plain
+    /// decode pipeline after a drain so repeated fill/drain cycles stay fair.
+    next_decode_fill_parity: bool,
     groups: Vec<StartGroup>,
     prefix_cache: PrefixCache<B::Slot>,
     /// `--lookup-shadow`: None is off, else the totals of every request
@@ -7066,6 +7127,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             batched_prefill: false,
             overlap_mixed_turns: false,
             queued_events: Vec::new(),
+            staged_decode_ids: Vec::new(),
+            next_decode_fill_parity: false,
             groups: Vec::new(),
             prefix_cache: PrefixCache {
                 limit: 0,
@@ -7311,9 +7374,14 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         &mut self,
         index: usize,
     ) -> Result<Option<(B::Slot, usize, RetainedKind)>, ApiError> {
-        // A fork cannot run behind a staged prefill step. The staged
-        // chunks are mid-prompt, so the drain emits nothing.
+        // A fork cannot run behind a staged prefill or decode step.
         self.backend.prefill_drain()?;
+        if self.backend.decode_pipeline_pending() || !self.staged_decode_ids.is_empty() {
+            let mut events = std::mem::take(&mut self.queued_events);
+            let drained = self.drain_decode_pipeline(None, &mut events);
+            self.queued_events = events;
+            drained?;
+        }
         let entry = self.prefix_cache.entries.remove(index);
         let forked = self.backend.fork(entry.slot);
         let position = entry.tokens.len() - 1;
@@ -8003,12 +8071,200 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         Ok(())
     }
 
+    fn collect_decode_inputs(&self, ids: &[u64]) -> Vec<BatchDecodeInput<B::Slot>> {
+        let with_forced = self.header.is_some() || self.budget.is_some();
+        ids.iter()
+            .map(|&id| {
+                let request = self
+                    .requests
+                    .iter()
+                    .find(|request| request.id == id)
+                    .expect("decoding ids collected from requests");
+                let decoding = request.decoding().expect("decode ids are decoding");
+                let forced = if with_forced {
+                    forced_rows(self.header.as_ref(), self.budget, decoding, &[])
+                        .into_iter()
+                        .find_map(|(row, tok)| (row == 0).then_some(tok))
+                } else {
+                    None
+                };
+                BatchDecodeInput {
+                    slot: request.slot,
+                    token: i64::from(decoding.last_token),
+                    forced,
+                }
+            })
+            .collect()
+    }
+
+    fn apply_decode_outcomes(
+        &mut self,
+        ids: &[u64],
+        outcomes: Vec<BatchDecodeOutcome>,
+        discard: Option<u64>,
+        events: &mut Vec<BatchEvent>,
+    ) -> Result<(), ApiError> {
+        if outcomes.len() != ids.len() {
+            return Err(ApiError::internal(
+                "batched backend returned the wrong token count",
+            ));
+        }
+        let mut finished = Vec::new();
+        let mut replaced = Vec::new();
+        for (&id, outcome) in ids.iter().zip(outcomes) {
+            if discard == Some(id) {
+                continue;
+            }
+            let request = self
+                .requests
+                .iter_mut()
+                .find(|request| request.id == id)
+                .expect("decoding ids collected from requests");
+            let max_tokens = request.max_tokens;
+            let decoding = request.decoding_mut().expect("decode ids are decoding");
+            replaced.extend(
+                outcome
+                    .replaced
+                    .map(|token| (id, decoding.generated, token, outcome.next_token)),
+            );
+            decoding.emit(outcome.next_token);
+            events.push(BatchEvent::Token {
+                id,
+                token: outcome.next_token,
+            });
+            let stop = self.eos_ids.contains(&i64::from(outcome.next_token));
+            if stop || decoding.generated >= max_tokens {
+                finished.push((id, stop));
+            }
+        }
+        for (id, at, token, by) in replaced {
+            self.note_replaced(id, at, token, by);
+        }
+        for (id, stop) in finished {
+            self.finish(id, stop, events)?;
+        }
+        Ok(())
+    }
+
+    fn drain_decode_pipeline(
+        &mut self,
+        discard: Option<u64>,
+        events: &mut Vec<BatchEvent>,
+    ) -> Result<(), ApiError> {
+        if !self.backend.decode_pipeline_pending() && self.staged_decode_ids.is_empty() {
+            return Ok(());
+        }
+        let ids = std::mem::take(&mut self.staged_decode_ids);
+        let outcomes = self.backend.decode_pipeline_drain()?;
+        self.apply_decode_outcomes(&ids, outcomes, discard, events)
+    }
+
+    fn step_plain_decode(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+        let resident_overflow =
+            self.resident_slots.is_some() && self.requests.len() > self.max_batch;
+        if self.backend.decode_pipeline_pending()
+            && (!self.backend.decode_pipeline_enabled() || resident_overflow)
+        {
+            return self.drain_decode_pipeline(None, events);
+        }
+        let has_prefill = self.requests.iter().any(|request| request.is_prefilling());
+        let use_pipeline = self.backend.decode_pipeline_enabled()
+            && !resident_overflow
+            && !(has_prefill && !self.backend.decode_pipeline_pending());
+        if use_pipeline {
+            if self.staged_decode_ids.is_empty() {
+                let window_ids: Vec<u64> = self.decoding_window().map(|r| r.id).collect();
+                if window_ids.len() >= 2 {
+                    let mid = window_ids.len() / 2;
+                    let group_ids = if self.next_decode_fill_parity {
+                        window_ids[mid..].to_vec()
+                    } else {
+                        window_ids[..mid].to_vec()
+                    };
+                    self.next_decode_fill_parity = !self.next_decode_fill_parity;
+                    let inputs = self.collect_decode_inputs(&group_ids);
+                    let outcomes = self.backend.decode_step_pipelined(&inputs)?;
+                    if !outcomes.is_empty() {
+                        return Err(ApiError::internal(
+                            "decode pipeline opening fill returned unexpected outcomes",
+                        ));
+                    }
+                    self.staged_decode_ids = group_ids;
+                    return Ok(());
+                }
+            } else {
+                let mut next_ids: Vec<u64> = self
+                    .decoding_window()
+                    .map(|r| r.id)
+                    .filter(|id| !self.staged_decode_ids.contains(id))
+                    .collect();
+                if next_ids.is_empty() {
+                    return self.drain_decode_pipeline(None, events);
+                }
+                // Zero-bubble group rebalancing: when the ready half outnumbers the
+                // staged half by >= 2, defer half the excess for one half-step so
+                // both halves stay balanced without paying a pipeline drain.
+                if next_ids.len() >= self.staged_decode_ids.len() + 2 {
+                    let move_count = (next_ids.len() - self.staged_decode_ids.len()) / 2;
+                    next_ids.truncate(next_ids.len() - move_count);
+                }
+                let inputs = self.collect_decode_inputs(&next_ids);
+                let outcomes = match self.backend.decode_step_pipelined(&inputs) {
+                    Ok(outcomes) => outcomes,
+                    Err(err) => {
+                        self.staged_decode_ids.clear();
+                        return Err(err);
+                    }
+                };
+                let completed_ids = std::mem::replace(&mut self.staged_decode_ids, next_ids);
+                if let Err(err) = self.apply_decode_outcomes(&completed_ids, outcomes, None, events)
+                {
+                    if self.backend.decode_pipeline_pending() {
+                        let _ = self.backend.decode_pipeline_drain();
+                    }
+                    self.staged_decode_ids.clear();
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        }
+        let inputs: Vec<_> = self
+            .decoding_window()
+            .filter_map(|request| {
+                request
+                    .decoding()
+                    .map(|decoding| (request.slot, i64::from(decoding.last_token)))
+            })
+            .collect();
+        let ids: Vec<u64> = self.decoding_window().map(|request| request.id).collect();
+        let forced: Vec<ForcedRows> = if self.header.is_some() || self.budget.is_some() {
+            self.decoding_window()
+                .filter_map(SchedRequest::decoding)
+                .map(|decoding| forced_rows(self.header.as_ref(), self.budget, decoding, &[]))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let next_tokens = self.backend.decode_step(&inputs, &forced)?;
+        let outcomes = next_tokens
+            .into_iter()
+            .map(|(next_token, replaced)| BatchDecodeOutcome {
+                next_token,
+                replaced,
+            })
+            .collect();
+        self.apply_decode_outcomes(&ids, outcomes, None, events)
+    }
+
     fn step_turn(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         events.append(&mut self.queued_events);
         let has_prefill = self.requests.iter().any(|request| request.is_prefilling());
         let has_decode = self.requests.iter().any(|request| request.is_decoding());
         if !has_decode {
             self.resident_fill_steps = 0;
+            if self.backend.decode_pipeline_pending() || !self.staged_decode_ids.is_empty() {
+                self.drain_decode_pipeline(None, events)?;
+            }
         }
         // A new short burst can span several bounded dispatch windows.
         // Finish those prompts before a first decode round can free their peers.
@@ -8017,6 +8273,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         if has_prefill && (!has_decode || self.prefill_turn || fill) {
             self.resident_fill_steps += usize::from(fill);
             self.prefill_turn = false;
+            // Prefill needs both GPUs; drain any staged plain-decode group first.
+            self.drain_decode_pipeline(None, events)?;
             // An exact hit is at its fork boundary before its first
             // prefill and must fork before any suffix rows are packed.
             let exact_group_fork = self.prefix_cache.groups
@@ -8105,7 +8363,9 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         self.backend.prefill_drain()?;
         if has_decode {
             self.resident_fill_steps = 0;
-            self.rotate_decode_window();
+            if !self.backend.decode_pipeline_pending() && self.staged_decode_ids.is_empty() {
+                self.rotate_decode_window();
+            }
         }
         if has_decode && self.backend.draft_count() > 0 {
             self.prefill_turn = true;
@@ -8113,53 +8373,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         }
         if has_decode {
             self.prefill_turn = true;
-            let inputs: Vec<_> = self
-                .decoding_window()
-                .filter_map(|request| {
-                    request
-                        .decoding()
-                        .map(|decoding| (request.slot, i64::from(decoding.last_token)))
-                })
-                .collect();
-            let ids: Vec<u64> = self.decoding_window().map(|request| request.id).collect();
-            let forced: Vec<ForcedRows> = if self.header.is_some() || self.budget.is_some() {
-                self.decoding_window()
-                    .filter_map(SchedRequest::decoding)
-                    .map(|decoding| forced_rows(self.header.as_ref(), self.budget, decoding, &[]))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let next_tokens = self.backend.decode_step(&inputs, &forced)?;
-            if next_tokens.len() != ids.len() {
-                return Err(ApiError::internal(
-                    "batched backend returned the wrong token count",
-                ));
-            }
-            let mut finished = Vec::new();
-            let mut replaced = Vec::new();
-            for (id, (next, model)) in ids.into_iter().zip(next_tokens) {
-                let request = self
-                    .requests
-                    .iter_mut()
-                    .find(|request| request.id == id)
-                    .expect("decoding ids collected from requests");
-                let max_tokens = request.max_tokens;
-                let decoding = request.decoding_mut().expect("decode ids are decoding");
-                replaced.extend(model.map(|token| (id, decoding.generated, token, next)));
-                decoding.emit(next);
-                events.push(BatchEvent::Token { id, token: next });
-                let stop = self.eos_ids.contains(&i64::from(next));
-                if stop || decoding.generated >= max_tokens {
-                    finished.push((id, stop));
-                }
-            }
-            for (id, at, token, by) in replaced {
-                self.note_replaced(id, at, token, by);
-            }
-            for (id, stop) in finished {
-                self.finish(id, stop, events)?;
-            }
+            return self.step_plain_decode(events);
         }
         Ok(())
     }
@@ -8377,6 +8591,12 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             self.queued_events = events;
             drained?;
         }
+        if self.staged_decode_ids.contains(&id) {
+            let mut events = std::mem::take(&mut self.queued_events);
+            let drained = self.drain_decode_pipeline(Some(id), &mut events);
+            self.queued_events = events;
+            drained?;
+        }
         let Some(position) = self.requests.iter().position(|request| request.id == id) else {
             return Ok(());
         };
@@ -8386,7 +8606,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     }
 
     fn is_idle(&self) -> bool {
-        self.requests.is_empty()
+        self.requests.is_empty() && !self.backend.decode_pipeline_pending()
     }
 
     fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
@@ -8672,6 +8892,12 @@ pub struct FakeBatchBackend {
     /// Witness (Wave Q16): recorded `next_chunk_hint` passed to
     /// `prefill_overlapped_with_hint` on each overlapped prefill call.
     pub recorded_prefill_hints: Vec<Option<(usize, Vec<i64>)>>,
+    /// Continuous cross-step A/B plain-decode pipelining (Wave N10-D).
+    pub decode_pipeline: bool,
+    pub decode_pipeline_pending: Option<Vec<BatchDecodeInput<usize>>>,
+    pub decode_pipeline_overlaps: usize,
+    pub decode_pipeline_drains: usize,
+    pub decode_pipeline_sizes: Vec<usize>,
 }
 
 /// One request's input to a round of the fake: slot, current token, drafts.
@@ -8750,6 +8976,11 @@ impl Default for FakeBatchBackend {
             mixed_prefill_overlap_calls: 0,
             mixed_decode_overlap_calls: 0,
             recorded_prefill_hints: Vec::new(),
+            decode_pipeline: false,
+            decode_pipeline_pending: None,
+            decode_pipeline_overlaps: 0,
+            decode_pipeline_drains: 0,
+            decode_pipeline_sizes: Vec::new(),
         }
     }
 }
@@ -9091,6 +9322,11 @@ impl BatchBackend for FakeBatchBackend {
 
     fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
         self.no_staged_prefill("prefill")?;
+        if self.decode_pipeline_pending.is_some() {
+            return Err(ApiError::internal(
+                "fake backend prefill while plain-decode pipeline is pending",
+            ));
+        }
         self.prefill_calls += 1;
         if self.fail_prefill_on_call == Some(self.prefill_calls) {
             return Err(ApiError::internal("fake backend prefill failure"));
@@ -9175,6 +9411,15 @@ impl BatchBackend for FakeBatchBackend {
         {
             return Err(ApiError::internal(
                 "fake backend release of a slot whose prefill chunk is staged",
+            ));
+        }
+        if self
+            .decode_pipeline_pending
+            .as_ref()
+            .is_some_and(|pending| pending.iter().any(|input| input.slot == slot))
+        {
+            return Err(ApiError::internal(
+                "fake backend release of a slot staged in plain-decode pipeline",
             ));
         }
         self.slot_groups.remove(&slot);
@@ -9948,6 +10193,98 @@ impl BatchBackend for FakeBatchBackend {
         let outcomes = self.mtp_round_with_stop(&pending, &pending_forced, &pending_stop)?;
         Ok(slots.into_iter().zip(outcomes).collect())
     }
+
+    fn decode_pipeline_enabled(&self) -> bool {
+        self.decode_pipeline && self.mtp == 0
+    }
+
+    fn decode_pipeline_pending(&self) -> bool {
+        self.decode_pipeline_pending.is_some()
+    }
+
+    fn decode_step_pipelined(
+        &mut self,
+        inputs: &[BatchDecodeInput<Self::Slot>],
+    ) -> Result<Vec<BatchDecodeOutcome>, ApiError> {
+        self.no_staged_prefill("decode_step_pipelined")?;
+        if !self.decode_pipeline_enabled() {
+            return Err(ApiError::internal(
+                "fake backend decode_step_pipelined called while disabled",
+            ));
+        }
+        if inputs.is_empty() {
+            return Err(ApiError::internal(
+                "fake backend decode_step_pipelined requires non-empty inputs",
+            ));
+        }
+        // Validate curr slots are distinct and match their last_output.
+        let mut seen = std::collections::HashSet::new();
+        for input in inputs {
+            if !seen.insert(input.slot) {
+                return Err(ApiError::internal(
+                    "fake backend decode_step_pipelined duplicate slot",
+                ));
+            }
+            let fake = self
+                .slots
+                .get(&input.slot)
+                .ok_or_else(|| ApiError::internal("fake backend pipelined decode on released slot"))?;
+            if fake.last_output.map(i64::from) != Some(input.token) {
+                return Err(ApiError::internal(
+                    "fake backend pipelined decode input is not this slot's last output",
+                ));
+            }
+        }
+        self.decode_pipeline_sizes.push(inputs.len());
+        let prev = self.decode_pipeline_pending.take();
+        if let Some(prev) = prev {
+            for p in &prev {
+                if seen.contains(&p.slot) {
+                    return Err(ApiError::internal(
+                        "fake backend decode_step_pipelined overlapping slot with staged group",
+                    ));
+                }
+            }
+            let pairs: Vec<(usize, i64)> = prev.iter().map(|i| (i.slot, i.token)).collect();
+            let forced: Vec<ForcedRows> = prev
+                .iter()
+                .map(|i| i.forced.map_or_else(Vec::new, |t| vec![(0, t)]))
+                .collect();
+            let res = self.decode_step(&pairs, &forced)?;
+            self.decode_pipeline_overlaps += 1;
+            self.decode_pipeline_pending = Some(inputs.to_vec());
+            Ok(res
+                .into_iter()
+                .map(|(next_token, replaced)| BatchDecodeOutcome {
+                    next_token,
+                    replaced,
+                })
+                .collect())
+        } else {
+            self.decode_pipeline_pending = Some(inputs.to_vec());
+            Ok(Vec::new())
+        }
+    }
+
+    fn decode_pipeline_drain(&mut self) -> Result<Vec<BatchDecodeOutcome>, ApiError> {
+        let Some(prev) = self.decode_pipeline_pending.take() else {
+            return Ok(Vec::new());
+        };
+        let pairs: Vec<(usize, i64)> = prev.iter().map(|i| (i.slot, i.token)).collect();
+        let forced: Vec<ForcedRows> = prev
+            .iter()
+            .map(|i| i.forced.map_or_else(Vec::new, |t| vec![(0, t)]))
+            .collect();
+        let res = self.decode_step(&pairs, &forced)?;
+        self.decode_pipeline_drains += 1;
+        Ok(res
+            .into_iter()
+            .map(|(next_token, replaced)| BatchDecodeOutcome {
+                next_token,
+                replaced,
+            })
+            .collect())
+    }
 }
 
 /// Mock batched engine for `sm80-serve --mock-engine --max-batch > 1`.
@@ -10515,6 +10852,208 @@ mod tests {
                 engine.prefix_cache.entries.len()
             );
             assert_eq!(engine.capacity(), 2);
+        }
+    }
+
+    #[test]
+    fn continuous_decode_pipeline_matches_unpipelined_c16_uneven_lengths_and_rebalances() {
+        use std::collections::BTreeMap;
+
+        let run = |decode_pipeline: bool| -> (
+            BTreeMap<u64, Vec<i32>>,
+            BTreeMap<u64, bool>,
+            usize,
+            Vec<usize>,
+        ) {
+            let mut backend = FakeBatchBackend::default();
+            backend.decode_pipeline = decode_pipeline;
+            backend.slot_limit = 16;
+            let mut engine = BatchedScheduler::new(backend, 16, 8, 256, vec![i64::from(MOCK_EOS)])
+                .with_batched_prefill(true)
+                .with_thinking_budget(Some(ThinkingBudget::qwen(3, 999)));
+            for id in 1..=16u64 {
+                let prompt = vec![10 + (id as i64) * 3, 20 + (id as i64) * 5, 30 + id as i64];
+                let max_tokens = match id {
+                    1 => 1,
+                    2 => 2,
+                    3..=6 => 4,
+                    7..=10 => 7,
+                    11..=14 => 11,
+                    _ => 15,
+                };
+                let sampling = if id % 4 == 0 {
+                    Sampling {
+                        temperature: 0.8,
+                        top_k: 4,
+                        seed: 100 + id,
+                        ..Sampling::GREEDY
+                    }
+                } else {
+                    Sampling::GREEDY
+                };
+                engine
+                    .submit_request(GroupMember {
+                        id,
+                        prompt_ids: prompt,
+                        max_tokens,
+                        sampling,
+                        thinking: id % 3 == 0,
+                    })
+                    .unwrap();
+            }
+            let mut tokens: BTreeMap<u64, Vec<i32>> = BTreeMap::new();
+            let mut finished: BTreeMap<u64, bool> = BTreeMap::new();
+            let mut steps = 0usize;
+            while !engine.is_idle() {
+                let mut evs = Vec::new();
+                engine.step(&mut evs).unwrap();
+                steps += 1;
+                for ev in evs {
+                    match ev {
+                        BatchEvent::Token { id, token } => tokens.entry(id).or_default().push(token),
+                        BatchEvent::Finished { id, stop } => {
+                            finished.insert(id, stop);
+                        }
+                        BatchEvent::Failed { id, .. } => panic!("unexpected failure for {id}"),
+                    }
+                }
+                assert!(steps < 500, "scheduler did not converge");
+            }
+            assert!(!engine.backend().decode_pipeline_pending());
+            assert_eq!(engine.backend().live_slots(), 0);
+            assert_eq!(engine.capacity(), 16);
+            (
+                tokens,
+                finished,
+                engine.backend().decode_pipeline_overlaps,
+                engine.backend().decode_pipeline_sizes.clone(),
+            )
+        };
+
+        let (ref_tokens, ref_finished, ref_overlaps, _) = run(false);
+        let (pipe_tokens, pipe_finished, pipe_overlaps, pipe_sizes) = run(true);
+        assert_eq!(ref_overlaps, 0);
+        assert!(pipe_overlaps >= 8, "expected steady-state overlaps, saw {pipe_overlaps}");
+        // After request 1 finishes on prefill (max_tokens=1), 15 decoders split cleanly 7+8!
+        assert!(
+            matches!(pipe_sizes.as_slice(), [7, 8, ..] | [8, 7, ..]),
+            "expected balanced initial A/B split, got {pipe_sizes:?}"
+        );
+        assert_eq!(pipe_tokens, ref_tokens);
+        assert_eq!(pipe_finished, ref_finished);
+    }
+
+    #[test]
+    fn continuous_decode_pipeline_cancel_staged_vs_unstaged_and_mid_decode_prefill() {
+        use std::collections::BTreeMap;
+
+        let mut backend = FakeBatchBackend::default();
+        backend.decode_pipeline = true;
+        backend.slot_limit = 16;
+        let mut engine =
+            BatchedScheduler::new(backend, 16, 4, 256, vec![i64::from(MOCK_EOS)])
+                .with_batched_prefill(true);
+        for id in 1..=8u64 {
+            engine.submit(id, vec![10 + id as i64, 20 + id as i64], 8).unwrap();
+        }
+        // Step 1: prefill all 8 requests.
+        let mut tokens: BTreeMap<u64, Vec<i32>> = BTreeMap::new();
+        let mut finished: BTreeMap<u64, bool> = BTreeMap::new();
+        let mut apply = |evs: Vec<BatchEvent>| {
+            for ev in evs {
+                match ev {
+                    BatchEvent::Token { id, token } => tokens.entry(id).or_default().push(token),
+                    BatchEvent::Finished { id, stop } => {
+                        finished.insert(id, stop);
+                    }
+                    BatchEvent::Failed { id, .. } => panic!("unexpected failure for {id}"),
+                }
+            }
+        };
+        let mut evs = Vec::new();
+        engine.step(&mut evs).unwrap();
+        apply(evs);
+        // Step 2: opening fill stages 4 requests (Group A: ids 1..=4).
+        let mut evs = Vec::new();
+        engine.step(&mut evs).unwrap();
+        assert!(evs.is_empty());
+        assert!(engine.backend().decode_pipeline_pending());
+        assert_eq!(engine.backend().decode_pipeline_drains, 0);
+
+        // Cancel an UNSTAGED request (id 8): must NOT drain the staged group!
+        engine.cancel(8).unwrap();
+        assert!(engine.backend().decode_pipeline_pending());
+        assert_eq!(engine.backend().decode_pipeline_drains, 0);
+
+        // Cancel a STAGED request (id 2): MUST drain the staged group and queue peers' tokens!
+        engine.cancel(2).unwrap();
+        assert!(!engine.backend().decode_pipeline_pending());
+        assert_eq!(engine.backend().decode_pipeline_drains, 1);
+
+        // Run one fill + one overlap step so a group is staged again, then submit a new prefill!
+        let mut evs = Vec::new();
+        engine.step(&mut evs).unwrap();
+        apply(evs);
+        assert!(engine.backend().decode_pipeline_pending());
+        let drains_before_prefill = engine.backend().decode_pipeline_drains;
+
+        // Mid-decode prefill arrives (id 99): next step must drain the staged decode group first!
+        engine.submit(99, vec![50, 51, 52, 53, 54, 55], 6).unwrap();
+        let mut evs = Vec::new();
+        engine.step(&mut evs).unwrap();
+        apply(evs);
+        assert!(!engine.backend().decode_pipeline_pending());
+        assert_eq!(
+            engine.backend().decode_pipeline_drains,
+            drains_before_prefill + 1
+        );
+
+        // Run all remaining requests to completion.
+        while !engine.is_idle() {
+            let mut evs = Vec::new();
+            engine.step(&mut evs).unwrap();
+            apply(evs);
+        }
+        assert!(!engine.backend().decode_pipeline_pending());
+        assert_eq!(engine.backend().live_slots(), 0);
+        assert!(!finished.contains_key(&2));
+        assert!(!finished.contains_key(&8));
+
+        // Verify every surviving request + late request 99 matches unpipelined reference exactly!
+        let mut ref_engine = BatchedScheduler::new(
+            FakeBatchBackend::default(),
+            16,
+            4,
+            256,
+            vec![i64::from(MOCK_EOS)],
+        )
+        .with_batched_prefill(true);
+        for id in [1u64, 3, 4, 5, 6, 7] {
+            ref_engine
+                .submit(id, vec![10 + id as i64, 20 + id as i64], 8)
+                .unwrap();
+        }
+        ref_engine
+            .submit(99, vec![50, 51, 52, 53, 54, 55], 6)
+            .unwrap();
+        let mut ref_tokens: BTreeMap<u64, Vec<i32>> = BTreeMap::new();
+        let mut ref_finished: BTreeMap<u64, bool> = BTreeMap::new();
+        while !ref_engine.is_idle() {
+            let mut evs = Vec::new();
+            ref_engine.step(&mut evs).unwrap();
+            for ev in evs {
+                match ev {
+                    BatchEvent::Token { id, token } => ref_tokens.entry(id).or_default().push(token),
+                    BatchEvent::Finished { id, stop } => {
+                        ref_finished.insert(id, stop);
+                    }
+                    BatchEvent::Failed { id, .. } => panic!("unexpected failure for {id}"),
+                }
+            }
+        }
+        assert_eq!(finished, ref_finished);
+        for (&id, expected) in &ref_tokens {
+            assert_eq!(tokens.get(&id), Some(expected), "request {id} mismatch");
         }
     }
 }

@@ -46,6 +46,24 @@ impl DflyModel {
         })
     }
 
+    pub fn load_ranges_verified(
+        package: &Path,
+        manifest_sha256: &str,
+        checkpoint: &Path,
+        embed_sha256: &crate::execution_package::Sha256,
+        head_sha256: Option<&crate::execution_package::Sha256>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            weights: weights::DraftWeights::load_ranges_verified(
+                package,
+                manifest_sha256,
+                checkpoint,
+                embed_sha256,
+                head_sha256,
+            )?,
+        })
+    }
+
     fn math<'a>(
         &self,
         state: &Boundary,

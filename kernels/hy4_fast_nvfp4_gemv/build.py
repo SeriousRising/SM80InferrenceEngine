@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 from tools._cuda_test_common import parse_ptxas_v, verify_ptxas
 
 DEFAULT_OUT = ROOT / ".local" / "hillclimb-hy4" / "hy4_fast_nvfp4_gemv"
+LOCAL_NVCC = ROOT / ".local" / "hillclimb-hy4" / "q1-expand-kv-v1" / "toolkit" / "bin" / "nvcc"
 NATIVE_GRID = "(M,B,N)"
 MAX_REGISTERS = 64
 
@@ -30,6 +31,22 @@ NVFP4_MOE_GATE_UP_SWIGLU_FAST = "hy4_nvfp4_moe_gate_up_swiglu_fast"
 NVFP4_GROUP_EXPERTS_FAST = "hy4_nvfp4_group_experts_fast"
 NVFP4_MOE_GROUPED_GATE_UP_SWIGLU_FAST = "hy4_nvfp4_moe_grouped_gate_up_swiglu_fast"
 NVFP4_MOE_GROUPED_GEMV_FAST = "hy4_nvfp4_moe_grouped_gemv_fast"
+NVFP4_MOE_GATE_UP_SWIGLU_SORTED_FAST = "hy4_nvfp4_moe_gate_up_swiglu_sorted_fast"
+NVFP4_MOE_GEMV_SORTED_FAST = "hy4_nvfp4_moe_gemv_sorted_fast"
+NVFP4_MOE_DOWN_KSPLIT2_FAST = "hy4_nvfp4_moe_down_ksplit2_fast"
+NVFP4_F32_TO_BF16_ZERO_FAST = "hy4_nvfp4_f32_to_bf16_zero_fast"
+NVFP4_MOE_DOWN_KSPLIT2_DET_FAST = "hy4_nvfp4_moe_down_ksplit2_det_fast"
+NVFP4_DOWN_KSPLIT2_REDUCE_FAST = "hy4_nvfp4_down_ksplit2_reduce_fast"
+NVFP4_MOE_GROUPED_GATE_UP_SWIGLU_TC_FAST = "hy4_nvfp4_moe_grouped_gate_up_swiglu_tc_fast"
+NVFP4_MOE_GROUPED_GEMV_TC_FAST = "hy4_nvfp4_moe_grouped_gemv_tc_fast"
+NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_FAST = "hy4_nvfp4_moe_gate_up_swiglu_tc_m1_fast"
+NVFP4_MOE_DOWN_KSPLIT2_DET_TC_FAST = "hy4_nvfp4_moe_down_ksplit2_det_tc_fast"
+NVFP4_MOE_GATE_UP_SWIGLU_HFMA2_M1_FAST = "hy4_nvfp4_moe_gate_up_swiglu_hfma2_m1_fast"
+NVFP4_MOE_DOWN_KSPLIT2_DET_V2_M1_FAST = "hy4_nvfp4_moe_down_ksplit2_det_v2_m1_fast"
+NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_V2_FAST = "hy4_nvfp4_moe_gate_up_swiglu_tc_m1_v2_fast"
+NVFP4_MOE_DOWN_KSPLIT2_DET_TC_V2_FAST = "hy4_nvfp4_moe_down_ksplit2_det_tc_v2_fast"
+NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_W48_FAST = "hy4_nvfp4_moe_gate_up_swiglu_tc_m1_w48_fast"
+NVFP4_MOE_DOWN_KSPLIT2_DET_TC_1WAVE_FAST = "hy4_nvfp4_moe_down_ksplit2_det_tc_1wave_fast"
 
 LDG128_ENTRIES: frozenset[str] = frozenset(
     {
@@ -37,6 +54,38 @@ LDG128_ENTRIES: frozenset[str] = frozenset(
         NVFP4_MOE_GATE_UP_SWIGLU_FAST,
         NVFP4_MOE_GROUPED_GATE_UP_SWIGLU_FAST,
         NVFP4_MOE_GROUPED_GEMV_FAST,
+        NVFP4_MOE_GATE_UP_SWIGLU_SORTED_FAST,
+        NVFP4_MOE_GEMV_SORTED_FAST,
+        NVFP4_MOE_DOWN_KSPLIT2_FAST,
+        NVFP4_MOE_DOWN_KSPLIT2_DET_FAST,
+        NVFP4_MOE_GROUPED_GATE_UP_SWIGLU_TC_FAST,
+        NVFP4_MOE_GROUPED_GEMV_TC_FAST,
+        NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_FAST,
+        NVFP4_MOE_DOWN_KSPLIT2_DET_TC_FAST,
+        NVFP4_MOE_GATE_UP_SWIGLU_HFMA2_M1_FAST,
+        NVFP4_MOE_DOWN_KSPLIT2_DET_V2_M1_FAST,
+        NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_W48_FAST,
+        NVFP4_MOE_DOWN_KSPLIT2_DET_TC_1WAVE_FAST,
+    }
+)
+
+LDGSTS128_ENTRIES: frozenset[str] = frozenset(
+    {
+        NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_V2_FAST,
+        NVFP4_MOE_DOWN_KSPLIT2_DET_TC_V2_FAST,
+    }
+)
+
+HMMA_ENTRIES: frozenset[str] = frozenset(
+    {
+        NVFP4_MOE_GROUPED_GATE_UP_SWIGLU_TC_FAST,
+        NVFP4_MOE_GROUPED_GEMV_TC_FAST,
+        NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_FAST,
+        NVFP4_MOE_DOWN_KSPLIT2_DET_TC_FAST,
+        NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_V2_FAST,
+        NVFP4_MOE_DOWN_KSPLIT2_DET_TC_V2_FAST,
+        NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_W48_FAST,
+        NVFP4_MOE_DOWN_KSPLIT2_DET_TC_1WAVE_FAST,
     }
 )
 
@@ -149,6 +198,345 @@ ENTRIES: dict[str, tuple[list[tuple[str, str]], int, int, int, str, dict[str, in
             "RAW_E4M3_SCALES": 1,
         },
     ),
+    NVFP4_MOE_GATE_UP_SWIGLU_SORTED_FAST: (
+        _parse_args(
+            "a:*bf16 w_gate:*u8 s_gate:*u8 g_gate:*fp32 "
+            "w_up:*u8 s_up:*u8 g_up:*fp32 ids:*i32 sorted_pairs:*i32 out:*bf16 pairs:i32"
+        ),
+        4,
+        0,
+        1,
+        "(24, pairs, 1)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "WARPS": 4,
+            "SWIGLU_CAP_LIMIT": 10,
+            "RAW_E4M3_SCALES": 1,
+            "SORTED_L2": 1,
+        },
+    ),
+    NVFP4_MOE_GEMV_SORTED_FAST: (
+        _parse_args(
+            "a:*bf16 w:*u8 scales:*u8 global_scale:*fp32 ids:*i32 sorted_pairs:*i32 "
+            "out:*bf16 pairs:i32 top_k:i32"
+        ),
+        4,
+        0,
+        1,
+        "(24, pairs, 1)",
+        {
+            "LATENT": 1536,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "WARPS": 4,
+            "RAW_E4M3_SCALES": 1,
+            "SORTED_L2": 1,
+        },
+    ),
+    NVFP4_MOE_DOWN_KSPLIT2_FAST: (
+        _parse_args(
+            "a:*bf16 w:*u8 scales:*u8 global_scale:*fp32 ids:*i32 weights:*fp32 "
+            "out_f32:*fp32 pairs:i32"
+        ),
+        4,
+        0,
+        1,
+        "(24, pairs, 2)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "K_SPLITS": 2,
+            "WARPS": 4,
+            "STREAMING_CS": 1,
+            "RAW_E4M3_SCALES": 1,
+        },
+    ),
+    NVFP4_F32_TO_BF16_ZERO_FAST: (
+        _parse_args("in_f32:*fp32 out_bf16:*bf16 count:i32"),
+        4,
+        0,
+        1,
+        "(cdiv(count, 512), 1, 1)",
+        {
+            "ELEMS_PER_CTA": 512,
+            "WARPS": 4,
+        },
+    ),
+    NVFP4_MOE_DOWN_KSPLIT2_DET_FAST: (
+        _parse_args(
+            "a:*bf16 w:*u8 scales:*u8 global_scale:*fp32 ids:*i32 out_partial:*fp32 pairs:i32"
+        ),
+        4,
+        0,
+        1,
+        "(24, pairs, 2)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "K_SPLITS": 2,
+            "WARPS": 4,
+            "STREAMING_CS": 1,
+            "DETERMINISTIC": 1,
+            "RAW_E4M3_SCALES": 1,
+        },
+    ),
+    NVFP4_DOWN_KSPLIT2_REDUCE_FAST: (
+        _parse_args("out_partial:*fp32 weights:*fp32 out:*bf16 rows:i32"),
+        8,
+        0,
+        1,
+        "(cdiv(rows * 1536, 256), 1, 1)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "K_SPLITS": 2,
+            "WARPS": 8,
+            "DETERMINISTIC": 1,
+        },
+    ),
+    NVFP4_MOE_GROUPED_GATE_UP_SWIGLU_TC_FAST: (
+        _parse_args(
+            "a:*bf16 w_gate:*u8 s_gate:*u8 g_gate:*fp32 "
+            "w_up:*u8 s_up:*u8 g_up:*fp32 "
+            "unique_experts:*i32 group_offsets:*i32 group_pairs:*i32 num_unique:*i32 out:*bf16"
+        ),
+        4,
+        0,
+        1,
+        "(24, max_groups, 1)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "WARPS": 4,
+            "MAX_GROUP_SIZE": 8,
+            "SWIGLU_CAP_LIMIT": 10,
+            "RAW_E4M3_SCALES": 1,
+            "TENSOR_CORE": 1,
+            "MMA_M": 16,
+            "MMA_N": 8,
+            "MMA_K": 16,
+        },
+    ),
+    NVFP4_MOE_GROUPED_GEMV_TC_FAST: (
+        _parse_args(
+            "a:*bf16 w:*u8 scales:*u8 global_scale:*fp32 "
+            "unique_experts:*i32 group_offsets:*i32 group_pairs:*i32 num_unique:*i32 out:*bf16"
+        ),
+        4,
+        0,
+        1,
+        "(24, max_groups, 1)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 1,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "WARPS": 4,
+            "MAX_GROUP_SIZE": 8,
+            "RAW_E4M3_SCALES": 1,
+            "TENSOR_CORE": 1,
+            "MMA_M": 16,
+            "MMA_N": 8,
+            "MMA_K": 16,
+        },
+    ),
+    NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_FAST: (
+        _parse_args(
+            "a:*bf16 w_gate:*u8 s_gate:*u8 g_gate:*fp32 "
+            "w_up:*u8 s_up:*u8 g_up:*fp32 ids:*i32 out:*bf16 pairs:i32"
+        ),
+        4,
+        0,
+        1,
+        "(24, pairs, 1)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "WARPS": 4,
+            "SWIGLU_CAP_LIMIT": 10,
+            "STREAMING_CS": 1,
+            "RAW_E4M3_SCALES": 1,
+            "TENSOR_CORE": 1,
+            "MMA_M": 16,
+            "MMA_N": 8,
+            "MMA_K": 16,
+        },
+    ),
+    NVFP4_MOE_DOWN_KSPLIT2_DET_TC_FAST: (
+        _parse_args(
+            "a:*bf16 w:*u8 scales:*u8 global_scale:*fp32 ids:*i32 out_partial:*fp32 pairs:i32"
+        ),
+        4,
+        0,
+        1,
+        "(24, pairs, 2)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "K_SPLITS": 2,
+            "WARPS": 4,
+            "STREAMING_CS": 1,
+            "DETERMINISTIC": 1,
+            "RAW_E4M3_SCALES": 1,
+            "TENSOR_CORE": 1,
+            "MMA_M": 16,
+            "MMA_N": 8,
+            "MMA_K": 16,
+        },
+    ),
+    NVFP4_MOE_GATE_UP_SWIGLU_HFMA2_M1_FAST: (
+        _parse_args(
+            "a:*bf16 w_gate:*u8 s_gate:*u8 g_gate:*fp32 "
+            "w_up:*u8 s_up:*u8 g_up:*fp32 ids:*i32 out:*bf16 pairs:i32"
+        ),
+        4,
+        0,
+        1,
+        "(24, pairs, 1)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "WARPS": 4,
+            "SWIGLU_CAP_LIMIT": 10,
+            "STREAMING_CS": 1,
+            "RAW_E4M3_SCALES": 1,
+            "FUSED_BF16_SCALE": 1,
+            "ZERO_SMEM_A": 1,
+        },
+    ),
+    NVFP4_MOE_DOWN_KSPLIT2_DET_V2_M1_FAST: (
+        _parse_args(
+            "a:*bf16 w:*u8 scales:*u8 global_scale:*fp32 ids:*i32 out_partial:*fp32 pairs:i32"
+        ),
+        4,
+        0,
+        1,
+        "(24, pairs, 2)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "K_SPLITS": 2,
+            "WARPS": 4,
+            "STREAMING_CS": 1,
+            "DETERMINISTIC": 1,
+            "RAW_E4M3_SCALES": 1,
+            "FUSED_BF16_SCALE": 1,
+            "ZERO_SMEM_A": 1,
+        },
+    ),
+    NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_V2_FAST: (
+        _parse_args(
+            "a:*bf16 w_gate:*u8 s_gate:*u8 g_gate:*fp32 "
+            "w_up:*u8 s_up:*u8 g_up:*fp32 ids:*i32 out:*bf16 pairs:i32"
+        ),
+        4,
+        0,
+        3,
+        "(24, pairs, 1)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "WARPS": 4,
+            "SWIGLU_CAP_LIMIT": 10,
+            "CP_ASYNC_STAGES": 3,
+            "RAW_E4M3_SCALES": 1,
+            "TENSOR_CORE": 1,
+            "MMA_M": 16,
+            "MMA_N": 8,
+            "MMA_K": 16,
+        },
+    ),
+    NVFP4_MOE_DOWN_KSPLIT2_DET_TC_V2_FAST: (
+        _parse_args(
+            "a:*bf16 w:*u8 scales:*u8 global_scale:*fp32 ids:*i32 out_partial:*fp32 pairs:i32"
+        ),
+        4,
+        0,
+        3,
+        "(24, pairs, 2)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "K_SPLITS": 2,
+            "WARPS": 4,
+            "CP_ASYNC_STAGES": 3,
+            "DETERMINISTIC": 1,
+            "RAW_E4M3_SCALES": 1,
+            "TENSOR_CORE": 1,
+            "MMA_M": 16,
+            "MMA_N": 8,
+            "MMA_K": 16,
+        },
+    ),
+    NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_W48_FAST: (
+        _parse_args(
+            "a:*bf16 w_gate:*u8 s_gate:*u8 g_gate:*fp32 "
+            "w_up:*u8 s_up:*u8 g_up:*fp32 ids:*i32 out:*bf16 pairs:i32"
+        ),
+        4,
+        0,
+        1,
+        "(48, pairs, 1)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 32,
+            "K_TILE": 16,
+            "WARPS": 4,
+            "SWIGLU_CAP_LIMIT": 10,
+            "STREAMING_CS": 1,
+            "RAW_E4M3_SCALES": 1,
+            "TENSOR_CORE": 1,
+            "MMA_M": 16,
+            "MMA_N": 8,
+            "MMA_K": 16,
+        },
+    ),
+    NVFP4_MOE_DOWN_KSPLIT2_DET_TC_1WAVE_FAST: (
+        _parse_args(
+            "a:*bf16 w:*u8 scales:*u8 global_scale:*fp32 ids:*i32 out_partial:*fp32 pairs:i32"
+        ),
+        4,
+        0,
+        1,
+        "(24, pairs, 2)",
+        {
+            "LATENT": 1536,
+            "TOP_K": 16,
+            "N_TILE": 64,
+            "K_TILE": 16,
+            "K_SPLITS": 2,
+            "WARPS": 4,
+            "STREAMING_CS": 1,
+            "DETERMINISTIC": 1,
+            "RAW_E4M3_SCALES": 1,
+            "TENSOR_CORE": 1,
+            "MMA_M": 16,
+            "MMA_N": 8,
+            "MMA_K": 16,
+        },
+    ),
 }
 
 UNITS = (
@@ -164,7 +552,11 @@ ALL_ENTRIES = dict(ENTRIES)
 
 
 def resolve_tool(
-    explicit: str | None, env_var: str, name: str, sibling_of: str | None = None
+    explicit: str | None,
+    env_var: str,
+    name: str,
+    sibling_of: str | None = None,
+    fallback: Path | None = None,
 ) -> str | None:
     if explicit:
         candidate = Path(explicit)
@@ -184,7 +576,12 @@ def resolve_tool(
         found = shutil.which(os.environ[env_var])
         if found:
             return found
-    return shutil.which(name)
+    found = shutil.which(name)
+    if found:
+        return found
+    if fallback and fallback.is_file():
+        return str(fallback)
+    return None
 
 
 def audit_cubin_resources(
@@ -227,8 +624,13 @@ def audit_cubin_resources(
     return functions
 
 
+_LDG128_RE = re.compile(r"\bLDG\.E(?:\.[A-Z0-9]+)*\.128\b")
+_LDGSTS128_RE = re.compile(r"\bLDGSTS\.E(?:\.[A-Z0-9]+)*\.128\b")
+_HMMA_BF16_RE = re.compile(r"\bHMMA\.16816\.F32\.BF16\b")
+
+
 def verify_ldg128_sass(cubin_path: Path, cuobjdump: str, expected_names: set[str]) -> dict[str, int]:
-    """Verify every kernel in the cubin emits vectorized LDG.E.128 weight loads."""
+    """Verify every kernel in the cubin emits vectorized LDG.E(.EF).128 weight loads."""
     sass = subprocess.check_output([cuobjdump, "--dump-sass", str(cubin_path)], text=True)
     counts: dict[str, int] = {}
     current: str | None = None
@@ -238,11 +640,49 @@ def verify_ldg128_sass(cubin_path: Path, cuobjdump: str, expected_names: set[str
             current = m.group(1)
             counts.setdefault(current, 0)
             continue
-        if current is not None and "LDG.E.128" in line:
+        if current is not None and _LDG128_RE.search(line):
             counts[current] += 1
     for name in expected_names:
         if counts.get(name, 0) == 0:
-            raise RuntimeError(f"{cubin_path}: {name} did not emit LDG.E.128 in SM80 SASS")
+            raise RuntimeError(f"{cubin_path}: {name} did not emit LDG.E(.EF).128 in SM80 SASS")
+    return counts
+
+
+def verify_ldgsts128_sass(cubin_path: Path, cuobjdump: str, expected_names: set[str]) -> dict[str, int]:
+    """Verify every cp.async kernel emits SM80 LDGSTS.E(.BYPASS).128 instructions."""
+    sass = subprocess.check_output([cuobjdump, "--dump-sass", str(cubin_path)], text=True)
+    counts: dict[str, int] = {}
+    current: str | None = None
+    for line in sass.splitlines():
+        m = re.match(r"^\s*Function\s*:\s*(\S+)", line)
+        if m:
+            current = m.group(1)
+            counts.setdefault(current, 0)
+            continue
+        if current is not None and _LDGSTS128_RE.search(line):
+            counts[current] += 1
+    for name in expected_names:
+        if counts.get(name, 0) == 0:
+            raise RuntimeError(f"{cubin_path}: {name} did not emit LDGSTS.E(.BYPASS).128 in SM80 SASS")
+    return counts
+
+
+def verify_hmma_sass(cubin_path: Path, cuobjdump: str, expected_names: set[str]) -> dict[str, int]:
+    """Verify every Tensor-Core kernel emits SM80 HMMA.16816.F32.BF16 instructions."""
+    sass = subprocess.check_output([cuobjdump, "--dump-sass", str(cubin_path)], text=True)
+    counts: dict[str, int] = {}
+    current: str | None = None
+    for line in sass.splitlines():
+        m = re.match(r"^\s*Function\s*:\s*(\S+)", line)
+        if m:
+            current = m.group(1)
+            counts.setdefault(current, 0)
+            continue
+        if current is not None and _HMMA_BF16_RE.search(line):
+            counts[current] += 1
+    for name in expected_names:
+        if counts.get(name, 0) == 0:
+            raise RuntimeError(f"{cubin_path}: {name} did not emit HMMA.16816.F32.BF16 in SM80 SASS")
     return counts
 
 
@@ -296,7 +736,7 @@ def build_hy4_fast_nvfp4_gemv(
     nvcc: str | None = None,
     cuobjdump: str | None = None,
 ) -> dict:
-    nvcc_cmd = resolve_tool(nvcc, "NVCC", "nvcc")
+    nvcc_cmd = resolve_tool(nvcc, "NVCC", "nvcc", fallback=LOCAL_NVCC)
     if not nvcc_cmd:
         raise RuntimeError("set NVCC or pass --nvcc with the path to an offline CUDA toolkit")
     cuobjdump_cmd = resolve_tool(cuobjdump, "CUOBJDUMP", "cuobjdump", sibling_of=nvcc_cmd)
@@ -350,6 +790,12 @@ def build_hy4_fast_nvfp4_gemv(
             ldg128_targets = set(entries) & LDG128_ENTRIES
             if ldg128_targets:
                 verify_ldg128_sass(image, cuobjdump_cmd, ldg128_targets)
+            ldgsts128_targets = set(entries) & LDGSTS128_ENTRIES
+            if ldgsts128_targets:
+                verify_ldgsts128_sass(image, cuobjdump_cmd, ldgsts128_targets)
+            hmma_targets = set(entries) & HMMA_ENTRIES
+            if hmma_targets:
+                verify_hmma_sass(image, cuobjdump_cmd, hmma_targets)
             digest = hashlib.sha256(image.read_bytes()).hexdigest()
             filename = f"{stem}-{digest[:16]}.cubin"
             staged_files.append((image, filename))

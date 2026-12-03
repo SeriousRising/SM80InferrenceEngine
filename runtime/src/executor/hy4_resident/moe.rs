@@ -31,7 +31,7 @@ const L: usize = 1536;
 const E: usize = 512;
 const TOP: usize = 16;
 const MAX_CHUNK: usize = 96;
-const FAST_MAX_CHUNK: usize = 512;
+const FAST_MAX_CHUNK: usize = 2048;
 const LOAD_EXPERTS: usize = 8;
 const CODE_BYTES: usize = L * L / 2;
 const SCALE_BYTES: usize = L * L / 16;
@@ -41,6 +41,7 @@ const READER_STACK_BYTES: usize = 256 * 1024;
 const MARLIN_SHARED: u32 = 48 * 1024;
 const MARLIN_TMP: usize = 16 * 128;
 const FAST_MARLIN_TMP: usize = 32 * 256;
+const FAST_MARLIN_TMP_M64: usize = 64 * 256;
 type Checked<T> = Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Copy)]
@@ -1191,14 +1192,71 @@ pub(super) struct MoeWorkspace<'ctx> {
     gate: DeviceBuffer<'ctx, u16>,
     up: DeviceBuffer<'ctx, u16>,
     tmp: DeviceBuffer<'ctx, f32>,
+    down_f32: DeviceBuffer<'ctx, f32>,
+    #[allow(dead_code)]
+    pub(super) down_partial: DeviceBuffer<'ctx, f32>,
     locks: DeviceBuffer<'ctx, i32>,
     complete: SyncEvent<'ctx>,
     routing_union: Option<Box<[bool; E]>>,
     route_host: Option<PinnedBuffer<'ctx, i32>>,
 }
 
+const GROUPED_NVFP4_MAX_ROWS: usize = 64;
+
 fn align_capacity(pairs: usize, block_size: usize) -> usize {
     pairs + (block_size - 1) * E.min(pairs)
+}
+
+/// Sizes fast MoE workspace strictly for `max_rows.min(FAST_MAX_CHUNK)` so
+/// `--prefill-chunk 512` and `1024` use `block_size=32` (`FAST_MARLIN_TMP`)
+/// while `chunk=2048` fits `block_size=64` (`FAST_MARLIN_TMP_M64`).
+fn moe_workspace_sizing(max_rows: usize, fast: bool) -> (usize, usize, usize, usize) {
+    let cap = if fast { FAST_MAX_CHUNK } else { MAX_CHUNK };
+    let m = max_rows.min(cap);
+    let align_bs = if fast {
+        if m >= 2048 { 64 } else { 32 }
+    } else {
+        8
+    };
+    let tmp_per_cta = if fast {
+        if m >= 2048 { FAST_MARLIN_TMP_M64 } else { FAST_MARLIN_TMP }
+    } else {
+        MARLIN_TMP
+    };
+    (cap, m, align_bs, tmp_per_cta)
+}
+
+fn select_fast_block_size(m: usize, supports_b32: bool, has_m64: bool) -> usize {
+    if !supports_b32 {
+        return 8;
+    }
+    if m >= 2048 {
+        if has_m64 { 64 } else { 32 }
+    } else if m >= 512 {
+        32
+    } else if m >= 128 {
+        16
+    } else {
+        8
+    }
+}
+
+fn grouped_nvfp4_max_groups(pairs: usize) -> usize {
+    (E + pairs / 8).min(pairs)
+}
+
+fn use_grouped_nvfp4_gemv(
+    m: usize,
+    pairs: usize,
+    has_grouped: bool,
+    sorted_len: usize,
+    blocks_len: usize,
+) -> bool {
+    let max_groups = grouped_nvfp4_max_groups(pairs);
+    (2..=GROUPED_NVFP4_MAX_ROWS).contains(&m)
+        && has_grouped
+        && sorted_len >= max_groups + pairs
+        && blocks_len >= max_groups + 1
 }
 
 impl<'ctx> MoeWorkspace<'ctx> {
@@ -1221,14 +1279,18 @@ impl<'ctx> MoeWorkspace<'ctx> {
     }
 
     pub(super) fn device_bytes_for(max_rows: usize, sms: usize, fast: bool) -> usize {
-        let cap = if fast { FAST_MAX_CHUNK } else { MAX_CHUNK };
-        let m = max_rows.min(cap);
+        let (_, m, align_bs, tmp_per_cta) = moe_workspace_sizing(max_rows, fast);
         let pairs = m * TOP;
-        let align_bs = if fast { 32 } else { 8 };
         let padded = align_capacity(pairs, align_bs);
-        let tmp_per_cta = if fast { FAST_MARLIN_TMP } else { MARLIN_TMP };
         2 * (3 * m * L + 2 * pairs * L)
-            + 4 * (m * E + 2 * pairs + padded + padded.div_ceil(8) + 1 + sms * 2 * (1 + tmp_per_cta))
+            + 4 * (m * E
+                + 2 * pairs
+                + padded
+                + padded.div_ceil(8)
+                + 1
+                + L
+                + 2 * TOP * L
+                + sms * 2 * (1 + tmp_per_cta))
     }
 
     #[cfg(test)]
@@ -1241,18 +1303,20 @@ impl<'ctx> MoeWorkspace<'ctx> {
             if max_rows == 0 {
                 return Err("Hy4 MoE needs at least one row".into());
             }
-            let cap = if fast { FAST_MAX_CHUNK } else { MAX_CHUNK };
-            let m = max_rows.min(cap);
+            let (cap, m, align_bs, tmp_per_cta) = moe_workspace_sizing(max_rows, fast);
             let pairs = m * TOP;
-            let align_bs = if fast { 32 } else { 8 };
             let padded = align_capacity(pairs, align_bs);
-            let tmp_per_cta = if fast { FAST_MARLIN_TMP } else { MARLIN_TMP };
             let ctas = 2 * usize::try_from(ctx.multi_processor_count()?)?;
             let locks = ctx.allocate(ctas)?;
             // CUDA allocations have unspecified initial contents. Split-K barriers start at zero.
             let zero = ctx.allocate_pinned::<i32>(ctas)?;
             startup::h2d("h2d_existing_sync", locks.byte_len(), || {
                 ctx.stream()?.copy_from_host(&zero, &locks)
+            })?;
+            let down_f32 = ctx.allocate::<f32>(L)?;
+            let zero_f32 = ctx.allocate_pinned::<f32>(L)?;
+            startup::h2d("h2d_existing_sync", down_f32.byte_len(), || {
+                ctx.stream()?.copy_from_host(&zero_f32, &down_f32)
             })?;
             Ok(Self {
                 max_rows,
@@ -1270,6 +1334,8 @@ impl<'ctx> MoeWorkspace<'ctx> {
                 gate: ctx.allocate(pairs * L)?,
                 up: ctx.allocate(pairs * L)?,
                 tmp: ctx.allocate(ctas * tmp_per_cta)?,
+                down_f32,
+                down_partial: ctx.allocate(2 * TOP * L)?,
                 locks,
                 complete: ctx.sync_event()?,
                 routing_union: None,
@@ -1433,14 +1499,15 @@ impl<'ctx> MoeLayer<'ctx> {
         logical_rows: usize,
         router_only: bool,
         fast_ctx: Option<FastMoeCtx<'_, 'ctx>>,
-    ) -> Checked<()> {
+    ) -> Checked<bool> {
         let r = m as u32;
+        let mut shared_swiglu_fused = false;
         if !kernels.fidelity
             && !router_only
             && let Some((blas, blas_ws, fast)) = fast_ctx
         {
             if m <= 24 && fast.has_fast_gemv() {
-                fast.moe_input_gemv(
+                shared_swiglu_fused = fast.moe_input_gemv(
                     stream,
                     x.as_arg_at(first * H)?,
                     &self.pre,
@@ -1518,6 +1585,20 @@ impl<'ctx> MoeLayer<'ctx> {
                 if kernels.fidelity { &args } else { &args[..10] },
             )?;
         }
+        if !kernels.fidelity
+            && let Some((_, _, fast)) = fast_ctx
+            && let Some(res) = fast.try_router_top16(
+                stream,
+                &ws.logits,
+                &self.bias,
+                &ws.ids,
+                &ws.weights,
+                m,
+            )
+        {
+            res?;
+            return Ok(shared_swiglu_fused);
+        }
         kernels.launch(
             stream,
             kernels.route_op(),
@@ -1528,7 +1609,8 @@ impl<'ctx> MoeLayer<'ctx> {
                 ws.ids.as_arg(),
                 ws.weights.as_arg(),
             ],
-        )
+        )?;
+        Ok(shared_swiglu_fused)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1585,6 +1667,11 @@ impl<'ctx> MoeLayer<'ctx> {
             .map(|_| ())
     }
 
+    pub(super) fn output_norm(&self) -> &DeviceBuffer<'ctx, u16> {
+        &self.norm
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_with_expert(
         &self,
@@ -1606,6 +1693,39 @@ impl<'ctx> MoeLayer<'ctx> {
             rows,
             ordered_expert,
             fast_ctx,
+            false,
+            |_, _, _, _| Ok(()),
+        )
+        .map(|(dispatches, _)| dispatches)
+    }
+
+    /// Runs the routed+shared FFN and, when `defer_output_norm` is `true` and the fast
+    /// `m <= 24` single-chunk output path executes, skips the trailing `output_norm` launch
+    /// and returns `(expert_dispatches, true)` so the caller can fuse `self.output_norm()`
+    /// directly into the subsequent iHC post (+ next pre) kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_with_expert_defer_norm(
+        &self,
+        stream: &Stream<'ctx>,
+        kernels: &MoeKernels<'ctx>,
+        workspace: &mut MoeWorkspace<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        rows: usize,
+        ordered_expert: Option<super::ordered_expert_prefill::ExpertProjection<'_, 'ctx>>,
+        fast_ctx: Option<FastMoeCtx<'_, 'ctx>>,
+        defer_output_norm: bool,
+    ) -> Result<(usize, bool), String> {
+        self.forward_observed::<false>(
+            stream,
+            kernels,
+            workspace,
+            x,
+            out,
+            rows,
+            ordered_expert,
+            fast_ctx,
+            defer_output_norm,
             |_, _, _, _| Ok(()),
         )
     }
@@ -1630,8 +1750,10 @@ impl<'ctx> MoeLayer<'ctx> {
             rows,
             None,
             None,
+            false,
             |_, _, _, _| Ok(()),
-        ).map(|_| ())
+        )
+        .map(|_| ())
     }
 
     // The normal path monomorphizes the empty observer away. The real checkpoint gate reads
@@ -1647,21 +1769,30 @@ impl<'ctx> MoeLayer<'ctx> {
         rows: usize,
         ordered_expert: Option<super::ordered_expert_prefill::ExpertProjection<'_, 'ctx>>,
         fast_ctx: Option<FastMoeCtx<'_, 'ctx>>,
+        defer_output_norm: bool,
         mut observe: impl FnMut(&'static str, &DeviceBuffer<'ctx, u16>, usize, usize) -> Checked<()>,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, bool), String> {
         workspace.clear_routing_union();
         if rows == 0 || rows > workspace.max_rows || rows > x.len() / H || rows > out.len() / H {
             return Err("Hy4 MoE input/output rows exceed buffer or workspace capacity".into());
         }
         let fast_ctx = fast_ctx.filter(|(_, _, f)| !kernels.fidelity && f.has_fast_moe());
         let fast = fast_ctx.map(|(_, _, f)| f);
-        let mut forward = || -> Checked<usize> {
+        let mut forward = || -> Checked<(usize, bool)> {
             let mut expert_dispatches = 0;
-            stream.wait_sync_event(&workspace.complete)?;
+            let mut output_norm_deferred = false;
+            if fast.is_none() {
+                stream.wait_sync_event(&workspace.complete)?;
+            }
             let logical_rows = if INDEPENDENT_Q1 { 1 } else { rows };
             let chunk_limit = if fast.is_some() { workspace.max_chunk } else { MAX_CHUNK };
             let chunk_rows = logical_rows.min(chunk_limit);
             let single = logical_rows == 1;
+            let can_defer_norm = defer_output_norm
+                && !INDEPENDENT_Q1
+                && !kernels.fidelity
+                && rows <= 24
+                && rows <= chunk_rows;
             let pre_count = kernels.fidelity && logical_rows > MAX_CHUNK;
             if pre_count {
                 // Microchunk boundaries must not turn a multi-hit expert into a singleton.
@@ -1678,8 +1809,8 @@ impl<'ctx> MoeLayer<'ctx> {
                 let m = (rows - offset).min(chunk_rows);
                 let pairs = m * TOP;
                 let width = m * L;
-                let block_size = if fast.is_some() && workspace.supports_b32 && m >= 128 {
-                    32
+                let block_size = if let Some(fast) = fast {
+                    select_fast_block_size(m, workspace.supports_b32, fast.has_marlin_m64())
                 } else {
                     8
                 };
@@ -1693,7 +1824,7 @@ impl<'ctx> MoeLayer<'ctx> {
                     None => (x, out, offset),
                 };
                 let idx = first * H;
-                self.project_and_route(
+                let shared_swiglu_fused = self.project_and_route(
                     stream,
                     kernels,
                     workspace,
@@ -1709,33 +1840,131 @@ impl<'ctx> MoeLayer<'ctx> {
                 observe("pre", &ws.pre, 0, width)?;
                 observe("shared_gate", &ws.shared_gate, 0, width)?;
                 observe("shared_up", &ws.shared_up, 0, width)?;
-                if let Some(fast) = fast.filter(|f| f.has_fast_nvfp4_gemv() && m <= 8) {
-                    fast.nvfp4_moe_gate_up_swiglu(
-                        stream,
-                        &ws.pre,
-                        &self.gate.w,
-                        &self.gate.s,
-                        &self.gate.g,
-                        &self.up.w,
-                        &self.up.s,
-                        &self.up.g,
-                        &ws.ids,
-                        &ws.gate,
-                        pairs,
-                    )?;
-                    observe("routed_act", &ws.gate, 0, pairs * L)?;
-                    fast.nvfp4_moe_gemv(
-                        stream,
-                        &ws.gate,
-                        &self.down.w,
-                        &self.down.s,
-                        &self.down.g,
-                        &ws.ids,
-                        &ws.up,
-                        pairs,
-                        1,
-                    )?;
-                    observe("routed_down", &ws.up, 0, pairs * L)?;
+                let mut already_reduced = false;
+                let fused_down_reduce = false;
+                let use_grouped_gemv = fast.is_some_and(|f| {
+                    f.has_fast_nvfp4_gemv()
+                        && use_grouped_nvfp4_gemv(
+                            m,
+                            pairs,
+                            f.has_grouped_nvfp4(),
+                            ws.sorted.len(),
+                            ws.blocks.len(),
+                        )
+                });
+                if let Some(fast) =
+                    fast.filter(|f| f.has_fast_nvfp4_gemv() && (m <= 8 || use_grouped_gemv))
+                {
+                    if use_grouped_gemv {
+                        let max_groups = grouped_nvfp4_max_groups(pairs);
+                        let unique_arg = ws.sorted.as_arg();
+                        let group_pairs_arg = ws
+                            .sorted
+                            .as_arg_at(max_groups)
+                            .map_err(|e| format!("moe group_pairs view: {e}"))?;
+                        fast.nvfp4_group_experts(
+                            stream,
+                            &ws.ids,
+                            unique_arg.clone(),
+                            &ws.blocks,
+                            group_pairs_arg.clone(),
+                            &ws.total,
+                            pairs,
+                        )?;
+                        fast.nvfp4_moe_grouped_gate_up_swiglu(
+                            stream,
+                            &ws.pre,
+                            &self.gate.w,
+                            &self.gate.s,
+                            &self.gate.g,
+                            &self.up.w,
+                            &self.up.s,
+                            &self.up.g,
+                            unique_arg.clone(),
+                            &ws.blocks,
+                            group_pairs_arg.clone(),
+                            &ws.total,
+                            &ws.gate,
+                            max_groups,
+                        )?;
+                        observe("routed_act", &ws.gate, 0, pairs * L)?;
+                        fast.nvfp4_moe_grouped_gemv(
+                            stream,
+                            &ws.gate,
+                            &self.down.w,
+                            &self.down.s,
+                            &self.down.g,
+                            unique_arg,
+                            &ws.blocks,
+                            group_pairs_arg,
+                            &ws.total,
+                            &ws.up,
+                            max_groups,
+                        )?;
+                        observe("routed_down", &ws.up, 0, pairs * L)?;
+                    } else {
+                        fast.nvfp4_moe_gate_up_swiglu(
+                            stream,
+                            &ws.pre,
+                            &self.gate.w,
+                            &self.gate.s,
+                            &self.gate.g,
+                            &self.up.w,
+                            &self.up.s,
+                            &self.up.g,
+                            &ws.ids,
+                            &ws.gate,
+                            pairs,
+                        )?;
+                        observe("routed_act", &ws.gate, 0, pairs * L)?;
+                        if m == 1 && fast.has_down_ksplit2_det() {
+                            // Wave N14 profile: separate down_ksplit2_reduce (5.9 us) +
+                            // moe_output_add_gemv (17.6 us) = 23.5 us beats fused 768-CTA
+                            // moe_output_add_reduce_gemv (36.3 us, 147 MB L2 traffic).
+                            fast.nvfp4_moe_down_ksplit2_det(
+                                stream,
+                                &ws.gate,
+                                &self.down.w,
+                                &self.down.s,
+                                &self.down.g,
+                                &ws.ids,
+                                &ws.down_partial,
+                                &ws.weights,
+                                &ws.pre,
+                                pairs,
+                                m,
+                            )?;
+                            already_reduced = true;
+                        } else if m == 1 && fast.has_down_ksplit2() {
+                            fast.nvfp4_moe_down_ksplit2(
+                                stream,
+                                &ws.gate,
+                                &self.down.w,
+                                &self.down.s,
+                                &self.down.g,
+                                &ws.ids,
+                                &ws.weights,
+                                &ws.down_f32,
+                                &ws.pre,
+                                pairs,
+                                width,
+                            )?;
+                            already_reduced = true;
+                        } else {
+                            fast.nvfp4_moe_gemv(
+                                stream,
+                                &ws.gate,
+                                &self.down.w,
+                                &self.down.s,
+                                &self.down.g,
+                                &ws.ids,
+                                &ws.up,
+                                pairs,
+                                1,
+                            )?;
+                            observe("routed_down", &ws.up, 0, pairs * L)?;
+                        }
+                    }
                 } else {
                     if kernels.fidelity {
                         if !pre_count {
@@ -1762,20 +1991,47 @@ impl<'ctx> MoeLayer<'ctx> {
                             ],
                         )?;
                     }
-                    self.gate.run(
-                        stream, kernels, ws, &ws.pre, &ws.gate, m, TOP, pairs, block_size,
-                        ordered_expert, fast,
-                    )?;
-                    self.up.run(
-                        stream, kernels, ws, &ws.pre, &ws.up, m, TOP, pairs, block_size,
-                        ordered_expert, fast,
-                    )?;
-                    observe("routed_gate", &ws.gate, 0, pairs * L)?;
-                    observe("routed_up", &ws.up, 0, pairs * L)?;
-                    if let Some(fast) = fast {
-                        fast.swiglu_fast(stream, &ws.gate, &ws.up, &ws.gate, pairs * L, true)?;
+                    // Wave N13 profile: 2x m32_n256_dp_s3 + swiglu (2,471 us) beats fused
+                    // gate_up_swiglu_dp_s3 (2,558 us) due to N_TILE=128 A-read duplication.
+                    let use_fused_marlin = false;
+                    if use_fused_marlin {
+                        let fast = fast.unwrap();
+                        fast.marlin_moe_gate_up_swiglu(
+                            stream,
+                            block_size,
+                            &ws.pre,
+                            &self.gate.w,
+                            &self.gate.s,
+                            &self.gate.g,
+                            &self.up.w,
+                            &self.up.s,
+                            &self.up.g,
+                            &ws.gate,
+                            &ws.sorted,
+                            &ws.blocks,
+                            &ws.total,
+                            TOP,
+                            m,
+                            L,
+                            L,
+                            true,
+                        )?;
                     } else {
-                        kernels.swiglu(stream, &ws.gate, &ws.up, &ws.gate, pairs * L, true)?;
+                        self.gate.run(
+                            stream, kernels, ws, &ws.pre, &ws.gate, m, TOP, pairs, block_size,
+                            ordered_expert, fast,
+                        )?;
+                        self.up.run(
+                            stream, kernels, ws, &ws.pre, &ws.up, m, TOP, pairs, block_size,
+                            ordered_expert, fast,
+                        )?;
+                        observe("routed_gate", &ws.gate, 0, pairs * L)?;
+                        observe("routed_up", &ws.up, 0, pairs * L)?;
+                        if let Some(fast) = fast {
+                            fast.swiglu_fast(stream, &ws.gate, &ws.up, &ws.gate, pairs * L, true)?;
+                        } else {
+                            kernels.swiglu(stream, &ws.gate, &ws.up, &ws.gate, pairs * L, true)?;
+                        }
                     }
                     observe("routed_act", &ws.gate, 0, pairs * L)?;
                     self.down.run(
@@ -1785,44 +2041,70 @@ impl<'ctx> MoeLayer<'ctx> {
                     expert_dispatches += 3 * usize::from(ordered_expert.is_some());
                     observe("routed_down", &ws.up, 0, pairs * L)?;
                 }
-                if let Some(fast) = fast {
-                    fast.reduce_fast(stream, &ws.up, &ws.weights, &ws.pre, m)?;
-                } else {
-                    kernels.launch(
-                        stream,
-                        Op::Reduce,
-                        [(width as u32).div_ceil(256), 1, 1],
-                        &[
-                            ws.up.as_arg(),
-                            ws.weights.as_arg(),
-                            ws.pre.as_arg(),
-                            (m as i32).into(),
-                        ],
-                    )?;
+                if !already_reduced {
+                    if let Some(fast) = fast {
+                        fast.reduce_fast(stream, &ws.up, &ws.weights, &ws.pre, m)?;
+                    } else {
+                        kernels.launch(
+                            stream,
+                            Op::Reduce,
+                            [(width as u32).div_ceil(256), 1, 1],
+                            &[
+                                ws.up.as_arg(),
+                                ws.weights.as_arg(),
+                                ws.pre.as_arg(),
+                                (m as i32).into(),
+                            ],
+                        )?;
+                    }
                 }
                 observe("weighted_reduce", &ws.pre, 0, width)?;
-                if let Some(fast) = fast {
-                    fast.swiglu_fast(
-                        stream,
-                        &ws.shared_gate,
-                        &ws.shared_up,
-                        &ws.shared_gate,
-                        width,
-                        false,
-                    )?;
-                } else {
-                    kernels.swiglu(
-                        stream,
-                        &ws.shared_gate,
-                        &ws.shared_up,
-                        &ws.shared_gate,
-                        width,
-                        false,
-                    )?;
+                if !shared_swiglu_fused {
+                    if let Some(fast) = fast {
+                        fast.swiglu_fast(
+                            stream,
+                            &ws.shared_gate,
+                            &ws.shared_up,
+                            &ws.shared_gate,
+                            width,
+                            false,
+                        )?;
+                    } else {
+                        kernels.swiglu(
+                            stream,
+                            &ws.shared_gate,
+                            &ws.shared_up,
+                            &ws.shared_gate,
+                            width,
+                            false,
+                        )?;
+                    }
                 }
                 observe("shared_act", &ws.shared_gate, 0, width)?;
                 if let Some((blas, blas_ws, fast)) = fast_ctx {
-                    if m <= 24 && fast.has_fast_gemv() {
+                    if fused_down_reduce {
+                        fast.moe_output_add_reduce_gemv(
+                            stream,
+                            &ws.down_partial,
+                            &ws.weights,
+                            &ws.shared_gate,
+                            &self.post,
+                            &self.shared_down,
+                            output.as_arg_at(idx)?,
+                            m,
+                        )?;
+                        let out_view = output.view(idx, m * H)?;
+                        observe("output_projections", &out_view, 0, m * H)?;
+                        if can_defer_norm {
+                            output_norm_deferred = true;
+                        } else if let Some(res) =
+                            fast.try_rmsnorm(stream, &out_view, &self.norm, &out_view, m, H)
+                        {
+                            res?;
+                        } else {
+                            kernels.normalize(stream, output, &self.norm, idx, m)?;
+                        }
+                    } else if m <= 24 && fast.has_fast_gemv() {
                         fast.moe_output_add_gemv(
                             stream,
                             &ws.pre,
@@ -1833,7 +2115,9 @@ impl<'ctx> MoeLayer<'ctx> {
                             m,
                         )?;
                         let out_view = output.view(idx, m * H)?;
-                        if let Some(res) =
+                        if can_defer_norm {
+                            output_norm_deferred = true;
+                        } else if let Some(res) =
                             fast.try_rmsnorm(stream, &out_view, &self.norm, &out_view, m, H)
                         {
                             res?;
@@ -1887,8 +2171,10 @@ impl<'ctx> MoeLayer<'ctx> {
                 }
                 observe("output", output, idx, m * H)?;
             }
-            stream.record_sync_event(&workspace.complete)?;
-            Ok(expert_dispatches)
+            if fast.is_none() {
+                stream.record_sync_event(&workspace.complete)?;
+            }
+            Ok((expert_dispatches, output_norm_deferred))
         };
         forward().map_err(|e| {
             workspace.clear_routing_union();
@@ -2332,5 +2618,88 @@ mod tests {
             .unwrap();
         assert_eq!(mock::downloads().len(), traced_copies);
         assert!(ws.route_host.is_none());
+    }
+
+    #[test]
+    fn fast_moe_sizing_and_block_size_tiering() {
+        assert_eq!(FAST_MAX_CHUNK, 2048);
+        // chunk=512 and chunk=1024 both use align_bs=32 and FAST_MARLIN_TMP;
+        // only m>=2048 steps up to block_size=64 and FAST_MARLIN_TMP_M64.
+        assert_eq!(moe_workspace_sizing(512, true), (2048, 512, 32, FAST_MARLIN_TMP));
+        assert_eq!(moe_workspace_sizing(1024, true), (2048, 1024, 32, FAST_MARLIN_TMP));
+        assert_eq!(moe_workspace_sizing(2047, true), (2048, 2047, 32, FAST_MARLIN_TMP));
+        assert_eq!(moe_workspace_sizing(2048, true), (2048, 2048, 64, FAST_MARLIN_TMP_M64));
+        assert_eq!(moe_workspace_sizing(4096, true), (2048, 2048, 64, FAST_MARLIN_TMP_M64));
+        assert_eq!(moe_workspace_sizing(512, false), (MAX_CHUNK, MAX_CHUNK, 8, MARLIN_TMP));
+
+        for (m, expected_no_m64, expected_m64) in [
+            (1, 8, 8),
+            (8, 8, 8),
+            (9, 8, 8),
+            (16, 8, 8),
+            (127, 8, 8),
+            (128, 16, 16),
+            (511, 16, 16),
+            (512, 32, 32),
+            (1023, 32, 32),
+            (1024, 32, 32),
+            (2047, 32, 32),
+            (2048, 32, 64),
+        ] {
+            assert_eq!(select_fast_block_size(m, true, false), expected_no_m64, "m={m}");
+            assert_eq!(select_fast_block_size(m, true, true), expected_m64, "m={m}");
+            assert_eq!(select_fast_block_size(m, false, true), 8, "m={m}");
+        }
+    }
+
+    #[test]
+    fn grouped_nvfp4_gemv_threshold_and_down_partial_workspace() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        for max_rows in [2usize, 6, 16, 512, 1024, 2048] {
+            let before = mock::allocated_bytes();
+            let ws = MoeWorkspace::new_for(&ctx, max_rows, true).unwrap();
+            assert_eq!(
+                mock::allocated_bytes() - before,
+                MoeWorkspace::device_bytes_for(max_rows, 74, true),
+                "max_rows={max_rows}"
+            );
+            assert_eq!(ws.down_partial.len(), 2 * TOP * L);
+            assert_eq!(ws.down_partial.byte_len(), 192 * 1024);
+            assert_eq!(ws.total.len(), 1);
+            let max_m = max_rows.min(GROUPED_NVFP4_MAX_ROWS);
+            let max_g = grouped_nvfp4_max_groups(max_m * TOP);
+            assert!(ws.sorted.len() >= max_g + max_m * TOP);
+            assert!(ws.blocks.len() >= max_g + 1);
+            for m in 2..=max_m {
+                assert!(
+                    use_grouped_nvfp4_gemv(m, m * TOP, true, ws.sorted.len(), ws.blocks.len()),
+                    "max_rows={max_rows}, m={m}"
+                );
+            }
+            assert!(!use_grouped_nvfp4_gemv(1, TOP, true, ws.sorted.len(), ws.blocks.len()));
+            assert!(!use_grouped_nvfp4_gemv(65, 65 * TOP, true, ws.sorted.len(), ws.blocks.len()));
+            assert!(!use_grouped_nvfp4_gemv(
+                max_m,
+                max_m * TOP,
+                false,
+                ws.sorted.len(),
+                ws.blocks.len()
+            ));
+            assert!(!use_grouped_nvfp4_gemv(
+                max_m,
+                max_m * TOP,
+                true,
+                max_g + max_m * TOP - 1,
+                ws.blocks.len()
+            ));
+            assert!(!use_grouped_nvfp4_gemv(
+                max_m,
+                max_m * TOP,
+                true,
+                ws.sorted.len(),
+                max_g
+            ));
+        }
     }
 }

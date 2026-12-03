@@ -13,6 +13,29 @@ constexpr int kArgmaxThreads = 256;
 constexpr int kArgmaxWarps = kArgmaxThreads / 32;  // 8
 constexpr int kSentinelIdx = 0x7fffffff;
 
+constexpr int kRouterThreads = 128;
+constexpr int kRouterWarps = kRouterThreads / 32;  // 4
+constexpr int kRouterExperts = 512;
+constexpr int kRouterTopK = 16;
+constexpr float kRouterRouteScale = 3.998f;
+
+__device__ __forceinline__ uint32_t f32_to_ordered_u32(float f) {
+    const uint32_t bits = __float_as_uint(f);
+    const uint32_t mask = uint32_t(-int32_t(bits >> 31)) | 0x80000000u;
+    return bits ^ mask;
+}
+
+__device__ __forceinline__ uint64_t pack_router_key(float key, int expert_id) {
+    return (uint64_t(f32_to_ordered_u32(key)) << 32) | uint64_t(kRouterExperts - expert_id);
+}
+
+__device__ __forceinline__ uint64_t shfl_xor_u64(
+        uint32_t mask, uint64_t v, int lane_mask, int width = 32) {
+    const uint32_t lo = __shfl_xor_sync(mask, uint32_t(v), lane_mask, width);
+    const uint32_t hi = __shfl_xor_sync(mask, uint32_t(v >> 32), lane_mask, width);
+    return (uint64_t(hi) << 32) | uint64_t(lo);
+}
+
 __device__ __forceinline__ uint32_t ihc_post_pair(
         uint32_t res_pair, float p, float b0, float b1) {
     const float r0 = __uint_as_float(res_pair << 16);
@@ -225,6 +248,108 @@ extern "C" __global__ __launch_bounds__(kArgmaxThreads, 4) void hy4_argmax_f32_s
         if (lane == 0) {
             out_ids[row] = (wi == kSentinelIdx) ? 0 : wi;
             out_finite[row] = wf;
+        }
+    }
+}
+
+// 10. Fast warp-shuffle Top-16 MoE router (bit-exact match to hy4_router_top16).
+//     512 experts, 128 threads/CTA (4 warps, 4 experts/thread), 1 single __syncthreads().
+//     Preserves exact CUB radix-sort order (ties select lower expert id), ascending id output
+//     order, and exact 16-lane XOR reduction order for unbiased sigmoid normalization.
+// Grid: (rows, 1, 1), Block: 128
+extern "C" __global__ __launch_bounds__(kRouterThreads, 16) void hy4_router_top16_fast(
+        const float* __restrict__ logits,
+        const float* __restrict__ bias,
+        int* __restrict__ ids,
+        float* __restrict__ weights) {
+    __shared__ float sh_scores[kRouterExperts];             // 2048 B
+    __shared__ uint64_t sh_cand[kRouterWarps][kRouterTopK + 1];  // 544 B (padded: 0 bank conflicts)
+    __shared__ int sh_sel[kRouterTopK];                     // 64 B
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int e0 = tid << 2;
+
+    const float4 lv = __ldg(
+            reinterpret_cast<const float4*>(logits + size_t(blockIdx.x) * kRouterExperts) + tid);
+    const float4 bv = __ldg(reinterpret_cast<const float4*>(bias) + tid);
+
+    const float s0 = 1.f / (1.f + expf(-lv.x));
+    const float s1 = 1.f / (1.f + expf(-lv.y));
+    const float s2 = 1.f / (1.f + expf(-lv.z));
+    const float s3 = 1.f / (1.f + expf(-lv.w));
+
+    reinterpret_cast<float4*>(sh_scores)[tid] = make_float4(s0, s1, s2, s3);
+
+    uint64_t k0 = pack_router_key(s0 + bv.x, e0 + 0);
+    uint64_t k1 = pack_router_key(s1 + bv.y, e0 + 1);
+    uint64_t k2 = pack_router_key(s2 + bv.z, e0 + 2);
+    uint64_t k3 = pack_router_key(s3 + bv.w, e0 + 3);
+
+    // Stage 1: Each warp independently extracts its own Top-16 in descending key order (0 barriers).
+    #pragma unroll 1
+    for (int r = 0; r < kRouterTopK; ++r) {
+        uint64_t m = (k0 > k1) ? k0 : k1;
+        const uint64_t m2 = (k2 > k3) ? k2 : k3;
+        if (m2 > m) m = m2;
+
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            const uint64_t other = shfl_xor_u64(0xffffffffu, m, delta);
+            if (other > m) m = other;
+        }
+        if (lane == 0) {
+            sh_cand[warp][r] = m;
+        }
+        if (k0 == m) k0 = 0ULL;
+        else if (k1 == m) k1 = 0ULL;
+        else if (k2 == m) k2 = 0ULL;
+        else if (k3 == m) k3 = 0ULL;
+    }
+
+    __syncthreads();
+
+    // Stage 2: Warp 0 merges the 4 sorted 16-entry lists (4-lane width-4 shuffle, 0 barriers)
+    // and emits ascending expert ids + exact normalized weights.
+    if (warp == 0) {
+        if (lane < kRouterWarps) {
+            int idx = 0;
+            uint64_t head = sh_cand[lane][0];
+            #pragma unroll
+            for (int r = 0; r < kRouterTopK; ++r) {
+                uint64_t best = head;
+                const uint64_t o2 = shfl_xor_u64(0xfu, best, 2, 4);
+                if (o2 > best) best = o2;
+                const uint64_t o1 = shfl_xor_u64(0xfu, best, 1, 4);
+                if (o1 > best) best = o1;
+                if (lane == 0) {
+                    sh_sel[r] = kRouterExperts - int(uint32_t(best));
+                }
+                if (r + 1 < kRouterTopK && head == best) {
+                    ++idx;
+                    head = sh_cand[lane][idx];
+                }
+            }
+        }
+        __syncwarp(0xffffffffu);
+
+        if (lane < kRouterTopK) {
+            const int e = sh_sel[lane];
+            int slot = 0;
+            #pragma unroll
+            for (int i = 0; i < kRouterTopK; ++i) {
+                slot += (sh_sel[i] < e);
+            }
+            const float s = sh_scores[e];
+            float sum = s;
+            #pragma unroll
+            for (int step = 8; step > 0; step >>= 1) {
+                sum += __shfl_xor_sync(0xffffu, sum, step, 16);
+            }
+            const int pos = blockIdx.x * kRouterTopK + slot;
+            ids[pos] = e;
+            weights[pos] = (s / (sum + 1.e-20f)) * kRouterRouteScale;
         }
     }
 }

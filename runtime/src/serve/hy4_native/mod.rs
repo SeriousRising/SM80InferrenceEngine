@@ -101,8 +101,75 @@ impl Target for Device<'_> {
         self.target
             .forward_batch_pair_out(group_a, group_b, greedy_a, greedy_b)
     }
+    fn forward_batch_pair_begin(
+        &mut self,
+        group_a: &[&TargetPlan<'_>],
+        group_b: &[&TargetPlan<'_>],
+        greedy_a: bool,
+        _greedy_b: bool,
+    ) -> Result<backend::BatchPairBegin, String> {
+        Ok(backend::BatchPairBegin::GroupBInflight(
+            self.target
+                .forward_batch_pair_begin(group_a, group_b, greedy_a)?,
+        ))
+    }
+    fn forward_batch_pair_finish(
+        &mut self,
+        group_b_rows: &[usize],
+        greedy_b: bool,
+    ) -> Result<crate::executor::hy4_resident::BatchHeadOut, String> {
+        self.target
+            .forward_batch_pair_finish(group_b_rows, greedy_b)
+    }
+    fn supports_decode_pipeline(&self) -> bool {
+        self.target.supports_fast_batch()
+    }
+    fn forward_batch_rank0_async(&mut self, plans: &[&TargetPlan<'_>]) -> Result<(), String> {
+        self.target.forward_batch_rank0_async(plans)
+    }
+    fn forward_batch_handoff_and_rank1_async(
+        &mut self,
+        plans: &[&TargetPlan<'_>],
+    ) -> Result<(), String> {
+        self.target.forward_batch_handoff_and_rank1_async(plans)
+    }
+    fn forward_batch_rank1_head(
+        &mut self,
+        row_counts: &[usize],
+        greedy: bool,
+    ) -> Result<crate::executor::hy4_resident::BatchHeadOut, String> {
+        self.target.forward_batch_rank1_head(row_counts, greedy)
+    }
+    fn supports_batched_prefill(&self) -> bool {
+        self.target.supports_fast_batch() && !disable_w15_prefill()
+    }
+    fn forward_batch_rank1_last_head(
+        &mut self,
+        row_counts: &[usize],
+        want_head: &[bool],
+        greedy: bool,
+    ) -> Result<crate::executor::hy4_resident::BatchHeadOut, String> {
+        self.target
+            .forward_batch_rank1_last_head(row_counts, want_head, greedy)
+    }
+    fn supports_single_terminal_prefill(&self) -> bool {
+        self.target.supports_fast_batch()
+    }
+    fn prefill_single_terminal(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        greedy: bool,
+    ) -> Result<Result<i32, Vec<f32>>, String> {
+        self.target.forward_prefill_single_terminal(plan, greedy)
+    }
     fn prefill_rank0_async(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
         self.target.prefill_rank0_async(plan)
+    }
+    fn prefill_handoff_async(&mut self, rows: usize) -> Result<(), String> {
+        self.target.prefill_handoff_async(rows)
+    }
+    fn prefill_prepare_rank1_engrams(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
+        self.target.prepare_rank1_engrams_for_plan(plan)
     }
     fn prefill_handoff_finish(&mut self, rows: usize) -> Result<(), String> {
         self.target.prefill_handoff_finish(rows)
@@ -202,6 +269,11 @@ impl Target for Device<'_> {
             result => result,
         }
     }
+}
+
+fn disable_w15_prefill() -> bool {
+    std::env::var("HY4_DISABLE_W15_PREFILL")
+        .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 
 fn scheduler<'ctx, P: nvtx::Profiling + 'ctx>(
@@ -317,6 +389,12 @@ pub async fn run(args: Vec<String>) -> Result<(), String> {
             && config.prefill_dequant_cache_mib != 0
         {
             identity["prefill_dequant_cache_mib"] = config.prefill_dequant_cache_mib.into();
+        }
+        if let Some(path) = &options.cublaslt_tuning {
+            identity["cublaslt_tuning"] = json!(path);
+        }
+        if let Some(path) = &options.save_cublaslt_tuning {
+            identity["save_cublaslt_tuning"] = json!(path);
         }
         options.ordered_prefill.record(&mut identity);
         if let Some(source) = &options.pp_prefill {
@@ -577,6 +655,12 @@ fn start(
     if let Some((_, every)) = &options.cuda_profile {
         plan["cuda_profile_every"] = every.get().into();
     }
+    if let Some(path) = &options.cublaslt_tuning {
+        plan["cublaslt_tuning"] = json!(path);
+    }
+    if let Some(path) = &options.save_cublaslt_tuning {
+        plan["save_cublaslt_tuning"] = json!(path);
+    }
     if let (Some(config), Some(ranks)) = (&options.resident, memory)
         && config.prefill_dequant_cache_mib != 0
     {
@@ -664,65 +748,170 @@ fn start(
     let handshake = startup::span("worker_start_through_ready_handshake");
     let worker = spawn_worker_batched_with_contexts(false, move |contexts| {
         let _worker = observer.as_ref().map(|o| o.enter("worker"));
-        let ctx = startup::timed("cuda_context_pair", || contexts.sm80_pair(options.devices))?;
-        let cuda_profile = options
-            .cuda_profile
-            .as_ref()
-            .map(|(path, every)| (path, Some(*every)))
-            .or_else(|| options.coarse_phases.as_ref().map(|path| (path, None)))
-            .map(|(path, every)| {
-                crate::cuda::profile::Session::prepare(
-                    path, every, &instance, ctx,
-                    &[
-                        ("ordered_projection_prefill", projection_identity.as_ref()),
-                        ("ordered_projection_q1", projection_q1_identity.as_ref()),
-                        ("q1_expand_kv", expansion_identity.as_ref()),
-                        ("ordered_head_singleton", head_identity.as_ref()),
-                        ("dfly_proposal_head", proposal_head_identity.as_ref()),
-                        ("dfly_kv_projection", draft_kv_identity.as_ref()),
-                        ("dfly_correction_graph", graph_identity.as_ref()),
-                        ("ordered_ihc", ihc_identity.as_ref()),
-                        ("index_scores_v1", index_scores_identity.as_ref()),
-                        ("pp_prefill_lossless", pp_prefill_identity.as_ref()),
-                    ],
+        let embed_sha256: Option<crate::execution_package::Sha256> =
+            if options.draft.is_some() {
+                let mapped0 = crate::host_tensors::MappedFile::open(&config.ranks[0].package)
+                    .map_err(|e| e.to_string())?;
+                let val0 = crate::execution_package::hy4::ReferencePackage::validate_manifest_only(
+                    mapped0.bytes(),
+                    &config.ranks[0].manifest_sha256,
                 )
-            })
-            .transpose()?;
-        let (target, preloaded_draft_model) = std::thread::scope(|scope| {
-            let dfly_worker = options.draft.as_ref().map(|draft| {
-                let observer = startup::observer();
-                let source = &draft.source;
-                let checkpoint = &config.checkpoint;
-                scope.spawn(move || {
-                    let _scope = observer.as_ref().map(|o| o.enter("dfly2"));
-                    startup::timed("dfly_model_open", || {
-                        DflyModel::load(&source.package, &source.manifest_sha256, checkpoint)
+                .map_err(|e| e.to_string())?;
+                let sha = val0
+                    .manifest()
+                    .host_tensors
+                    .iter()
+                    .find(|t| t.name == "model.embed_tokens.weight")
+                    .ok_or("missing model.embed_tokens.weight in rank0 manifest")?
+                    .sha256;
+                Some(sha)
+            } else {
+                None
+            };
+        let can_parallel_ranks = options.cuda_profile.is_none()
+            && options.coarse_phases.is_none()
+            && options.projection_prefill.is_none()
+            && options.projection_q1.is_none()
+            && options.q1_expand.is_none()
+            && options.ordered_expert_prefill.is_none()
+            && options.ordered_head.is_none()
+            && options.ordered_ihc.is_none()
+            && options.index_scores.is_none()
+            && options.pp_prefill.is_none()
+            && options.pack32_expert.is_none()
+            && options.cyclic32.is_none()
+            && options.packed_consumer.is_none()
+            && config.parallel_routed_upload
+            && config.overlap_rank_host_verify
+            && options.devices[0] != options.devices[1];
+
+        let (cuda_profile, mut target, preloaded_draft_model) = if can_parallel_ranks {
+            let [slot0, slot1] = contexts.slots_mut();
+            let (target, preloaded_draft_model) = std::thread::scope(|scope| {
+                let dfly_worker = options.draft.as_ref().map(|draft| {
+                    let observer = startup::observer();
+                    let source = &draft.source;
+                    let checkpoint = &config.checkpoint;
+                    let embed_sha = embed_sha256.expect("embed_sha256 parsed for draft");
+                    scope.spawn(move || {
+                        let _scope = observer.as_ref().map(|o| o.enter("dfly2"));
+                        startup::timed("dfly_model_open", || {
+                            DflyModel::load_ranges_verified(
+                                &source.package,
+                                &source.manifest_sha256,
+                                checkpoint,
+                                &embed_sha,
+                                None,
+                            )
+                        })
                     })
+                });
+                let target_res = startup::timed("resident_target_load", || {
+                    ResidentTarget::load_resident_parallel(
+                        slot0,
+                        slot1,
+                        options.devices,
+                        &config,
+                        &layout,
+                        draft_bytes,
+                    )
+                });
+                let draft_res = dfly_worker.map(|h| {
+                    h.join()
+                        .map_err(|_| "DFly2 model authentication worker panicked".to_owned())?
+                });
+                let (_ctx, target) = target_res?;
+                let model = draft_res.transpose()?;
+                Ok::<_, String>((target, model))
+            })?;
+            (None, target, preloaded_draft_model)
+        } else {
+            let ctx = startup::timed("cuda_context_pair", || contexts.sm80_pair(options.devices))?;
+            let cuda_profile = options
+                .cuda_profile
+                .as_ref()
+                .map(|(path, every)| (path, Some(*every)))
+                .or_else(|| options.coarse_phases.as_ref().map(|path| (path, None)))
+                .map(|(path, every)| {
+                    crate::cuda::profile::Session::prepare(
+                        path, every, &instance, ctx,
+                        &[
+                            ("ordered_projection_prefill", projection_identity.as_ref()),
+                            ("ordered_projection_q1", projection_q1_identity.as_ref()),
+                            ("q1_expand_kv", expansion_identity.as_ref()),
+                            ("ordered_head_singleton", head_identity.as_ref()),
+                            ("dfly_proposal_head", proposal_head_identity.as_ref()),
+                            ("dfly_kv_projection", draft_kv_identity.as_ref()),
+                            ("dfly_correction_graph", graph_identity.as_ref()),
+                            ("ordered_ihc", ihc_identity.as_ref()),
+                            ("index_scores_v1", index_scores_identity.as_ref()),
+                            ("pp_prefill_lossless", pp_prefill_identity.as_ref()),
+                        ],
+                    )
                 })
-            });
-            let target_res = startup::timed("resident_target_load", || {
-                ResidentTarget::load_with_experiments(
-                    ctx, &config, &layout, draft_bytes, options.projection_prefill.as_ref(),
-                    options.projection_q1.as_ref(), options.q1_expand.as_ref(),
-                    options.ordered_expert_prefill.as_ref(),
-                    options.ordered_head.as_ref(),
-                    options.ordered_ihc.as_ref(),
-                    options.index_scores.as_ref(),
-                    options.pp_prefill.as_ref(),
-                    options.pack32_expert.as_ref(),
-                    options.cyclic32.as_ref(),
-                    options.packed_consumer.as_ref(),
-                )
-            });
-            // Always join the background DFly2 loader before leaving the scope.
-            let draft_res = dfly_worker.map(|h| {
-                h.join()
-                    .map_err(|_| "DFly2 model authentication worker panicked".to_owned())?
-            });
-            let target = target_res?;
-            let model = draft_res.transpose()?;
-            Ok::<_, String>((target, model))
-        })?;
+                .transpose()?;
+            let (target, preloaded_draft_model) = std::thread::scope(|scope| {
+                let dfly_worker = options.draft.as_ref().map(|draft| {
+                    let observer = startup::observer();
+                    let source = &draft.source;
+                    let checkpoint = &config.checkpoint;
+                    let embed_sha = embed_sha256;
+                    scope.spawn(move || {
+                        let _scope = observer.as_ref().map(|o| o.enter("dfly2"));
+                        startup::timed("dfly_model_open", || {
+                            if let Some(ref embed_sha) = embed_sha {
+                                DflyModel::load_ranges_verified(
+                                    &source.package,
+                                    &source.manifest_sha256,
+                                    checkpoint,
+                                    embed_sha,
+                                    None,
+                                )
+                            } else {
+                                DflyModel::load(
+                                    &source.package,
+                                    &source.manifest_sha256,
+                                    checkpoint,
+                                )
+                            }
+                        })
+                    })
+                });
+                let target_res = startup::timed("resident_target_load", || {
+                    ResidentTarget::load_with_experiments(
+                        ctx, &config, &layout, draft_bytes, options.projection_prefill.as_ref(),
+                        options.projection_q1.as_ref(), options.q1_expand.as_ref(),
+                        options.ordered_expert_prefill.as_ref(),
+                        options.ordered_head.as_ref(),
+                        options.ordered_ihc.as_ref(),
+                        options.index_scores.as_ref(),
+                        options.pp_prefill.as_ref(),
+                        options.pack32_expert.as_ref(),
+                        options.cyclic32.as_ref(),
+                        options.packed_consumer.as_ref(),
+                    )
+                });
+                // Always join the background DFly2 loader before leaving the scope.
+                let draft_res = dfly_worker.map(|h| {
+                    h.join()
+                        .map_err(|_| "DFly2 model authentication worker panicked".to_owned())?
+                });
+                let target = target_res?;
+                let model = draft_res.transpose()?;
+                Ok::<_, String>((target, model))
+            })?;
+            (cuda_profile, target, preloaded_draft_model)
+        };
+        if let Some(path) = options.cublaslt_tuning.as_deref() {
+            startup::timed("cublaslt_tuning_load", || {
+                target.load_cublaslt_tuning(path)
+            })?;
+        }
+        if let Some(path) = options.save_cublaslt_tuning.as_deref() {
+            startup::timed("cublaslt_autotune_save", || {
+                target.autotune_and_save_cublaslt_tuning(path)
+            })?;
+        }
         let draft = if let Some(draft) = options.draft {
             let _scope = startup::scope("dfly2");
             let _time = startup::span("dfly_load");
@@ -757,11 +946,17 @@ fn start(
                     .zip(validated_r1.tensor("lm_head.sm80_w8a16_scale"))
                     .map(|((_, q), (_, s))| (q, s));
                 let active = startup::timed("dfly_fast_load", || {
-                    resident.install_fast_dfly(stream, &config.packs, w8_head)
+                    resident.install_fast_dfly(
+                        stream,
+                        &config.packs,
+                        w8_head,
+                        draft.vocab_ids.as_deref(),
+                    )
                 })?;
                 eprintln!(
-                    "Hy4 DFly fast absorbed MLA active={active} w8_head={}",
-                    w8_head.is_some()
+                    "Hy4 DFly fast absorbed MLA active={active} w8_head={} draft_vocab={}",
+                    w8_head.is_some(),
+                    resident.draft_vocab_size(),
                 );
             }
             if draft.correction_graph {

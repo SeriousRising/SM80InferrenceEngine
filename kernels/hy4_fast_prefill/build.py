@@ -36,6 +36,38 @@ ABI = {
         "q_absorbed:*bf16 q_full:*bf16 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
         "sinks:*fp32 context:*bf16 rows:i32 past:i32 window:i32 budget:i32 page_stride_rows:i32",
     ),
+    "hy4_prefill_mla_absorbed_tc_mh4": (
+        "fast_prefill_mla",
+        16,
+        "(ceil(Q/16),ceil(H/4),1)",
+        True,
+        "q_absorbed:*bf16 q_full:*bf16 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "sinks:*fp32 context:*bf16 rows:i32 past:i32 window:i32 budget:i32 page_stride_rows:i32 heads:i32",
+    ),
+    "hy4_prefill_mla_absorbed_tc_q1h32": (
+        "fast_prefill_mla",
+        16,
+        "(Q,ceil(H/32),1)",
+        True,
+        "q_absorbed:*bf16 q_full:*bf16 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "sinks:*fp32 context:*bf16 rows:i32 past:i32 window:i32 budget:i32 page_stride_rows:i32 heads:i32",
+    ),
+    "hy4_prefill_mla_absorbed_tc_q1h32_occ2": (
+        "fast_prefill_mla",
+        8,
+        "(Q,ceil(H/32),1)",
+        True,
+        "q_absorbed:*bf16 q_full:*bf16 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "sinks:*fp32 context:*bf16 rows:i32 past:i32 window:i32 budget:i32 page_stride_rows:i32 heads:i32",
+    ),
+    "hy4_prefill_mla_absorbed_tc_mh4_occ2": (
+        "fast_prefill_mla",
+        8,
+        "(ceil(Q/16),ceil(H/4),1)",
+        True,
+        "q_absorbed:*bf16 q_full:*bf16 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "sinks:*fp32 context:*bf16 rows:i32 past:i32 window:i32 budget:i32 page_stride_rows:i32 heads:i32",
+    ),
     "hy4_apply_gate_bf16": (
         "fast_prefill_mla",
         4,
@@ -73,6 +105,28 @@ ABI = {
         "query:*bf16 head_weights:*bf16 pooled:*bf16 pages:*i32 newly_pooled:*bf16 scores:*fp32 "
         "past:i32 n_groups:i32 page_stride_groups:i32 query_offset:i32 rows:i32",
     ),
+}
+
+# Exact dynamic shared memory allocations (match static_assert(sizeof(...)) in fast_prefill_mla.cu).
+# Mh4Smem (BN=32, 2-stage, 100% reg-resident Q): 113,440 B (110.78 KiB <= 132 KiB GA100 carveout).
+# Q1H32Smem (Q=1, H=32, BN=32, 2-stage, 100% reg-resident Q): k_lat[2][32*512]*2 (65536)
+#   + k_rope[2][32*64]*2 (8192) + scores[2][8][16][32]*4 (32768) + p[2][16][40]*2 (2560)
+#   + slot[3][32]*4 (384) + alpha[2][16]*4 (128) + row_den[2][16]*4 (128)
+#   + tile_valid/ring_base/w0_meta (48) = 109,744 B (107.17 KiB <= 132 KiB GA100 carveout).
+# Q1H32Occ2Smem (2 CTAs/SM, Q=1, H=32, BN=16, 2-stage, 8 warps, 100% reg-resident Q):
+#   k_lat[2][16*512]*2 (32768) + k_rope[2][16*64]*2 (4096) + scores[2][4][16][16]*4 (8192)
+#   + p[2][16][24]*2 (1536) + slot[3][16]*4 (192) + alpha/row_max/row_den (3*128 = 384)
+#   + tile_valid/ring_base/w0_meta (48) = 47,216 B (46.11 KiB; 2 CTAs/SM = 92.22 KiB <= 100 KiB carveout).
+# Mh4Occ2Smem (2 CTAs/SM, BH=4 via 2 head-pairs x 2 heads, BN=16, 2-stage, 8 warps, 100% reg-resident Q):
+#   k_lat[2][16*512]*2 (32768) + k_rope[2][16*64]*2 (4096) + scores[2][4][16][16]*4 (8192)
+#   + p[2][16][24]*2 (1536) + slot[3][16]*4 (192) + members[3][16]*4 (192)
+#   + alpha/row_max/row_den (3*128 = 384) + grp_cur/grp_cursor (2*128 = 256)
+#   + ring_base/w0_meta (32) = 47,648 B (46.53 KiB; 2 CTAs/SM = 93.06 KiB <= 100 KiB carveout).
+DYNAMIC_SMEM_BYTES = {
+    "hy4_prefill_mla_absorbed_tc_mh4": 113440,
+    "hy4_prefill_mla_absorbed_tc_q1h32": 109744,
+    "hy4_prefill_mla_absorbed_tc_q1h32_occ2": 47216,
+    "hy4_prefill_mla_absorbed_tc_mh4_occ2": 47648,
 }
 
 
@@ -178,6 +232,7 @@ def dry_run_summary():
                 "logical_grid": grid,
                 "grid": "(M,B,N)",
                 "num_warps": num_warps,
+                "shared_memory_bytes": DYNAMIC_SMEM_BYTES.get(name, 0),
                 "expects_bf16_hmma": expects_hmma,
                 "arguments": parse_signature(signature),
             }
@@ -246,9 +301,16 @@ def build(out=DEFAULT_OUT, nvcc=None, cuobjdump=None):
                 raise RuntimeError(
                     f"{name}: ptxas registers ({stats[name]['registers']}) != cuobjdump REG ({actual['REG']})"
                 )
+            dynamic_smem = DYNAMIC_SMEM_BYTES.get(name, 0)
+            if dynamic_smem + stats[name]["smem_bytes"] > 164 * 1024:
+                raise RuntimeError(
+                    f"{name}: total shared memory ({dynamic_smem + stats[name]['smem_bytes']} B) "
+                    f"exceeds SM80 164 KiB limit"
+                )
             resources[name] = {
                 "ptxas": stats[name],
                 "cuobjdump": actual,
+                "dynamic_smem_bytes": dynamic_smem,
             }
             kernels.append(
                 {
@@ -259,7 +321,7 @@ def build(out=DEFAULT_OUT, nvcc=None, cuobjdump=None):
                     "grid": "(M,B,N)",
                     "logical_grid": grid,
                     "num_warps": num_warps,
-                    "shared_memory_bytes": 0,
+                    "shared_memory_bytes": dynamic_smem,
                     "hidden_arguments": [],
                     "arguments": parse_signature(signature),
                     "ptxas": stats[name],

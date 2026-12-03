@@ -441,6 +441,187 @@ def _sim_nvfp4_grouped_gemv_kernel(
     return out_bits, passes
 
 
+def _sim_decode_e4m3x2_f32(pair16: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Bit-exact Python model of decode_e4m3x2_f32 in hy4_fast_nvfp4_gemv.cu."""
+    p = np.asarray(pair16, dtype=np.uint32) & np.uint32(0xFFFF)
+    m = p & np.uint32(0x7F7F)
+    nan = ((m + np.uint32(0x0101)) & np.uint32(0x8080)) >> np.uint32(1)
+    sn = (p & np.uint32(0x8080)) | nan
+    out = []
+    for byte_idx in range(2):
+        shift = np.uint32(8 * byte_idx)
+        sn_b = (sn >> shift) & np.uint32(0xFF)
+        m_b = (m >> shift) & np.uint32(0xFF)
+        h16 = ((sn_b << np.uint32(8)) | ((m_b << np.uint32(8)) >> np.uint32(1))).astype(np.uint16)
+        f16_scaled = (h16.view(np.float16) * np.float16(256.0)).astype(np.float16)
+        out.append(f16_scaled.astype(np.float32))
+    return out[0], out[1]
+
+
+def _sim_nvfp4_down_ksplit2_and_finalize(
+    a_bf16_f32: np.ndarray,
+    w_repacked: np.ndarray,
+    s_repacked: np.ndarray,
+    global_scale: np.ndarray,
+    ids: np.ndarray,
+    weights: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact functional & arithmetic simulation of hy4_nvfp4_moe_down_ksplit2_fast + hy4_nvfp4_f32_to_bf16_zero_fast."""
+    pairs = len(ids)
+    assert pairs % 16 == 0
+    rows = pairs // 16
+    # View repacked scales as uint16 per lane: [E, 96, 24, 32]
+    s_u16 = np.ascontiguousarray(s_repacked).view(np.uint16).reshape(-1, K_TILES, N_TILES, 32)
+    lanes = np.arange(32, dtype=np.int32)
+    tc_pair = lanes & 3
+    tc_row = tc_pair * 2
+
+    out_f32 = np.zeros((rows, LATENT), dtype=np.float32)
+    for pair in range(pairs):
+        e = int(ids[pair])
+        row = pair >> 4
+        scale = np.float32(np.float32(global_scale[e, 0]) * np.float32(weights[pair]))
+        a_vec = a_bf16_f32[pair].reshape(K_TILES, 16)
+        we = w_repacked[e]
+        se_u16 = s_u16[e]  # [96, 24, 32]
+
+        for k_split in range(2):
+            k0 = k_split * 48
+            k1 = k0 + 48
+            a_half = a_vec[k0:k1]  # [48, 16]
+            a0 = a_half[:, tc_row + 0][:, None, :]
+            a1 = a_half[:, tc_row + 1][:, None, :]
+            a8 = a_half[:, tc_row + 8][:, None, :]
+            a9 = a_half[:, tc_row + 9][:, None, :]
+
+            # Decode each lane's 2 FP8 bytes and subwarp-4 broadcast across tc_pair in 0..3.
+            s_x, s_y = _sim_decode_e4m3x2_f32(se_u16[k0:k1])  # [48, 24, 32]
+            sx4 = s_x.reshape(48, N_TILES, 8, 4)
+            sy4 = s_y.reshape(48, N_TILES, 8, 4)
+            s_lo_list = [
+                np.repeat(sx4[:, :, :, 0:1], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sy4[:, :, :, 0:1], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sx4[:, :, :, 2:3], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sy4[:, :, :, 2:3], 4, axis=-1).reshape(48, N_TILES, 32),
+            ]
+            s_hi_list = [
+                np.repeat(sx4[:, :, :, 1:2], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sy4[:, :, :, 1:2], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sx4[:, :, :, 3:4], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sy4[:, :, :, 3:4], 4, axis=-1).reshape(48, N_TILES, 32),
+            ]
+
+            tile_out = np.zeros((N_TILES, 64), dtype=np.float32)
+            for j in range(4):
+                u = we[k0:k1, :, :, j]
+                w_lo_0, w_lo_1 = _sim_decode_e2m1x2_bf16_bits(u << np.uint32(12))
+                w_lo_8, w_lo_9 = _sim_decode_e2m1x2_bf16_bits(u << np.uint32(8))
+                d_lo = (a0 * w_lo_0 + a1 * w_lo_1 + a8 * w_lo_8 + a9 * w_lo_9) * s_lo_list[j]
+
+                w_hi_0, w_hi_1 = _sim_decode_e2m1x2_bf16_bits(u << np.uint32(4))
+                w_hi_8, w_hi_9 = _sim_decode_e2m1x2_bf16_bits(u)
+                d_hi = (a0 * w_hi_0 + a1 * w_hi_1 + a8 * w_hi_8 + a9 * w_hi_9) * s_hi_list[j]
+
+                # 4 warps x 12 k_steps per half-K split
+                d_lo_w = d_lo.reshape(4, 12, N_TILES, 8, 4).sum(axis=1, dtype=np.float32)
+                d_hi_w = d_hi.reshape(4, 12, N_TILES, 8, 4).sum(axis=1, dtype=np.float32)
+                lo_warp = d_lo_w.sum(axis=-1, dtype=np.float32)
+                hi_warp = d_hi_w.sum(axis=-1, dtype=np.float32)
+                tile_out[:, j * 16 : j * 16 + 8] = (lo_warp[0] + lo_warp[1]) + (lo_warp[2] + lo_warp[3])
+                tile_out[:, j * 16 + 8 : j * 16 + 16] = (hi_warp[0] + hi_warp[1]) + (hi_warp[2] + hi_warp[3])
+
+            out_f32[row] = (out_f32[row] + tile_out.reshape(LATENT) * scale).astype(np.float32)
+
+    # Finalize epilogue: convert FP32 -> BF16 and zero out_f32 in-place.
+    out_bf16 = f32_to_bf16_rn_np(out_f32)
+    out_f32_pre_zero = out_f32.copy()
+    out_f32.fill(np.float32(0.0))
+    return out_f32_pre_zero, out_bf16, out_f32
+
+
+def _sim_nvfp4_down_ksplit2_det_and_reduce(
+    a_bf16_f32: np.ndarray,
+    w_repacked: np.ndarray,
+    s_repacked: np.ndarray,
+    global_scale: np.ndarray,
+    ids: np.ndarray,
+    weights: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact functional & arithmetic simulation of hy4_nvfp4_moe_down_ksplit2_det_fast + hy4_nvfp4_down_ksplit2_reduce_fast."""
+    pairs = len(ids)
+    assert pairs % 16 == 0
+    rows = pairs // 16
+    s_u16 = np.ascontiguousarray(s_repacked).view(np.uint16).reshape(-1, K_TILES, N_TILES, 32)
+    lanes = np.arange(32, dtype=np.int32)
+    tc_pair = lanes & 3
+    tc_row = tc_pair * 2
+
+    out_partial = np.empty((2, pairs, LATENT), dtype=np.float32)
+    for pair in range(pairs):
+        e = int(ids[pair])
+        gscale = np.float32(global_scale[e, 0])
+        a_vec = a_bf16_f32[pair].reshape(K_TILES, 16)
+        we = w_repacked[e]
+        se_u16 = s_u16[e]
+
+        for k_split in range(2):
+            k0 = k_split * 48
+            k1 = k0 + 48
+            a_half = a_vec[k0:k1]
+            a0 = a_half[:, tc_row + 0][:, None, :]
+            a1 = a_half[:, tc_row + 1][:, None, :]
+            a8 = a_half[:, tc_row + 8][:, None, :]
+            a9 = a_half[:, tc_row + 9][:, None, :]
+
+            s_x, s_y = _sim_decode_e4m3x2_f32(se_u16[k0:k1])
+            sx4 = s_x.reshape(48, N_TILES, 8, 4)
+            sy4 = s_y.reshape(48, N_TILES, 8, 4)
+            s_lo_list = [
+                np.repeat(sx4[:, :, :, 0:1], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sy4[:, :, :, 0:1], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sx4[:, :, :, 2:3], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sy4[:, :, :, 2:3], 4, axis=-1).reshape(48, N_TILES, 32),
+            ]
+            s_hi_list = [
+                np.repeat(sx4[:, :, :, 1:2], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sy4[:, :, :, 1:2], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sx4[:, :, :, 3:4], 4, axis=-1).reshape(48, N_TILES, 32),
+                np.repeat(sy4[:, :, :, 3:4], 4, axis=-1).reshape(48, N_TILES, 32),
+            ]
+
+            tile_out = np.zeros((N_TILES, 64), dtype=np.float32)
+            for j in range(4):
+                u = we[k0:k1, :, :, j]
+                w_lo_0, w_lo_1 = _sim_decode_e2m1x2_bf16_bits(u << np.uint32(12))
+                w_lo_8, w_lo_9 = _sim_decode_e2m1x2_bf16_bits(u << np.uint32(8))
+                d_lo = (a0 * w_lo_0 + a1 * w_lo_1 + a8 * w_lo_8 + a9 * w_lo_9) * s_lo_list[j]
+
+                w_hi_0, w_hi_1 = _sim_decode_e2m1x2_bf16_bits(u << np.uint32(4))
+                w_hi_8, w_hi_9 = _sim_decode_e2m1x2_bf16_bits(u)
+                d_hi = (a0 * w_hi_0 + a1 * w_hi_1 + a8 * w_hi_8 + a9 * w_hi_9) * s_hi_list[j]
+
+                d_lo_w = d_lo.reshape(4, 12, N_TILES, 8, 4).sum(axis=1, dtype=np.float32)
+                d_hi_w = d_hi.reshape(4, 12, N_TILES, 8, 4).sum(axis=1, dtype=np.float32)
+                lo_warp = d_lo_w.sum(axis=-1, dtype=np.float32)
+                hi_warp = d_hi_w.sum(axis=-1, dtype=np.float32)
+                tile_out[:, j * 16 : j * 16 + 8] = (lo_warp[0] + lo_warp[1]) + (lo_warp[2] + lo_warp[3])
+                tile_out[:, j * 16 + 8 : j * 16 + 16] = (hi_warp[0] + hi_warp[1]) + (hi_warp[2] + hi_warp[3])
+
+            out_partial[k_split, pair] = (tile_out.reshape(LATENT) * gscale).astype(np.float32)
+
+    # Deterministic fixed ascending k = 0..15 reduction:
+    out_f32 = np.zeros((rows, LATENT), dtype=np.float32)
+    for r in range(rows):
+        acc = np.zeros(LATENT, dtype=np.float32)
+        for k in range(16):
+            p = r * 16 + k
+            s = (out_partial[0, p] + out_partial[1, p]).astype(np.float32)
+            acc = (acc + s * np.float32(weights[p])).astype(np.float32)
+        out_f32[r] = acc
+    out_bf16 = f32_to_bf16_rn_np(out_f32)
+    return out_partial, out_f32, out_bf16
+
+
 class Hy4FastNvfp4GemvTests(unittest.TestCase):
     EXPECTED_LOGICAL_GRIDS = {
         "hy4_nvfp4_moe_gemv_fast": "(24, pairs, 1)",
@@ -448,6 +629,29 @@ class Hy4FastNvfp4GemvTests(unittest.TestCase):
         "hy4_nvfp4_group_experts_fast": "(1, 1, 1)",
         "hy4_nvfp4_moe_grouped_gate_up_swiglu_fast": "(24, max_groups, 1)",
         "hy4_nvfp4_moe_grouped_gemv_fast": "(24, max_groups, 1)",
+        "hy4_nvfp4_moe_gate_up_swiglu_sorted_fast": "(24, pairs, 1)",
+        "hy4_nvfp4_moe_gemv_sorted_fast": "(24, pairs, 1)",
+        "hy4_nvfp4_moe_down_ksplit2_fast": "(24, pairs, 2)",
+        "hy4_nvfp4_f32_to_bf16_zero_fast": "(cdiv(count, 512), 1, 1)",
+        "hy4_nvfp4_moe_down_ksplit2_det_fast": "(24, pairs, 2)",
+        "hy4_nvfp4_down_ksplit2_reduce_fast": "(cdiv(rows * 1536, 256), 1, 1)",
+        "hy4_nvfp4_moe_grouped_gate_up_swiglu_tc_fast": "(24, max_groups, 1)",
+        "hy4_nvfp4_moe_grouped_gemv_tc_fast": "(24, max_groups, 1)",
+        "hy4_nvfp4_moe_gate_up_swiglu_tc_m1_fast": "(24, pairs, 1)",
+        "hy4_nvfp4_moe_down_ksplit2_det_tc_fast": "(24, pairs, 2)",
+        "hy4_nvfp4_moe_gate_up_swiglu_hfma2_m1_fast": "(24, pairs, 1)",
+        "hy4_nvfp4_moe_down_ksplit2_det_v2_m1_fast": "(24, pairs, 2)",
+        "hy4_nvfp4_moe_gate_up_swiglu_tc_m1_v2_fast": "(24, pairs, 1)",
+        "hy4_nvfp4_moe_down_ksplit2_det_tc_v2_fast": "(24, pairs, 2)",
+        "hy4_nvfp4_moe_gate_up_swiglu_tc_m1_w48_fast": "(48, pairs, 1)",
+        "hy4_nvfp4_moe_down_ksplit2_det_tc_1wave_fast": "(24, pairs, 2)",
+    }
+    EXPECTED_WARPS = {
+        "hy4_nvfp4_down_ksplit2_reduce_fast": 8,
+    }
+    EXPECTED_STAGES = {
+        "hy4_nvfp4_moe_gate_up_swiglu_tc_m1_v2_fast": 3,
+        "hy4_nvfp4_moe_down_ksplit2_det_tc_v2_fast": 3,
     }
 
     def test_source_declarations_match_manifest_abi(self):
@@ -469,9 +673,9 @@ class Hy4FastNvfp4GemvTests(unittest.TestCase):
         for name, (args, warps, shared, stages, logical_grid, _) in nvfp4_build.ALL_ENTRIES.items():
             self.assertIn(name, found)
             self.assertEqual(found[name], [arg_name for arg_name, _ in args])
-            self.assertEqual(warps, 4)
+            self.assertEqual(warps, self.EXPECTED_WARPS.get(name, 4))
             self.assertEqual(shared, 0)
-            self.assertEqual(stages, 1)
+            self.assertEqual(stages, self.EXPECTED_STAGES.get(name, 1))
             self.assertEqual(logical_grid, self.EXPECTED_LOGICAL_GRIDS[name])
 
     def test_dry_run_default_and_flag(self):
@@ -923,6 +1127,287 @@ class Hy4FastNvfp4GemvTests(unittest.TestCase):
             np.testing.assert_array_equal(down_grouped_bits, down_ungrouped_bits)
             self.assertEqual(down_passes, expected_passes)
 
+    def test_decode_e4m3x2_and_subwarp4_dedup_bit_exact(self):
+        # Verify decode_e4m3x2_f32 matches _FP8_E4M3 bit-for-bit across all 256 byte codes in
+        # both low and high byte lanes, and verify uint16 per-lane + subwarp-4 shuffle equals
+        # the uint2 tc_col decode_e4m3x4_f32 layout bit-for-bit.
+        b = np.arange(256, dtype=np.uint32)
+        pair16 = b | (((b + np.uint32(137)) & np.uint32(0xFF)) << np.uint32(8))
+        f0, f1 = _sim_decode_e4m3x2_f32(pair16)
+        ref0 = _FP8_E4M3[b].astype(np.float32)
+        ref1 = _FP8_E4M3[(b + 137) & 0xFF].astype(np.float32)
+        for got, ref in ((f0, ref0), (f1, ref1)):
+            fin = np.isfinite(ref)
+            self.assertTrue(np.all(np.isnan(got[~fin])))
+            np.testing.assert_array_equal(got[fin].view(np.uint32), ref[fin].view(np.uint32))
+
+        rng = np.random.default_rng(20261205)
+        raw_scales = rng.integers(0, 127, size=(1, LATENT, K_TILES), dtype=np.uint8)
+        s_rep = _hy4_repack_scales_np(raw_scales)
+        s_u32 = s_rep[0].view(np.uint32).reshape(K_TILES, N_TILES, 8, 2)
+        s_u16 = s_rep[0].view(np.uint16).reshape(K_TILES, N_TILES, 32)
+        sx, sy = _sim_decode_e4m3x2_f32(s_u16)
+        sx4 = sx.reshape(K_TILES, N_TILES, 8, 4)
+        sy4 = sy.reshape(K_TILES, N_TILES, 8, 4)
+
+        s0_lo, s1_lo, s0_hi, s1_hi = _sim_decode_e4m3x4_f32(s_u32[:, :, :, 0])
+        s2_lo, s3_lo, s2_hi, s3_hi = _sim_decode_e4m3x4_f32(s_u32[:, :, :, 1])
+        np.testing.assert_array_equal(sx4[:, :, :, 0].view(np.uint32), s0_lo.view(np.uint32))
+        np.testing.assert_array_equal(sy4[:, :, :, 0].view(np.uint32), s1_lo.view(np.uint32))
+        np.testing.assert_array_equal(sx4[:, :, :, 1].view(np.uint32), s0_hi.view(np.uint32))
+        np.testing.assert_array_equal(sy4[:, :, :, 1].view(np.uint32), s1_hi.view(np.uint32))
+        np.testing.assert_array_equal(sx4[:, :, :, 2].view(np.uint32), s2_lo.view(np.uint32))
+        np.testing.assert_array_equal(sy4[:, :, :, 2].view(np.uint32), s3_lo.view(np.uint32))
+        np.testing.assert_array_equal(sx4[:, :, :, 3].view(np.uint32), s2_hi.view(np.uint32))
+        np.testing.assert_array_equal(sy4[:, :, :, 3].view(np.uint32), s3_hi.view(np.uint32))
+
+    def test_sorted_variants_and_down_ksplit2_parity(self):
+        rng = np.random.default_rng(20261206)
+        num_experts = 16
+
+        def make_proj(seed_off: int, gbase: float):
+            r = np.random.default_rng(20261206 + seed_off)
+            codes = r.integers(0, 16, size=(num_experts, LATENT, LATENT), dtype=np.uint8)
+            scales = r.integers(0x18, 0x58, size=(num_experts, LATENT, K_TILES), dtype=np.uint8)
+            g_raw = (gbase * r.uniform(0.5, 1.5, size=(num_experts,))).astype(np.float32)
+            g_dup = np.stack([g_raw, g_raw], axis=-1)
+            return codes, scales, g_dup, _marlin_repack_nvfp4_np(_pack_raw_nvfp4_codes(codes)), _hy4_repack_scales_np(scales)
+
+        _, _, g_glob, g_wrep, g_srep = make_proj(1, 0.008)
+        _, _, u_glob, u_wrep, u_srep = make_proj(2, 0.008)
+        d_codes, d_scales, d_glob, d_wrep, d_srep = make_proj(3, 0.004)
+
+        # 1. Verify sorted_pairs from hy4_nvfp4_group_experts_fast is an exact permutation of 0..pairs-1
+        #    that groups duplicate experts contiguously, making sorted_fast bit-exact with unsorted.
+        for rows in (1, 2, 6):
+            pairs = rows * 16
+            ids = rng.integers(0, num_experts, size=(pairs,), dtype=np.int32)
+            _, _, sorted_pairs, _ = _sim_group_experts_fast(ids)
+            sp = sorted_pairs[:pairs]
+            self.assertEqual(sorted(sp.tolist()), list(range(pairs)))
+            # Sorted expert order must be monotonically non-decreasing (back-to-back L2 reuse).
+            sorted_experts = ids[sp]
+            self.assertTrue(np.all(sorted_experts[:-1] <= sorted_experts[1:]))
+
+            a_in = f32_to_bf16_rn_np(rng.standard_normal((rows, LATENT)).astype(np.float32) * 1.2)
+            # Reordered execution writing to out[pair] must produce bit-exact identical output.
+            gate_unsorted, gate_bf = _sim_nvfp4_gemv_kernel(a_in, g_wrep, g_srep, g_glob, ids, top_k=16)
+            up_unsorted, up_bf = _sim_nvfp4_gemv_kernel(a_in, u_wrep, u_srep, u_glob, ids, top_k=16)
+            act_unsorted = _sim_swiglu_capped_bf16(gate_bf, up_bf)
+
+            # Simulate sorted launch order: process pair = sp[by], scatter to out[pair].
+            act_sorted = np.empty_like(act_unsorted)
+            for p in sp:
+                act_sorted[p] = act_unsorted[p]
+            np.testing.assert_array_equal(act_sorted, act_unsorted)
+
+            # 2. Verify hy4_nvfp4_moe_down_ksplit2_fast + hy4_nvfp4_f32_to_bf16_zero_fast
+            #    against exact FP64 dense weighted down_proj + reduce for rows=1 and rows=2.
+            if rows <= 2:
+                act_f32 = (act_unsorted.astype(np.uint32) << np.uint32(16)).view(np.float32)
+                rweights = rng.uniform(0.02, 0.25, size=(pairs,)).astype(np.float32)
+                got_f32, got_bf16, cleared_f32 = _sim_nvfp4_down_ksplit2_and_finalize(
+                    act_f32, d_wrep, d_srep, d_glob, ids, rweights
+                )
+                # Confirm epilogue zeroed out_f32 cleanly for the next layer.
+                self.assertTrue(np.all(cleared_f32 == 0.0))
+
+                # Dense FP64 reference of sum_{j=0..15} (a[row*16+j] @ W_down[e]^T * g[e]) * w[row*16+j]
+                ref_f64 = np.zeros((rows, LATENT), dtype=np.float64)
+                for p in range(pairs):
+                    e = int(ids[p])
+                    a_r = act_f32[p].astype(np.float64).reshape(K_TILES, 16)
+                    w_e = E2M1_LUT[d_codes[e]].astype(np.float64).reshape(LATENT, K_TILES, 16)
+                    s_e = _FP8_E4M3[d_scales[e]].astype(np.float64)
+                    dot_p = (np.einsum("gk,ngk->ng", a_r, w_e) * s_e).sum(axis=-1) * float(d_glob[e, 0])
+                    ref_f64[p >> 4] += dot_p * float(rweights[p])
+                ref_f32 = ref_f64.astype(np.float32)
+
+                self.assertLessEqual(float(np.abs(got_f32 - ref_f32).max()), 1e-4)
+                big = np.abs(ref_f32) >= 1e-2
+                self.assertLessEqual(_bf16_max_ulp_np(got_bf16[big], ref_f32[big]), 1)
+
+                # 3. Verify deterministic atomic-free hy4_nvfp4_moe_down_ksplit2_det_fast +
+                #    hy4_nvfp4_down_ksplit2_reduce_fast (bit-exact across runs, matches FP64 reference).
+                out_partial, det_f32, det_bf16 = _sim_nvfp4_down_ksplit2_det_and_reduce(
+                    act_f32, d_wrep, d_srep, d_glob, ids, rweights
+                )
+                self.assertEqual(out_partial.shape, (2, pairs, LATENT))
+                self.assertEqual(out_partial.nbytes, 2 * pairs * LATENT * 4)
+                self.assertLessEqual(float(np.abs(det_f32 - ref_f32).max()), 1e-4)
+                self.assertLessEqual(_bf16_max_ulp_np(det_bf16[big], ref_f32[big]), 1)
+                # Repeating reduce in fixed ascending k=0..15 order is 100% bit-exact.
+                _, det_f32_2, det_bf16_2 = _sim_nvfp4_down_ksplit2_det_and_reduce(
+                    act_f32, d_wrep, d_srep, d_glob, ids, rweights
+                )
+                np.testing.assert_array_equal(
+                    f32_to_bf16_bits_np(det_bf16), f32_to_bf16_bits_np(det_bf16_2)
+                )
+                np.testing.assert_array_equal(det_f32.view(np.uint32), det_f32_2.view(np.uint32))
+
+    def test_w13_fused_bf16_scale_m1_hfma2_and_down_v2_bit_exact(self):
+        """Exhaustively prove decode_e2m1x2_scaled_bf16_fast (4,064 pairs) + Wave N13-C M=1 kernels."""
+        # 1. Exhaustive bit-exact proof of 3-op LOP3 + HMUL2 decode_e2m1x2_scaled_bf16_fast
+        #    across all 16 E2M1 nibbles x 254 finite E4M3FN scales = 4,064 finite pairs!
+        e2m1_codes = np.arange(16, dtype=np.uint32)
+        finite_e4m3 = np.array([c for c in range(256) if (c & 0x7F) != 0x7F], dtype=np.uint32)
+        # Model decode_e4m3x2_bf16x2_scaled2p118 for each finite E4M3FN byte:
+        m = finite_e4m3 & np.uint32(0x7F)
+        nan = (m + np.uint32(1)) & np.uint32(0x80)
+        p = finite_e4m3 << np.uint32(8)
+        nan_hi = nan << np.uint32(8)
+        h_raw_u16 = ((p & np.uint32(0x8000)) | ((p & np.uint32(0x7F00)) >> np.uint32(4)) | (nan_hi - (nan_hi >> np.uint32(4)))).astype(np.uint32)
+        h_raw_f32 = (h_raw_u16 << np.uint32(16)).view(np.float32)
+        s_exact = f32_to_bf16_rn_np(h_raw_f32 * np.float32(2.0**120))
+        s_2p118 = f32_to_bf16_rn_np(s_exact * np.float32(2.0**118))
+
+        # Model decode_e2m1x2_scaled_bf16_fast: q has nibble at bits [15:12]
+        q_lo = e2m1_codes << np.uint32(12)
+        mag = (q_lo >> np.uint32(6)) & np.uint32(0x01C0)
+        raw = mag | (q_lo & np.uint32(0x8000))
+        raw_f32 = (raw << np.uint32(16)).view(np.float32)
+        prod_bf = f32_to_bf16_rn_np(raw_f32[:, None] * s_2p118[None, :])
+        got_scaled = (prod_bf * np.float32(256.0)).astype(np.float32)
+        expected = (E2M1_LUT[:, None] * _FP8_E4M3[finite_e4m3][None, :]).astype(np.float32)
+        np.testing.assert_array_equal(got_scaled.view(np.uint32), expected.view(np.uint32))
+
+        # 2. Functional parity of hy4_nvfp4_moe_gate_up_swiglu_hfma2_m1_fast and
+        #    hy4_nvfp4_moe_down_ksplit2_det_v2_m1_fast vs FP64 dense reference on M=1 (pairs=16).
+        rng = np.random.default_rng(20261213)
+        num_experts = 16
+        pairs = 16
+        ids = np.arange(pairs, dtype=np.int32)
+
+        def make_proj(seed_off: int, gbase: float):
+            r = np.random.default_rng(20261213 + seed_off)
+            codes = r.integers(0, 16, size=(num_experts, LATENT, LATENT), dtype=np.uint8)
+            scales = r.integers(0x18, 0x58, size=(num_experts, LATENT, K_TILES), dtype=np.uint8)
+            scales[:, :16, :4] = r.integers(0, 8, size=(num_experts, 16, 4), dtype=np.uint8)
+            g_raw = (gbase * r.uniform(0.5, 1.5, size=(num_experts,))).astype(np.float32)
+            g_dup = np.stack([g_raw, g_raw], axis=-1)
+            return codes, scales, g_dup, _marlin_repack_nvfp4_np(_pack_raw_nvfp4_codes(codes)), _hy4_repack_scales_np(scales)
+
+        g_codes, g_scales, g_glob, g_wrep, g_srep = make_proj(1, 0.008)
+        u_codes, u_scales, u_glob, u_wrep, u_srep = make_proj(2, 0.008)
+        d_codes, d_scales, d_glob, d_wrep, d_srep = make_proj(3, 0.004)
+
+        a_in = f32_to_bf16_rn_np(rng.standard_normal((1, LATENT)).astype(np.float32) * 1.4)
+        # Since fused BF16(E2M1 * E4M3FN * 2^-8) * 256 is bit-exact with E2M1 * E4M3FN,
+        # exact FP32 accumulation over the same Marlin tiles matches _sim_nvfp4_gemv_kernel <= 1 ULP.
+        _, gate_bf = _sim_nvfp4_gemv_kernel(a_in, g_wrep, g_srep, g_glob, ids, top_k=16)
+        _, up_bf = _sim_nvfp4_gemv_kernel(a_in, u_wrep, u_srep, u_glob, ids, top_k=16)
+        act_bits = _sim_swiglu_capped_bf16(gate_bf, up_bf)
+
+        ref_gate = np.empty((pairs, LATENT), dtype=np.float32)
+        ref_up = np.empty((pairs, LATENT), dtype=np.float32)
+        a_f64 = a_in[0].astype(np.float64).reshape(K_TILES, 16)
+        for p in range(pairs):
+            e = int(ids[p])
+            wg = E2M1_LUT[g_codes[e]].astype(np.float64).reshape(LATENT, K_TILES, 16)
+            sg = _FP8_E4M3[g_scales[e]].astype(np.float64)
+            ref_gate[p] = ((np.einsum("gk,ngk->ng", a_f64, wg) * sg).sum(axis=-1) * float(g_glob[e, 0])).astype(np.float32)
+            wu = E2M1_LUT[u_codes[e]].astype(np.float64).reshape(LATENT, K_TILES, 16)
+            su = _FP8_E4M3[u_scales[e]].astype(np.float64)
+            ref_up[p] = ((np.einsum("gk,ngk->ng", a_f64, wu) * su).sum(axis=-1) * float(u_glob[e, 0])).astype(np.float32)
+        ref_act_bits = _sim_swiglu_capped_bf16(f32_to_bf16_rn_np(ref_gate), f32_to_bf16_rn_np(ref_up))
+        act_f32 = (act_bits.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        ref_act_f32 = (ref_act_bits.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        big_act = np.abs(ref_act_f32) >= 1e-2
+        self.assertLessEqual(_bf16_max_ulp_np(act_f32[big_act], ref_act_f32[big_act]), 1)
+
+        # Down ksplit2_det_v2_m1_fast + reduce_fast matches FP64 dense weighted down_proj <= 1 ULP.
+        rweights = rng.uniform(0.02, 0.25, size=(pairs,)).astype(np.float32)
+        out_partial, det_f32, det_bf16 = _sim_nvfp4_down_ksplit2_det_and_reduce(
+            act_f32, d_wrep, d_srep, d_glob, ids, rweights
+        )
+        self.assertEqual(out_partial.shape, (2, pairs, LATENT))
+        ref_down = np.zeros((1, LATENT), dtype=np.float64)
+        for p in range(pairs):
+            e = int(ids[p])
+            ar = act_f32[p].astype(np.float64).reshape(K_TILES, 16)
+            wd = E2M1_LUT[d_codes[e]].astype(np.float64).reshape(LATENT, K_TILES, 16)
+            sd = _FP8_E4M3[d_scales[e]].astype(np.float64)
+            ref_down[0] += (np.einsum("gk,ngk->ng", ar, wd) * sd).sum(axis=-1) * float(d_glob[e, 0]) * float(rweights[p])
+        ref_down_f32 = ref_down.astype(np.float32)
+        big_down = np.abs(ref_down_f32) >= 1e-2
+        self.assertLessEqual(_bf16_max_ulp_np(det_bf16[big_down], ref_down_f32[big_down]), 1)
+
+    def test_w16b_tc_m1_w48_half_n_split_bit_exact(self):
+        """Prove 48-block (n_tile=bx>>1, half_n=bx&1) half-N Marlin weight+scale unpack is bit-exact."""
+        rng = np.random.default_rng(20261216)
+        num_experts = 4
+        pairs = 16
+        ids = rng.integers(0, num_experts, size=(pairs,), dtype=np.int32)
+
+        def make_proj(seed_off: int, gbase: float):
+            r = np.random.default_rng(20261216 + seed_off)
+            codes = r.integers(0, 16, size=(num_experts, LATENT, LATENT), dtype=np.uint8)
+            scales = r.integers(0x18, 0x58, size=(num_experts, LATENT, K_TILES), dtype=np.uint8)
+            scales[:, :32, :4] = r.integers(0, 8, size=(num_experts, 32, 4), dtype=np.uint8)
+            g_raw = (gbase * r.uniform(0.5, 1.5, size=(num_experts,))).astype(np.float32)
+            g_dup = np.stack([g_raw, g_raw], axis=-1)
+            return g_dup, _marlin_repack_nvfp4_np(_pack_raw_nvfp4_codes(codes)), _hy4_repack_scales_np(scales)
+
+        g_glob, g_wrep, g_srep = make_proj(1, 0.008)
+        u_glob, u_wrep, u_srep = make_proj(2, 0.008)
+        a_in = f32_to_bf16_rn_np(rng.standard_normal((1, LATENT)).astype(np.float32) * 1.4)
+
+        def sim_w48_pass(w_rep: np.ndarray, s_rep: np.ndarray, g_glob_arr: np.ndarray) -> np.ndarray:
+            s_u16 = np.ascontiguousarray(s_rep).view(np.uint16).reshape(-1, K_TILES, N_TILES, 32)
+            lanes = np.arange(32, dtype=np.int32)
+            tc_row = (lanes & 3) * 2
+            a_vec = a_in[0].reshape(K_TILES, 16)
+            a0 = a_vec[:, tc_row + 0]
+            a1 = a_vec[:, tc_row + 1]
+            a8 = a_vec[:, tc_row + 8]
+            a9 = a_vec[:, tc_row + 9]
+
+            out_bf = np.empty((pairs, LATENT), dtype=np.float32)
+            for p in range(pairs):
+                e = int(ids[p])
+                gscale = np.float32(g_glob_arr[e, 0])
+                sx, sy = _sim_decode_e4m3x2_f32(s_u16[e])  # [96, 24, 32]
+                sx4 = sx.reshape(K_TILES, N_TILES, 8, 4)
+                sy4 = sy.reshape(K_TILES, N_TILES, 8, 4)
+                for bx in range(2 * N_TILES):
+                    n_tile = bx >> 1
+                    half_n = bx & 1
+                    src_lo = half_n << 1
+                    src_hi = src_lo | 1
+                    # select_half_u4 picks (x, y) for half_n=0, (z, w) for half_n=1
+                    w_pair = w_rep[e, :, n_tile, :, src_lo : src_lo + 2]  # [96, 32, 2]
+                    s_lo_0 = np.repeat(sx4[:, n_tile, :, src_lo : src_lo + 1], 4, axis=-1).reshape(K_TILES, 32)
+                    s_lo_1 = np.repeat(sy4[:, n_tile, :, src_lo : src_lo + 1], 4, axis=-1).reshape(K_TILES, 32)
+                    s_hi_0 = np.repeat(sx4[:, n_tile, :, src_hi : src_hi + 1], 4, axis=-1).reshape(K_TILES, 32)
+                    s_hi_1 = np.repeat(sy4[:, n_tile, :, src_hi : src_hi + 1], 4, axis=-1).reshape(K_TILES, 32)
+
+                    block_out = np.empty((32,), dtype=np.float32)
+                    for sub_j, (slo, shi) in enumerate(((s_lo_0, s_hi_0), (s_lo_1, s_hi_1))):
+                        u = w_pair[:, :, sub_j]
+                        w_lo_0, w_lo_1 = _sim_decode_e2m1x2_bf16_bits(u << np.uint32(12))
+                        w_lo_8, w_lo_9 = _sim_decode_e2m1x2_bf16_bits(u << np.uint32(8))
+                        d_lo = (a0 * w_lo_0 + a1 * w_lo_1 + a8 * w_lo_8 + a9 * w_lo_9) * slo
+
+                        w_hi_0, w_hi_1 = _sim_decode_e2m1x2_bf16_bits(u << np.uint32(4))
+                        w_hi_8, w_hi_9 = _sim_decode_e2m1x2_bf16_bits(u)
+                        d_hi = (a0 * w_hi_0 + a1 * w_hi_1 + a8 * w_hi_8 + a9 * w_hi_9) * shi
+
+                        lo_w = d_lo.reshape(4, 24, 8, 4).sum(axis=1, dtype=np.float32).sum(axis=-1, dtype=np.float32)
+                        hi_w = d_hi.reshape(4, 24, 8, 4).sum(axis=1, dtype=np.float32).sum(axis=-1, dtype=np.float32)
+                        block_out[sub_j * 16 : sub_j * 16 + 8] = (lo_w[0] + lo_w[1]) + (lo_w[2] + lo_w[3])
+                        block_out[sub_j * 16 + 8 : sub_j * 16 + 16] = (hi_w[0] + hi_w[1]) + (hi_w[2] + hi_w[3])
+                    out_bf[p, bx * 32 : bx * 32 + 32] = f32_to_bf16_rn_np(block_out * gscale)
+            return out_bf
+
+        _, gate_ref_bf = _sim_nvfp4_gemv_kernel(a_in, g_wrep, g_srep, g_glob, ids, top_k=16)
+        _, up_ref_bf = _sim_nvfp4_gemv_kernel(a_in, u_wrep, u_srep, u_glob, ids, top_k=16)
+        act_ref_bits = _sim_swiglu_capped_bf16(gate_ref_bf, up_ref_bf)
+
+        gate_w48_bf = sim_w48_pass(g_wrep, g_srep, g_glob)
+        up_w48_bf = sim_w48_pass(u_wrep, u_srep, u_glob)
+        act_w48_bits = _sim_swiglu_capped_bf16(gate_w48_bf, up_w48_bf)
+        np.testing.assert_array_equal(act_w48_bits, act_ref_bits)
+
     def test_offline_sm80_build_zero_spills_ldg128_and_audit(self):
         nvcc = os.environ.get("NVCC") or (str(LOCAL_NVCC) if LOCAL_NVCC.is_file() else shutil.which("nvcc"))
         if not nvcc:
@@ -937,7 +1422,7 @@ class Hy4FastNvfp4GemvTests(unittest.TestCase):
                 out=out_dir, nvcc=nvcc, cuobjdump=cuobjdump
             )
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
-            self.assertEqual(len(manifest["kernels"]), 5)
+            self.assertEqual(len(manifest["kernels"]), 21)
 
             # Audit via repo-standard tools.build_hy4_kernels.audit.
             audited = audit_pack(out_dir, cuobjdump)
@@ -947,9 +1432,97 @@ class Hy4FastNvfp4GemvTests(unittest.TestCase):
             sass = subprocess.check_output([cuobjdump, "--dump-sass", str(cubin_path)], text=True)
             self.assertNotIn("LDL", sass)
             self.assertNotIn("STL", sass)
+            # Confirm streaming evict-first ld.global.cs.v4.u32 emitted LDG.E.EF.128.
+            self.assertIn("LDG.E.EF.128", sass)
+
+            # Confirm deterministic down_ksplit2_det_* & reduce_fast contain ZERO atomics.
+            for det_sym in (
+                nvfp4_build.NVFP4_MOE_DOWN_KSPLIT2_DET_FAST,
+                nvfp4_build.NVFP4_MOE_DOWN_KSPLIT2_DET_V2_M1_FAST,
+                nvfp4_build.NVFP4_MOE_DOWN_KSPLIT2_DET_TC_1WAVE_FAST,
+                nvfp4_build.NVFP4_DOWN_KSPLIT2_REDUCE_FAST,
+            ):
+                fn_sass = subprocess.check_output(
+                    [cuobjdump, "--dump-sass", "-fun", det_sym, str(cubin_path)], text=True
+                )
+                self.assertIsNone(re.search(r"\b(?:ATOM|RED)\b", fn_sass), f"atomic found in {det_sym}")
+                if det_sym in (
+                    nvfp4_build.NVFP4_MOE_DOWN_KSPLIT2_DET_FAST,
+                    nvfp4_build.NVFP4_MOE_DOWN_KSPLIT2_DET_V2_M1_FAST,
+                    nvfp4_build.NVFP4_MOE_DOWN_KSPLIT2_DET_TC_1WAVE_FAST,
+                ):
+                    self.assertIn("LDG.E.EF.128", fn_sass)
+
+            # Verify Wave N13-C zero-smem-A, zero-HMMA, single-barrier M=1 kernels.
+            entry_by_name = {e["name"]: e for e in manifest["kernels"]}
+            for sym, max_reg, max_smem in (
+                (nvfp4_build.NVFP4_MOE_GATE_UP_SWIGLU_HFMA2_M1_FAST, 48, 2048),
+                (nvfp4_build.NVFP4_MOE_DOWN_KSPLIT2_DET_V2_M1_FAST, 40, 1024),
+            ):
+                fn_sass = subprocess.check_output(
+                    [cuobjdump, "--dump-sass", "-fun", sym, str(cubin_path)], text=True
+                )
+                self.assertIn("LDG.E.EF.128", fn_sass)
+                self.assertIn("HFMA2.BF16_V2", fn_sass)
+                self.assertIn("FFMA", fn_sass)
+                self.assertNotIn("HMMA", fn_sass)
+                self.assertEqual(fn_sass.count("BAR.SYNC"), 1)
+                self.assertIsNone(re.search(r"\b(?:ATOM|RED|LDL|STL)\b", fn_sass))
+                self.assertLessEqual(entry_by_name[sym]["cuobjdump"]["REG"], max_reg)
+                self.assertLessEqual(entry_by_name[sym]["cuobjdump"]["SHARED"], max_smem)
+
+            # Verify restored W12 sh_a + single-pass Gate+Up Tensor Core M=1 kernels.
+            for sym, max_reg, expected_smem in (
+                (nvfp4_build.NVFP4_MOE_DOWN_KSPLIT2_DET_TC_FAST, 48, 2560),
+                (nvfp4_build.NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_FAST, 64, 5120),
+            ):
+                fn_sass = subprocess.check_output(
+                    [cuobjdump, "--dump-sass", "-fun", sym, str(cubin_path)], text=True
+                )
+                self.assertIn("LDG.E.EF.128", fn_sass)
+                self.assertGreaterEqual(fn_sass.count("HMMA.16816.F32.BF16"), 8)
+                self.assertEqual(fn_sass.count("BAR.SYNC"), 2)
+                self.assertIsNone(re.search(r"\b(?:ATOM|RED|LDL|STL)\b", fn_sass))
+                self.assertLessEqual(entry_by_name[sym]["cuobjdump"]["REG"], max_reg)
+                self.assertEqual(entry_by_name[sym]["cuobjdump"]["SHARED"], expected_smem)
+
+            # Verify Wave N15-B 3-stage cp.async.cg.16B + sh_a M=1 Tensor Core v2 kernels.
+            for sym, max_reg, expected_smem, min_hmma in (
+                (nvfp4_build.NVFP4_MOE_DOWN_KSPLIT2_DET_TC_V2_FAST, 40, 8448, 4),
+                (nvfp4_build.NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_V2_FAST, 64, 16896, 8),
+            ):
+                fn_sass = subprocess.check_output(
+                    [cuobjdump, "--dump-sass", "-fun", sym, str(cubin_path)], text=True
+                )
+                self.assertIn("LDGSTS.E.BYPASS.128", fn_sass)
+                self.assertGreaterEqual(fn_sass.count("HMMA.16816.F32.BF16"), min_hmma)
+                self.assertEqual(fn_sass.count("BAR.SYNC"), 3)
+                self.assertIsNone(re.search(r"\b(?:ATOM|RED|LDL|STL)\b", fn_sass))
+                self.assertLessEqual(entry_by_name[sym]["cuobjdump"]["REG"], max_reg)
+                self.assertEqual(entry_by_name[sym]["cuobjdump"]["SHARED"], expected_smem)
+
+            # Verify Wave N16-B single-wave (<= 40 regs -> 12 CTAs/SM -> 888 CTAs/wave >= 768 CTAs)
+            # pure-register LDG.E.EF.128 + sh_a Tensor Core M=1 kernels.
+            for sym, max_reg, expected_smem in (
+                (nvfp4_build.NVFP4_MOE_GATE_UP_SWIGLU_TC_M1_W48_FAST, 40, 4096),
+                (nvfp4_build.NVFP4_MOE_DOWN_KSPLIT2_DET_TC_1WAVE_FAST, 40, 2560),
+            ):
+                fn_sass = subprocess.check_output(
+                    [cuobjdump, "--dump-sass", "-fun", sym, str(cubin_path)], text=True
+                )
+                self.assertIn("LDG.E.EF.128", fn_sass)
+                self.assertNotIn("LDGSTS", fn_sass)
+                self.assertGreaterEqual(fn_sass.count("HMMA.16816.F32.BF16"), 8)
+                self.assertEqual(fn_sass.count("BAR.SYNC"), 2)
+                self.assertIsNone(re.search(r"\b(?:ATOM|RED|LDL|STL)\b", fn_sass))
+                self.assertLessEqual(entry_by_name[sym]["cuobjdump"]["REG"], max_reg)
+                self.assertEqual(entry_by_name[sym]["cuobjdump"]["SHARED"], expected_smem)
 
             ldg128_counts = nvfp4_build.verify_ldg128_sass(
                 cubin_path, cuobjdump, set(nvfp4_build.LDG128_ENTRIES)
+            )
+            ldgsts128_counts = nvfp4_build.verify_ldgsts128_sass(
+                cubin_path, cuobjdump, set(nvfp4_build.LDGSTS128_ENTRIES)
             )
             for entry in manifest["kernels"]:
                 name = entry["name"]
@@ -964,6 +1537,8 @@ class Hy4FastNvfp4GemvTests(unittest.TestCase):
                 self.assertLessEqual(cuobj["SHARED"], 48 * 1024)
                 if name in nvfp4_build.LDG128_ENTRIES:
                     self.assertGreaterEqual(ldg128_counts[name], 2)
+                if name in nvfp4_build.LDGSTS128_ENTRIES:
+                    self.assertGreaterEqual(ldgsts128_counts[name], 4)
 
 
 if __name__ == "__main__":

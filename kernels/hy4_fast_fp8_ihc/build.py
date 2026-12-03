@@ -24,9 +24,16 @@ from tools.marlin_dense import kernel_entry
 
 FP8_GEMV_FAST = "hy4_fp8_gemv_fast"
 FP8_GEMV_M1_FAST = "hy4_fp8_gemv_m1_fast"
+FP8_GEMV_M1_V2_FAST = "hy4_fp8_gemv_m1_v2_fast"
+FP8_GEMV_M1_V3_FAST = "hy4_fp8_gemv_m1_v3_fast"
+FP8_GEMV_M1_V4_FAST = "hy4_fp8_gemv_m1_v4_fast"
 FP8_GEMM_M8_FAST = "hy4_fp8_gemm_m8_fast"
 FP8_GEMM_M8_TC_FAST = "hy4_fp8_gemm_m8_tc_fast"
 FP8_GEMM_M8_TC_SK4_FAST = "hy4_fp8_gemm_m8_tc_sk4_fast"
+FP8_GEMM_M8_TC_V2_FAST = "hy4_fp8_gemm_m8_tc_v2_fast"
+FP8_GEMM_M8_TC_SK_V2_FAST = "hy4_fp8_gemm_m8_tc_sk_v2_fast"
+FP8_GEMM_M8_TC_V3_FAST = "hy4_fp8_gemm_m8_tc_v3_fast"
+FP8_GEMM_M8_TC_SK_V3_FAST = "hy4_fp8_gemm_m8_tc_sk_v3_fast"
 IHC_PRE_DOTS_FAST = "hy4_ihc_pre_dots_fast"
 IHC_PRE_FAST = "hy4_ihc_pre_fast"
 IHC_HEAD_DOTS_FAST = "hy4_ihc_head_dots_fast"
@@ -34,7 +41,13 @@ IHC_HEAD_FAST = "hy4_ihc_head_fast"
 IHC_RMSNORM_FAST = "hy4_ihc_rmsnorm_fast"
 ADD_BIAS_STRIDED_BF16 = "hy4_add_bias_strided_bf16"
 IHC_PRE_RMSNORM_FAST = "hy4_ihc_pre_rmsnorm_fast"
+IHC_PRE_RMSNORM_FUSED_FAST = "hy4_ihc_pre_rmsnorm_fused_fast"
 RMSNORM_IHC_POST_FAST = "hy4_rmsnorm_ihc_post_fast"
+RMSNORM_IHC_POST_PRE_RMSNORM_FUSED_FAST = "hy4_rmsnorm_ihc_post_pre_rmsnorm_fused_fast"
+IHC_POST_PRE_RMSNORM_FUSED_FAST = "hy4_ihc_post_pre_rmsnorm_fused_fast"
+RMSNORM_IHC_POST_PRE_SPLIT_STAGE1_FAST = "hy4_rmsnorm_ihc_post_pre_split_stage1_fast"
+IHC_POST_PRE_SPLIT_STAGE1_FAST = "hy4_ihc_post_pre_split_stage1_fast"
+IHC_PRE_RMSNORM_SPLIT_STAGE2_FAST = "hy4_ihc_pre_rmsnorm_split_stage2_fast"
 
 NATIVE_GRID = "(M,B,N)"
 
@@ -51,6 +64,24 @@ FP8_ENTRIES = {
     FP8_GEMV_M1_FAST: (
         [("x", "*bf16"), ("q", "*u8"), ("scale_inv", "*fp32"), ("y", "*bf16"), ("n", "i32"), ("k", "i32")],
         8,
+        0,
+        "(cdiv(N, 4), 1, 1)",
+    ),
+    FP8_GEMV_M1_V2_FAST: (
+        [("x", "*bf16"), ("q", "*u8"), ("scale_inv", "*fp32"), ("y", "*bf16"), ("n", "i32"), ("k", "i32")],
+        4,
+        0,
+        "(cdiv(N, 2), 1, 1)",
+    ),
+    FP8_GEMV_M1_V3_FAST: (
+        [("x", "*bf16"), ("q", "*u8"), ("scale_inv", "*fp32"), ("y", "*bf16"), ("n", "i32"), ("k", "i32")],
+        4,
+        0,
+        "(cdiv(N, 8), 1, 1)",
+    ),
+    FP8_GEMV_M1_V4_FAST: (
+        [("x", "*bf16"), ("q", "*u8"), ("scale_inv", "*fp32"), ("y", "*bf16"), ("n", "i32"), ("k", "i32")],
+        4,
         0,
         "(cdiv(N, 4), 1, 1)",
     ),
@@ -93,6 +124,62 @@ FP8_ENTRIES = {
             ("k", "i32"),
         ],
         4,
+        0,
+        "(cdiv(N, 16), cdiv(M, 8), 1)",
+    ),
+    FP8_GEMM_M8_TC_V2_FAST: (
+        [
+            ("x", "*bf16"),
+            ("q", "*u8"),
+            ("scale_inv", "*fp32"),
+            ("y", "*bf16"),
+            ("m", "i32"),
+            ("n", "i32"),
+            ("k", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(N, 32), cdiv(M, 8), 1)",
+    ),
+    FP8_GEMM_M8_TC_SK_V2_FAST: (
+        [
+            ("x", "*bf16"),
+            ("q", "*u8"),
+            ("scale_inv", "*fp32"),
+            ("y", "*bf16"),
+            ("m", "i32"),
+            ("n", "i32"),
+            ("k", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(N, 8), cdiv(M, 8), 1)",
+    ),
+    FP8_GEMM_M8_TC_V3_FAST: (
+        [
+            ("x", "*bf16"),
+            ("q", "*u8"),
+            ("scale_inv", "*fp32"),
+            ("y", "*bf16"),
+            ("m", "i32"),
+            ("n", "i32"),
+            ("k", "i32"),
+        ],
+        4,
+        0,
+        "(cdiv(N, 32), cdiv(M, 8), 1)",
+    ),
+    FP8_GEMM_M8_TC_SK_V3_FAST: (
+        [
+            ("x", "*bf16"),
+            ("q", "*u8"),
+            ("scale_inv", "*fp32"),
+            ("y", "*bf16"),
+            ("m", "i32"),
+            ("n", "i32"),
+            ("k", "i32"),
+        ],
+        8,
         0,
         "(cdiv(N, 16), cdiv(M, 8), 1)",
     ),
@@ -170,6 +257,21 @@ IHC_ENTRIES = {
         0,
         "(rows, 1, 1)",
     ),
+    IHC_PRE_RMSNORM_FUSED_FAST: (
+        [
+            ("streams", "*bf16"),
+            ("weight", "*fp32"),
+            ("base", "*fp32"),
+            ("scale", "*fp32"),
+            ("norm_weight", "*bf16"),
+            ("post", "*fp32"),
+            ("hidden", "*bf16"),
+            ("rows", "i32"),
+        ],
+        16,
+        0,
+        "(rows, 1, 1)",
+    ),
     RMSNORM_IHC_POST_FAST: (
         [
             ("block", "*bf16"),
@@ -177,6 +279,83 @@ IHC_ENTRIES = {
             ("post", "*fp32"),
             ("streams_in", "*bf16"),
             ("streams_out", "*bf16"),
+            ("rows", "i32"),
+        ],
+        8,
+        0,
+        "(rows, 1, 1)",
+    ),
+    RMSNORM_IHC_POST_PRE_RMSNORM_FUSED_FAST: (
+        [
+            ("block", "*bf16"),
+            ("post_norm_weight", "*bf16"),
+            ("post_in", "*fp32"),
+            ("streams", "*bf16"),
+            ("next_weight", "*fp32"),
+            ("next_base", "*fp32"),
+            ("next_scale", "*fp32"),
+            ("next_norm_weight", "*bf16"),
+            ("next_post", "*fp32"),
+            ("next_hidden", "*bf16"),
+            ("rows", "i32"),
+        ],
+        16,
+        0,
+        "(rows, 1, 1)",
+    ),
+    IHC_POST_PRE_RMSNORM_FUSED_FAST: (
+        [
+            ("block", "*bf16"),
+            ("post_in", "*fp32"),
+            ("streams", "*bf16"),
+            ("next_weight", "*fp32"),
+            ("next_base", "*fp32"),
+            ("next_scale", "*fp32"),
+            ("next_norm_weight", "*bf16"),
+            ("next_post", "*fp32"),
+            ("next_hidden", "*bf16"),
+            ("rows", "i32"),
+        ],
+        16,
+        0,
+        "(rows, 1, 1)",
+    ),
+    RMSNORM_IHC_POST_PRE_SPLIT_STAGE1_FAST: (
+        [
+            ("block", "*bf16"),
+            ("post_norm_weight", "*bf16"),
+            ("post_in", "*fp32"),
+            ("streams", "*bf16"),
+            ("next_weight", "*fp32"),
+            ("partial_out", "*fp32"),
+            ("rows", "i32"),
+        ],
+        4,
+        0,
+        "(rows, 16, 1)",
+    ),
+    IHC_POST_PRE_SPLIT_STAGE1_FAST: (
+        [
+            ("block", "*bf16"),
+            ("post_in", "*fp32"),
+            ("streams", "*bf16"),
+            ("next_weight", "*fp32"),
+            ("partial_out", "*fp32"),
+            ("rows", "i32"),
+        ],
+        4,
+        0,
+        "(rows, 16, 1)",
+    ),
+    IHC_PRE_RMSNORM_SPLIT_STAGE2_FAST: (
+        [
+            ("streams", "*bf16"),
+            ("partial_out", "*fp32"),
+            ("next_base", "*fp32"),
+            ("next_scale", "*fp32"),
+            ("next_norm_weight", "*bf16"),
+            ("next_post", "*fp32"),
+            ("next_hidden", "*bf16"),
             ("rows", "i32"),
         ],
         8,
@@ -324,19 +503,31 @@ def build_hy4_fast_fp8_ihc(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", "--output", dest="out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument(
+        "--out",
+        "--output",
+        dest="out",
+        type=Path,
+        default=None,
+        help="output directory (default dry-run unless --out or --build is provided)",
+    )
     parser.add_argument("--nvcc", help="defaults to $NVCC or nvcc on PATH")
     parser.add_argument("--cuobjdump", help="defaults to sibling of nvcc or cuobjdump on PATH")
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="build cubins into DEFAULT_OUT when --out is omitted",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="print the planned manifest without invoking nvcc or writing files",
     )
     args = parser.parse_args(argv)
-    if args.dry_run:
+    if args.dry_run or (args.out is None and not args.build):
         print(json.dumps(dry_run_manifest(), indent=2))
         return 0
-    manifest = build_hy4_fast_fp8_ihc(args.out, args.nvcc, args.cuobjdump)
+    manifest = build_hy4_fast_fp8_ihc(args.out or DEFAULT_OUT, args.nvcc, args.cuobjdump)
     for kernel in manifest["kernels"]:
         print(kernel["name"], kernel["ptxas"], kernel.get("cuobjdump", {}))
     return 0

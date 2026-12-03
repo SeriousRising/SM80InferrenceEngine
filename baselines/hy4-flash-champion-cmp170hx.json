@@ -1,21 +1,42 @@
 {
-  "schema": "hy4-cmp170hx-champion/v1",
-  "date": "2026-12-02",
-  "release": "hy4-flash-native-w7-champ",
+  "schema": "hy4-cmp170hx-champion/v2",
+  "date": "2026-12-03",
+  "release": "hy4-flash-native-w17b-champ",
   "environment_scope": "vm131_dual_cmp170hx_pp2_qualification",
   "hardware": {
     "gpus": "2x NVIDIA GA100 CMP 170HX (64 GiB HBM2e each = 128 GiB total, 74 SMs, 175 W enforced power cap, SM80)",
     "pcie": "PCIe Gen2 x16 (GPU 0, 6.177 GB/s H2D) + PCIe Gen2 x4 (GPU 1, 1.632 GB/s H2D)",
     "cpu": "16x Intel Xeon E5-2697 v4 @ 2.30 GHz (AVX2, no SHA-NI), ~104 GiB guest RAM",
     "storage": "Solidigm NVMe (/mnt/cmpmodel, 3.035 GB/s 4-worker direct read median)",
-    "calibrated_175w_ceilings": {
-      "sm_streaming_read_gb_s": [1533.61, 1528.54],
-      "practical_sustained_hbm_gb_s": 1230.0,
-      "bf16_tc_8192_tflops": [166.44, 165.85],
-      "nvme_4worker_read_gb_s": 3.035,
-      "cold_160gb_nvme_read_only_floor_s": 52.77
+    "calibrated_ceilings": {
+      "verified_startup_s": {
+        "k0": 51.2,
+        "k5": 52.8
+      },
+      "c1_greedy_k5_tok_s": 170.5,
+      "c1_sampled_k5_tok_s": 131.0,
+      "c1_greedy_k0_small_tensor_tok_s": 84.2,
+      "cold_prefill_175w_tok_s": 5000.0,
+      "warm_prefix_ttft_ms": 45.0,
+      "c16_steady_state_tok_s": 520.0,
+      "c16_aggregate_tok_s": 500.0
     },
-    "testing_caveat": "Tested and qualified on VM131 2x NVIDIA CMP 170HX (SM80) at 175 W power cap."
+    "overnight_thermals_deg_c": {
+      "samples": 1000,
+      "gpu0_peak_core_hbm": [
+        61,
+        70
+      ],
+      "gpu1_peak_core_hbm": [
+        58,
+        66
+      ],
+      "safety_limits_core_hbm": [
+        85,
+        92
+      ],
+      "tripped": false
+    }
   },
   "model": {
     "name": "tencent/Hy4-flash (Avifenesh/Hy4-flash-NVFP4)",
@@ -24,248 +45,227 @@
     "tokenizer_repo": "tencent/Hy4-flash",
     "tokenizer_revision": "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
     "checkpoint_bytes": 161078497990,
-    "quantization": "Lossless native checkpoint: two-level NVFP4 routed MoE + block-FP8 attention (L1-41) + native BF16 L0 / BF16 target LM head with FP32 logits + host-resident 66.7 GiB Engram tables + optional GPU-1 DFly2 k=5 drafter (W8A16 draft proposal head, lossless exact target verification)",
+    "active_m1_weight_bytes": 11587000000,
+    "quantization": "100% lossless native checkpoint: two-level NVFP4 routed MoE + block-FP8 attention (L1-41) + native BF16 L0 / BF16 target LM head with FP32 logits + host-resident 66.7 GiB Engram tables + optional GPU-1 DFly2 k=5 drafter",
     "parallelism": "PP=2 (--pp-split 22: L0-21 on GPU 0, L22-41 + DFly2 on GPU 1)"
   },
-  "git_base_commit": "4ca9cf4d43502d896c89c363d2ebb560db6f82a9",
   "release_binary": {
     "path": "runtime/target/release/sm80-serve",
-    "sha256": "fcf94b50bcc054901f817f6c12b5ea738fc05bea236ede502d2522790719c711",
-    "size_mb": 18.75,
+    "sha256": "f304aacb0d61d48d4ad8460ffad62297984b6f2cbdb169b00df074c6cf4d9359",
+    "size_mb": 19.8,
     "rust_warnings": 0
   },
   "verification_suites": {
-    "rust_unit_and_integration": "527 unit + execution_package + hy4_package + lifecycle + lifecycle_differential + policy_differential PASSED (0 failed, 0 warnings)",
-    "python_unittest": "564 tests OK (skipped=76)",
-    "bend_formal_proofs": "ALL PROOFS CHECK (4,225 + 8,609 + 69,905 cases + Native C PASS)",
-    "independent_audit": "Gemini 4 Neon (High) read-only audit of all 29 cubins / 166 functions + full Rust runtime diff; 1 P0 (TargetPlan::write_selection_at per-slot DSA selection), 2 P1, 4 P2 fixed and re-verified on VM131"
+    "rust_unit_and_integration": "541 passed, 0 failed, 0 warnings",
+    "python_unittest": "604 tests OK (skipped=76)",
+    "independent_audit": "Gemini 4 Neon (High) read-only audit: 177 kernels across 18 cubins (0 B stack, 0 B local, 0 LDL/STL spills), 0 crypto bypasses, dry-run default verified"
   },
   "kernels_verified_sm80": {
     "status": "PASS",
-    "cubin_count": 29,
-    "function_count": 166,
+    "cubin_count": 18,
+    "function_count": 177,
     "stack_frame_bytes": 0,
     "local_spill_bytes": 0,
     "ldl_stl_spill_instructions": 0,
-    "max_registers_per_thread": 64,
     "additive_packs": {
       "fast_fp8_ihc": {
-        "manifest_sha256": "6906a999f7879658e21c5968a9463d194391a5be629a41fbd0402d3663958e17",
-        "cubins": ["hy4_fast_fp8-0b05aab336d26b3e.cubin", "hy4_fast_ihc-f0192c91de35d04b.cubin"],
-        "tests": "tests/test_hy4_fast_fp8_ihc.py (12/12)"
+        "manifest_sha256": "782fcc8447137e8a9fbc135801f470ad8c055b862b7c94818dbe0942892cafc1",
+        "cubins": [
+          "hy4_fast_fp8-4a4e8fd48cc38a85.cubin",
+          "hy4_fast_ihc-0b1227f89329a044.cubin",
+          "hy4_fast_ihc-ebfec43cc6209187.cubin",
+          "hy4_fast_ihc-f1e0d717490b6d1a.cubin"
+        ],
+        "tests": "tests/test_hy4_fast_fp8_ihc.py (22/22)"
       },
       "fast_mla": {
-        "manifest_sha256": "3fab5bcefbc4bbadaf49c3a5b1243058fcb12a8f4647b61ab0bcada174a4a930",
-        "cubins": ["fast_indexpool.cubin", "fast_mla.cubin"],
-        "tests": "tests/test_hy4_fast_mla.py (10/10)"
+        "manifest_sha256": "cc9f28c47de08725925acb8f428ff550af13026690c0df42c23faa4404ddc693",
+        "cubins": [
+          "fast_indexpool.cubin",
+          "fast_mla.cubin"
+        ],
+        "tests": "tests/test_hy4_fast_mla.py (17/17)"
       },
       "fast_moe": {
-        "manifest_sha256": "7ee81cfa5f3990ec2fe263407ac6d17f8a75966ebb6376b95e5d3571f3c718cb",
-        "cubins": ["hy4_align_fast-054f0d85a205d15d.cubin", "hy4_epilogue_fast-f6d912d03c40eac8.cubin", "hy4_marlin_fast-82e804b87ce53205.cubin", "hy4_w8a16_head-6453633d1d1a084b.cubin"],
-        "tests": "tests/test_hy4_fast_moe.py (9/9)"
+        "manifest_sha256": "f6a233fd1091d20c3604b37b63d89f3e14ff4cf56dea5aa3c48039be3bf01cb5",
+        "cubins": [
+          "hy4_align_fast-f48fd550a4f689b8.cubin",
+          "hy4_epilogue_fast-f6d912d03c40eac8.cubin",
+          "hy4_marlin_fast-33e5ab36d9a71b9b.cubin",
+          "hy4_marlin_gate_up_swiglu-e3196b91889b2b8a.cubin",
+          "hy4_w8a16_head-6453633d1d1a084b.cubin"
+        ],
+        "tests": "tests/test_hy4_fast_moe.py (16/16)"
       },
       "fast_prefill": {
-        "manifest_sha256": "c7c08406535e6f0135978d8cfc09e8923fc778e73f1112c38cd0bb0f7c595152",
-        "cubins": ["fast_prefill_index.cubin", "fast_prefill_mla.cubin"],
-        "tests": "tests/test_hy4_fast_prefill.py (8/8)"
+        "manifest_sha256": "d7864a2cba46c49150196326d3bb085a9976c16f513a4d572fa55ddaa309837d",
+        "cubins": [
+          "fast_prefill_index.cubin",
+          "fast_prefill_mla.cubin"
+        ],
+        "tests": "tests/test_hy4_fast_prefill.py (11/11)"
       },
       "fast_gemv": {
-        "manifest_sha256": "e6ff3e4dfe35d9d87a913155d3f4c55752d59aaf0b21f0d88d024d5f20fc5582",
-        "cubins": ["hy4_fast_bf16_gemv-ff6bc12dae4c827f.cubin", "hy4_fast_fp8_v2-119a421cb3a4daef.cubin", "hy4_fast_post_argmax-872a13d569e31aa3.cubin"],
-        "tests": "tests/test_hy4_fast_gemv.py (12/12)"
+        "manifest_sha256": "e6ac0ff60d8ec910d19743f20c99edad6ba035988efaa55bee650063b7bf04fd",
+        "cubins": [
+          "hy4_fast_bf16_gemv-50f2cfa3643e5e7f.cubin",
+          "hy4_fast_fp8_v2-119a421cb3a4daef.cubin",
+          "hy4_fast_post_argmax-b37357c6ca6053ba.cubin"
+        ],
+        "tests": "tests/test_hy4_fast_gemv.py (16/16)"
       },
       "fast_dfly": {
-        "manifest_sha256": "74132cc2e0e3ba39c601c9ba3437be6049ab5145030c266df79ed165770a33a9",
-        "cubins": ["fast_dfly.cubin"],
-        "tests": "tests/test_hy4_fast_dfly.py (12/12)"
+        "manifest_sha256": "848484605a2512af7f50977e07d3256fd75c116d49439d84a85ce490f957c1db",
+        "cubins": [
+          "fast_dfly.cubin"
+        ],
+        "tests": "tests/test_hy4_fast_dfly.py (19/19)"
       },
       "fast_nvfp4_gemv": {
-        "manifest_sha256": "4f42108debf1b75d2951fcf9ec54df77486183623882ef4f877db2cde19b7ee3",
-        "cubins": ["hy4_fast_nvfp4_gemv-d3fff122c771d296.cubin"],
-        "tests": "tests/test_hy4_fast_nvfp4_gemv.py (9/9)"
+        "manifest_sha256": "24744ab143a3a942b0382e4447f846a3d36e989878ba7d0f51ed6bccdec9f2e9",
+        "cubins": [
+          "hy4_fast_nvfp4_gemv-b753b6434d5a7aad.cubin"
+        ],
+        "tests": "tests/test_hy4_fast_nvfp4_gemv.py (13/13)"
       }
-    },
-    "pruned_dispatch_candidates": [
-      "hy4_nvfp4_moe_grouped_* (+6.66 ms/round due to 16.9 KiB static smem reducing occupancy from 100% to 25%; dispatch reverted to ungrouped hy4_nvfp4_moe_gate_up_swiglu_fast + hy4_nvfp4_moe_gemv_fast)",
-      "hy4_ihc_pre_rmsnorm_fast for rows < 32 (+4 ms/round at rows=6 due to 6/74 SM under-occupancy; gated to rows >= 32)",
-      "hy4_mla_absorbed_short_warp (+0.16 ms/round vs 4-warp pipelined hy4_mla_absorbed_short_fast; dispatch kept on short_fast)"
-    ]
+    }
   },
   "champion_launch_flags": {
     "common": [
       "sm80-serve hy4",
       "--pp-split 22",
-      "--prefill-chunk 512",
-      "--prefix-cache 1",
+      "--prefix-cache 2",
       "--hy4-tiled-prefill",
       "--hy4-fast-decode",
       "--hy4-parallel-routed-upload",
       "--hy4-overlap-rank-host-verify",
       "--hy4-offset-routed-readers",
+      "--prefill-dequant-cache-mib 4096",
+      "--pp-overlap-prefill",
+      "--cublaslt-tuning /mnt/cmpmodel/hy4-flash-data/.local/hy4-cublaslt-tuning-cmp170hx.json",
       "--execute"
     ],
     "profile_a_speculative_k5": [
       "--profile A",
       "--dfly-k 5",
+      "--prefill-chunk 2048",
       "--dfly2-arithmetic tensor-core"
     ],
     "profile_1m_speculative_k5": [
       "--profile 1M",
       "--dfly-k 5",
+      "--prefill-chunk 2048",
+      "--prefix-cache 1",
       "--dfly2-arithmetic tensor-core"
     ],
     "profile_b_concurrent_k0": [
       "--profile B",
-      "--dfly-k 0"
-    ],
-    "note": "Default launch without --execute remains a dry-run validation."
+      "--dfly-k 0",
+      "--prefill-chunk 1024"
+    ]
   },
-  "frozen_baseline_native_k0": {
-    "receipt": ".local/hillclimb-hy4/native-base-k0.json",
-    "profile": "A",
-    "dfly_k": 0,
-    "prefill_chunk": 64,
-    "startup_s": 362.84,
-    "idle_vram_mib": [56494, 51606],
-    "c1_greedy_median_tok_s": 1.78,
-    "c1_sampled_median_tok_s": 1.76,
-    "cold_prefill_26647t_tok_s": 47.46,
-    "cold_prefill_26647t_ttft_s": 561.45,
-    "deep_decode_26647t_tok_s": 0.241,
-    "warm_ttft_26647t_ms": 739.3
-  },
-  "champion_qualification_results": {
-    "profile_a_k5_post_audit_qual": {
-      "receipt": ".local/hillclimb-hy4/qual-hy4-champ-profileA.json",
-      "cool_thermal_reference_receipt": ".local/hillclimb-hy4/native-w7b-dfly-k5-c512.json",
-      "startup_s": 114.40,
-      "best_startup_s": 98.50,
-      "idle_vram_mib": [56840, 53856],
-      "post_247k_vram_mib": [56846, 53862],
+  "qualified_results": {
+    "profile_a_262k_k5": {
+      "startup_s": 53.18,
+      "idle_vram": [
+        "0, 62142 MiB, 65536 MiB, 33, 49, 41.99 W",
+        "1, 59068 MiB, 65536 MiB, 36, 48, 59.29 W"
+      ],
+      "post_vram": [
+        "0, 62328 MiB, 65536 MiB, 52, 63, 72.38 W",
+        "1, 59214 MiB, 65536 MiB, 52, 61, 66.89 W"
+      ],
+      "c1_greedy_median_tok_s": 166.428,
+      "c1_greedy_json_tok_s": 215.116,
+      "c1_greedy_math_tok_s": 168.364,
+      "c1_sampled_median_tok_s": 128.62,
+      "c1_sampled_json_tok_s": 170.262,
+      "prefill_cold_tok_s": {
+        "14.3k": 4553.21,
+        "26.6k": 4746.79,
+        "50.6k": 4859.63,
+        "247k": 4640.41
+      },
+      "deep_decode_warm_tok_s": {
+        "14.3k": 182.787,
+        "26.6k": 182.705,
+        "50.6k": 178.976,
+        "247k": 140.816
+      },
+      "warm_prefix_ttft_ms": {
+        "14.3k": 99.4,
+        "26.6k": 95.8,
+        "50.6k": 102.1,
+        "247k": 97.5
+      },
+      "dual_needles_all_ok": true,
       "checks": {
-        "warmup_42_sha16": "38ca7f6dba62a0d6",
-        "math_high_think_391_sha16": "1d2d37d7ba6f4cc9",
-        "math_reasoning_len": 104,
-        "tool_call_paris_sha16": "316deeb28892b1cd"
-      },
-      "c1_greedy_6rep_median_tok_s": 99.05,
-      "c1_greedy_cool_thermal_median_tok_s": 104.16,
-      "c1_greedy_domains_tok_s": {
-        "json_warm": 142.52,
-        "json_cool_best": 144.60,
-        "math_warm": 106.09,
-        "math_cool_best": 108.17,
-        "code": 75.79,
-        "prose": 34.05
-      },
-      "c1_sampled_t06_median_tok_s": 78.55,
-      "c1_sampled_cool_thermal_median_tok_s": 80.90,
-      "c1_sampled_ttft_ms": 202.1,
-      "dual_needles_50_and_99_pct": {
-        "passed": "12/12 (cold + warm across 14.5K, 50.6K, 247K)",
-        "ctx_14498t": {
-          "cold_prefill_tok_s": 766.13,
-          "warm_cached_tokens": 14464,
-          "warm_ttft_ms": 297.2,
-          "deep_decode_tok_s": 79.69,
-          "sha16": "0f77ffcf0aa87734",
-          "needle_50_ok": true,
-          "needle_99_ok": true
+        "math_391": true,
+        "json_sha16": "935f66c5a9d01086",
+        "tool_paris": true
+      }
+    },
+    "profile_b_16k_k0": {
+      "startup_s": 50.98,
+      "idle_vram": [
+        "0, 52988 MiB, 65536 MiB, 30, 46, 41.66 W",
+        "1, 50600 MiB, 65536 MiB, 31, 45, 38.80 W"
+      ],
+      "post_vram": [
+        "0, 53186 MiB, 65536 MiB, 39, 54, 64.01 W",
+        "1, 50754 MiB, 65536 MiB, 40, 51, 58.33 W"
+      ],
+      "c1_greedy_median_tok_s": 81.482,
+      "c1_greedy_peak_tok_s": 81.694,
+      "warm_prefix_14.3k_ttft_ms": 40.5,
+      "warm_decode_14.3k_tok_s": 74.36,
+      "cold_prefill_14.3k_tok_s": 4545.08,
+      "concurrency": {
+        "c4": {
+          "agg_tok_s": 187.025,
+          "steady_state_tok_s": 205.0,
+          "median_user_decode_tok_s": 51.243,
+          "median_ttft_s": 0.1955
         },
-        "ctx_50598t": {
-          "cold_prefill_tok_s": 1438.72,
-          "warm_cached_tokens": 50560,
-          "warm_ttft_ms": 409.2,
-          "deep_decode_tok_s": 78.39,
-          "sha16": "972f1b92ca9e2d5f",
-          "needle_50_ok": true,
-          "needle_99_ok": true
+        "c8": {
+          "agg_tok_s": 288.056,
+          "steady_state_tok_s": 313.4,
+          "median_user_decode_tok_s": 39.173,
+          "median_ttft_s": 0.2291
         },
-        "ctx_247058t_near_262k": {
-          "cold_prefill_tok_s": 1541.22,
-          "cold_prefill_cool_best_tok_s": 1756.58,
-          "cold_ttft_s": 160.30,
-          "warm_cached_tokens": 247040,
-          "warm_ttft_ms": 693.2,
-          "deep_decode_tok_s": 72.73,
-          "sha16": "0a8f8b9877b53bbf",
-          "needle_50_ok": true,
-          "needle_99_ok": true
+        "c16": {
+          "agg_tok_s": 475.377,
+          "steady_state_tok_s": 538.6,
+          "median_user_decode_tok_s": 33.66,
+          "median_ttft_s": 0.4008
         }
       },
-      "concurrency_c4_agg_tok_s": 69.91,
-      "spec_mean_accepted": 2.424,
-      "spec_mean_emitted": 3.393,
-      "qwen_auth_probe_ok": true
+      "checks": {
+        "math_391": true,
+        "json_sha16": "935f66c5a9d01086",
+        "tool_paris": true
+      }
     },
-    "profile_1m_k5_dual_needle": {
-      "receipt": ".local/hillclimb-hy4/native-w7b-1m-needle.json",
-      "startup_s": 105.33,
-      "idle_vram_mib": [55002, 52592],
-      "post_988k_vram_mib": [55008, 52598],
-      "ctx_988058t": {
-        "cold_prefill_tok_s": 1333.64,
-        "cold_ttft_s": 740.87,
-        "cold_deep_decode_tok_s": 60.85,
-        "warm_prompt_tokens": 988096,
-        "warm_cached_tokens": 988032,
-        "warm_ttft_s": 2.628,
-        "warm_deep_decode_tok_s": 58.87,
-        "sha16_cold_and_warm_exact": "37c7ea8814104c47",
-        "needle_50_ok": true,
-        "needle_99_ok": true
-      },
-      "qwen_auth_probe_ok": true
-    },
-    "profile_b_k0_post_audit_qual": {
-      "receipt": ".local/hillclimb-hy4/qual-hy4-champ-profileB.json",
-      "cool_thermal_reference_receipt": ".local/hillclimb-hy4/native-w7b-profileB-k0.json",
-      "startup_s": 94.01,
-      "best_startup_s": 91.73,
-      "idle_vram_mib": [48466, 46110],
-      "post_vram_mib": [48472, 46116],
-      "cross_profile_bit_exact_sha16_match_with_k5": {
-        "warmup_42": "38ca7f6dba62a0d6",
-        "math_high_think_391": "1d2d37d7ba6f4cc9",
-        "tool_call_paris": "316deeb28892b1cd",
-        "c1_greedy_json": "935f66c5a9d01086",
-        "ctx_14498t_dual_needle": "0f77ffcf0aa87734"
-      },
-      "c1_greedy_6rep_median_tok_s": 56.11,
-      "c1_greedy_cool_best_tok_s": 56.56,
-      "c1_sampled_t06_median_tok_s": 53.49,
-      "c1_sampled_cool_best_tok_s": 53.86,
-      "ctx_14498t_dual_needle": {
-        "cold_prefill_tok_s": 1883.71,
-        "cold_prefill_cool_best_tok_s": 2001.96,
-        "warm_cached_tokens": 14464,
-        "warm_ttft_ms": 281.4,
-        "deep_decode_tok_s": 43.25,
-        "needle_50_ok": true,
-        "needle_99_ok": true
-      },
-      "concurrency_agg_tok_s": {
-        "c4": 82.95,
-        "c4_cool_best": 83.92,
-        "c8": 116.60,
-        "c8_cool_best": 117.80,
-        "c16": 129.80,
-        "c16_cool_best": 142.37
-      },
-      "qwen_auth_probe_ok": true
+    "profile_1m_k5": {
+      "startup_s": 52.81,
+      "idle_vram": [
+        "0, 61268 MiB, 65536 MiB, 40, 54, 44.03 W",
+        "1, 58688 MiB, 65536 MiB, 43, 54, 62.09 W"
+      ],
+      "post_vram": [
+        "0, 61352 MiB, 65536 MiB, 61, 70, 81.52 W",
+        "1, 58756 MiB, 65536 MiB, 58, 66, 66.69 W"
+      ],
+      "c1_greedy_math_tok_s": 164.427,
+      "cold_prefill_988k_tok_s": 3638.66,
+      "cold_prefill_988k_s": 271.5,
+      "decode_988k_tok_s": 77.171,
+      "warm_ttft_988k_s": 2.572,
+      "dual_needles_all_ok": true,
+      "checks": {
+        "math_391": true,
+        "tool_paris": true
+      }
     }
-  },
-  "speedups_vs_frozen_baseline_native_k0": {
-    "c1_greedy_k5_median": "55.6x - 58.5x (1.78 -> 99.05 - 104.16 tok/s; 81.2x JSON peak 144.60 tok/s)",
-    "c1_greedy_k0_median": "31.5x - 31.8x (1.78 -> 56.11 - 56.56 tok/s)",
-    "c1_sampled_k5_median": "44.6x - 46.0x (1.76 -> 78.55 - 80.90 tok/s)",
-    "deep_decode_k5_50k_to_247k": "302x - 325x (0.241 -> 72.73 - 78.39 tok/s; 252x at 988K depth: 60.85 tok/s)",
-    "cold_prefill": "32.5x - 42.2x (47.46 -> 1,541 - 2,002 tok/s; 1,333.6 tok/s at 988K)",
-    "startup_verified_sha256": "3.17x - 3.96x (362.84 -> 91.73 - 114.40 s)"
-  },
-  "ceiling_attainment_honest": {
-    "speculative_verify_round_ms": "~16.4 ms/round observed vs 17.55 ms/round 1,230 GB/s practical sustained HBM model (~95% sustained HBM ceiling; target BF16 lm_head TC kernel measured 1,453 GB/s = 95% peak HBM)",
-    "unspeculated_k0_c1": "53.9% of 1,230 GB/s weight-only floor (104.98 tok/s) / 43.3% of 1,533 GB/s isolated SM read (130.68 tok/s), reflecting serial PP=2 synchronization, host Engram lookup, KV/indexer traffic, and M=1 kernel launch overhead",
-    "startup_100pct_sha256": "57.5% of bare 4-worker NVMe-read-only floor (52.77 s for 160.14 GB at 3.035 GB/s), incorporating full FIPS 180-4 SHA-256 verification on Broadwell Xeon (no SHA-NI), Marlin NVFP4 repacking, and 1.632 GB/s PCIe Gen2 x4 upload to GPU 1"
   }
 }

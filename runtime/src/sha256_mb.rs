@@ -54,11 +54,11 @@ pub(crate) fn sha256_equal_batch(inputs: &[&[u8]]) -> Vec<Sha256> {
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use std::arch::x86_64::{
-        __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_loadu_si256,
-        _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi32, _mm256_setr_epi8,
-        _mm256_shuffle_epi8, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_si256,
-        _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
-        _mm256_xor_si256,
+        __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
+        _mm256_load_si256, _mm256_loadu_si256, _mm256_or_si256, _mm256_permute2x128_si256,
+        _mm256_set1_epi32, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_slli_epi32,
+        _mm256_srli_epi32, _mm256_store_si256, _mm256_storeu_si256, _mm256_unpackhi_epi32,
+        _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm256_xor_si256,
     };
 
     use crate::execution_package::{Sha256, sha256};
@@ -509,10 +509,390 @@ mod avx2 {
         }
         out
     }
+
+    /// Transposed 8-lane streaming SHA-256 state stored in 32-byte-aligned memory so
+    /// the struct can be safely moved/held outside `#[target_feature(enable = "avx2")]`.
+    #[repr(C, align(32))]
+    pub(super) struct StreamingAvx2State {
+        state: [[u32; 8]; 8],
+        buf: [[u8; 64]; 8],
+        buf_len: [u8; 8],
+        total_len: [u64; 8],
+    }
+
+    impl StreamingAvx2State {
+        pub(super) fn new() -> Self {
+            Self {
+                state: std::array::from_fn(|word| [INIT_STATE[word]; 8]),
+                buf: [[0u8; 64]; 8],
+                buf_len: [0u8; 8],
+                total_len: [0u64; 8],
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn load_state(&self) -> [__m256i; 8] {
+            // SAFETY: `self.state` is 32-byte aligned via `#[repr(C, align(32))]`, and each
+            // `[u32; 8]` row is exactly 32 bytes.
+            unsafe {
+                [
+                    _mm256_load_si256(self.state[0].as_ptr().cast::<__m256i>()),
+                    _mm256_load_si256(self.state[1].as_ptr().cast::<__m256i>()),
+                    _mm256_load_si256(self.state[2].as_ptr().cast::<__m256i>()),
+                    _mm256_load_si256(self.state[3].as_ptr().cast::<__m256i>()),
+                    _mm256_load_si256(self.state[4].as_ptr().cast::<__m256i>()),
+                    _mm256_load_si256(self.state[5].as_ptr().cast::<__m256i>()),
+                    _mm256_load_si256(self.state[6].as_ptr().cast::<__m256i>()),
+                    _mm256_load_si256(self.state[7].as_ptr().cast::<__m256i>()),
+                ]
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn store_state(&mut self, regs: [__m256i; 8]) {
+            // SAFETY: `self.state` is 32-byte aligned via `#[repr(C, align(32))]`, and each
+            // `[u32; 8]` row is exactly 32 bytes.
+            unsafe {
+                _mm256_store_si256(self.state[0].as_mut_ptr().cast::<__m256i>(), regs[0]);
+                _mm256_store_si256(self.state[1].as_mut_ptr().cast::<__m256i>(), regs[1]);
+                _mm256_store_si256(self.state[2].as_mut_ptr().cast::<__m256i>(), regs[2]);
+                _mm256_store_si256(self.state[3].as_mut_ptr().cast::<__m256i>(), regs[3]);
+                _mm256_store_si256(self.state[4].as_mut_ptr().cast::<__m256i>(), regs[4]);
+                _mm256_store_si256(self.state[5].as_mut_ptr().cast::<__m256i>(), regs[5]);
+                _mm256_store_si256(self.state[6].as_mut_ptr().cast::<__m256i>(), regs[6]);
+                _mm256_store_si256(self.state[7].as_mut_ptr().cast::<__m256i>(), regs[7]);
+            }
+        }
+
+        /// Feeds one chunk per lane into the 8-way AVX2 SHA-256 state.
+        ///
+        /// # Safety
+        /// Caller must ensure the CPU supports `avx2`.
+        #[target_feature(enable = "avx2")]
+        pub(super) unsafe fn update(&mut self, chunks: [&[u8]; 8]) {
+            let first_len = chunks[0].len();
+            let first_bl = self.buf_len[0];
+            let equal_fast_path = chunks[1..].iter().all(|c| c.len() == first_len)
+                && self.buf_len[1..].iter().all(|&b| b == first_bl);
+
+            if equal_fast_path {
+                if first_len == 0 {
+                    return;
+                }
+                for total in &mut self.total_len {
+                    *total = total.wrapping_add(first_len as u64);
+                }
+                let bswap = bswap_mask();
+                let mut state = unsafe { self.load_state() };
+                let mut bl = first_bl as usize;
+                let mut off = 0usize;
+
+                if bl > 0 {
+                    let take = (64 - bl).min(first_len);
+                    for lane in 0..8 {
+                        self.buf[lane][bl..bl + take].copy_from_slice(&chunks[lane][..take]);
+                    }
+                    bl += take;
+                    off += take;
+                    if bl == 64 {
+                        let ptrs = [
+                            self.buf[0].as_ptr(),
+                            self.buf[1].as_ptr(),
+                            self.buf[2].as_ptr(),
+                            self.buf[3].as_ptr(),
+                            self.buf[4].as_ptr(),
+                            self.buf[5].as_ptr(),
+                            self.buf[6].as_ptr(),
+                            self.buf[7].as_ptr(),
+                        ];
+                        // SAFETY: each `self.buf[lane]` is a 64-byte array.
+                        let mut w = unsafe { load_block_words(ptrs, bswap) };
+                        compress_block(&mut state, &mut w);
+                        bl = 0;
+                    }
+                }
+
+                while off + 64 <= first_len {
+                    // SAFETY: `off + 64 <= first_len == chunks[lane].len()` for every lane.
+                    let ptrs = unsafe {
+                        [
+                            chunks[0].as_ptr().add(off),
+                            chunks[1].as_ptr().add(off),
+                            chunks[2].as_ptr().add(off),
+                            chunks[3].as_ptr().add(off),
+                            chunks[4].as_ptr().add(off),
+                            chunks[5].as_ptr().add(off),
+                            chunks[6].as_ptr().add(off),
+                            chunks[7].as_ptr().add(off),
+                        ]
+                    };
+                    let mut w = unsafe { load_block_words(ptrs, bswap) };
+                    compress_block(&mut state, &mut w);
+                    off += 64;
+                }
+
+                let rem = first_len - off;
+                if rem > 0 {
+                    for lane in 0..8 {
+                        self.buf[lane][bl..bl + rem].copy_from_slice(&chunks[lane][off..]);
+                    }
+                    bl += rem;
+                }
+                self.buf_len = [bl as u8; 8];
+                unsafe { self.store_state(state) };
+                return;
+            }
+
+            // General unequal-length path: compress any lanes with >= 64 buffered+remaining
+            // bytes in lockstep and blend inactive lanes back to their saved state.
+            if chunks.iter().all(|c| c.is_empty()) {
+                return;
+            }
+            for lane in 0..8 {
+                self.total_len[lane] = self.total_len[lane].wrapping_add(chunks[lane].len() as u64);
+            }
+            let bswap = bswap_mask();
+            let mut state = unsafe { self.load_state() };
+            let mut pos = [0usize; 8];
+
+            loop {
+                let mut active_mask = [0i32; 8];
+                let mut ptrs = [std::ptr::null::<u8>(); 8];
+                let mut any_active = false;
+                let mut all_active = true;
+
+                for lane in 0..8 {
+                    let bl = self.buf_len[lane] as usize;
+                    let avail = chunks[lane].len() - pos[lane];
+                    if bl + avail >= 64 {
+                        any_active = true;
+                        active_mask[lane] = -1;
+                        if bl == 0 {
+                            // SAFETY: `avail >= 64` guarantees 64 readable bytes at `pos[lane]`.
+                            ptrs[lane] = unsafe { chunks[lane].as_ptr().add(pos[lane]) };
+                            pos[lane] += 64;
+                        } else {
+                            let need = 64 - bl;
+                            self.buf[lane][bl..64]
+                                .copy_from_slice(&chunks[lane][pos[lane]..pos[lane] + need]);
+                            pos[lane] += need;
+                            self.buf_len[lane] = 0;
+                            ptrs[lane] = self.buf[lane].as_ptr();
+                        }
+                    } else {
+                        all_active = false;
+                        ptrs[lane] = self.buf[lane].as_ptr();
+                    }
+                }
+
+                if !any_active {
+                    break;
+                }
+
+                let saved = state;
+                // SAFETY: every active lane points to >= 64 readable bytes, and every inactive
+                // lane points to its own 64-byte staging array `self.buf[lane]`.
+                let mut w = unsafe { load_block_words(ptrs, bswap) };
+                compress_block(&mut state, &mut w);
+                if !all_active {
+                    // SAFETY: `active_mask` is 32 bytes; `_mm256_loadu_si256` supports any align.
+                    let mask = unsafe { _mm256_loadu_si256(active_mask.as_ptr().cast::<__m256i>()) };
+                    for word in 0..8 {
+                        state[word] = _mm256_blendv_epi8(saved[word], state[word], mask);
+                    }
+                }
+            }
+
+            for lane in 0..8 {
+                let rem = chunks[lane].len() - pos[lane];
+                if rem > 0 {
+                    let bl = self.buf_len[lane] as usize;
+                    debug_assert!(bl + rem < 64);
+                    self.buf[lane][bl..bl + rem].copy_from_slice(&chunks[lane][pos[lane]..]);
+                    self.buf_len[lane] = (bl + rem) as u8;
+                }
+            }
+            unsafe { self.store_state(state) };
+        }
+
+        /// Finalizes all 8 FIPS 180-4 SHA-256 digests, handling mixed 1-block (`rem < 56`)
+        /// and 2-block (`rem >= 56`) final padding across lanes.
+        ///
+        /// # Safety
+        /// Caller must ensure the CPU supports `avx2`.
+        #[target_feature(enable = "avx2")]
+        pub(super) unsafe fn finalize(self) -> [[u8; 32]; 8] {
+            let bswap = bswap_mask();
+            let mut state = unsafe { self.load_state() };
+
+            let mut pad1 = [[0u8; 64]; 8];
+            let mut needs_pad2 = [0i32; 8];
+            let mut any_pad2 = false;
+            let mut all_pad2 = true;
+            let mut bit_lens = [[0u8; 8]; 8];
+
+            for lane in 0..8 {
+                let rem = self.buf_len[lane] as usize;
+                let bit_len_be = self.total_len[lane].wrapping_mul(8).to_be_bytes();
+                bit_lens[lane] = bit_len_be;
+                pad1[lane][..rem].copy_from_slice(&self.buf[lane][..rem]);
+                pad1[lane][rem] = 0x80;
+                if rem < 56 {
+                    pad1[lane][56..64].copy_from_slice(&bit_len_be);
+                    all_pad2 = false;
+                } else {
+                    needs_pad2[lane] = -1;
+                    any_pad2 = true;
+                }
+            }
+
+            let pad1_ptrs = [
+                pad1[0].as_ptr(),
+                pad1[1].as_ptr(),
+                pad1[2].as_ptr(),
+                pad1[3].as_ptr(),
+                pad1[4].as_ptr(),
+                pad1[5].as_ptr(),
+                pad1[6].as_ptr(),
+                pad1[7].as_ptr(),
+            ];
+            // SAFETY: each `pad1[lane]` is a 64-byte stack array.
+            let mut w_pad1 = unsafe { load_block_words(pad1_ptrs, bswap) };
+            compress_block(&mut state, &mut w_pad1);
+
+            if any_pad2 {
+                let mut pad2 = [[0u8; 64]; 8];
+                for lane in 0..8 {
+                    if needs_pad2[lane] != 0 {
+                        pad2[lane][56..64].copy_from_slice(&bit_lens[lane]);
+                    }
+                }
+                let pad2_ptrs = [
+                    pad2[0].as_ptr(),
+                    pad2[1].as_ptr(),
+                    pad2[2].as_ptr(),
+                    pad2[3].as_ptr(),
+                    pad2[4].as_ptr(),
+                    pad2[5].as_ptr(),
+                    pad2[6].as_ptr(),
+                    pad2[7].as_ptr(),
+                ];
+                let saved = state;
+                // SAFETY: each `pad2[lane]` is a 64-byte stack array.
+                let mut w_pad2 = unsafe { load_block_words(pad2_ptrs, bswap) };
+                compress_block(&mut state, &mut w_pad2);
+                if !all_pad2 {
+                    // SAFETY: `needs_pad2` is 32 bytes.
+                    let mask =
+                        unsafe { _mm256_loadu_si256(needs_pad2.as_ptr().cast::<__m256i>()) };
+                    for word in 0..8 {
+                        state[word] = _mm256_blendv_epi8(saved[word], state[word], mask);
+                    }
+                }
+            }
+
+            let transposed = transpose_8x8_u32(state);
+            let mut raw = [[0u8; 32]; 8];
+            for lane in 0..8 {
+                let digest_be = _mm256_shuffle_epi8(transposed[lane], bswap);
+                // SAFETY: `raw[lane]` is 32 bytes; `_mm256_storeu_si256` supports arbitrary align.
+                unsafe {
+                    _mm256_storeu_si256(raw[lane].as_mut_ptr().cast::<__m256i>(), digest_be);
+                }
+            }
+            raw
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 use avx2::sha256_equal_batch_avx2;
+
+enum Sha256Mb8Inner {
+    #[cfg(target_arch = "x86_64")]
+    Avx2(avx2::StreamingAvx2State),
+    Scalar([crate::fast_sha256::FastSha256; 8]),
+}
+
+/// Streaming 8-way multi-buffer FIPS 180-4 SHA-256 hasher.
+///
+/// Uses 256-bit AVX2 8-lane compression on `x86_64` CPUs with AVX2 and without
+/// hardware SHA-NI (Broadwell/Haswell/Skylake-SP), falling back cleanly to 8
+/// independent `FastSha256` instances on SHA-NI or non-AVX2 CPUs. Supports
+/// arbitrary per-call chunk lengths (including non-64-byte multiples and unequal
+/// per-lane lengths) via internal 64-byte staging buffers.
+#[allow(dead_code)]
+pub struct Sha256Mb8(Sha256Mb8Inner);
+
+#[allow(dead_code)]
+impl Sha256Mb8 {
+    /// Creates a new 8-lane streaming SHA-256 hasher initialized to FIPS 180-4 IVs.
+    pub fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2_mb() {
+            return Self(Sha256Mb8Inner::Avx2(avx2::StreamingAvx2State::new()));
+        }
+        Self(Sha256Mb8Inner::Scalar(std::array::from_fn(|_| {
+            crate::fast_sha256::FastSha256::new()
+        })))
+    }
+
+    /// Feeds one byte slice into each of the 8 lanes.
+    ///
+    /// Equal-length chunks take a zero-copy fast path for full 64-byte blocks;
+    /// non-64-byte multiples and unequal per-lane chunk lengths are buffered in
+    /// internal 64-byte per-lane staging buffers with lane-masked compression.
+    pub fn update(&mut self, chunks: [&[u8]; 8]) {
+        match &mut self.0 {
+            #[cfg(target_arch = "x86_64")]
+            Sha256Mb8Inner::Avx2(state) => {
+                // SAFETY: `Avx2` variant is constructed only when `avx2` is detected.
+                unsafe { state.update(chunks) };
+            }
+            Sha256Mb8Inner::Scalar(hashers) => {
+                for (hasher, chunk) in hashers.iter_mut().zip(chunks) {
+                    hasher.update(chunk);
+                }
+            }
+        }
+    }
+
+    /// Finalizes all 8 lanes and returns their 32-byte FIPS 180-4 SHA-256 digests.
+    pub fn finalize(self) -> [[u8; 32]; 8] {
+        match self.0 {
+            #[cfg(target_arch = "x86_64")]
+            Sha256Mb8Inner::Avx2(state) => {
+                // SAFETY: `Avx2` variant is constructed only when `avx2` is detected.
+                unsafe { state.finalize() }
+            }
+            Sha256Mb8Inner::Scalar(hashers) => hashers.map(crate::fast_sha256::FastSha256::finalize),
+        }
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    pub(crate) fn new_force_avx2() -> Option<Self> {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            Some(Self(Sha256Mb8Inner::Avx2(avx2::StreamingAvx2State::new())))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_scalar() -> Self {
+        Self(Sha256Mb8Inner::Scalar(std::array::from_fn(|_| {
+            crate::fast_sha256::FastSha256::new()
+        })))
+    }
+}
+
+impl Default for Sha256Mb8 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Test helper that force-invokes the AVX2 8-way kernel directly whenever the host CPU
 /// supports `avx2` (even when the host also has hardware `sha`/SHA-NI).
@@ -703,6 +1083,214 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn sha2_reference(bytes: &[u8]) -> [u8; 32] {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes).into()
+    }
+
+    fn all_streaming_hashers() -> Vec<(&'static str, Sha256Mb8)> {
+        let mut out = vec![
+            ("runtime", Sha256Mb8::new()),
+            ("scalar", Sha256Mb8::new_scalar()),
+        ];
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx2) = Sha256Mb8::new_force_avx2() {
+            out.push(("force_avx2", avx2));
+        }
+        out
+    }
+
+    #[test]
+    fn streaming_mb8_matches_sha2_on_empty_small_and_nist_vectors() {
+        let million_a = vec![b'a'; 1_000_000];
+        let vectors: [(&[u8], &str); 8] = [
+            (
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            ),
+            (
+                &million_a[..],
+                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            ),
+            // Exact 55, 56, 64 byte NIST padding boundary cases.
+            (
+                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456",
+                "",
+            ),
+            (
+                b"0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+                "",
+            ),
+            (
+                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "",
+            ),
+        ];
+
+        // Feed all 8 different-length NIST/boundary vectors simultaneously in non-64-byte chunks.
+        // Use a larger stride for the 1 MB NIST vector so debug builds stay fast while still
+        // exercising 1-byte and prime strides across all short/boundary vectors.
+        for &(short_step, million_step) in &[
+            (1usize, 13_337usize),
+            (7, 4099),
+            (13, 4099),
+            (55, 65_537),
+            (56, 65_537),
+            (63, 65_537),
+            (64, 1_000_000),
+            (65, 1_000_000),
+            (4099, 1_000_000),
+        ] {
+            for (kind, mut hasher) in all_streaming_hashers() {
+                let mut pos = [0usize; 8];
+                loop {
+                    let mut done = true;
+                    let chunks: [&[u8]; 8] = std::array::from_fn(|lane| {
+                        let msg = vectors[lane].0;
+                        let step = if lane == 4 { million_step } else { short_step };
+                        if pos[lane] < msg.len() {
+                            done = false;
+                            let end = (pos[lane] + step).min(msg.len());
+                            let slice = &msg[pos[lane]..end];
+                            pos[lane] = end;
+                            slice
+                        } else {
+                            &[][..]
+                        }
+                    });
+                    if done {
+                        break;
+                    }
+                    hasher.update(chunks);
+                }
+                let digests = hasher.finalize();
+                for lane in 0..8 {
+                    let expected = sha2_reference(vectors[lane].0);
+                    assert_eq!(
+                        digests[lane], expected,
+                        "{kind} mismatch at step=({short_step},{million_step}), lane={lane}, len={}",
+                        vectors[lane].0.len()
+                    );
+                    if !vectors[lane].1.is_empty() {
+                        assert_eq!(
+                            Sha256::from_bytes(digests[lane]).hex(),
+                            vectors[lane].1,
+                            "{kind} NIST hex mismatch at step=({short_step},{million_step}), lane={lane}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_mb8_equal_multichunk_and_unaligned_boundaries() {
+        const LENGTHS: &[usize] = &[
+            0, 1, 2, 31, 54, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 255, 256, 1025,
+        ];
+        const OFFSETS: [usize; 8] = [1, 2, 3, 7, 13, 17, 29, 31];
+        const CHUNK_SCHEDULES: &[&[usize]] = &[
+            &[1],
+            &[13, 5, 19, 7],
+            &[55, 1, 8, 63, 1, 64, 65],
+            &[128, 3, 61, 64],
+            &[1024],
+        ];
+
+        for &len in LENGTHS {
+            let buffers: Vec<Vec<u8>> = (0..8usize)
+                .map(|lane| {
+                    let prefix = OFFSETS[lane];
+                    let suffix = 37usize;
+                    let mut buf = deterministic_bytes(
+                        0x517c_c1b7_2722_0a95u64 ^ ((len as u64) << 8) ^ (lane as u64),
+                        prefix + len + suffix,
+                    );
+                    buf[prefix - 1] = 0xa0u8.wrapping_add(lane as u8);
+                    buf[prefix + len] = 0x50u8.wrapping_add(lane as u8);
+                    buf
+                })
+                .collect();
+            let full: [&[u8]; 8] = std::array::from_fn(|lane| {
+                let start = OFFSETS[lane];
+                &buffers[lane][start..start + len]
+            });
+            let expected: [[u8; 32]; 8] = std::array::from_fn(|lane| sha2_reference(full[lane]));
+
+            for schedule in CHUNK_SCHEDULES {
+                for (kind, mut hasher) in all_streaming_hashers() {
+                    // Always exercise empty update calls as no-ops.
+                    hasher.update([&[][..]; 8]);
+                    let mut offset = 0usize;
+                    let mut step_idx = 0usize;
+                    while offset < len {
+                        let step = schedule[step_idx % schedule.len()];
+                        step_idx += 1;
+                        let end = (offset + step).min(len);
+                        let chunks: [&[u8]; 8] =
+                            std::array::from_fn(|lane| &full[lane][offset..end]);
+                        hasher.update(chunks);
+                        offset = end;
+                    }
+                    hasher.update([&[][..]; 8]);
+                    let actual = hasher.finalize();
+                    assert_eq!(
+                        actual, expected,
+                        "{kind} equal-chunk mismatch at len={len}, schedule={schedule:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_mb8_unequal_per_lane_chunks_and_mixed_padding_blocks() {
+        // Lanes intentionally span rem < 56 and rem >= 56 (1-block vs 2-block final padding)
+        // and receive distinct non-64-byte chunk sizes on every `update()` call.
+        let lengths: [usize; 8] = [0, 1, 55, 56, 63, 64, 120, 319];
+        let step_per_lane: [usize; 8] = [3, 1, 11, 17, 29, 31, 37, 67];
+        let msgs: [Vec<u8>; 8] = std::array::from_fn(|lane| {
+            deterministic_bytes(0xdead_beef_0000 + lane as u64, lengths[lane])
+        });
+        let expected: [[u8; 32]; 8] = std::array::from_fn(|lane| sha2_reference(&msgs[lane]));
+
+        for (kind, mut hasher) in all_streaming_hashers() {
+            let mut pos = [0usize; 8];
+            loop {
+                let mut any = false;
+                let chunks: [&[u8]; 8] = std::array::from_fn(|lane| {
+                    if pos[lane] < msgs[lane].len() {
+                        any = true;
+                        let end = (pos[lane] + step_per_lane[lane]).min(msgs[lane].len());
+                        let s = &msgs[lane][pos[lane]..end];
+                        pos[lane] = end;
+                        s
+                    } else {
+                        &[][..]
+                    }
+                });
+                if !any {
+                    break;
+                }
+                hasher.update(chunks);
+            }
+            let actual = hasher.finalize();
+            assert_eq!(actual, expected, "{kind} unequal per-lane mismatch");
         }
     }
 }

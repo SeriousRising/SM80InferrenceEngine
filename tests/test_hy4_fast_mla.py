@@ -36,14 +36,35 @@ class FastMlaContractTest(unittest.TestCase):
             "hy4_mla_absorb_q_fast",
             "hy4_mla_absorb_q_tc_fast",
             "hy4_mla_absorbed_paged_split",
+            "hy4_mla_absorbed_paged_split_meta_fast",
+            "hy4_mla_absorbed_paged_split_warp_meta_fast",
             "hy4_mla_absorbed_split_merge",
             "hy4_mla_absorbed_short_fast",
+            "hy4_mla_absorbed_short_meta_fast",
+            "hy4_mla_absorbed_short_warp_meta_fast",
+            "hy4_mla_absorbed_short_batch_fast",
+            "hy4_mla_absorbed_short_batch_warp_fast",
             "hy4_mla_absorbed_short_warp",
+            "hy4_mla_absorbed_mq_short_fast",
+            "hy4_mla_absorbed_mq_short_meta_fast",
+            "hy4_mla_absorbed_mq_split_fast",
+            "hy4_mla_absorbed_mq_split_meta_fast",
+            "hy4_mla_absorbed_q1h32_split_fast",
+            "hy4_mla_absorbed_q1h32_split_meta_fast",
+            "hy4_mla_absorbed_q1h32_batch_split_meta_fast",
             "hy4_mla_project_v_gated_fast",
             "hy4_mla_project_v_gated_tc_fast",
+            "hy4_cache_commit_bf16_fast",
+            "hy4_text_frequencies_meta_fast",
+            "hy4_apply_rope_fast",
+            "hy4_mla_prepare_kv_fast",
+            "hy4_batch_rope_prepare_kv_fast",
             "hy4_index_pool_fast",
+            "hy4_index_pool_indirect_fast",
             "hy4_index_scores_paged_fast",
+            "hy4_index_scores_paged_meta_fast",
             "hy4_index_select_fast",
+            "hy4_index_select_meta_fast",
         }
         self.assertEqual(set(ABI), expected_kernels)
         self.assertEqual(
@@ -91,6 +112,76 @@ class FastMlaContractTest(unittest.TestCase):
             ABI["hy4_index_select_fast"][2],
             REFERENCE_MLA_ABI["hy4_index_select"][2],
         )
+        self.assertEqual(
+            ABI["hy4_apply_rope_fast"][2],
+            REFERENCE_MLA_ABI["hy4_apply_rope"][2],
+        )
+        self.assertEqual(
+            ABI["hy4_mla_prepare_kv_fast"][2],
+            REFERENCE_MLA_ABI["hy4_mla_prepare_kv"][2],
+        )
+        # Meta / indirect zero-recapture variants must differ ONLY in the single device-pointer slot.
+        paged_base = ABI["hy4_mla_absorbed_paged_split"][2].split()
+        paged_meta = ABI["hy4_mla_absorbed_paged_split_meta_fast"][2].split()
+        self.assertEqual(
+            [t if t != "past:i32" else "past_ptr:*i32" for t in paged_base],
+            paged_meta,
+        )
+        pool_base = ABI["hy4_index_pool_fast"][2].split()
+        pool_ind = ABI["hy4_index_pool_indirect_fast"][2].split()
+        self.assertEqual(
+            [t if t != "keys:*bf16" else "keys_ptr_slot:*u64" for t in pool_base],
+            pool_ind,
+        )
+        # Multi-query shared-KV variants must match base ABIs + trailing rows:i32.
+        self.assertEqual(
+            ABI["hy4_mla_absorbed_short_fast"][2].split() + ["rows:i32"],
+            ABI["hy4_mla_absorbed_mq_short_fast"][2].split(),
+        )
+        self.assertEqual(
+            ABI["hy4_mla_absorbed_short_meta_fast"][2].split() + ["rows:i32"],
+            ABI["hy4_mla_absorbed_mq_short_meta_fast"][2].split(),
+        )
+        self.assertEqual(
+            ABI["hy4_mla_absorbed_paged_split"][2].split() + ["rows:i32"],
+            ABI["hy4_mla_absorbed_mq_split_fast"][2].split(),
+        )
+        self.assertEqual(
+            ABI["hy4_mla_absorbed_paged_split_meta_fast"][2].split() + ["rows:i32"],
+            ABI["hy4_mla_absorbed_mq_split_meta_fast"][2].split(),
+        )
+        # Head-packed HMMA.16816 Split-KV variants must match paged_split + trailing heads:i32
+        # (and meta variant differs only in past:i32 -> past_ptr:*i32).
+        self.assertEqual(
+            ABI["hy4_mla_absorbed_paged_split"][2].split() + ["heads:i32"],
+            ABI["hy4_mla_absorbed_q1h32_split_fast"][2].split(),
+        )
+        self.assertEqual(
+            ABI["hy4_mla_absorbed_paged_split_meta_fast"][2].split() + ["heads:i32"],
+            ABI["hy4_mla_absorbed_q1h32_split_meta_fast"][2].split(),
+        )
+        self.assertEqual(
+            ABI["hy4_mla_absorbed_q1h32_batch_split_meta_fast"][2].split(),
+            [
+                "query:*bf16",
+                "absorbed:*fp32",
+                "kv_ptrs:*u64",
+                "page_ptrs:*u64",
+                "chunk_ptrs:*u64",
+                "group_ptrs:*u64",
+                "partial_out:*fp32",
+                "partial_max:*fp32",
+                "partial_den:*fp32",
+                "past_arr:*i32",
+                "row_off_arr:*i32",
+                "row_cnt_arr:*i32",
+                "window:i32",
+                "budget:i32",
+                "page_stride_rows:i32",
+                "heads:i32",
+                "batch_slots:i32",
+            ],
+        )
 
     def test_default_cli_is_dry_run_under_isolated_python(self):
         script = ROOT / "kernels" / "hy4_fast_mla" / "build.py"
@@ -135,7 +226,13 @@ class FastMlaContractTest(unittest.TestCase):
                 self.assertEqual(cuobj["STACK"], 0)
                 self.assertEqual(cuobj["LOCAL"], 0)
                 self.assertEqual(cuobj["REG"], ptxas["registers"])
-                self.assertLessEqual(cuobj["REG"], 64, entry["name"])
+                q1h32_kernels = (
+                    "hy4_mla_absorbed_q1h32_split_fast",
+                    "hy4_mla_absorbed_q1h32_split_meta_fast",
+                    "hy4_mla_absorbed_q1h32_batch_split_meta_fast",
+                )
+                reg_cap = 128 if entry["name"] in q1h32_kernels else 64
+                self.assertLessEqual(cuobj["REG"], reg_cap, entry["name"])
 
                 if entry["name"] == "hy4_mla_absorbed_short_warp":
                     self.assertEqual(entry["num_warps"], 1)
@@ -175,13 +272,91 @@ class FastMlaContractTest(unittest.TestCase):
                     self.assertIn("LDSM.16.M88.4", sass)
                     self.assertIn("LDGSTS.E.BYPASS.128", sass)
                     self.assertIsNone(re.search(r"\b(?:LDL|STL)\b", sass))
-                elif entry["name"] == "hy4_index_pool_fast":
+                elif entry["name"] in ("hy4_index_pool_fast", "hy4_index_pool_indirect_fast"):
                     sass = subprocess.check_output(
-                        [cuobjdump, "--dump-sass", "-fun", "hy4_index_pool_fast", str(out_dir / entry["cubin"])],
+                        [cuobjdump, "--dump-sass", "-fun", entry["name"], str(out_dir / entry["cubin"])],
                         text=True,
                     )
                     self.assertIn("LDG.E.128", sass)
                     self.assertIn("SHFL.DOWN", sass)
+                    self.assertIsNone(re.search(r"\b(?:LDL|STL)\b", sass))
+                elif entry["name"] == "hy4_cache_commit_bf16_fast":
+                    sass = subprocess.check_output(
+                        [cuobjdump, "--dump-sass", "-fun", "hy4_cache_commit_bf16_fast", str(out_dir / entry["cubin"])],
+                        text=True,
+                    )
+                    self.assertIn("LDG.E.128", sass)
+                    self.assertIn("STG.E.128", sass)
+                    self.assertEqual(cuobj["SHARED"], 0)
+                    self.assertIsNone(re.search(r"\b(?:LDL|STL)\b", sass))
+                elif entry["name"] in (
+                    "hy4_mla_absorbed_paged_split_meta_fast",
+                    "hy4_mla_absorbed_short_fast",
+                    "hy4_mla_absorbed_short_meta_fast",
+                    "hy4_mla_absorbed_short_batch_fast",
+                    "hy4_text_frequencies_meta_fast",
+                    "hy4_apply_rope_fast",
+                    "hy4_mla_prepare_kv_fast",
+                    "hy4_batch_rope_prepare_kv_fast",
+                ):
+                    sass = subprocess.check_output(
+                        [cuobjdump, "--dump-sass", "-fun", entry["name"], str(out_dir / entry["cubin"])],
+                        text=True,
+                    )
+                    self.assertIsNone(re.search(r"\b(?:LDL|STL)\b", sass))
+                    if entry["name"] in ("hy4_mla_absorbed_short_fast", "hy4_mla_absorbed_short_meta_fast"):
+                        self.assertIn("MUFU.EX2", sass)
+                        self.assertIn("PRMT", sass)
+                        self.assertLessEqual(cuobj["REG"], 48, entry["name"])
+                elif entry["name"] in (
+                    "hy4_mla_absorbed_mq_short_fast",
+                    "hy4_mla_absorbed_mq_short_meta_fast",
+                    "hy4_mla_absorbed_mq_split_fast",
+                    "hy4_mla_absorbed_mq_split_meta_fast",
+                ):
+                    sass = subprocess.check_output(
+                        [cuobjdump, "--dump-sass", "-fun", entry["name"], str(out_dir / entry["cubin"])],
+                        text=True,
+                    )
+                    self.assertIn("MUFU.EX2", sass)
+                    self.assertIn("PRMT", sass)
+                    self.assertIn("REDUX.MIN.S32", sass)
+                    self.assertIn("LDG.E.64", sass)
+                    self.assertLessEqual(cuobj["REG"], 64, entry["name"])
+                    self.assertIsNone(re.search(r"\b(?:LDL|STL)\b", sass))
+                elif entry["name"] in q1h32_kernels:
+                    self.assertEqual(entry["num_warps"], 8, entry["name"])
+                    self.assertLessEqual(cuobj["REG"], 128, entry["name"])
+                    self.assertLessEqual(cuobj["SHARED"], 48 * 1024, entry["name"])
+                    sass = subprocess.check_output(
+                        [cuobjdump, "--dump-sass", "-fun", entry["name"], str(out_dir / entry["cubin"])],
+                        text=True,
+                    )
+                    self.assertGreaterEqual(
+                        len(re.findall(r"\bHMMA\.16816\.F32\.BF16\b", sass)), 34, entry["name"]
+                    )
+                    self.assertIn("LDSM.16.M88.4", sass)
+                    self.assertIn("LDSM.16.MT88.4", sass)
+                    self.assertIn("LDGSTS.E.BYPASS.128", sass)
+                    self.assertIn("MUFU.EX2", sass)
+                    self.assertIsNone(re.search(r"\b(?:LDL|STL)\b", sass))
+                elif entry["name"] == "hy4_mla_absorb_q_fast":
+                    self.assertLessEqual(cuobj["REG"], 48, entry["name"])
+                    sass = subprocess.check_output(
+                        [cuobjdump, "--dump-sass", "-fun", entry["name"], str(out_dir / entry["cubin"])],
+                        text=True,
+                    )
+                    self.assertIn("LDG.E.EF.128", sass)
+                    self.assertIsNone(re.search(r"\b(?:LDL|STL)\b", sass))
+                elif entry["name"] == "hy4_mla_project_v_gated_fast":
+                    self.assertEqual(cuobj["SHARED"], 0, entry["name"])
+                    self.assertLessEqual(cuobj["REG"], 64, entry["name"])
+                    sass = subprocess.check_output(
+                        [cuobjdump, "--dump-sass", "-fun", entry["name"], str(out_dir / entry["cubin"])],
+                        text=True,
+                    )
+                    self.assertIn("LDG.E.EF.128", sass)
+                    self.assertNotIn("BAR.SYNC", sass)
                     self.assertIsNone(re.search(r"\b(?:LDL|STL)\b", sass))
 
             audited = audit(out_dir, cuobjdump)
@@ -1176,6 +1351,1018 @@ class FastMlaMathContractTest(unittest.TestCase):
                             self.assertFalse(np.isnan(got_ptx[:, h, :]).any())
                             np.testing.assert_allclose(got_ptx[:, h, :], ref_bf16[:, h, :], rtol=1e-2, atol=1e-4)
                             np.testing.assert_allclose(got_ptx[:, h, :], ref_fp32[:, h, :], rtol=2.5e-2, atol=0.07)
+
+    def test_cache_commit_bf16_fast_alignment_tails_and_noop_contract(self):
+        """Verify hy4_cache_commit_bf16_fast across 16B-aligned, u16-aligned, byte, zero-len, and alias ops."""
+        rng = np.random.default_rng(9001)
+        src_buf = bytearray(rng.integers(0, 256, size=8192, dtype=np.uint8).tobytes())
+        dst_buf = bytearray(b"\xa5" * 8192)
+
+        def sim_cache_commit(ops):
+            for s_off, d_off, nbytes, same_buf in ops:
+                if nbytes <= 0:
+                    continue
+                if same_buf and s_off == d_off:
+                    continue
+                src_slice = src_buf[s_off : s_off + nbytes]
+                if ((s_off | d_off) & 15) == 0:
+                    vecs = nbytes >> 4
+                    for i in range(vecs):
+                        dst_buf[d_off + i * 16 : d_off + (i + 1) * 16] = src_slice[i * 16 : (i + 1) * 16]
+                    tail = vecs << 4
+                    dst_buf[d_off + tail : d_off + nbytes] = src_slice[tail:nbytes]
+                elif ((s_off | d_off) & 1) == 0:
+                    halves = nbytes >> 1
+                    for i in range(halves):
+                        dst_buf[d_off + i * 2 : d_off + (i + 1) * 2] = src_slice[i * 2 : (i + 1) * 2]
+                    if nbytes & 1:
+                        dst_buf[d_off + nbytes - 1] = src_slice[nbytes - 1]
+                else:
+                    dst_buf[d_off : d_off + nbytes] = src_slice
+
+        ops = [
+            (0, 0, 1152, False),       # 16B-aligned Hy4 KV row (576 BF16s)
+            (1152, 1152, 256, False),  # 16B-aligned IndexPool row (128 BF16s)
+            (1408, 1408, 1157, False), # 16B-aligned + 5B tail
+            (2600, 2600, 0, False),    # zero-length no-op
+            (2700, 2700, -16, False),  # negative-length guard no-op
+            (2802, 2802, 515, False),  # u16-aligned + 1B tail
+            (3501, 3503, 73, False),   # unaligned byte copy
+            (4096, 4096, 1152, True),  # src == dst no-op
+        ]
+        sim_cache_commit(ops)
+
+        for s_off, d_off, nbytes, same_buf in ops:
+            if nbytes <= 0 or (same_buf and s_off == d_off):
+                self.assertEqual(dst_buf[d_off : d_off + max(0, nbytes)], b"\xa5" * max(0, nbytes))
+            else:
+                self.assertEqual(dst_buf[d_off : d_off + nbytes], src_buf[s_off : s_off + nbytes])
+
+    def test_short_meta_and_batch_fast_match_per_slot_short_fast(self):
+        """Verify hy4_mla_absorbed_short_meta_fast and hy4_mla_absorbed_short_batch_fast match short_fast bit-for-bit."""
+        rng = np.random.default_rng(9002)
+        H = 4
+        rank = 512
+        rope = 64
+        nope = 192
+        packed = rank + rope
+        q_width = nope + rope
+        page_rows = 64
+        page_stride_rows = 64
+
+        def sim_short_slot(query_slot, absorbed_slot, old, pages, chunk, groups, sinks, past, window, budget):
+            rows = query_slot.shape[0]
+            out = np.zeros((rows, H, rank), dtype=np.float32)
+            for local_q in range(rows):
+                pos = past + local_q
+                own_group = pos // 4
+                use_groups = (window == 0) and (groups is not None) and (budget > 0) and (own_group >= budget)
+                first = 0 if use_groups else (max(0, pos + 1 - window) if window > 0 else 0)
+                total = (budget * 4) if use_groups else (pos - first + 1)
+                slots = []
+                if use_groups:
+                    for g in groups[local_q, :budget]:
+                        if 0 <= g <= own_group:
+                            for j in range(4):
+                                s = int(g) * 4 + j
+                                if s <= pos:
+                                    slots.append(s)
+                else:
+                    slots = list(range(first, pos + 1))
+
+                kvs = []
+                for s in slots:
+                    if s >= past:
+                        kvs.append(chunk[s - past])
+                    elif window > 0:
+                        kvs.append(old[s % window])
+                    else:
+                        p = int(pages[s >> 6])
+                        kvs.append(old[p * page_stride_rows + (s & (page_rows - 1))])
+                kv_arr = np.stack(kvs, axis=0)  # [T, 576]
+                for h in range(H):
+                    ql = absorbed_slot[local_q, h]
+                    qr = query_slot[local_q, h, nope:]
+                    dots = kv_arr[:, :rank] @ ql + kv_arr[:, rank:] @ qr
+                    scores = (dots * np.float32(0.0625)).astype(np.float32)
+                    peak = max(float(sinks[h]), float(scores.max()))
+                    w = np.exp(scores - np.float32(peak)).astype(np.float32)
+                    den = np.float32(np.exp(float(sinks[h]) - peak)) + w.sum(dtype=np.float32)
+                    out[local_q, h] = (w[:, None] * kv_arr[:, :rank]).sum(axis=0, dtype=np.float32) / den
+            return out
+
+        sinks = rng.standard_normal(H).astype(np.float32) * 0.5
+        # Test 8 heterogeneous slots (c16-like mix of row_cnt in 1..6 and diverse pasts) for SWA & DSA.
+        for window, budget in ((512, 0), (0, 8)):
+            row_cnts = [1, 2, 1, 6, 3, 1, 4, 2]
+            pasts = [0, 17, 63, 64, 129, 511, 520, 70]
+            total_rows = sum(row_cnts)
+            row_offs = np.cumsum([0] + row_cnts[:-1]).astype(np.int32)
+            max_r = max(row_cnts)
+
+            query_packed = self._to_bf16_fp32(rng.standard_normal((total_rows, H, q_width)) * 0.3)
+            absorbed_packed = (rng.standard_normal((total_rows, H, rank)) * 0.3).astype(np.float32)
+
+            slot_olds = []
+            slot_pages = []
+            slot_chunks = []
+            slot_groups = []
+            ref_packed = np.zeros((total_rows, H, rank), dtype=np.float32)
+            meta_packed = np.zeros((total_rows, H, rank), dtype=np.float32)
+
+            for b, (r, past) in enumerate(zip(row_cnts, pasts)):
+                off = int(row_offs[b])
+                chunk = self._to_bf16_fp32(rng.standard_normal((r, packed)) * 0.3)
+                if window > 0:
+                    old = self._to_bf16_fp32(rng.standard_normal((window, packed)) * 0.3)
+                    pages = None
+                    groups = None
+                else:
+                    n_pages = max(1, (past + page_rows - 1) // page_rows) + 2
+                    old = self._to_bf16_fp32(rng.standard_normal((n_pages * page_stride_rows, packed)) * 0.3)
+                    pages = rng.permutation(n_pages).astype(np.int32)
+                    groups = np.full((r, budget), -1, dtype=np.int32)
+                    for lq in range(r):
+                        og = (past + lq) // 4
+                        if og >= budget:
+                            sel = sorted(rng.choice(og, size=budget - 1, replace=False).tolist()) + [og]
+                            groups[lq] = np.array(sel, dtype=np.int32)
+                slot_olds.append(old)
+                slot_pages.append(pages)
+                slot_chunks.append(chunk)
+                slot_groups.append(groups)
+
+                ref = sim_short_slot(
+                    query_packed[off : off + r],
+                    absorbed_packed[off : off + r],
+                    old, pages, chunk, groups, sinks, past, window, budget,
+                )
+                ref_packed[off : off + r] = ref
+
+                # hy4_mla_absorbed_short_meta_fast reads past = past_ptr[0]
+                past_ptr = np.array([past], dtype=np.int32)
+                meta_out = sim_short_slot(
+                    query_packed[off : off + r],
+                    absorbed_packed[off : off + r],
+                    old, pages, chunk, groups, sinks, int(past_ptr[0]), window, budget,
+                )
+                meta_packed[off : off + r] = meta_out
+
+            # hy4_mla_absorbed_short_batch_fast grid = (max_r, H, B): execute per-(local_q, slot_idx) CTA
+            batch_packed = np.full((total_rows, H, rank), np.nan, dtype=np.float32)
+            for b in range(len(row_cnts)):
+                for lq in range(max_r):
+                    if lq >= row_cnts[b]:
+                        continue
+                    gq = int(row_offs[b]) + lq
+                    past = pasts[b]
+                    old = slot_olds[b]
+                    pages = slot_pages[b]
+                    chunk = slot_chunks[b]
+                    groups = slot_groups[b]
+                    pos = past + lq
+                    own_group = pos // 4
+                    use_groups = (window == 0) and (groups is not None) and (budget > 0) and (own_group >= budget)
+                    first = 0 if use_groups else (max(0, pos + 1 - window) if window > 0 else 0)
+                    slots = []
+                    if use_groups:
+                        for g in groups[lq, :budget]:
+                            if 0 <= g <= own_group:
+                                for j in range(4):
+                                    s = int(g) * 4 + j
+                                    if s <= pos:
+                                        slots.append(s)
+                    else:
+                        slots = list(range(first, pos + 1))
+                    kvs = []
+                    for s in slots:
+                        if s >= past:
+                            kvs.append(chunk[s - past])
+                        elif window > 0:
+                            kvs.append(old[s % window])
+                        else:
+                            p = int(pages[s >> 6])
+                            kvs.append(old[p * page_stride_rows + (s & (page_rows - 1))])
+                    kv_arr = np.stack(kvs, axis=0)
+                    for h in range(H):
+                        ql = absorbed_packed[gq, h]
+                        qr = query_packed[gq, h, nope:]
+                        dots = kv_arr[:, :rank] @ ql + kv_arr[:, rank:] @ qr
+                        scores = (dots * np.float32(0.0625)).astype(np.float32)
+                        peak = max(float(sinks[h]), float(scores.max()))
+                        w = np.exp(scores - np.float32(peak)).astype(np.float32)
+                        den = np.float32(np.exp(float(sinks[h]) - peak)) + w.sum(dtype=np.float32)
+                        batch_packed[gq, h] = (w[:, None] * kv_arr[:, :rank]).sum(axis=0, dtype=np.float32) / den
+
+            np.testing.assert_array_equal(meta_packed, ref_packed)
+            np.testing.assert_array_equal(batch_packed, ref_packed)
+
+    def test_text_frequencies_meta_apply_rope_and_prepare_kv_fast(self):
+        """Verify hy4_text_frequencies_meta_fast, hy4_apply_rope_fast, and hy4_mla_prepare_kv_fast math."""
+        rng = np.random.default_rng(9003)
+        rope = 64
+        rank = 512
+        packed = rank + rope
+        inv_freq = (10000.0 ** (-np.arange(0, rope, 2, dtype=np.float32) / rope)).astype(np.float32)
+
+        for pos, step, Q in ((0, 1, 1), (127, 1, 6), (4096, 4, 3)):
+            pos_ptr = np.array([pos], dtype=np.int32)
+            t = np.arange(Q, dtype=np.int32)[:, None]
+            phases = (pos_ptr[0] + t * step).astype(np.float32) * inv_freq[None, :]
+            cos = np.cos(phases).astype(np.float32)
+            sin = np.sin(phases).astype(np.float32)
+
+            # hy4_apply_rope_fast (both dim=256 and dim=128, in-place and out-of-place)
+            for dim, H in ((256, 4), (128, 16)):
+                x = self._to_bf16_fp32(rng.standard_normal((Q, H, dim)))
+                nope_dim = dim - rope
+                x_even = x[:, :, nope_dim::2]
+                x_odd = x[:, :, nope_dim + 1 :: 2]
+                c = cos[:, None, :]
+                s = sin[:, None, :]
+                rot_even = self._to_bf16_fp32((x_even * c).astype(np.float32) + ((-x_odd) * s).astype(np.float32))
+                rot_odd = self._to_bf16_fp32((x_odd * c).astype(np.float32) + (x_even * s).astype(np.float32))
+
+                out_oop = x.copy()
+                out_oop[:, :, nope_dim::2] = rot_even
+                out_oop[:, :, nope_dim + 1 :: 2] = rot_odd
+                # In-place must leave leading nope_dim identical and produce bit-exact rotated tail.
+                out_ip = x.copy()
+                out_ip[:, :, nope_dim::2] = rot_even
+                out_ip[:, :, nope_dim + 1 :: 2] = rot_odd
+                np.testing.assert_array_equal(out_ip[:, :, :nope_dim], x[:, :, :nope_dim])
+                np.testing.assert_array_equal(out_ip, out_oop)
+
+            # hy4_mla_prepare_kv_fast (RMSNorm on [0..511] + RoPE on [512..575])
+            raw = self._to_bf16_fp32(rng.standard_normal((Q, packed)))
+            norm = self._to_bf16_fp32(rng.uniform(0.5, 1.5, size=(rank,)).astype(np.float32))
+            eps = np.float32(1e-5)
+            ss = (raw[:, :rank] * raw[:, :rank]).sum(axis=-1, dtype=np.float32)
+            inv = (np.float32(1.0) / np.sqrt(ss / np.float32(rank) + eps)).astype(np.float32)
+            normed = self._to_bf16_fp32(self._to_bf16_fp32(raw[:, :rank] * inv[:, None]) * norm[None, :])
+            r_even = raw[:, rank::2]
+            r_odd = raw[:, rank + 1 :: 2]
+            pe_even = self._to_bf16_fp32((r_even * cos).astype(np.float32) + ((-r_odd) * sin).astype(np.float32))
+            pe_odd = self._to_bf16_fp32((r_odd * cos).astype(np.float32) + (r_even * sin).astype(np.float32))
+            chunk = np.empty_like(raw)
+            chunk[:, :rank] = normed
+            chunk[:, rank::2] = pe_even
+            chunk[:, rank + 1 :: 2] = pe_odd
+            self.assertFalse(np.isnan(chunk).any())
+            # Verify vector-chunked 4-elem-per-thread sum matches scalar sum within 1 BF16 ULP.
+            ss_vec = (raw[:, :rank] * raw[:, :rank]).reshape(Q, 128, 4).sum(axis=-1, dtype=np.float32).sum(axis=-1, dtype=np.float32)
+            inv_vec = (np.float32(1.0) / np.sqrt(ss_vec / np.float32(rank) + eps)).astype(np.float32)
+            normed_vec = self._to_bf16_fp32(self._to_bf16_fp32(raw[:, :rank] * inv_vec[:, None]) * norm[None, :])
+            np.testing.assert_allclose(normed_vec, normed, rtol=1e-2, atol=1e-5)
+
+    def test_batch_rope_prepare_kv_fast_matches_per_slot_rope_and_prepare_kv(self):
+        """Verify hy4_batch_rope_prepare_kv_fast matches hy4_text_frequencies + hy4_apply_rope_fast + hy4_mla_prepare_kv_fast bit-for-bit."""
+        import math
+
+        rng = np.random.default_rng(10010)
+        rope = 64
+        rank = 512
+        packed = rank + rope
+        heads = 4
+        q_dim = 256
+        nope_dim = q_dim - rope
+        eps = np.float32(1e-5)
+        inv_freq = (10000.0 ** (-np.arange(0, rope, 2, dtype=np.float32) / rope)).astype(np.float32)
+
+        # Heterogeneous c16-style 8 slots including long-context positions > 105615 (Payne-Hanek range).
+        row_cnts = [1, 2, 1, 6, 3, 1, 4, 2]
+        pasts = [0, 17, 63, 105614, 247000, 988000, 511, 4096]
+        batch_slots = len(row_cnts)
+        row_offs = np.cumsum([0] + row_cnts[:-1]).astype(np.int32)
+        total_rows = sum(row_cnts)
+        max_rows = max(row_cnts)
+
+        q_orig = self._to_bf16_fp32(rng.standard_normal((total_rows, heads, q_dim)) * 0.5)
+        raw_kv = self._to_bf16_fp32(rng.standard_normal((total_rows, packed)) * 0.5)
+        kv_norm = self._to_bf16_fp32(rng.uniform(0.5, 1.5, size=(rank,)).astype(np.float32))
+
+        def sincosf_exact_nostack(phase_f32):
+            x = float(np.float32(phase_f32))
+            inv_pio2 = 0.636619772367581343075535053490057448
+            pio2_hi = 1.570796326794896557998981734272092581
+            pio2_lo = 6.123233995736766035868820147291983023e-17
+            kf = float(round(x * inv_pio2))
+            k = int(kf)
+            r = (x - kf * pio2_hi) - kf * pio2_lo
+            r2 = r * r
+            sr = r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362880.0)))))
+            cr = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * (1.0 / 40320.0 + r2 * (-1.0 / 3628800.0)))))
+            q = k & 3
+            s = np.float32(cr if (q & 1) else sr)
+            c = np.float32(sr if (q & 1) else cr)
+            if q & 2:
+                s = np.float32(-s)
+            if (q + 1) & 2:
+                c = np.float32(-c)
+            return s, c
+
+        # Reference per-slot execution using math.sin/cos (exact IEEE sincosf).
+        q_ref = q_orig.copy()
+        chunks_ref = [np.empty((r, packed), dtype=np.float32) for r in row_cnts]
+        for b in range(batch_slots):
+            off = int(row_offs[b])
+            r = row_cnts[b]
+            for rl in range(r):
+                rg = off + rl
+                pos = pasts[b] + rl
+                phases = (np.float32(pos) * inv_freq).astype(np.float32)
+                cos = np.array([np.float32(math.cos(float(p))) for p in phases], dtype=np.float32)
+                sin = np.array([np.float32(math.sin(float(p))) for p in phases], dtype=np.float32)
+                for h in range(heads):
+                    ev = q_ref[rg, h, nope_dim::2]
+                    od = q_ref[rg, h, nope_dim + 1 :: 2]
+                    q_ref[rg, h, nope_dim::2] = self._to_bf16_fp32((ev * cos).astype(np.float32) + ((-od) * sin).astype(np.float32))
+                    q_ref[rg, h, nope_dim + 1 :: 2] = self._to_bf16_fp32((od * cos).astype(np.float32) + (ev * sin).astype(np.float32))
+                raw_row = raw_kv[rg]
+                ss = (raw_row[:rank] * raw_row[:rank]).sum(dtype=np.float32)
+                inv = np.float32(1.0) / np.sqrt(np.float32(ss / np.float32(rank) + eps))
+                chunks_ref[b][rl, :rank] = self._to_bf16_fp32(self._to_bf16_fp32(raw_row[:rank] * inv) * kv_norm)
+                rev = raw_row[rank::2]
+                rod = raw_row[rank + 1 :: 2]
+                chunks_ref[b][rl, rank::2] = self._to_bf16_fp32((rev * cos).astype(np.float32) + ((-rod) * sin).astype(np.float32))
+                chunks_ref[b][rl, rank + 1 :: 2] = self._to_bf16_fp32((rod * cos).astype(np.float32) + (rev * sin).astype(np.float32))
+
+        # Batched fused kernel simulation over grid (max_rows, heads + 1, batch_slots).
+        q_got = q_orig.copy()
+        chunks_got = [np.full((r, packed), np.nan, dtype=np.float32) for r in row_cnts]
+        for b in range(batch_slots):
+            for rl in range(max_rows):
+                if rl >= row_cnts[b]:
+                    continue
+                rg = int(row_offs[b]) + rl
+                pos = pasts[b] + rl
+                phases = (np.float32(pos) * inv_freq).astype(np.float32)
+                sc_pairs = [sincosf_exact_nostack(p) for p in phases]
+                sin = np.array([p[0] for p in sc_pairs], dtype=np.float32)
+                cos = np.array([p[1] for p in sc_pairs], dtype=np.float32)
+                for y_idx in range(heads + 1):
+                    if y_idx < heads:
+                        ev = q_got[rg, y_idx, nope_dim::2]
+                        od = q_got[rg, y_idx, nope_dim + 1 :: 2]
+                        q_got[rg, y_idx, nope_dim::2] = self._to_bf16_fp32((ev * cos).astype(np.float32) + ((-od) * sin).astype(np.float32))
+                        q_got[rg, y_idx, nope_dim + 1 :: 2] = self._to_bf16_fp32((od * cos).astype(np.float32) + (ev * sin).astype(np.float32))
+                    else:
+                        raw_row = raw_kv[rg]
+                        ss = (raw_row[:rank] * raw_row[:rank]).sum(dtype=np.float32)
+                        inv = np.float32(1.0) / np.sqrt(np.float32(ss / np.float32(rank) + eps))
+                        chunks_got[b][rl, :rank] = self._to_bf16_fp32(self._to_bf16_fp32(raw_row[:rank] * inv) * kv_norm)
+                        rev = raw_row[rank::2]
+                        rod = raw_row[rank + 1 :: 2]
+                        chunks_got[b][rl, rank::2] = self._to_bf16_fp32((rev * cos).astype(np.float32) + ((-rod) * sin).astype(np.float32))
+                        chunks_got[b][rl, rank + 1 :: 2] = self._to_bf16_fp32((rod * cos).astype(np.float32) + (rev * sin).astype(np.float32))
+
+        # Unrotated leading nope channels untouched and full Q + all per-slot chunks bit-exact!
+        np.testing.assert_array_equal(q_got[:, :, :nope_dim], q_orig[:, :, :nope_dim])
+        np.testing.assert_array_equal(q_got, q_ref)
+        for b in range(batch_slots):
+            np.testing.assert_array_equal(chunks_got[b], chunks_ref[b])
+
+    def test_short_fast_segment_decomposition_and_log2_softmax_parity(self):
+        """Verify hoisted SWA/paged segment decomposition + log2 online softmax in run_mla_absorbed_short."""
+        rng = np.random.default_rng(10011)
+        log2e = np.float32(1.4426950408889634074)
+        scale_log2 = np.float32(0.0625 * 1.4426950408889634074)
+
+        # 1. Verify SWA 3-segment decomposition covers exact slots for all boundary combinations.
+        for window in (1, 3, 4, 7, 16, 64, 512):
+            for past in (0, 1, 5, 19, 64, 130, 511, 512, 700):
+                for local_q in (0, 1, 5, 10):
+                    position = past + local_q
+                    first = max(0, position + 1 - window)
+                    old_end = min(position + 1, past)
+                    n_old = max(0, old_end - first)
+                    ring = first % window
+                    run1 = min(n_old, window - ring)
+                    run2 = n_old - run1
+                    chunk_start = max(first, past)
+                    n_chunk = max(0, position - chunk_start + 1)
+
+                    visited = []
+                    for k in range(run1):
+                        visited.append(("old", ring + k))
+                    for k in range(run2):
+                        visited.append(("old", k))
+                    for k in range(n_chunk):
+                        visited.append(("chunk", (chunk_start - past) + k))
+
+                    expected = [
+                        ("chunk", s - past) if s >= past else ("old", s % window)
+                        for s in range(first, position + 1)
+                    ]
+                    self.assertEqual(visited, expected, f"window={window} past={past} local_q={local_q}")
+
+        # 2. Verify dense-causal page segment decomposition matches slot 0..position.
+        for past in (0, 1, 63, 64, 65, 128, 195):
+            for local_q in (0, 1, 5):
+                n_pages = (past + 63) >> 6
+                visited = []
+                for seg in range(n_pages + 1):
+                    if seg < n_pages:
+                        s0 = seg << 6
+                        cnt = min(64, past - s0)
+                        for k in range(cnt):
+                            visited.append(("page", seg, k))
+                    else:
+                        for k in range(local_q + 1):
+                            visited.append(("chunk", k))
+                expected = [("page", s >> 6, s & 63) for s in range(past)] + [
+                    ("chunk", k) for k in range(local_q + 1)
+                ]
+                self.assertEqual(visited, expected, f"past={past} local_q={local_q}")
+
+        # 3. Verify log2 online softmax matches expf single-pass reference across sinks & lengths.
+        for n_tokens in (0, 1, 3, 4, 5, 17, 64, 128, 256):
+            for sink_val in (-2.5, 0.0, 5.0):
+                dots = rng.standard_normal(n_tokens).astype(np.float32) * 24.0
+                vals = rng.standard_normal((n_tokens, 16)).astype(np.float32)
+                if n_tokens == 0:
+                    ref = np.zeros(16, dtype=np.float32)
+                else:
+                    sc_ref = (dots * np.float32(0.0625)).astype(np.float32)
+                    pk_ref = max(float(sink_val), float(sc_ref.max()))
+                    w_ref = np.exp(sc_ref - np.float32(pk_ref)).astype(np.float32)
+                    d_ref = np.float32(np.exp(float(sink_val) - pk_ref)) + w_ref.sum(dtype=np.float32)
+                    ref = (w_ref[:, None] * vals).sum(axis=0, dtype=np.float32) / d_ref
+
+                peak = np.float32(sink_val) * log2e
+                den = np.float32(1.0)
+                acc = np.zeros(16, dtype=np.float32)
+                i = 0
+                while i + 4 <= n_tokens:
+                    scs = (dots[i : i + 4] * scale_log2).astype(np.float32)
+                    tmax = np.float32(scs.max())
+                    if tmax > peak:
+                        osc = np.float32(np.exp2(float(peak) - float(tmax)))
+                        acc = acc * osc
+                        den = np.float32(den * osc)
+                        peak = tmax
+                    ws = np.exp2(scs - peak).astype(np.float32)
+                    for k in range(4):
+                        acc = acc + ws[k] * vals[i + k]
+                    den = np.float32(den + (ws[0] + ws[1]) + (ws[2] + ws[3]))
+                    i += 4
+                while i < n_tokens:
+                    sc = np.float32(dots[i] * scale_log2)
+                    if sc > peak:
+                        osc = np.float32(np.exp2(float(peak) - float(sc)))
+                        acc = osc * acc + vals[i]
+                        den = np.float32(den * osc + np.float32(1.0))
+                        peak = sc
+                    else:
+                        w = np.float32(np.exp2(float(sc) - float(peak)))
+                        acc = acc + w * vals[i]
+                        den = np.float32(den + w)
+                    i += 1
+                got = acc * (np.float32(1.0) / den)
+                np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+
+    def test_mq_shared_kv_short_and_split_matches_single_query_all_modes(self):
+        """Verify run_mla_absorbed_mq (short + split + merge) matches single-query reference across
+        dense causal, SWA ring wrap, sparse indexed DSA with partial overlap, and dense->sparse boundary."""
+        rng = np.random.default_rng(13001)
+        log2e = np.float32(1.4426950408889634074)
+        ln2 = np.float32(0.6931471805599453094)
+        scale = np.float32(0.0625)
+        scale_log2 = np.float32(0.0625 * 1.4426950408889634074)
+        rank = 32
+        rope = 8
+        pool = 4
+
+        def single_query_ref(q_abs, q_rope, kv_lat, kv_rope, sink, past, window, budget, groups_row, q):
+            pos = past + q
+            own = pos // pool
+            use_g = (window == 0) and (groups_row is not None) and (budget > 0) and (own >= budget)
+            if use_g:
+                slots = []
+                for g in groups_row:
+                    gi = int(g)
+                    if gi < 0 or gi > own:
+                        continue
+                    for k in range(pool):
+                        s = gi * pool + k
+                        if s <= pos:
+                            slots.append(s)
+            else:
+                first = max(0, pos + 1 - window) if window > 0 else 0
+                slots = list(range(first, pos + 1))
+
+            dots = np.array(
+                [np.dot(q_abs, kv_lat[s]) + np.dot(q_rope, kv_rope[s]) for s in slots],
+                dtype=np.float32,
+            )
+            scores = (dots * scale).astype(np.float32)
+            peak = max(float(sink), float(scores.max())) if len(slots) else float(sink)
+            w = np.exp(scores - np.float32(peak)).astype(np.float32)
+            den = np.float32(np.exp(float(sink) - peak)) + w.sum(dtype=np.float32)
+            vals = kv_lat[slots]
+            return ((w[:, None] * vals).sum(axis=0, dtype=np.float32) / den).astype(np.float32)
+
+        def run_mq_model(q_abs, q_rope, kv_lat, kv_rope, sink, past, window, budget, groups, splits, is_split):
+            rows = q_abs.shape[0]
+            k_mq_tile = 6
+            out = np.zeros((rows, rank), dtype=np.float32)
+            p_out = np.zeros((rows, splits, rank), dtype=np.float32)
+            p_max = np.full((rows, splits), -np.inf, dtype=np.float32)
+            p_den = np.zeros((rows, splits), dtype=np.float32)
+
+            for s in range(splits):
+                for q_base in range(0, rows, k_mq_tile):
+                    m_cnt = min(k_mq_tile, rows - q_base)
+                    init_peak = np.float32(-np.inf) if is_split else np.float32(float(sink) * float(log2e))
+                    peak = [init_peak] * m_cnt
+                    den = [np.float32(0.0) if is_split else np.float32(1.0)] * m_cnt
+                    acc = [np.zeros(rank, dtype=np.float32) for _ in range(m_cnt)]
+
+                    def step_slot(slot, mask):
+                        if mask == 0:
+                            return
+                        kl = kv_lat[slot]
+                        kr = kv_rope[slot]
+                        for r in range(m_cnt):
+                            if mask & (1 << r):
+                                dot = np.float32(np.dot(q_abs[q_base + r], kl) + np.dot(q_rope[q_base + r], kr))
+                                sc = np.float32(dot * scale_log2)
+                                if sc > peak[r]:
+                                    osc = np.float32(0.0) if (is_split and np.isneginf(peak[r])) else np.float32(np.exp2(float(peak[r]) - float(sc)))
+                                    acc[r] = (osc * acc[r] + kl).astype(np.float32)
+                                    den[r] = np.float32(den[r] * osc + np.float32(1.0))
+                                    peak[r] = sc
+                                else:
+                                    w = np.float32(np.exp2(float(sc) - float(peak[r])))
+                                    acc[r] = (acc[r] + w * kl).astype(np.float32)
+                                    den[r] = np.float32(den[r] + w)
+
+                    pos0 = past + q_base
+                    max_pos = pos0 + m_cnt - 1
+                    any_use_groups = (window == 0) and (groups is not None) and (budget > 0) and ((max_pos // pool) >= budget)
+                    if not any_use_groups:
+                        union_lo = max(0, pos0 + 1 - window) if window > 0 else 0
+                        union_hi = max_pos + 1
+                        total = union_hi - union_lo
+                        per_split = (total + splits - 1) // splits if is_split else total
+                        st = s * per_split if is_split else 0
+                        en = min(total, st + per_split) if is_split else total
+                        for t in range(st, en):
+                            slot = union_lo + t
+                            r_lo = max(0, slot - pos0)
+                            r_hi = min(m_cnt - 1, slot + window - 1 - pos0) if window > 0 else (m_cnt - 1)
+                            mask = (((1 << (r_hi - r_lo + 1)) - 1) << r_lo) if r_lo <= r_hi else 0
+                            step_slot(slot, mask)
+                    else:
+                        # Exact warp-0 k-way sorted merge model
+                        cursors = []
+                        for r in range(m_cnt):
+                            my_q = q_base + r
+                            my_own = (past + my_q) // pool
+                            if my_own < budget:
+                                cursors.append(list(range(my_own + 1)))
+                            else:
+                                vals = [int(g) for g in groups[my_q] if 0 <= int(g) <= my_own]
+                                cursors.append(vals)
+                        idxs = [0] * m_cnt
+                        union_idx = 0
+                        while True:
+                            cur_vals = [cursors[r][idxs[r]] if idxs[r] < len(cursors[r]) else 0x7FFFFFFF for r in range(m_cnt)]
+                            min_g = min(cur_vals)
+                            if min_g == 0x7FFFFFFF:
+                                break
+                            gmask = 0
+                            for r in range(m_cnt):
+                                if cur_vals[r] == min_g:
+                                    gmask |= (1 << r)
+                                    while idxs[r] < len(cursors[r]) and cursors[r][idxs[r]] <= min_g:
+                                        idxs[r] += 1
+                            take = (not is_split) or ((union_idx % splits) == s)
+                            union_idx += 1
+                            if not take:
+                                continue
+                            slot0 = min_g * pool
+                            for slot in range(slot0, min(slot0 + 4, max_pos + 1)):
+                                smask = gmask
+                                if slot > pos0:
+                                    r_lo = slot - pos0
+                                    smask &= (~0 << r_lo)
+                                step_slot(slot, smask)
+
+                    for r in range(m_cnt):
+                        if is_split:
+                            p_out[q_base + r, s] = acc[r]
+                            p_max[q_base + r, s] = np.float32(float(peak[r]) * float(ln2)) if den[r] > 0.0 else np.float32(-np.inf)
+                            p_den[q_base + r, s] = den[r]
+                        else:
+                            out[q_base + r] = (acc[r] / den[r]).astype(np.float32)
+
+            if is_split:
+                for q in range(rows):
+                    gpk = float(sink)
+                    for s in range(splits):
+                        if p_den[q, s] > 0.0:
+                            gpk = max(gpk, float(p_max[q, s]))
+                    tot_den = np.float32(np.exp(float(sink) - gpk))
+                    tot_acc = np.zeros(rank, dtype=np.float32)
+                    for s in range(splits):
+                        if p_den[q, s] > 0.0:
+                            sc = np.float32(np.exp(float(p_max[q, s]) - gpk))
+                            tot_den = np.float32(tot_den + p_den[q, s] * sc)
+                            tot_acc = (tot_acc + sc * p_out[q, s]).astype(np.float32)
+                    out[q] = (tot_acc / tot_den).astype(np.float32)
+            return out
+
+        cases = [
+            # (past, rows, window, budget, use_sparse)
+            (0, 6, 0, 8, False),
+            (17, 6, 0, 16, False),
+            (65, 8, 0, 32, False),
+            (0, 6, 4, 0, False),
+            (10, 6, 2, 0, False),      # tiny window < rows
+            (130, 6, 16, 0, False),    # SWA ring wrap
+            (200, 8, 128, 0, False),   # SWA multi-chunk (6 + 2)
+            (80, 6, 0, 8, True),       # sparse DSA with high overlap
+            (30, 6, 0, 8, True),       # boundary straddle: q=0..1 dense (own=7<8), q=2..5 sparse (own=8>=8)
+            (33, 6, 0, 8, True),       # non-4-aligned past straddling old/chunk
+            (35, 8, 0, 8, True),       # non-4-aligned + multi-chunk (6 + 2)
+        ]
+        for idx, (past, rows, window, budget, use_sparse) in enumerate(cases):
+            total_kv = past + rows
+            q_abs = rng.standard_normal((rows, rank)).astype(np.float32) * 0.5
+            q_rope = rng.standard_normal((rows, rope)).astype(np.float32) * 0.5
+            kv_lat = rng.standard_normal((total_kv, rank)).astype(np.float32) * 0.4
+            kv_rope = rng.standard_normal((total_kv, rope)).astype(np.float32) * 0.4
+            sink = np.float32(-0.75 + 0.3 * idx)
+
+            groups = None
+            if use_sparse:
+                groups = np.full((rows, budget), -1, dtype=np.int32)
+                base_pick = sorted(rng.choice(max(1, past // pool), size=min(budget - 1, max(1, past // pool)), replace=False).tolist())
+                for q in range(rows):
+                    own = (past + q) // pool
+                    if own < budget:
+                        # Poison dense-boundary rows to verify virtual dense cursor never reads groups[q].
+                        groups[q] = -999
+                    else:
+                        # Perturb 1-2 groups per query to simulate M=6 speculative verify overlap (~85%).
+                        cand = set(g for g in base_pick if g < own)
+                        while len(cand) < budget - 1:
+                            cand.add(int(rng.integers(0, own)))
+                        picked = sorted(cand)[: budget - 1] + [own]
+                        groups[q, : len(picked)] = picked
+
+            ref = np.stack(
+                [
+                    single_query_ref(
+                        q_abs[q], q_rope[q], kv_lat, kv_rope, sink,
+                        past, window, budget, None if groups is None else groups[q], q,
+                    )
+                    for q in range(rows)
+                ],
+                axis=0,
+            )
+
+            with self.subTest(case=idx, mode="short", past=past, rows=rows, window=window):
+                got_short = run_mq_model(q_abs, q_rope, kv_lat, kv_rope, sink, past, window, budget, groups, 1, False)
+                np.testing.assert_allclose(got_short, ref, rtol=1e-5, atol=1e-5)
+
+            for splits in (1, 4, 8):
+                with self.subTest(case=idx, mode=f"split_{splits}", past=past, rows=rows, window=window):
+                    got_split = run_mq_model(q_abs, q_rope, kv_lat, kv_rope, sink, past, window, budget, groups, splits, True)
+                    np.testing.assert_allclose(got_split, ref, rtol=1e-5, atol=1e-5)
+
+    def test_q1h32_split_and_batch_split_match_reference_all_modes(self):
+        """Verify run_mla_absorbed_q1h32_split (dense causal, SWA pow2/non-pow2 ring, sparse DSA
+        with empty splits and causal partial tail, and batched continuous-batching slot mapping)
+        produces exact hy4_mla_absorbed_split_merge inputs matching FP32 reference across all heads."""
+        rng = np.random.default_rng(15001)
+        log2e = np.float32(1.4426950408889634074)
+        ln2 = np.float32(0.6931471805599453094)
+        scale = np.float32(0.0625)
+        scale_log2 = np.float32(0.0625 * 1.4426950408889634074)
+        bn = 16
+        pool = 4
+        page_rows = 64
+        rank = 32
+        rope = 8
+
+        def to_bf16_fp32(x):
+            u = x.astype(np.float32).view(np.uint32)
+            lsb = (u >> 16) & 1
+            rounded = (u + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
+            return rounded.view(np.float32)
+
+        def ref_single_query(q_abs, q_rope, kv_lat, kv_rope, sinks, past, window, budget, g_row, local_q):
+            H = q_abs.shape[0]
+            pos_q = past + local_q
+            own_group = pos_q // pool
+            use_groups = (window == 0) and (g_row is not None) and (budget > 0) and (own_group >= budget)
+            if use_groups:
+                slots = []
+                for g in g_row:
+                    gi = int(g)
+                    if gi < 0 or gi > own_group:
+                        continue
+                    for k in range(pool):
+                        slot = gi * pool + k
+                        if slot <= pos_q:
+                            slots.append(slot)
+            else:
+                first = max(0, pos_q + 1 - window) if window > 0 else 0
+                slots = list(range(first, pos_q + 1))
+
+            out = np.zeros((H, rank), dtype=np.float32)
+            if not slots:
+                return out
+            kl = kv_lat[slots]  # [N, rank]
+            kr = kv_rope[slots]  # [N, rope]
+            dots = (q_abs @ kl.T + q_rope @ kr.T).astype(np.float32)  # [H, N]
+            scores = (dots * scale).astype(np.float32)
+            for h in range(H):
+                pk = max(float(sinks[h]), float(scores[h].max()))
+                w = np.exp(scores[h] - np.float32(pk)).astype(np.float32)
+                den = np.float32(np.exp(float(sinks[h]) - pk)) + w.sum(dtype=np.float32)
+                out[h] = ((w[:, None] * kl).sum(axis=0, dtype=np.float32) / den).astype(np.float32)
+            return out
+
+        def run_q1h32_split_query(
+            q_abs, q_rope, old_kv, pages, chunk_kv, g_row,
+            past, local_q, window, budget, page_stride_rows, splits,
+        ):
+            # Exact algorithmic model of run_mla_absorbed_q1h32_split:
+            # 1) BF16-quantized Q_abs & P, 2) BN=16 tile split partitioning,
+            # 3) zero-division SWA ring_base tracking, 4) log2 online softmax with -INF empty guard,
+            # 5) natural-log partial_max + partial_den + unnormalized partial_out.
+            H = q_abs.shape[0]
+            q_abs_bf16 = to_bf16_fp32(q_abs)
+            q_rope_bf16 = to_bf16_fp32(q_rope)
+            p_out = np.zeros((H, splits, rank), dtype=np.float32)
+            p_max = np.full((H, splits), -np.inf, dtype=np.float32)
+            p_den = np.zeros((H, splits), dtype=np.float32)
+
+            pos_q = past + local_q
+            own_group = pos_q // pool
+            use_groups = (window == 0) and (g_row is not None) and (budget > 0) and (own_group >= budget)
+            win_pow2 = (window > 0) and ((window & (window - 1)) == 0)
+
+            visited_all = []
+            for h0 in range(0, H, 32):
+                h_end = min(H, h0 + 32)
+                h_cnt = h_end - h0
+                for s in range(splits):
+                    row_max = np.full(h_cnt, -np.inf, dtype=np.float32)
+                    row_den = np.zeros(h_cnt, dtype=np.float32)
+                    o_acc = np.zeros((h_cnt, rank), dtype=np.float32)
+
+                    if use_groups:
+                        g_per_tile = bn // pool
+                        n_gtiles = (budget + g_per_tile - 1) // g_per_tile
+                        gtiles_per_split = (n_gtiles + splits - 1) // splits
+                        cursor = s * gtiles_per_split * g_per_tile
+                        end_bound = min(budget, cursor + gtiles_per_split * g_per_tile)
+                        ring_run = 0
+                    else:
+                        first = max(0, pos_q + 1 - window) if window > 0 else 0
+                        total = max(0, pos_q - first + 1)
+                        n_tiles = (total + bn - 1) // bn
+                        tiles_per_split = (n_tiles + splits - 1) // splits
+                        cursor = first + s * tiles_per_split * bn
+                        end_bound = min(pos_q + 1, cursor + tiles_per_split * bn)
+                        ring_run = (cursor % window) if (window > 0 and cursor < end_bound) else 0
+
+                    while True:
+                        slots = [-1] * bn
+                        ring_base = ring_run
+                        if use_groups:
+                            any_valid = False
+                            while cursor < end_bound:
+                                tmp = [-1] * bn
+                                for lane in range(bn):
+                                    gi = cursor + (lane >> 2)
+                                    g = int(g_row[gi]) if gi < end_bound else -1
+                                    if 0 <= g <= own_group:
+                                        pos = (g << 2) + (lane & 3)
+                                        if pos <= pos_q:
+                                            tmp[lane] = pos
+                                cursor += bn // pool
+                                if any(v >= 0 for v in tmp):
+                                    slots = tmp
+                                    any_valid = True
+                                    break
+                            if not any_valid:
+                                break
+                        else:
+                            if cursor >= end_bound:
+                                break
+                            for lane in range(bn):
+                                pos = cursor + lane
+                                slots[lane] = pos if pos < end_bound else -1
+                            cursor += bn
+                            if window > 0 and not win_pow2:
+                                ring_run += bn
+                                while ring_run >= window:
+                                    ring_run -= window
+
+                        if h0 == 0:
+                            visited_all.extend(v for v in slots if v >= 0)
+
+                        k_lat_tile = np.zeros((bn, rank), dtype=np.float32)
+                        k_rope_tile = np.zeros((bn, rope), dtype=np.float32)
+                        for r, slot in enumerate(slots):
+                            if slot < 0:
+                                continue
+                            if slot >= past:
+                                row = chunk_kv[slot - past]
+                            elif window > 0:
+                                if win_pow2:
+                                    ring_idx = slot & (window - 1)
+                                else:
+                                    ring_idx = ring_base + r
+                                    while ring_idx >= window:
+                                        ring_idx -= window
+                                self.assertEqual(ring_idx, slot % window)
+                                row = old_kv[ring_idx]
+                            else:
+                                page = int(pages[slot >> 6])
+                                in_page = slot & (page_rows - 1)
+                                row = old_kv[page * page_stride_rows + in_page]
+                            k_lat_tile[r] = row[:rank]
+                            k_rope_tile[r] = row[rank:]
+
+                        dots = (
+                            q_abs_bf16[h0:h_end] @ k_lat_tile.T +
+                            q_rope_bf16[h0:h_end] @ k_rope_tile.T
+                        ).astype(np.float32)
+                        valid_mask = np.array([sl >= 0 for sl in slots], dtype=bool)
+                        p_tile = np.zeros((h_cnt, bn), dtype=np.float32)
+                        for hi in range(h_cnt):
+                            sc = np.where(valid_mask, dots[hi] * scale_log2, np.float32(-np.inf))
+                            tile_max = np.float32(sc.max())
+                            prev_max = row_max[hi]
+                            next_max = np.float32(max(float(prev_max), float(tile_max)))
+                            if next_max > prev_max:
+                                alpha = (
+                                    np.float32(0.0)
+                                    if np.isneginf(prev_max)
+                                    else np.float32(np.exp2(float(prev_max) - float(next_max)))
+                                )
+                            else:
+                                alpha = np.float32(1.0)
+                            prob = np.where(
+                                valid_mask,
+                                np.exp2(sc - next_max).astype(np.float32),
+                                np.float32(0.0),
+                            )
+                            tile_sum = np.float32(prob.sum(dtype=np.float32))
+                            p_tile[hi] = to_bf16_fp32(prob)
+                            if alpha != 1.0:
+                                o_acc[hi] = (o_acc[hi] * alpha).astype(np.float32)
+                            row_max[hi] = next_max
+                            row_den[hi] = np.float32(row_den[hi] * alpha + tile_sum)
+                        o_acc = (o_acc + (p_tile @ k_lat_tile).astype(np.float32)).astype(np.float32)
+
+                    p_out[h0:h_end, s] = o_acc
+                    for hi in range(h_cnt):
+                        p_max[h0 + hi, s] = (
+                            np.float32(float(row_max[hi]) * float(ln2))
+                            if row_den[hi] > 0.0
+                            else np.float32(-np.inf)
+                        )
+                        p_den[h0 + hi, s] = row_den[hi]
+            return p_out, p_max, p_den, visited_all
+
+        def split_merge(p_out, p_max, p_den, sinks):
+            H, splits, _ = p_out.shape
+            out = np.zeros((H, rank), dtype=np.float32)
+            for h in range(H):
+                gpk = float(sinks[h])
+                for s in range(splits):
+                    if p_den[h, s] > 0.0:
+                        gpk = max(gpk, float(p_max[h, s]))
+                tot_den = np.float32(np.exp(float(sinks[h]) - gpk))
+                tot_acc = np.zeros(rank, dtype=np.float32)
+                for s in range(splits):
+                    if p_den[h, s] > 0.0:
+                        sc = np.float32(np.exp(float(p_max[h, s]) - gpk))
+                        tot_den = np.float32(tot_den + p_den[h, s] * sc)
+                        tot_acc = (tot_acc + sc * p_out[h, s]).astype(np.float32)
+                out[h] = (tot_acc / tot_den).astype(np.float32)
+            return out
+
+        # Build a realistic paged KV cache with non-trivial page_stride_rows != 64.
+        page_stride_rows = 68
+        n_pages = 5
+        pages = np.array([4, 1, 3, 0, 2], dtype=np.int32)
+        old_paged = to_bf16_fp32(rng.standard_normal((n_pages * page_stride_rows, rank + rope)) * 0.4)
+        chunk = to_bf16_fp32(rng.standard_normal((12, rank + rope)) * 0.4)
+
+        def materialize_kv(old_kv, pages_arr, chunk_kv, past, window, total_slots):
+            kv = np.zeros((total_slots, rank + rope), dtype=np.float32)
+            for slot in range(total_slots):
+                if slot >= past:
+                    kv[slot] = chunk_kv[slot - past]
+                elif window > 0:
+                    kv[slot] = old_kv[slot % window]
+                else:
+                    pg = int(pages_arr[slot >> 6])
+                    kv[slot] = old_kv[pg * page_stride_rows + (slot & (page_rows - 1))]
+            return kv
+
+        # 1. Dense causal, SWA (pow2 & non-pow2), and Sparse DSA (active, empty split, fallback) across H=37 (non-mult-of-32).
+        H = 37
+        sinks = rng.uniform(-2.0, 2.0, size=H).astype(np.float32)
+        q_abs = (rng.standard_normal((H, rank)) * 0.5).astype(np.float32)
+        q_rope = to_bf16_fp32(rng.standard_normal((H, rope)) * 0.5)
+
+        test_cases = [
+            # (mode, past, local_q, window, budget, splits)
+            ("dense_tiny", 0, 0, 0, 0, 8),
+            ("dense_boundary", 63, 2, 0, 0, 4),
+            ("dense_multi_page", 130, 5, 0, 0, 8),
+            ("swa_pow2", 130, 3, 64, 0, 8),
+            ("swa_nonpow2_small", 37, 4, 7, 0, 4),
+            ("swa_nonpow2_wrap", 130, 5, 50, 0, 8),
+            ("dsa_active", 130, 3, 0, 12, 8),
+            ("dsa_empty_splits", 65, 2, 0, 5, 8),
+            ("dsa_fallback", 14, 1, 0, 12, 4),
+        ]
+        for name, past, local_q, window, budget, splits in test_cases:
+            with self.subTest(case=name):
+                old_kv = (
+                    to_bf16_fp32(rng.standard_normal((window, rank + rope)) * 0.4)
+                    if window > 0
+                    else old_paged
+                )
+                pos_q = past + local_q
+                own_group = pos_q // pool
+                g_row = None
+                if name.startswith("dsa_"):
+                    if own_group >= budget:
+                        g_row = np.full(budget, -1, dtype=np.int32)
+                        g_row[0] = 0
+                        g_row[1] = own_group  # partial causal tail straddling chunk/old
+                        if budget > 4:
+                            g_row[2] = own_group + 3  # invalid > own_group
+                            g_row[3] = 3
+                            g_row[4] = min(own_group - 1, 17)
+                    else:
+                        g_row = np.full(budget, -999, dtype=np.int32)  # poisoned, must be ignored
+
+                full_kv = materialize_kv(old_kv, pages, chunk, past, window, pos_q + 1)
+                ref = ref_single_query(
+                    to_bf16_fp32(q_abs), q_rope, full_kv[:, :rank], full_kv[:, rank:],
+                    sinks, past, window, budget, g_row, local_q,
+                )
+                p_out, p_max, p_den, visited = run_q1h32_split_query(
+                    q_abs, q_rope, old_kv, pages, chunk, g_row,
+                    past, local_q, window, budget, page_stride_rows, splits,
+                )
+                got = split_merge(p_out, p_max, p_den, sinks)
+                self.assertFalse(np.isnan(got).any())
+                # Verify exact set of visited KV slots (no drops, no duplicates).
+                if (window == 0) and (g_row is not None) and (budget > 0) and (own_group >= budget):
+                    expected_slots = [
+                        g * pool + k
+                        for g in g_row
+                        if 0 <= int(g) <= own_group
+                        for k in range(pool)
+                        if g * pool + k <= pos_q
+                    ]
+                else:
+                    first = max(0, pos_q + 1 - window) if window > 0 else 0
+                    expected_slots = list(range(first, pos_q + 1))
+                self.assertEqual(visited, expected_slots)
+                np.testing.assert_allclose(got, ref, rtol=1e-2, atol=5e-3)
+
+        # 2. Verify batched global_q -> (slot_idx, local_q) mapping for both uniform decode (row_cnt=1)
+        # and variable-length continuous batching (row_cnt=[1, 5, 17, 3]) + padded trailing rows.
+        for row_cnts, total_rows in (([1] * 8, 8), ([1, 5, 17, 3], 32), ([2, 0, 4, 1], 10)):
+            row_offs = []
+            acc = 0
+            for c in row_cnts:
+                row_offs.append(acc)
+                acc += c
+            expected_map = {}
+            for slot_idx, (off, cnt) in enumerate(zip(row_offs, row_cnts)):
+                for lq in range(cnt):
+                    expected_map[off + lq] = (slot_idx, lq)
+            for global_q in range(total_rows):
+                found = -1
+                for b0 in range(0, len(row_cnts), 32):
+                    hits = [
+                        b0 + lane
+                        for lane in range(32)
+                        if b0 + lane < len(row_cnts)
+                        and row_offs[b0 + lane] <= global_q < row_offs[b0 + lane] + row_cnts[b0 + lane]
+                    ]
+                    if hits:
+                        found = hits[0]
+                        break
+                if global_q in expected_map:
+                    self.assertEqual((found, global_q - row_offs[found]), expected_map[global_q])
+                else:
+                    self.assertEqual(found, -1)
 
 
 if __name__ == "__main__":

@@ -67,6 +67,22 @@ impl<'c> Engram<'c> {
         })
     }
 
+    #[cfg(test)]
+    fn prepare_host(&mut self, grams: &[Ngram]) -> Result<(), String> {
+        let rows = grams.len();
+        self.host.gather_raw_into(
+            grams,
+            &mut self.codes.as_mut_slice().map_err(err)?[..rows * WIDTH],
+            &mut self.scales.as_mut_slice().map_err(err)?[..rows * HEADS],
+        )?;
+        for (m, g) in self.mask.as_mut_slice().map_err(err)?.iter_mut().zip(grams) {
+            *m = u8::from(g.active());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
         dev: &RankDevice<'c>,
@@ -77,7 +93,21 @@ impl<'c> Engram<'c> {
         grams: &[Ngram],
         slot: usize,
     ) -> Result<(), String> {
-        let rows = grams.len();
+        self.prepare_host(grams)?;
+        self.apply_staged(dev, scratch, base, streams, value, grams.len(), slot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_staged(
+        &self,
+        dev: &RankDevice<'c>,
+        scratch: &EngramScratch<'c>,
+        base: &str,
+        streams: &DeviceBuffer<'c, u16>,
+        value: &DeviceBuffer<'c, u16>,
+        rows: usize,
+        slot: usize,
+    ) -> Result<(), String> {
         let embedding = dev
             .layout
             .span(dev.rank, Buffer::EngramRows, slot, 0, 0, rows)
@@ -86,14 +116,6 @@ impl<'c> Engram<'c> {
             .layout
             .span(dev.rank, Buffer::EngramMask, slot, 0, 0, rows)
             .ok_or("Engram mask exceeds cache layout")?;
-        self.host.gather_raw_into(
-            grams,
-            &mut self.codes.as_mut_slice().map_err(err)?[..rows * WIDTH],
-            &mut self.scales.as_mut_slice().map_err(err)?[..rows * HEADS],
-        )?;
-        for (m, g) in self.mask.as_mut_slice().map_err(err)?.iter_mut().zip(grams) {
-            *m = u8::from(g.active());
-        }
         dev.stream
             .copy_from_host_prefix_async(&self.codes, &scratch.codes, rows * WIDTH)
             .map_err(err)?;
@@ -122,7 +144,7 @@ impl<'c> Engram<'c> {
         )?;
         let emb_range = dev.cache_range(embedding)?;
         let use_fast_engram_gemm =
-            !dev.fidelity() && !dev.independent_q1() && rows > 8 && dev.fast_decode.is_some();
+            !dev.fidelity() && !dev.independent_q1() && rows >= 8 && dev.fast_decode.is_some();
         let emb_bf16 = if use_fast_engram_gemm {
             let buf = dev.dequant_scratch(rows * WIDTH)?;
             dev.stream
@@ -391,22 +413,30 @@ impl<'c> LayerScratch<'c> {
     }
 
     fn norm_inject(&self, dev: &RankDevice<'c>, norm_name: &str, rows: usize) -> Result<(), String> {
+        let norm_weight = dev.bf16(norm_name, &[HIDDEN])?;
+        self.norm_inject_buf(dev, norm_weight, rows)
+    }
+
+    fn norm_inject_buf(
+        &self,
+        dev: &RankDevice<'c>,
+        norm_weight: &DeviceBuffer<'c, u16>,
+        rows: usize,
+    ) -> Result<(), String> {
         if !dev.fidelity()
             && let Some(fast) = &dev.fast_decode
-        {
-            let norm_weight = dev.bf16(norm_name, &[HIDDEN])?;
-            if let Some(res) = fast.try_rmsnorm_ihc_post(
+            && let Some(res) = fast.try_rmsnorm_ihc_post(
                 &dev.stream,
                 &self.block,
                 norm_weight,
                 &self.post,
                 &self.streams,
                 rows,
-            ) {
-                return res;
-            }
+            )
+        {
+            return res;
         }
-        dev.norm(norm_name, &self.block, &self.block, rows, HIDDEN)?;
+        dev.norm_buf(norm_weight, &self.block, &self.block, rows, HIDDEN)?;
         self.inject(dev, rows)
     }
 
@@ -428,11 +458,117 @@ impl<'c> LayerScratch<'c> {
             ],
         )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn norm_inject_then_pre(
+        &self,
+        dev: &RankDevice<'c>,
+        post_norm_name: &str,
+        next_layer: &str,
+        next_which: &str,
+        next_norm: &str,
+        rows: usize,
+        ordered_ihc: Option<&OrderedIhc<'c>>,
+    ) -> Result<(), String> {
+        let post_norm_weight = dev.bf16(post_norm_name, &[HIDDEN])?;
+        self.norm_inject_then_pre_buf(
+            dev,
+            post_norm_weight,
+            next_layer,
+            next_which,
+            next_norm,
+            rows,
+            ordered_ihc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn norm_inject_then_pre_buf(
+        &self,
+        dev: &RankDevice<'c>,
+        post_norm_weight: &DeviceBuffer<'c, u16>,
+        next_layer: &str,
+        next_which: &str,
+        next_norm: &str,
+        rows: usize,
+        ordered_ihc: Option<&OrderedIhc<'c>>,
+    ) -> Result<(), String> {
+        if ordered_ihc.is_none()
+            && !dev.fidelity()
+            && let Some(fast) = &dev.fast_decode
+        {
+            let key = format!("{next_layer}.hc_{next_which}_layer.hc_pre.hc");
+            let gates = 2 * STREAMS;
+            let next_weight = dev.f32(&format!("{key}_fn"), &[gates, STREAM_WIDTH])?;
+            let next_base = dev.f32(&format!("{key}_base"), &[gates])?;
+            let next_scale = dev.f32(&format!("{key}_scale"), &[2])?;
+            let next_norm_weight = dev.bf16(&format!("{next_layer}.{next_norm}.weight"), &[HIDDEN])?;
+            if let Some(res) = fast.try_rmsnorm_ihc_post_pre_rmsnorm(
+                &dev.stream,
+                &self.block,
+                post_norm_weight,
+                &self.post,
+                &self.streams,
+                next_weight,
+                next_base,
+                next_scale,
+                next_norm_weight,
+                &self.post,
+                &self.hidden,
+                rows,
+            ) {
+                return res;
+            }
+        }
+        self.norm_inject_buf(dev, post_norm_weight, rows)?;
+        self.pre(dev, next_layer, next_which, next_norm, rows, ordered_ihc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inject_then_pre(
+        &self,
+        dev: &RankDevice<'c>,
+        next_layer: &str,
+        next_which: &str,
+        next_norm: &str,
+        rows: usize,
+        ordered_ihc: Option<&OrderedIhc<'c>>,
+    ) -> Result<(), String> {
+        if ordered_ihc.is_none()
+            && !dev.fidelity()
+            && let Some(fast) = &dev.fast_decode
+        {
+            let key = format!("{next_layer}.hc_{next_which}_layer.hc_pre.hc");
+            let gates = 2 * STREAMS;
+            let next_weight = dev.f32(&format!("{key}_fn"), &[gates, STREAM_WIDTH])?;
+            let next_base = dev.f32(&format!("{key}_base"), &[gates])?;
+            let next_scale = dev.f32(&format!("{key}_scale"), &[2])?;
+            let next_norm_weight = dev.bf16(&format!("{next_layer}.{next_norm}.weight"), &[HIDDEN])?;
+            if let Some(res) = fast.try_ihc_post_pre_rmsnorm(
+                &dev.stream,
+                &self.block,
+                &self.post,
+                &self.streams,
+                next_weight,
+                next_base,
+                next_scale,
+                next_norm_weight,
+                &self.post,
+                &self.hidden,
+                rows,
+            ) {
+                return res;
+            }
+        }
+        self.inject(dev, rows)?;
+        self.pre(dev, next_layer, next_which, next_norm, rows, ordered_ihc)
+    }
 }
 
 pub(super) struct Graph<'c> {
     span: Range<usize>,
     engrams: BTreeMap<usize, Engram<'c>>,
+    prepared_engrams: Option<Vec<Ngram>>,
     pub(super) attention: Attention<'c>,
     routed: BTreeMap<usize, MoeLayer<'c>>,
     pub(super) moe: MoeKernels<'c>,
@@ -461,6 +597,7 @@ impl<'c> Graph<'c> {
         let graph = Self {
             span,
             engrams,
+            prepared_engrams: None,
             attention: Attention::new_for(dev, rows, fast_decode)?,
             routed,
             moe,
@@ -474,6 +611,86 @@ impl<'c> Graph<'c> {
         crate::hy4_startup::timed("existing_graph_stream_sync", || dev.stream.synchronize())
             .map_err(err)?;
         Ok(graph)
+    }
+
+    pub(super) fn clear_prepared_engrams(&mut self) {
+        self.prepared_engrams = None;
+    }
+
+    /// Hoists and parallelizes all Engram host lookups on this rank into their
+    /// pinned `(codes, scales, mask)` staging buffers before layer execution.
+    pub(super) fn prepare_engrams(&mut self, grams: &[Ngram]) -> Result<(), String> {
+        self.prepared_engrams = None;
+        if self.engrams.is_empty() || grams.is_empty() {
+            return Ok(());
+        }
+        self.prepare_engrams_inner(grams)?;
+        self.prepared_engrams = Some(grams.to_vec());
+        Ok(())
+    }
+
+    fn prepare_engrams_inner(&mut self, grams: &[Ngram]) -> Result<(), String> {
+        let rows = grams.len();
+        if self.engrams.is_empty() || rows == 0 {
+            return Ok(());
+        }
+        let mut work = Vec::with_capacity(self.engrams.len());
+        for engram in self.engrams.values_mut() {
+            let codes = engram
+                .codes
+                .as_mut_slice()
+                .map_err(err)?
+                .get_mut(..rows * WIDTH)
+                .ok_or("Engram code staging exceeds pinned buffer")?;
+            let scales = engram
+                .scales
+                .as_mut_slice()
+                .map_err(err)?
+                .get_mut(..rows * HEADS)
+                .ok_or("Engram scale staging exceeds pinned buffer")?;
+            let mask = engram
+                .mask
+                .as_mut_slice()
+                .map_err(err)?
+                .get_mut(..rows)
+                .ok_or("Engram mask staging exceeds pinned buffer")?;
+            work.push((&engram.host, codes, scales, mask));
+        }
+        let fill = |(host, codes, scales, mask): (
+            &EngramHost,
+            &mut [u8],
+            &mut [f32],
+            &mut [u8],
+        )|
+         -> Result<(), String> {
+            host.gather_raw_into(grams, codes, scales)?;
+            for (m, g) in mask.iter_mut().zip(grams) {
+                *m = u8::from(g.active());
+            }
+            Ok(())
+        };
+        if work.len() > 1 && rows >= 4 {
+            std::thread::scope(|scope| {
+                let mut iter = work.into_iter();
+                let first = iter.next().expect("non-empty Engram work");
+                let handles: Vec<_> = iter.map(|item| scope.spawn(move || fill(item))).collect();
+                let mut result = fill(first);
+                for handle in handles {
+                    let joined = handle
+                        .join()
+                        .map_err(|_| "Engram host lookup worker panicked".to_owned())?;
+                    if result.is_ok() {
+                        result = joined;
+                    }
+                }
+                result
+            })?;
+        } else {
+            for item in work {
+                fill(item)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn joined_engram_bytes(span: Range<usize>) -> usize {
@@ -494,12 +711,27 @@ impl<'c> Graph<'c> {
         self.forward_observed(dev, plan, routing, |_, _| Ok(()))
     }
 
+    pub(super) fn span(&self) -> Range<usize> {
+        self.span.clone()
+    }
+
     /// Observe the residual after each complete global layer when replaying a checkpoint capture.
     pub(super) fn forward_observed(
         &mut self,
         dev: &RankDevice<'c>,
         plan: &TargetPlan<'_>,
+        routing: Option<&mut Vec<Vec<u16>>>,
+        after_layer: impl FnMut(usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.forward_observed_meta(dev, plan, routing, None, after_layer)
+    }
+
+    pub(super) fn forward_observed_meta(
+        &mut self,
+        dev: &RankDevice<'c>,
+        plan: &TargetPlan<'_>,
         mut routing: Option<&mut Vec<Vec<u16>>>,
+        decode_meta: Option<&super::cuda_graph::DeviceStepMeta<'c>>,
         mut after_layer: impl FnMut(usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
     ) -> Result<(), String> {
         self.ordered_expert_dispatches = 0;
@@ -509,6 +741,9 @@ impl<'c> Graph<'c> {
         self.moe_workspace.set_routing_trace(routing.is_some());
         let grams: Vec<_> = plan.rows().iter().map(|row| row.ngram).collect();
         let rows = grams.len();
+        if self.prepared_engrams.take().as_deref() != Some(grams.as_slice()) {
+            self.prepare_engrams_inner(&grams)?;
+        }
         let independent_q1 = dev.independent_q1();
         let ordered_ihc = dev.ordered_ihc(plan);
         // Select from the logical ticket before the MoE code can split it into microchunks.
@@ -520,25 +755,48 @@ impl<'c> Graph<'c> {
             .filter(|_| pack32_eligible(rows, plan.is_verification(), independent_q1))
             .map(|function| ExpertProjection { function, tile: PACK32_TILE });
         let s = &self.scratch;
+        let mut dsa_idx = 0usize;
+        let mut attn_pre_done = false;
         for i in self.span.clone() {
             let layer = format!("model.layers.{i}");
-            if let Some(engram) = self.engrams.get_mut(&i) {
-                engram.apply(
+            let is_dsa = plan.layout().indexed_pages(i).is_some();
+            if let Some(engram) = self.engrams.get(&i) {
+                engram.apply_staged(
                     dev,
                     &s.engram,
                     &format!("{layer}.engram_layer"),
                     &s.streams,
                     &s.block,
-                    &grams,
+                    rows,
                     plan.slot_index(),
                 )?;
             }
-            s.pre(dev, &layer, "attn", "input_layernorm", rows, ordered_ihc)?;
+            if !attn_pre_done {
+                s.pre(dev, &layer, "attn", "input_layernorm", rows, ordered_ihc)?;
+            }
+            attn_pre_done = false;
             self.attention
-                .forward(dev, i, plan, &s.hidden, &s.block)
+                .forward_with_meta(
+                    dev,
+                    i,
+                    plan,
+                    &s.hidden,
+                    &s.block,
+                    decode_meta.map(|m| (m, dsa_idx)),
+                )
                 .map_err(|e| format!("{layer} attention: {e}"))?;
-            s.norm_inject(dev, &format!("{layer}.self_attn.post_proj_norm.weight"), rows)?;
-            s.pre(dev, &layer, "mlp", "post_attention_layernorm", rows, ordered_ihc)?;
+            if is_dsa {
+                dsa_idx += 1;
+            }
+            s.norm_inject_then_pre(
+                dev,
+                &format!("{layer}.self_attn.post_proj_norm.weight"),
+                &layer,
+                "mlp",
+                "post_attention_layernorm",
+                rows,
+                ordered_ihc,
+            )?;
             if i == 0 {
                 let [gate, up] = s.dense.as_ref().ok_or("missing layer zero workspace")?;
                 dev.backbone_linear(
@@ -582,17 +840,36 @@ impl<'c> Graph<'c> {
                     .as_ref()
                     .filter(|f| !dev.fidelity() && f.has_fast_moe())
                     .map(|f| (&dev.blas, &dev.workspace, f));
-                let dispatches = if independent_q1 {
-                    routed.forward_independent_q1(
-                        &dev.stream, &self.moe, &mut self.moe_workspace, &s.hidden, &s.block, rows,
-                    ).map(|()| 0)
+                let defer_norm = !dev.fidelity()
+                    && ordered_ihc.is_none()
+                    && !independent_q1
+                    && rows <= 24
+                    && fast_moe.is_some();
+                let (dispatches, output_norm_deferred) = if independent_q1 {
+                    routed
+                        .forward_independent_q1(
+                            &dev.stream,
+                            &self.moe,
+                            &mut self.moe_workspace,
+                            &s.hidden,
+                            &s.block,
+                            rows,
+                        )
+                        .map(|()| (0, false))
                 } else {
-                    routed.forward_with_expert(
-                        &dev.stream, &self.moe, &mut self.moe_workspace, &s.hidden, &s.block,
-                        rows, pack32.or(ordered_expert), fast_moe,
+                    routed.forward_with_expert_defer_norm(
+                        &dev.stream,
+                        &self.moe,
+                        &mut self.moe_workspace,
+                        &s.hidden,
+                        &s.block,
+                        rows,
+                        pack32.or(ordered_expert),
+                        fast_moe,
+                        defer_norm,
                     )
-                };
-                let dispatches = dispatches.map_err(|e| format!("{layer} routed FFN: {e}"))?;
+                }
+                .map_err(|e| format!("{layer} routed FFN: {e}"))?;
                 if pack32.is_some() {
                     self.pack32_expert_dispatches += dispatches;
                 } else {
@@ -601,7 +878,34 @@ impl<'c> Graph<'c> {
                 if let Some(report) = routing.as_deref_mut() {
                     report.push(self.moe_workspace.take_routing_union());
                 }
-                s.inject(dev, rows)?;
+                if i + 1 < self.span.end && !self.engrams.contains_key(&(i + 1)) {
+                    let next_layer = format!("model.layers.{}", i + 1);
+                    if output_norm_deferred {
+                        s.norm_inject_then_pre_buf(
+                            dev,
+                            routed.output_norm(),
+                            &next_layer,
+                            "attn",
+                            "input_layernorm",
+                            rows,
+                            ordered_ihc,
+                        )?;
+                    } else {
+                        s.inject_then_pre(
+                            dev,
+                            &next_layer,
+                            "attn",
+                            "input_layernorm",
+                            rows,
+                            ordered_ihc,
+                        )?;
+                    }
+                    attn_pre_done = true;
+                } else if output_norm_deferred {
+                    s.norm_inject_buf(dev, routed.output_norm(), rows)?;
+                } else {
+                    s.inject(dev, rows)?;
+                }
             }
             after_layer(i, &s.streams)?;
         }
@@ -652,39 +956,64 @@ impl<'c> Graph<'c> {
 
     /// Fused multi-request forward pass across `plans`: shares all linear, iHC, Engram,
     /// dense MLP, and MoE weight reads once across `total_rows = sum(p.rows().len())`.
+    /// When `preuploaded_batch_meta` is `true`, caller has already synced page IDs and
+    /// uploaded `BatchMlaMeta` for `self.span` (required for CUDA Graph capture).
     pub(super) fn forward_batch(
         &mut self,
         dev: &RankDevice<'c>,
         plans: &[&TargetPlan<'_>],
+        preuploaded_batch_meta: bool,
     ) -> Result<(), String> {
         if plans.is_empty() || dev.fidelity() || dev.fast_decode.is_none() {
             return Err("batched Hy4 forward requires non-empty fast-decode plans".into());
         }
+        self.moe_workspace.set_routing_trace(false);
         let grams: Vec<_> = plans
             .iter()
             .flat_map(|p| p.rows().iter().map(|row| row.ngram))
             .collect();
         let rows = grams.len();
+        if self.prepared_engrams.take().as_deref() != Some(grams.as_slice()) {
+            self.prepare_engrams_inner(&grams)?;
+        }
+        let meta_span_start = if preuploaded_batch_meta {
+            Some(self.span.start)
+        } else if self.attention.prepare_batch_meta(dev, self.span.clone(), plans)? {
+            Some(self.span.start)
+        } else {
+            None
+        };
         let s = &self.scratch;
+        let mut attn_pre_done = false;
         for i in self.span.clone() {
             let layer = format!("model.layers.{i}");
-            if let Some(engram) = self.engrams.get_mut(&i) {
-                engram.apply(
+            if let Some(engram) = self.engrams.get(&i) {
+                engram.apply_staged(
                     dev,
                     &s.engram,
                     &format!("{layer}.engram_layer"),
                     &s.streams,
                     &s.block,
-                    &grams,
+                    rows,
                     plans[0].slot_index(),
                 )?;
             }
-            s.pre(dev, &layer, "attn", "input_layernorm", rows, None)?;
+            if !attn_pre_done {
+                s.pre(dev, &layer, "attn", "input_layernorm", rows, None)?;
+            }
+            attn_pre_done = false;
             self.attention
-                .forward_batch(dev, i, plans, &s.hidden, &s.block)
+                .forward_batch(dev, i, plans, &s.hidden, &s.block, meta_span_start)
                 .map_err(|e| format!("{layer} batched attention: {e}"))?;
-            s.norm_inject(dev, &format!("{layer}.self_attn.post_proj_norm.weight"), rows)?;
-            s.pre(dev, &layer, "mlp", "post_attention_layernorm", rows, None)?;
+            s.norm_inject_then_pre(
+                dev,
+                &format!("{layer}.self_attn.post_proj_norm.weight"),
+                &layer,
+                "mlp",
+                "post_attention_layernorm",
+                rows,
+                None,
+            )?;
             if i == 0 {
                 let [gate, up] = s.dense.as_ref().ok_or("missing layer zero workspace")?;
                 dev.linear_rows(
@@ -728,8 +1057,9 @@ impl<'c> Graph<'c> {
                     .as_ref()
                     .filter(|f| f.has_fast_moe())
                     .map(|f| (&dev.blas, &dev.workspace, f));
-                routed
-                    .forward_with_expert(
+                let defer_norm = rows <= 24 && fast_moe.is_some();
+                let (_, output_norm_deferred) = routed
+                    .forward_with_expert_defer_norm(
                         &dev.stream,
                         &self.moe,
                         &mut self.moe_workspace,
@@ -738,9 +1068,30 @@ impl<'c> Graph<'c> {
                         rows,
                         None,
                         fast_moe,
+                        defer_norm,
                     )
                     .map_err(|e| format!("{layer} batched routed FFN: {e}"))?;
-                s.inject(dev, rows)?;
+                if i + 1 < self.span.end && !self.engrams.contains_key(&(i + 1)) {
+                    let next_layer = format!("model.layers.{}", i + 1);
+                    if output_norm_deferred {
+                        s.norm_inject_then_pre_buf(
+                            dev,
+                            routed.output_norm(),
+                            &next_layer,
+                            "attn",
+                            "input_layernorm",
+                            rows,
+                            None,
+                        )?;
+                    } else {
+                        s.inject_then_pre(dev, &next_layer, "attn", "input_layernorm", rows, None)?;
+                    }
+                    attn_pre_done = true;
+                } else if output_norm_deferred {
+                    s.norm_inject_buf(dev, routed.output_norm(), rows)?;
+                } else {
+                    s.inject(dev, rows)?;
+                }
             }
         }
         if self.span.end == LAYERS {

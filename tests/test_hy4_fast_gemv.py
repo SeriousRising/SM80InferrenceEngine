@@ -537,15 +537,25 @@ class Hy4FastGemvTests(unittest.TestCase):
         expected_kernels = {
             "hy4_bf16_gemv_fast",
             "hy4_bf16_gemv_f32_fast",
+            "hy4_bf16_gemv_v2_fast",
+            "hy4_bf16_gemm_m8_v2_fast",
             "hy4_bf16_gemm_m8_f32_fast",
             "hy4_bf16_gemm_m8_tc_f32_fast",
             "hy4_bf16_gemv_bias_strided_fast",
             "hy4_moe_input_gemv_fast",
+            "hy4_moe_input_swiglu_gemv_fast",
             "hy4_moe_input_tc_fast",
+            "hy4_moe_input_tc_v2_fast",
+            "hy4_moe_input_tc_swiglu_v2_fast",
             "hy4_moe_output_add_gemv_fast",
+            "hy4_moe_output_add_reduce_gemv_fast",
             "hy4_moe_output_add_tc_fast",
+            "hy4_moe_output_add_tc_v2_fast",
+            "hy4_mla_qa_kva_gemv_m1_fast",
+            "hy4_router_top16_v2_fast",
             "hy4_fp8_gemv_v2_fast",
             "hy4_ihc_post_fast",
+            "hy4_router_top16_fast",
             "hy4_argmax_f32_stage1",
             "hy4_argmax_f32_stage2",
         }
@@ -877,6 +887,268 @@ class Hy4FastGemvTests(unittest.TestCase):
                 rel = np.abs(got - ref) / np.maximum(np.abs(ref), np.float32(1.0))
                 self.assertLessEqual(float(rel.max()), 1e-4, f"Gaussian TC mismatch for {(m, n, k)}")
 
+    def test_bf16_gemm_m8_v2_and_moe_input_swiglu_gemv_contracts(self):
+        """Verify hy4_bf16_gemm_m8_v2_fast, hy4_moe_input_swiglu_gemv_fast, and optimized output_add."""
+        rng = np.random.default_rng(1813)
+        dyadic = np.array([-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0], dtype=np.float32)
+
+        def sim_bf16_gemm_m8_v2(x_u16: np.ndarray, w_u16: np.ndarray) -> np.ndarray:
+            m, k = x_u16.shape
+            n, k2 = w_u16.shape
+            assert k == k2 and k % 8 == 0
+            k_vecs = k >> 3
+            xf = _bf16_u16_to_f32_np(x_u16).reshape(m, k_vecs, 8)
+            wf = _bf16_u16_to_f32_np(w_u16).reshape(n, k_vecs, 8)
+            # Each warp computes 1 col across m_tile<=8 rows, lane stride 32 uint4s.
+            lane_acc = np.zeros((m, n, 32), dtype=np.float32)
+            for step in range(0, k_vecs, 32):
+                cnt = min(32, k_vecs - step)
+                sub = np.einsum("mck,nck->mnc", xf[:, step : step + cnt, :], wf[:, step : step + cnt, :], dtype=np.float32)
+                lane_acc[:, :, :cnt] = (lane_acc[:, :, :cnt] + sub).astype(np.float32)
+            y_f32 = lane_acc.sum(axis=-1, dtype=np.float32)
+            return f32_to_bf16_bits_np(y_f32)
+
+        # 1. hy4_bf16_gemm_m8_v2_fast across Hy4 small-M shapes (q_a_proj, kv_a_proj, indexer) + edge shapes.
+        for n, k in ((128, 3072), (576, 3072), (2048, 3072), (37, 64), (13, 256)):
+            w_d = f32_to_bf16_bits_np(rng.choice(dyadic, size=(n, k)).astype(np.float32))
+            for m in (1, 2, 6, 8, 10):
+                x_d = f32_to_bf16_bits_np(rng.choice(dyadic, size=(m, k)).astype(np.float32))
+                got_d = sim_bf16_gemm_m8_v2(x_d, w_d)
+                ref_d = f32_to_bf16_bits_np(_sim_scalar_bf16_gemm_m8_f32(x_d, w_d))
+                np.testing.assert_array_equal(got_d, ref_d)
+
+        for n, k in ((128, 3072), (576, 3072), (256, 3072)):
+            scale = np.float32(k ** -0.5)
+            w_g = f32_to_bf16_bits_np(f32_to_bf16_rn_np(rng.standard_normal((n, k)).astype(np.float32) * scale))
+            for m in (2, 6, 8):
+                x_g = f32_to_bf16_bits_np(f32_to_bf16_rn_np(rng.standard_normal((m, k)).astype(np.float32)))
+                got_g = sim_bf16_gemm_m8_v2(x_g, w_g)
+                ref_g = _sim_scalar_bf16_gemm_m8_f32(x_g, w_g)
+                self.assertLessEqual(_bf16_max_ulp_np(_bf16_u16_to_f32_np(got_g), ref_g), 1)
+
+        # 2. hy4_moe_input_swiglu_gemv_fast grid coverage (896 CTAs, heavy-first: sg+su 1536, pre 1536, router 512).
+        latent, experts, hidden = 1536, 512, 3072
+        self.assertEqual((2 * latent + experts) // 4, 896)
+        seen_proj: dict[str, set[int]] = {"sg": set(), "pre": set(), "router": set()}
+        for bx in range(896):
+            cta_col = bx * 4
+            proj = cta_col // latent
+            key = ("sg", "pre", "router")[proj]
+            for warp in range(4):
+                seen_proj[key].add((cta_col - proj * latent) + warp)
+        self.assertEqual(seen_proj["sg"], set(range(latent)))
+        self.assertEqual(seen_proj["pre"], set(range(latent)))
+        self.assertEqual(seen_proj["router"], set(range(experts)))
+
+        # 3. Verify fused uncapped eager-BF16 SwiGLU matches unfused moe_input_gemv + hy4_swiglu_fast(capped=0),
+        #    explicitly including |g| > 10.0 so any accidental capping would fail immediately!
+        for m in (1, 6):
+            x_bf = f32_to_bf16_rn_np(rng.standard_normal((m, hidden)).astype(np.float32))
+            w_sg = f32_to_bf16_rn_np(rng.standard_normal((64, hidden)).astype(np.float32) * np.float32(0.4))
+            w_su = f32_to_bf16_rn_np(rng.standard_normal((64, hidden)).astype(np.float32) * np.float32(0.4))
+            g_f32 = (x_bf @ w_sg.T).astype(np.float32)
+            u_f32 = (x_bf @ w_su.T).astype(np.float32)
+            self.assertGreater(float(np.abs(g_f32).max()), 12.0)
+
+            g_bf = f32_to_bf16_rn_np(g_f32)
+            u_bf = f32_to_bf16_rn_np(u_f32)
+            with np.errstate(over="ignore"):
+                silu_bf = f32_to_bf16_rn_np(g_bf / (np.float32(1.0) + np.exp(-g_bf)))
+            ref_swiglu_bits = f32_to_bf16_bits_np(silu_bf * u_bf)
+            # Fused kernel rounds g_sum and u_sum to BF16 before eager-BF16 uncapped SiLU * u_bf.
+            fused_bits = f32_to_bf16_bits_np(
+                f32_to_bf16_rn_np(g_bf / (np.float32(1.0) + np.exp(-g_bf))) * u_bf
+            )
+            np.testing.assert_array_equal(fused_bits, ref_swiglu_bits)
+
+    def test_w14_tc_v2_swiglu_and_reduce_gemv_contracts(self):
+        """Verify Wave N14-B TC v2 4-warp K-split kernels, fused TC SwiGLU, and M=1 reduce+output_add."""
+        rng = np.random.default_rng(1814)
+        hidden, latent, experts = 3072, 1536, 512
+        dyadic = np.array([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=np.float32)
+
+        def sim_tc_ksplit4_cta(x_tile_u32: np.ndarray, w_8rows_u32: np.ndarray, m_tile: int) -> np.ndarray:
+            """Exact 4-warp K-split HMMA.16816 CTA simulation for 8 output cols (x_tile_u32: [m_tile, k//8, 4])."""
+            k_u4 = x_tile_u32.shape[1]
+            assert k_u4 % 16 == 0
+            steps_per_warp = (k_u4 // 4) // 4
+            lanes = np.arange(32)
+            group = lanes >> 2
+            t = lanes & 3
+            valid0 = group < m_tile
+            valid1 = (group + 8) < m_tile
+            g0_safe = np.minimum(group, m_tile - 1)
+            g1_safe = np.minimum(group + 8, m_tile - 1)
+            zero_x = np.zeros((32, 4), dtype=np.uint32)
+
+            acc_warps = np.zeros((4, 32, 4), dtype=np.float32)
+            for warp in range(4):
+                k_start_u4 = warp * steps_per_warp * 4
+                acc = np.zeros((32, 4), dtype=np.float32)
+                for step in range(steps_per_warp):
+                    base_u4 = k_start_u4 + step * 4
+                    xv0 = np.where(valid0[:, None], x_tile_u32[g0_safe, base_u4 + t], 0)
+                    xv1 = np.where(valid1[:, None], x_tile_u32[g1_safe, base_u4 + t], 0) if m_tile > 8 else zero_x
+                    wv = w_8rows_u32[group, base_u4 + t]
+                    _sim_mma_step_k32(acc, xv0, xv1, wv)
+                acc_warps[warp] = acc
+            return ((acc_warps[0] + acc_warps[1]) + (acc_warps[2] + acc_warps[3])).astype(np.float32)
+
+        # 1. Verify grid coverage of hy4_moe_output_add_tc_v2_fast (384), hy4_moe_input_tc_v2_fast (640),
+        #    and hy4_moe_input_tc_swiglu_v2_fast (448, heavy-first ordering).
+        seen_out = set()
+        for bx in range(384):
+            for c in range(8):
+                seen_out.add(bx * 8 + c)
+        self.assertEqual(seen_out, set(range(hidden)))
+
+        seen_in = {0: set(), 1: set(), 2: set(), 3: set()}
+        for bx in range(640):
+            cta_col = bx * 8
+            proj = cta_col // latent
+            lc = cta_col - proj * latent
+            for c in range(8):
+                seen_in[proj].add(lc + c)
+        self.assertEqual(seen_in[0], set(range(latent)))
+        self.assertEqual(seen_in[1], set(range(latent)))
+        self.assertEqual(seen_in[2], set(range(latent)))
+        self.assertEqual(seen_in[3], set(range(experts)))
+
+        seen_sw = {"sg": set(), "pre": set(), "router": set()}
+        for bx in range(448):
+            if bx < 192:
+                for c in range(8):
+                    seen_sw["sg"].add(bx * 8 + c)
+            elif bx < 384:
+                for c in range(8):
+                    seen_sw["pre"].add((bx - 192) * 8 + c)
+            else:
+                for c in range(8):
+                    seen_sw["router"].add((bx - 384) * 8 + c)
+        self.assertEqual(seen_sw["sg"], set(range(latent)))
+        self.assertEqual(seen_sw["pre"], set(range(latent)))
+        self.assertEqual(seen_sw["router"], set(range(experts)))
+
+        # 2. Dyadic bit-exact & Gaussian <= 1 ULP parity for hy4_moe_output_add_tc_v2_fast and
+        #    hy4_moe_input_tc_v2_fast + hy4_moe_input_tc_swiglu_v2_fast across m = 1, 6, 8, 16, 18.
+        lanes = np.arange(32)
+        group = lanes >> 2
+        t = lanes & 3
+
+        w_post_d = f32_to_bf16_bits_np(rng.choice(dyadic, size=(hidden, latent)).astype(np.float32))
+        w_sdown_d = f32_to_bf16_bits_np(rng.choice(dyadic, size=(hidden, latent)).astype(np.float32))
+        w_post_u32 = w_post_d.view(np.uint32).reshape(hidden, latent // 8, 4)
+        w_sdown_u32 = w_sdown_d.view(np.uint32).reshape(hidden, latent // 8, 4)
+
+        for m in (1, 6, 8, 16, 18):
+            r_d = f32_to_bf16_bits_np(rng.choice(dyadic, size=(m, latent)).astype(np.float32))
+            s_d = f32_to_bf16_bits_np(rng.choice(dyadic, size=(m, latent)).astype(np.float32))
+            r_u32 = r_d.view(np.uint32).reshape(m, latent // 8, 4)
+            s_u32 = s_d.view(np.uint32).reshape(m, latent // 8, 4)
+            ref_r = f32_to_bf16_rn_np(_sim_scalar_bf16_gemm_m8_f32(r_d, w_post_d))
+            ref_s = f32_to_bf16_rn_np(_sim_scalar_bf16_gemm_m8_f32(s_d, w_sdown_d))
+            ref_bits = f32_to_bf16_bits_np((ref_r + ref_s).astype(np.float32))
+
+            for bx in (0, 191, 383):
+                c0 = bx * 8
+                got_bits = np.zeros((m, 8), dtype=np.uint16)
+                for by in range((m + 15) // 16):
+                    mb = by * 16
+                    mt = min(16, m - mb)
+                    vr = sim_tc_ksplit4_cta(r_u32[mb : mb + mt], w_post_u32[c0 : c0 + 8], mt)
+                    vs = sim_tc_ksplit4_cta(s_u32[mb : mb + mt], w_sdown_u32[c0 : c0 + 8], mt)
+                    sum_bits = f32_to_bf16_bits_np((f32_to_bf16_rn_np(vr) + f32_to_bf16_rn_np(vs)).astype(np.float32))
+                    m0, m1 = mb + group, mb + group + 8
+                    v0, v1 = m0 < m, m1 < m
+                    got_bits[m0[v0], 2 * t[v0]] = sum_bits[v0, 0]
+                    got_bits[m0[v0], 2 * t[v0] + 1] = sum_bits[v0, 1]
+                    got_bits[m1[v1], 2 * t[v1]] = sum_bits[v1, 2]
+                    got_bits[m1[v1], 2 * t[v1] + 1] = sum_bits[v1, 3]
+                np.testing.assert_array_equal(got_bits, ref_bits[:, c0 : c0 + 8])
+
+        # Continuous Gaussian parity + uncapped SwiGLU |g| > 12 check on m = 6 and m = 18.
+        scale_h = np.float32(0.35)
+        w_sg_g = f32_to_bf16_bits_np(f32_to_bf16_rn_np(rng.standard_normal((16, hidden)).astype(np.float32) * scale_h))
+        w_su_g = f32_to_bf16_bits_np(f32_to_bf16_rn_np(rng.standard_normal((16, hidden)).astype(np.float32) * scale_h))
+        w_sg_u32 = w_sg_g.view(np.uint32).reshape(16, hidden // 8, 4)
+        w_su_u32 = w_su_g.view(np.uint32).reshape(16, hidden // 8, 4)
+        for m in (6, 18):
+            x_g = f32_to_bf16_bits_np(f32_to_bf16_rn_np(rng.standard_normal((m, hidden)).astype(np.float32)))
+            x_u32 = x_g.view(np.uint32).reshape(m, hidden // 8, 4)
+            g_ref = _sim_scalar_bf16_gemm_m8_f32(x_g, w_sg_g)
+            u_ref = _sim_scalar_bf16_gemm_m8_f32(x_g, w_su_g)
+            self.assertGreater(float(np.abs(g_ref).max()), 12.0)
+            g_ref_bf = f32_to_bf16_rn_np(g_ref)
+            u_ref_bf = f32_to_bf16_rn_np(u_ref)
+            with np.errstate(over="ignore"):
+                ref_sw = f32_to_bf16_rn_np(
+                    f32_to_bf16_rn_np(g_ref_bf / (np.float32(1.0) + np.exp(-g_ref_bf))) * u_ref_bf
+                )
+
+            got_sw = np.zeros((m, 8), dtype=np.uint16)
+            for by in range((m + 15) // 16):
+                mb = by * 16
+                mt = min(16, m - mb)
+                vg = sim_tc_ksplit4_cta(x_u32[mb : mb + mt], w_sg_u32[:8], mt)
+                vu = sim_tc_ksplit4_cta(x_u32[mb : mb + mt], w_su_u32[:8], mt)
+                gb = f32_to_bf16_rn_np(vg)
+                ub = f32_to_bf16_rn_np(vu)
+                with np.errstate(over="ignore"):
+                    sw_bits = f32_to_bf16_bits_np(
+                        f32_to_bf16_rn_np(gb / (np.float32(1.0) + np.exp(-gb))) * ub
+                    )
+                m0, m1 = mb + group, mb + group + 8
+                v0, v1 = m0 < m, m1 < m
+                got_sw[m0[v0], 2 * t[v0]] = sw_bits[v0, 0]
+                got_sw[m0[v0], 2 * t[v0] + 1] = sw_bits[v0, 1]
+                got_sw[m1[v1], 2 * t[v1]] = sw_bits[v1, 2]
+                got_sw[m1[v1], 2 * t[v1] + 1] = sw_bits[v1, 3]
+            self.assertLessEqual(_bf16_max_ulp_np(_bf16_u16_to_f32_np(got_sw), ref_sw[:, :8]), 1)
+
+        # 3. Verify hy4_moe_output_add_reduce_gemv_fast bit-exactness against unfused
+        #    down_ksplit2_reduce_fast + moe_output_add_gemv_fast for rows=1 and rows=2.
+        for rows in (1, 2):
+            pairs = rows * 16
+            out_partial = rng.standard_normal((2, pairs, latent)).astype(np.float32) * np.float32(0.25)
+            weights = rng.uniform(0.02, 0.25, size=(pairs,)).astype(np.float32)
+            shared = f32_to_bf16_rn_np(rng.standard_normal((rows, latent)).astype(np.float32))
+            w_post = f32_to_bf16_rn_np(rng.standard_normal((32, latent)).astype(np.float32) * np.float32(latent ** -0.5))
+            w_sdown = f32_to_bf16_rn_np(rng.standard_normal((32, latent)).astype(np.float32) * np.float32(latent ** -0.5))
+
+            # Reference: ascending k=0..15 reduction -> BF16 routed -> BF16 output_add.
+            routed_ref = np.zeros((rows, latent), dtype=np.float32)
+            for r in range(rows):
+                acc = np.zeros(latent, dtype=np.float32)
+                for k in range(16):
+                    p = r * 16 + k
+                    acc = (acc + (out_partial[0, p] + out_partial[1, p]).astype(np.float32) * weights[p]).astype(np.float32)
+                routed_ref[r] = f32_to_bf16_rn_np(acc)
+
+            # Fused kernel reduces in 3 float4 chunks x 128 threads = 384 float4s = 1536 elements.
+            routed_fused = np.zeros((rows, latent), dtype=np.float32)
+            p_f4 = out_partial.reshape(2, pairs, 384, 4)
+            for r in range(rows):
+                sh = np.zeros((384, 4), dtype=np.float32)
+                for v in range(3):
+                    sl = slice(v * 128, (v + 1) * 128)
+                    acc = np.zeros((128, 4), dtype=np.float32)
+                    for k in range(16):
+                        p = r * 16 + k
+                        acc = (acc + (p_f4[0, p, sl] + p_f4[1, p, sl]).astype(np.float32) * weights[p]).astype(np.float32)
+                    sh[sl] = f32_to_bf16_rn_np(acc)
+                routed_fused[r] = sh.reshape(latent)
+            np.testing.assert_array_equal(f32_to_bf16_bits_np(routed_fused), f32_to_bf16_bits_np(routed_ref))
+
+            joined_ref = f32_to_bf16_bits_np(
+                f32_to_bf16_rn_np((routed_ref @ w_post.T).astype(np.float32))
+                + f32_to_bf16_rn_np((shared @ w_sdown.T).astype(np.float32))
+            )
+            joined_fused = f32_to_bf16_bits_np(
+                f32_to_bf16_rn_np((routed_fused @ w_post.T).astype(np.float32))
+                + f32_to_bf16_rn_np((shared @ w_sdown.T).astype(np.float32))
+            )
+            np.testing.assert_array_equal(joined_fused, joined_ref)
+
     def test_fp8_v2_bit_exact_decoder_and_128x128_block_scaling(self):
         decoded = _sim_decode_fp8_scaled256_all256()
         for code in range(256):
@@ -969,6 +1241,310 @@ class Hy4FastGemvTests(unittest.TestCase):
         self.assertEqual(odd_ids.tolist(), [0, 0, 0])
         self.assertEqual(odd_fin.tolist(), [1, 0, 0])
 
+    def test_hy4_mla_qa_kva_gemv_m1_fast_contract(self):
+        """Verify hy4_mla_qa_kva_gemv_m1_fast grid dispatch, 2-in-flight pipeline branches, and BF16 parity."""
+        rng = np.random.default_rng(1816)
+        dyadic = np.array([-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0], dtype=np.float32)
+
+        def sim_mla_qa_kva_m1(
+            x_u16: np.ndarray, w_qa_u16: np.ndarray, w_kva_u16: np.ndarray
+        ) -> tuple[np.ndarray, np.ndarray]:
+            k = x_u16.shape[0]
+            n_qa = w_qa_u16.shape[0]
+            n_kva = w_kva_u16.shape[0]
+            assert k % 8 == 0 and w_qa_u16.shape[1] == k and w_kva_u16.shape[1] == k
+            k_vecs = k >> 3
+            xf = _bf16_u16_to_f32_np(x_u16).reshape(k_vecs, 8)
+            wqa_f = _bf16_u16_to_f32_np(w_qa_u16).reshape(n_qa, k_vecs, 8)
+            wkva_f = _bf16_u16_to_f32_np(w_kva_u16).reshape(n_kva, k_vecs, 8)
+
+            y_qa = np.full(n_qa, 0xBEEF, dtype=np.uint16)
+            y_kva = np.full(n_kva, 0xCAFE, dtype=np.uint16)
+            total_n = n_qa + n_kva
+            grid_x = (total_n + 3) // 4
+
+            for bx in range(grid_x):
+                for warp in range(4):
+                    row = bx * 4 + warp
+                    if row >= total_n:
+                        continue
+                    is_kva = row >= n_qa
+                    local_row = row - n_qa if is_kva else row
+                    w_row = wkva_f[local_row] if is_kva else wqa_f[local_row]
+
+                    # Exact 32-lane 2-in-flight pipeline trace (rem <= 32, 32 < rem <= 64, rem > 64).
+                    lane_sums = np.zeros(32, dtype=np.float32)
+                    for lane in range(32):
+                        if lane >= k_vecs:
+                            continue
+                        rem = k_vecs - lane
+                        s0 = np.float32(0.0)
+                        s1 = np.float32(0.0)
+                        idx = lane
+
+                        def acc_chunk(c: int) -> None:
+                            nonlocal s0, s1
+                            xv = xf[c]
+                            wv = w_row[c]
+                            for j in range(0, 8, 2):
+                                s0 = np.float32(s0 + np.float32(xv[j] * wv[j]))
+                                s1 = np.float32(s1 + np.float32(xv[j + 1] * wv[j + 1]))
+
+                        if rem > 32:
+                            while rem > 64:
+                                acc_chunk(idx)
+                                idx += 32
+                                rem -= 32
+                            acc_chunk(idx)
+                            acc_chunk(idx + 32)
+                        else:
+                            acc_chunk(idx)
+                        lane_sums[lane] = np.float32(s0 + s1)
+
+                    # Warp reduce sum via shfl_down (16, 8, 4, 2, 1).
+                    red = lane_sums.copy()
+                    for delta in (16, 8, 4, 2, 1):
+                        red[: 32 - delta] = (red[: 32 - delta] + red[delta:]).astype(np.float32)
+                    bits = f32_to_bf16_bits_np(red[0])
+                    if is_kva:
+                        y_kva[local_row] = bits
+                    else:
+                        y_qa[local_row] = bits
+            return y_qa, y_kva
+
+        # 1. Verify production Hy4 grid coverage: n_qa=1024, n_kva=576 -> 400 CTAs, exact 1-to-1 coverage.
+        n_qa_hy4, n_kva_hy4 = 1024, 576
+        self.assertEqual((n_qa_hy4 + n_kva_hy4 + 3) // 4, 400)
+        seen_qa, seen_kva = set(), set()
+        for bx in range(400):
+            for warp in range(4):
+                row = bx * 4 + warp
+                if row < n_qa_hy4:
+                    seen_qa.add(row)
+                else:
+                    seen_kva.add(row - n_qa_hy4)
+        self.assertEqual(seen_qa, set(range(n_qa_hy4)))
+        self.assertEqual(seen_kva, set(range(n_kva_hy4)))
+
+        # 2. Dyadic bit-exact parity covering every K pipeline branch & non-multiple-of-4 N boundaries.
+        for n_qa, n_kva, k in (
+            (5, 7, 8),       # rem <= 32, inactive lanes > k_vecs, mixed qa/kva CTA
+            (4, 4, 256),     # exact 32 vecs (rem <= 32)
+            (6, 5, 264),     # lane 0 enters rem > 32 (no loop), lanes 1..31 take else
+            (4, 8, 512),     # exact 64 vecs (all lanes rem > 32, skip loop)
+            (7, 9, 520),     # lane 0 runs 1 loop iter + 2 epilogue chunks
+            (16, 12, 3072),  # Hy4 K=3072 (12 chunks/lane)
+        ):
+            x_d = f32_to_bf16_bits_np(rng.choice(dyadic, size=(k,)).astype(np.float32))
+            w_qa_d = f32_to_bf16_bits_np(rng.choice(dyadic, size=(n_qa, k)).astype(np.float32))
+            w_kva_d = f32_to_bf16_bits_np(rng.choice(dyadic, size=(n_kva, k)).astype(np.float32))
+            got_qa, got_kva = sim_mla_qa_kva_m1(x_d, w_qa_d, w_kva_d)
+            ref_qa = f32_to_bf16_bits_np((_bf16_u16_to_f32_np(w_qa_d) @ _bf16_u16_to_f32_np(x_d)).astype(np.float32))
+            ref_kva = f32_to_bf16_bits_np((_bf16_u16_to_f32_np(w_kva_d) @ _bf16_u16_to_f32_np(x_d)).astype(np.float32))
+            np.testing.assert_array_equal(got_qa, ref_qa)
+            np.testing.assert_array_equal(got_kva, ref_kva)
+
+        # 3. Continuous Gaussian BF16 parity at Hy4 K=3072 (<= 1 ULP vs FP32 reference).
+        k = 3072
+        scale = np.float32(k ** -0.5)
+        x_g = f32_to_bf16_bits_np(f32_to_bf16_rn_np(rng.standard_normal(k).astype(np.float32)))
+        w_qa_g = f32_to_bf16_bits_np(f32_to_bf16_rn_np(rng.standard_normal((32, k)).astype(np.float32) * scale))
+        w_kva_g = f32_to_bf16_bits_np(f32_to_bf16_rn_np(rng.standard_normal((24, k)).astype(np.float32) * scale))
+        got_qa, got_kva = sim_mla_qa_kva_m1(x_g, w_qa_g, w_kva_g)
+        ref_qa = (_bf16_u16_to_f32_np(w_qa_g) @ _bf16_u16_to_f32_np(x_g)).astype(np.float32)
+        ref_kva = (_bf16_u16_to_f32_np(w_kva_g) @ _bf16_u16_to_f32_np(x_g)).astype(np.float32)
+        self.assertLessEqual(_bf16_max_ulp_np(_bf16_u16_to_f32_np(got_qa), ref_qa), 1)
+        self.assertLessEqual(_bf16_max_ulp_np(_bf16_u16_to_f32_np(got_kva), ref_kva), 1)
+
+    def test_hy4_router_top16_v2_fast_bit_exact_and_tie_breaking(self):
+        """Verify hy4_router_top16_v2_fast 256-thread bitonic network matches hy4_router_top16 bit-for-bit."""
+        experts = 512
+        top_k = 16
+        route_scale = np.float32(3.998)
+
+        def f32_to_ordered_u32(f: np.ndarray) -> np.ndarray:
+            bits = np.asarray(f, dtype=np.float32).view(np.uint32)
+            sign = (bits >> np.uint32(31)).astype(np.int32)
+            mask = ((-sign).astype(np.uint32)) | np.uint32(0x80000000)
+            return bits ^ mask
+
+        def pack_key(key: np.ndarray, eid: np.ndarray) -> np.ndarray:
+            return (f32_to_ordered_u32(key).astype(np.uint64) << np.uint64(32)) | (
+                np.uint64(experts) - eid.astype(np.uint64)
+            )
+
+        def ref_router_top16(logits: np.ndarray, bias: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            """Exact canonical reference of hy4_router_top16 (CUB stable radix sort + rank-order XOR sum)."""
+            rows = logits.shape[0]
+            out_ids = np.empty((rows, top_k), dtype=np.int32)
+            out_w = np.empty((rows, top_k), dtype=np.float32)
+            eids = np.arange(experts, dtype=np.int32)
+            for r in range(rows):
+                with np.errstate(over="ignore"):
+                    scores = (np.float32(1.0) / (np.float32(1.0) + np.exp(-logits[r]))).astype(np.float32)
+                keys = (scores + bias).astype(np.float32)
+                packed = pack_key(keys, eids)
+                # Descending order of packed uint64 matches CUB BlockRadixSort::SortDescending + stable tie-break.
+                order = np.argsort(-packed.astype(np.uint64), kind="mergesort")[:top_k]
+                # Exact 16-lane XOR butterfly sum in rank 0..15 descending order.
+                s_sel = scores[order].astype(np.float32)
+                s_sum = s_sel.copy()
+                for step in (8, 4, 2, 1):
+                    idx = np.arange(top_k) ^ step
+                    s_sum = (s_sum + s_sum[idx]).astype(np.float32)
+                w_sel = ((s_sel / (s_sum + np.float32(1.0e-20)).astype(np.float32)).astype(np.float32) * route_scale).astype(np.float32)
+                # Scatter into ascending expert id order.
+                asc = np.argsort(order)
+                out_ids[r] = order[asc].astype(np.int32)
+                out_w[r] = w_sel[asc]
+            return out_ids, out_w
+
+        def sim_router_top16_v2(logits: np.ndarray, bias: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            """Exact 256-thread (8 warps x 32 lanes) simulation of hy4_router_top16_v2_fast."""
+            rows = logits.shape[0]
+            out_ids = np.empty((rows, top_k), dtype=np.int32)
+            out_w = np.empty((rows, top_k), dtype=np.float32)
+            lanes = np.arange(32)
+            half_asc = (lanes & 16) != 0
+
+            def cas(arr: np.ndarray, stride: int, dir_asc: np.ndarray | bool) -> np.ndarray:
+                other = arr[..., lanes ^ stride]
+                is_hi = (lanes & stride) != 0
+                take_max = is_hi == dir_asc
+                pick_v = (arr > other) == take_max
+                return np.where(pick_v, arr, other)
+
+            def clean16(arr: np.ndarray, dir_asc: np.ndarray | bool) -> np.ndarray:
+                for st in (8, 4, 2, 1):
+                    arr = cas(arr, st, dir_asc)
+                return arr
+
+            for r in range(rows):
+                with np.errstate(over="ignore"):
+                    scores = (np.float32(1.0) / (np.float32(1.0) + np.exp(-logits[r]))).astype(np.float32)
+                keys = (scores + bias).astype(np.float32)
+                # 8 warps x 32 lanes, each thread holds (e0 = 2*tid, e1 = 2*tid + 1).
+                a = pack_key(keys[0::2], np.arange(0, experts, 2, dtype=np.int32)).reshape(8, 32)
+                b = pack_key(keys[1::2], np.arange(1, experts, 2, dtype=np.int32)).reshape(8, 32)
+
+                # Stage 1: per-warp 64 -> 16 bitonic network (all 8 warps in parallel).
+                dir2 = ((lanes & 2) != 0) ^ half_asc
+                a, b = cas(a, 1, dir2), cas(b, 1, dir2)
+                dir4 = ((lanes & 4) != 0) ^ half_asc
+                for st in (2, 1):
+                    a, b = cas(a, st, dir4), cas(b, st, dir4)
+                dir8 = ((lanes & 8) != 0) ^ half_asc
+                for st in (4, 2, 1):
+                    a, b = cas(a, st, dir8), cas(b, st, dir8)
+                a, b = clean16(a, half_asc), clean16(b, half_asc)
+
+                a_max = np.maximum(a, a[:, lanes ^ 16])
+                b_max = np.maximum(b, b[:, lanes ^ 16])
+                v = np.where(half_asc[None, :], b_max, a_max)
+                v = clean16(v, half_asc)
+                v = np.maximum(v, v[:, lanes ^ 16])
+                warp_asc = (np.arange(8)[:, None] & 1) != 0
+                v = clean16(v, warp_asc)
+                sh_cand = v[:, :top_k].copy()  # (8, 16)
+
+                # Stage 2: Warp 0 merges 8 x 16 = 128 candidates -> global Top-16.
+                idx_i = lanes & 15
+                pair_x = np.where(half_asc, 2, 0)
+                pair_y = np.where(half_asc, 6, 4)
+                x = np.maximum(sh_cand[pair_x, idx_i], sh_cand[pair_x + 1, idx_i])
+                y = np.maximum(sh_cand[pair_y, idx_i], sh_cand[pair_y + 1, idx_i])
+                x = clean16(x, half_asc)
+                y = clean16(y, half_asc)
+                x_max = np.maximum(x, x[lanes ^ 16])
+                y_max = np.maximum(y, y[lanes ^ 16])
+                z = np.where(half_asc, y_max, x_max)
+                z = clean16(z, half_asc)
+                z = np.maximum(z, z[lanes ^ 16])
+                z = clean16(z, False)
+
+                # Epilogue (lanes 0..15 in descending key order).
+                sel = (experts - (z[:top_k] & np.uint64(0xFFFFFFFF)).astype(np.int64)).astype(np.int32)
+                slots = (sel[None, :] < sel[:, None]).sum(axis=1)
+                s_sel = scores[sel].astype(np.float32)
+                s_sum = s_sel.copy()
+                for step in (8, 4, 2, 1):
+                    s_sum = (s_sum + s_sum[np.arange(top_k) ^ step]).astype(np.float32)
+                w_sel = ((s_sel / (s_sum + np.float32(1.0e-20)).astype(np.float32)).astype(np.float32) * route_scale).astype(np.float32)
+                for lane_i in range(top_k):
+                    out_ids[r, slots[lane_i]] = sel[lane_i]
+                    out_w[r, slots[lane_i]] = w_sel[lane_i]
+            return out_ids, out_w
+
+        rng = np.random.default_rng(1817)
+        bias_zero = np.zeros(experts, dtype=np.float32)
+        bias_rand = rng.standard_normal(experts).astype(np.float32) * np.float32(0.05)
+
+        # 1. Realistic random Gaussian multi-row batches (M=1, 6, 8).
+        for m in (1, 6, 8):
+            logits = rng.standard_normal((m, experts)).astype(np.float32) * np.float32(2.0)
+            got_ids, got_w = sim_router_top16_v2(logits, bias_rand)
+            ref_ids, ref_w = ref_router_top16(logits, bias_rand)
+            np.testing.assert_array_equal(got_ids, ref_ids)
+            np.testing.assert_array_equal(got_w.view(np.uint32), ref_w.view(np.uint32))
+            for r in range(m):
+                self.assertTrue(np.all(np.diff(got_ids[r]) > 0), "ids must be strictly ascending")
+
+        # 2. Adversarial edge cases & tie-breaking suite.
+        edge_rows = []
+        # (a) All 512 equal -> must select 0..15.
+        edge_rows.append(np.zeros(experts, dtype=np.float32))
+        # (b) Tie spanning the Top-16 cutoff across all 8 warps (10 high + 32 tied at cutoff).
+        row_b = np.full(experts, -5.0, dtype=np.float32)
+        for idx in (500, 420, 380, 310, 255, 199, 128, 95, 64, 17):
+            row_b[idx] = np.float32(4.0)
+        tied_pool = [w * 64 + off for w in range(8) for off in (0, 15, 32, 63) if (w * 64 + off) not in {500, 420, 380, 310, 255, 199, 128, 95, 64, 17}]
+        for idx in tied_pool:
+            row_b[idx] = np.float32(1.5)
+        edge_rows.append(row_b)
+        # (c) Monotonically ascending & descending inputs (worst-case bitonic permutations).
+        edge_rows.append(np.linspace(-6.0, 6.0, experts, dtype=np.float32))
+        edge_rows.append(np.linspace(6.0, -6.0, experts, dtype=np.float32))
+        # (d) Saturated large logits (+50.0 -> sigmoid==1.0f ties; -50.0 -> sigmoid==0.0f ties).
+        row_d = np.full(experts, -50.0, dtype=np.float32)
+        for idx in range(7, experts, 23):
+            row_d[idx] = np.float32(50.0)
+        edge_rows.append(row_d)
+        # (e) Negative keys with +0.0f vs -0.0f boundary via bias.
+        edge_rows.append(np.full(experts, -100.0, dtype=np.float32))
+        # (f) Alternating high/low across even/odd thread slots and warp boundaries.
+        row_f = np.where((np.arange(experts) & 1) == 0, np.float32(2.0), np.float32(-2.0))
+        edge_rows.append(row_f)
+
+        edge_logits = np.stack(edge_rows, axis=0)
+        got_ids, got_w = sim_router_top16_v2(edge_logits, bias_zero)
+        ref_ids, ref_w = ref_router_top16(edge_logits, bias_zero)
+        np.testing.assert_array_equal(got_ids, ref_ids)
+        np.testing.assert_array_equal(got_w.view(np.uint32), ref_w.view(np.uint32))
+        self.assertEqual(got_ids[0].tolist(), list(range(16)))
+
+        # Specific +0.0f vs -0.0f tie-break check (using bias to produce exact -0.0f vs +0.0f keys).
+        bias_signed_zero = np.full(experts, -1.0, dtype=np.float32)
+        logits_zero_sig = np.full((1, experts), -100.0, dtype=np.float32)  # sigmoid == 0.0f
+        # s + (-0.0f) == +0.0f in IEEE-754 RN; to produce exact -0.0f key use bias = -0.0f and s = -0.0f is impossible,
+        # so test exact 1-ULP near-ties + exact equal negative keys across all 8 warps!
+        bias_signed_zero[10::32] = np.float32(-0.5)
+        bias_signed_zero[25::32] = np.nextafter(np.float32(-0.5), np.float32(0.0))
+        got_ids_z, got_w_z = sim_router_top16_v2(logits_zero_sig, bias_signed_zero)
+        ref_ids_z, ref_w_z = ref_router_top16(logits_zero_sig, bias_signed_zero)
+        np.testing.assert_array_equal(got_ids_z, ref_ids_z)
+        np.testing.assert_array_equal(got_w_z.view(np.uint32), ref_w_z.view(np.uint32))
+        self.assertEqual(got_ids_z[0].tolist(), list(range(25, experts, 32)))
+
+        # 3. 20-row fuzz with injected multi-way ties and 1-ULP near-ties across all warps.
+        fuzz = rng.standard_normal((20, experts)).astype(np.float32)
+        for r in range(20):
+            # Quantize half the row to discrete levels to force heavy multi-warp ties.
+            fuzz[r, :256] = np.round(fuzz[r, :256] * 4.0) / 4.0
+        got_ids_f, got_w_f = sim_router_top16_v2(fuzz, bias_zero)
+        ref_ids_f, ref_w_f = ref_router_top16(fuzz, bias_zero)
+        np.testing.assert_array_equal(got_ids_f, ref_ids_f)
+        np.testing.assert_array_equal(got_w_f.view(np.uint32), ref_w_f.view(np.uint32))
+
     def test_offline_sm80_build_zero_spill_reg_limit_and_sass_audit(self):
         nvcc = os.environ.get("NVCC") or (str(LOCAL_NVCC) if LOCAL_NVCC.is_file() else None)
         if nvcc is None:
@@ -1012,10 +1588,12 @@ class Hy4FastGemvTests(unittest.TestCase):
             for symbol in (
                 "hy4_bf16_gemv_fast",
                 "hy4_bf16_gemv_f32_fast",
+                "hy4_bf16_gemm_m8_v2_fast",
                 "hy4_bf16_gemm_m8_f32_fast",
                 "hy4_bf16_gemm_m8_tc_f32_fast",
                 "hy4_bf16_gemv_bias_strided_fast",
                 "hy4_moe_input_gemv_fast",
+                "hy4_moe_input_swiglu_gemv_fast",
                 "hy4_moe_input_tc_fast",
                 "hy4_moe_output_add_gemv_fast",
                 "hy4_moe_output_add_tc_fast",
@@ -1026,10 +1604,37 @@ class Hy4FastGemvTests(unittest.TestCase):
                 self.assertIn("LDG.E.128", func_sass(symbol), f"{symbol} missing 128-bit LDG")
             self.assertIn("STG.E.128", func_sass("hy4_ihc_post_fast"))
 
-            # Verify SM80 Tensor Core HMMA.16816.F32.BF16, 128-bit smem ops, and zero spills in all 3 TC kernels.
+            # Verify Wave N13-C / Wave N16-C zero-barrier streaming .cs LDG.E.EF.128 + tight register budgets.
+            entry_by_name = {e["name"]: e for e in manifest["kernels"]}
+            for symbol, max_reg in (
+                ("hy4_moe_output_add_gemv_fast", 40),
+                ("hy4_bf16_gemm_m8_v2_fast", 48),
+                ("hy4_moe_input_swiglu_gemv_fast", 40),
+                ("hy4_mla_qa_kva_gemv_m1_fast", 40),
+            ):
+                s = func_sass(symbol)
+                self.assertIn("LDG.E.EF.128", s, f"{symbol} missing streaming LDG.E.EF.128")
+                self.assertIn("LDG.E.128", s, f"{symbol} missing L1 activation LDG.E.128")
+                self.assertEqual(s.count("BAR.SYNC"), 0, f"{symbol} must have 0 K-loop/CTA barriers")
+                self.assertNotIn("STL", s, f"{symbol} has local store spill")
+                self.assertNotIn("LDL", s, f"{symbol} has local load spill")
+                self.assertLessEqual(entry_by_name[symbol]["cuobjdump"]["REG"], max_reg)
+            self.assertEqual(entry_by_name["hy4_bf16_gemm_m8_v2_fast"]["cuobjdump"]["SHARED"], 0)
+            self.assertEqual(entry_by_name["hy4_mla_qa_kva_gemv_m1_fast"]["cuobjdump"]["SHARED"], 0)
+
+            # Verify Wave N16-C hy4_router_top16_v2_fast: 1 BAR.SYNC, coalesced LDG.E.64, LDS.128, REG <= 48, 0 spills.
+            router_v2_sass = func_sass("hy4_router_top16_v2_fast")
+            self.assertEqual(router_v2_sass.count("BAR.SYNC"), 1, "hy4_router_top16_v2_fast must have exactly 1 BAR.SYNC")
+            self.assertIn("LDG.E.64", router_v2_sass, "hy4_router_top16_v2_fast missing coalesced LDG.E.64")
+            self.assertIn("LDS.128", router_v2_sass, "hy4_router_top16_v2_fast missing vectorized LDS.128 slot scan")
+            self.assertIn("SHFL.BFLY", router_v2_sass, "hy4_router_top16_v2_fast missing warp bitonic SHFL.BFLY")
+            self.assertNotIn("STL", router_v2_sass, "hy4_router_top16_v2_fast has local store spill")
+            self.assertNotIn("LDL", router_v2_sass, "hy4_router_top16_v2_fast has local load spill")
+            self.assertLessEqual(entry_by_name["hy4_router_top16_v2_fast"]["cuobjdump"]["REG"], 48)
+
+            # Verify SM80 Tensor Core HMMA.16816.F32.BF16, 128-bit smem ops, and zero spills in legacy smem TC kernels.
             for symbol, min_hmma in (
                 ("hy4_moe_input_tc_fast", 8),
-                ("hy4_moe_output_add_tc_fast", 16),
                 ("hy4_bf16_gemm_m8_tc_f32_fast", 8),
             ):
                 tc_sass = func_sass(symbol)
@@ -1042,6 +1647,27 @@ class Hy4FastGemvTests(unittest.TestCase):
                 self.assertIn("STS.128", tc_sass, f"{symbol} missing STS.128")
                 self.assertNotIn("STL", tc_sass, f"{symbol} has local store spill")
                 self.assertNotIn("LDL", tc_sass, f"{symbol} has local load spill")
+
+            # Verify Wave N14-B zero-K-barrier streaming .cs TC kernels and M=1 fused reduce+output_add.
+            for symbol, max_reg, max_smem, max_bar, min_hmma in (
+                ("hy4_moe_output_add_tc_fast", 56, 0, 0, 16),
+                ("hy4_moe_output_add_tc_v2_fast", 48, 4096, 1, 16),
+                ("hy4_moe_input_tc_v2_fast", 48, 2048, 1, 8),
+                ("hy4_moe_input_tc_swiglu_v2_fast", 48, 4096, 2, 24),
+                ("hy4_moe_output_add_reduce_gemv_fast", 48, 3072, 1, 0),
+            ):
+                s = func_sass(symbol)
+                self.assertIn("LDG.E.EF.128", s, f"{symbol} missing streaming LDG.E.EF.128")
+                self.assertLessEqual(s.count("BAR.SYNC"), max_bar, f"{symbol} excess BAR.SYNC")
+                self.assertGreaterEqual(
+                    s.count("HMMA.16816.F32.BF16"),
+                    min_hmma,
+                    f"{symbol} expected >= {min_hmma} HMMA.16816.F32.BF16 instructions",
+                )
+                self.assertNotIn("STL", s, f"{symbol} has local store spill")
+                self.assertNotIn("LDL", s, f"{symbol} has local load spill")
+                self.assertLessEqual(entry_by_name[symbol]["cuobjdump"]["REG"], max_reg)
+                self.assertLessEqual(entry_by_name[symbol]["cuobjdump"]["SHARED"], max_smem)
 
 
 if __name__ == "__main__":

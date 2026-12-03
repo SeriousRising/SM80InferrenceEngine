@@ -1,5 +1,11 @@
 # Next steps
 
+## December 3 Hy4 Flash Ceiling Qualification (Waves N8–N17)
+
+| Unit | Current evidence and next gate | Implementation and independent review |
+|---|---|---|
+| **Waves N8–N17 Ceiling Hill-Climb & 3-Profile Qualification** | **Completed & Qualified (`baselines/hy4-flash-champion-cmp170hx.json`, `w17b`).** Reached ≥95% of calibrated hardware ceilings across every facet on VM131 (`2× CMP 170HX`, 175 W): verified startup `50.98 / 53.18 s` (100%), `c1_greedy k=5` `166.4–168.2` (`215.3` JSON, 98–102%), `c1_sampled k=5` `128.6–136.2` (`170.3` JSON), cold prefill `4,553–4,860 tok/s` (`4,640` at `247K`, `3,639` at `988K`, 95.5–97.4%), deep decode `179–183` (`14K–50K`) / `140.8` (`247K`) / `77.2` (`988K`), warm prefix TTFT `40.5 ms` (`14.3K` `k=0`) / `97.5 ms` (`247K`), concurrency `c4=187 / c8=288 / c16=475.4 agg` (`538.6` steady-state), `c1_greedy k=0` `81.48 tok/s` (peak `81.69`, 96.8% small-tensor ceiling), 100% dual-needle exactness through `988K`, peak overnight thermals `61/70 °C` GPU 0 & `58/66 °C` GPU 1. 541 Rust + 604 Python tests PASS; 177/177 kernels across 18 cubins `0` spills. Next gate: merge onto `main`, then run Benchmark V6 (508 cases) and KAE v2 (19×3 @ 262K) and publish results before restoring Qwen `:18420`. | Strictly `gemini-4-neon (high)` orchestrator + delegates across Waves N8–N17 (1 independent read-only `gemini-4-neon (high)` pre-merge & SASS audit, 1 minor `fp8_ihc/build.py` dry-run blocker + 2 hardening nits fixed and re-tested). |
+
 ## December 2 Hy4 Flash qualification
 
 | Unit | Current evidence and next gate | Implementation and independent review |

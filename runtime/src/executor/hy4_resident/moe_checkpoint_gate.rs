@@ -275,6 +275,7 @@ fn check_case<'c>(
         rows,
         None,
         None,
+        false,
         |name, buf, offset, n| {
             values.push((name, readback(stream, buf, offset, n)?));
             Ok(())

@@ -140,6 +140,190 @@ MARLIN_ENTRIES: dict[str, tuple[list[tuple[str, str]], int, int, int, str, dict[
             "RAW_E4M3_SCALES": 1,
         },
     ),
+    "hy4_marlin_m64_n256_s3": (
+        GEMM_ARGUMENTS,
+        8,
+        kernel_cache_size(64, 256, 3, 64, False),
+        3,
+        "(B, 1, 1)",
+        {
+            "THREADS": 256,
+            "THREAD_K": 64,
+            "THREAD_N": 256,
+            "MOE_BLOCK_SIZE": 64,
+            "STAGES": 3,
+            "GROUP_BLOCKS": 1,
+            "RAW_E4M3_SCALES": 1,
+        },
+    ),
+    "hy4_marlin_m32_n256_dp_s3": (
+        GEMM_ARGUMENTS,
+        4,
+        40192,
+        3,
+        "(B, 1, 1)",
+        {
+            "THREADS": 128,
+            "THREAD_K": 64,
+            "THREAD_N": 256,
+            "MOE_BLOCK_SIZE": 32,
+            "STAGES": 3,
+            "GROUP_BLOCKS": 1,
+            "ZERO_LOCK_DP": 1,
+            "RAW_E4M3_SCALES": 1,
+        },
+    ),
+    "hy4_marlin_m32_n128_dp_s3": (
+        GEMM_ARGUMENTS,
+        4,
+        26368,
+        3,
+        "(B, 1, 1)",
+        {
+            "THREADS": 128,
+            "THREAD_K": 64,
+            "THREAD_N": 128,
+            "MOE_BLOCK_SIZE": 32,
+            "STAGES": 3,
+            "GROUP_BLOCKS": 1,
+            "ZERO_LOCK_DP": 1,
+            "RAW_E4M3_SCALES": 1,
+        },
+    ),
+    "hy4_marlin_m16_n256_dp_s3": (
+        GEMM_ARGUMENTS,
+        4,
+        33920,
+        3,
+        "(B, 1, 1)",
+        {
+            "THREADS": 128,
+            "THREAD_K": 64,
+            "THREAD_N": 256,
+            "MOE_BLOCK_SIZE": 16,
+            "STAGES": 3,
+            "GROUP_BLOCKS": 1,
+            "ZERO_LOCK_DP": 1,
+            "RAW_E4M3_SCALES": 1,
+        },
+    ),
+    "hy4_marlin_m64_n256_dp_s3": (
+        GEMM_ARGUMENTS,
+        8,
+        52736,
+        3,
+        "(B, 1, 1)",
+        {
+            "THREADS": 256,
+            "THREAD_K": 64,
+            "THREAD_N": 256,
+            "MOE_BLOCK_SIZE": 64,
+            "STAGES": 3,
+            "GROUP_BLOCKS": 1,
+            "ZERO_LOCK_DP": 1,
+            "RAW_E4M3_SCALES": 1,
+        },
+    ),
+    "hy4_marlin_m64_n256_dp_s3_v2": (
+        GEMM_ARGUMENTS,
+        8,
+        52864,
+        3,
+        "(B, 1, 1)",
+        {
+            "THREADS": 256,
+            "THREAD_K": 64,
+            "THREAD_N": 256,
+            "MOE_BLOCK_SIZE": 64,
+            "STAGES": 3,
+            "GROUP_BLOCKS": 1,
+            "ZERO_LOCK_DP": 1,
+            "RAW_E4M3_SCALES": 1,
+            "QUAD_SHFL_SCALE": 1,
+        },
+    ),
+    "hy4_marlin_m64_n256_dp_s4": (
+        GEMM_ARGUMENTS,
+        8,
+        70272,
+        4,
+        "(B, 1, 1)",
+        {
+            "THREADS": 256,
+            "THREAD_K": 64,
+            "THREAD_N": 256,
+            "MOE_BLOCK_SIZE": 64,
+            "STAGES": 4,
+            "GROUP_BLOCKS": 1,
+            "ZERO_LOCK_DP": 1,
+            "RAW_E4M3_SCALES": 1,
+            "QUAD_SHFL_SCALE": 1,
+        },
+    ),
+}
+
+FUSED_GATE_UP_ARGUMENTS = _parse_args(
+    "A:*bf16 B_gate:*u8 scales_gate:*u8 global_scale_gate:*fp32 "
+    "B_up:*u8 scales_up:*u8 global_scale_up:*fp32 C:*bf16 "
+    "sorted_token_ids:*i32 expert_ids:*i32 num_tokens_past_padded:*i32 "
+    "top_k:i32 prob_m:i32 prob_n:i32 prob_k:i32 capped:i32"
+)
+
+FUSED_MARLIN_ENTRIES: dict[str, tuple[list[tuple[str, str]], int, int, int, str, dict[str, int]]] = {
+    "hy4_marlin_m32_n256_gate_up_swiglu_s3": (
+        FUSED_GATE_UP_ARGUMENTS,
+        4,
+        43264,
+        2,
+        "(B, 1, 1)",
+        {
+            "THREADS": 128,
+            "THREAD_K": 64,
+            "THREAD_N": 256,
+            "MOE_BLOCK_SIZE": 32,
+            "STAGES": 2,
+            "GROUP_BLOCKS": 1,
+            "ZERO_LOCK_DP": 1,
+            "RAW_E4M3_SCALES": 1,
+            "FUSED_GATE_UP_SWIGLU": 1,
+        },
+    ),
+    "hy4_marlin_m64_n256_gate_up_swiglu_s3": (
+        FUSED_GATE_UP_ARGUMENTS,
+        8,
+        68096,
+        2,
+        "(B, 1, 1)",
+        {
+            "THREADS": 256,
+            "THREAD_K": 64,
+            "THREAD_N": 256,
+            "MOE_BLOCK_SIZE": 64,
+            "STAGES": 2,
+            "GROUP_BLOCKS": 1,
+            "ZERO_LOCK_DP": 1,
+            "RAW_E4M3_SCALES": 1,
+            "FUSED_GATE_UP_SWIGLU": 1,
+        },
+    ),
+    "hy4_marlin_m32_n256_gate_up_swiglu_dp_s3": (
+        FUSED_GATE_UP_ARGUMENTS,
+        4,
+        40192,
+        3,
+        "(B, 1, 1)",
+        {
+            "THREADS": 128,
+            "THREAD_K": 64,
+            "THREAD_N": 128,
+            "MOE_BLOCK_SIZE": 32,
+            "STAGES": 3,
+            "GROUP_BLOCKS": 1,
+            "ZERO_LOCK_DP": 1,
+            "RAW_E4M3_SCALES": 1,
+            "FUSED_GATE_UP_SWIGLU": 1,
+        },
+    ),
 }
 
 ALIGN_ENTRIES: dict[str, tuple[list[tuple[str, str]], int, int, int, str, dict[str, int]]] = {
@@ -149,7 +333,15 @@ ALIGN_ENTRIES: dict[str, tuple[list[tuple[str, str]], int, int, int, str, dict[s
         0,
         1,
         "(1, 1, 1)",
-        {"EXPERTS": 512, "TOP_K": 16, "MAX_ROWS": 2048},
+        {"EXPERTS": 512, "TOP_K": 16, "MAX_ROWS": 2048, "THREADS": 256},
+    ),
+    "hy4_align_m_blocks_v2": (
+        _parse_args("ids:*i32 sorted:*i32 blocks:*i32 total:*i32 rows:i32 block_size:i32"),
+        32,
+        0,
+        1,
+        "(1, 1, 1)",
+        {"EXPERTS": 512, "TOP_K": 16, "MAX_ROWS": 2048, "THREADS": 1024},
     ),
 }
 
@@ -210,12 +402,28 @@ UNITS = (
         ),
         MARLIN_ENTRIES,
     ),
+    (
+        "hy4_marlin_gate_up_swiglu",
+        SOURCE / "hy4_marlin_gate_up_swiglu.cu",
+        (
+            "--expt-relaxed-constexpr",
+            f"-I{ROOT / 'kernels' / 'marlin_moe_fast'}",
+            f"-I{ROOT / 'kernels' / 'marlin_common'}",
+        ),
+        FUSED_MARLIN_ENTRIES,
+    ),
     ("hy4_align_fast", SOURCE / "hy4_align_fast.cu", (), ALIGN_ENTRIES),
     ("hy4_w8a16_head", SOURCE / "hy4_w8a16_head.cu", (), HEAD_ENTRIES),
     ("hy4_epilogue_fast", SOURCE / "hy4_epilogue_fast.cu", (), EPILOGUE_ENTRIES),
 )
 
-ALL_ENTRIES = {**MARLIN_ENTRIES, **ALIGN_ENTRIES, **HEAD_ENTRIES, **EPILOGUE_ENTRIES}
+ALL_ENTRIES = {
+    **MARLIN_ENTRIES,
+    **FUSED_MARLIN_ENTRIES,
+    **ALIGN_ENTRIES,
+    **HEAD_ENTRIES,
+    **EPILOGUE_ENTRIES,
+}
 
 
 def resolve_tool(explicit: str | None, env_var: str, name: str, sibling_of: str | None = None) -> str | None:

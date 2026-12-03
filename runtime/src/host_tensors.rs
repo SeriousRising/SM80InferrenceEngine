@@ -914,6 +914,14 @@ impl DeferredHostHash {
         self.items.len()
     }
 
+    /// Number of pending deferred host tensors whose byte length is at least `min_bytes`.
+    pub fn count_at_least(&self, min_bytes: usize) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.end.saturating_sub(item.start) >= min_bytes)
+            .count()
+    }
+
     /// Number of distinct checkpoint files covered by the deferred PLE shards.
     pub fn distinct_files(&self) -> usize {
         self.distinct_file_count
@@ -1919,6 +1927,33 @@ mod tests {
             let (_, sources) = tensors.device(&device.name).unwrap();
             assert_eq!(cached.get_for_source(&sources[0]), Some(sha256(&disk)));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deferred_host_count_at_least_filters_by_byte_threshold() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm80-host-deferred-threshold-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = vec![0x5a; 4096];
+        std::fs::write(dir.join("tables.bin"), &bytes).unwrap();
+        let descriptors = [
+            descriptor("small", "tables.bin", 0, &bytes[..128]),
+            descriptor("big_a", "tables.bin", 128, &bytes[128..1152]),
+            descriptor("big_b", "tables.bin", 1152, &bytes[1152..3200]),
+        ];
+        let (_host, deferred) =
+            HostTensors::open_deferred_all_with_startup_identities(&descriptors, &[], &dir)
+                .unwrap();
+        let deferred = deferred.unwrap();
+        assert_eq!(deferred.pending_tensors(), 3);
+        assert_eq!(deferred.count_at_least(128), 3);
+        assert_eq!(deferred.count_at_least(1024), 2);
+        assert_eq!(deferred.count_at_least(2048), 1);
+        assert_eq!(deferred.count_at_least(4096), 0);
+        deferred.verify(2).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

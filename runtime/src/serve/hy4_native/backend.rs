@@ -1,5 +1,8 @@
 use crate::executor::hy4_resident::{ReuseDispatches, ScoreDispatches};
-use super::super::engine::{BatchBackend, BatchPrefillInput, BatchPrefillOutcome, MtpRoundOutcome};
+use super::super::engine::{
+    BatchBackend, BatchDecodeInput, BatchDecodeOutcome, BatchPrefillInput, BatchPrefillOutcome,
+    MtpRoundOutcome,
+};
 use super::super::openai::ApiError;
 use super::config::VerificationPolicy;
 use super::nvtx::{Phase, Profiling, RankRanges};
@@ -19,6 +22,17 @@ use crate::hy4_dfly::{DraftBlock, HeadCandidates, SLOTS};
 mod prefill_overlap_tests;
 #[path = "verification.rs"]
 mod verification;
+
+/// Result of starting a paired fused batch forward pass (`Group A` + `Group B`).
+pub(super) enum BatchPairBegin {
+    /// Both groups already drained (default fallback wrapping `forward_batch_pair`).
+    Completed([BatchHeadOut; 2]),
+    /// `Group A`'s head output is ready while `Group B` is executing asynchronously on GPU 1.
+    /// The caller may settle/commit `Group A` before draining `Group B` via
+    /// [`Target::forward_batch_pair_finish`] (or [`Target::drain_streams`] on error).
+    #[allow(dead_code)]
+    GroupBInflight(BatchHeadOut),
+}
 
 /// Each operation returns after both ranks have finished using the cache ticket, including on error.
 pub(super) trait Target: CacheIo {
@@ -56,11 +70,102 @@ pub(super) trait Target: CacheIo {
     ) -> Result<[BatchHeadOut; 2], String> {
         Err("paired batched forward unsupported on this target".into())
     }
+    /// Split-phase paired fused batch: returns `Group A`'s head output as soon as `Group A`
+    /// finishes on GPU 1 and `Group B` has been launched asynchronously on GPU 1, so `Group A`
+    /// host decision/commit and Rank 0 commit copies overlap with `Group B` on GPU 1.
+    fn forward_batch_pair_begin(
+        &mut self,
+        group_a: &[&TargetPlan<'_>],
+        group_b: &[&TargetPlan<'_>],
+        greedy_a: bool,
+        greedy_b: bool,
+    ) -> Result<BatchPairBegin, String> {
+        self.forward_batch_pair(group_a, group_b, greedy_a, greedy_b)
+            .map(BatchPairBegin::Completed)
+    }
+    /// Drain `Group B`'s head output after [`Self::forward_batch_pair_begin`] returned
+    /// [`BatchPairBegin::GroupBInflight`].
+    fn forward_batch_pair_finish(
+        &mut self,
+        _group_b_rows: &[usize],
+        _greedy_b: bool,
+    ) -> Result<BatchHeadOut, String> {
+        Err("split-phase paired batched finish unsupported on this target".into())
+    }
+    /// Whether this target implements the continuous cross-step A/B batched decode
+    /// pipeline hooks (`forward_batch_rank0_async`, `forward_batch_handoff_and_rank1_async`,
+    /// `forward_batch_rank1_head`).
+    fn supports_decode_pipeline(&self) -> bool {
+        false
+    }
+    /// Launches Rank 0 (`embed_batch` + `r0.graph.forward_batch`) asynchronously on GPU 0
+    /// for `plans` without synchronizing GPU 0.
+    fn forward_batch_rank0_async(&mut self, _plans: &[&TargetPlan<'_>]) -> Result<(), String> {
+        Err("batched rank0 async forward unsupported on this target".into())
+    }
+    /// Prepares Rank 1 host Engrams for `plans` (overlapped with GPU 0 finishing Rank 0),
+    /// synchronizes GPU 0 so Rank 0 output is ready and Rank 0 pinned staging buffers are
+    /// free, enqueues P2P GPU 0 -> GPU 1 transfer with non-blocking `left.join_stream`,
+    /// and launches `r1.graph.forward_batch(plans)` asynchronously on GPU 1.
+    fn forward_batch_handoff_and_rank1_async(
+        &mut self,
+        _plans: &[&TargetPlan<'_>],
+    ) -> Result<(), String> {
+        Err("batched handoff+rank1 async forward unsupported on this target".into())
+    }
+    /// Reads the head output for the batch currently executing on GPU 1 (`row_counts` per
+    /// plan in submission order), synchronizing ONLY GPU 1 so any concurrently launched
+    /// Rank 0 batch on GPU 0 keeps running undisturbed.
+    fn forward_batch_rank1_head(
+        &mut self,
+        _row_counts: &[usize],
+        _greedy: bool,
+    ) -> Result<BatchHeadOut, String> {
+        Err("batched rank1 head read unsupported on this target".into())
+    }
+    /// Whether this target supports Wave N15 batched short-prompt prefill (grouping up to 8
+    /// short prompts <= 128 tokens / <= 512 rows per A/B PP2 overlapped `forward_batch` pass).
+    fn supports_batched_prefill(&self) -> bool {
+        false
+    }
+    /// Reads ONLY the final prompt row (`off + r - 1`) for each slot with `want_head[i] == true`
+    /// on GPU 1, synchronizing ONLY GPU 1 so any concurrently launched Rank 0 group stays in flight.
+    fn forward_batch_rank1_last_head(
+        &mut self,
+        _row_counts: &[usize],
+        _want_head: &[bool],
+        _greedy: bool,
+    ) -> Result<BatchHeadOut, String> {
+        Err("batched rank1 last-head read unsupported on this target".into())
+    }
+    /// Whether this target supports the zero-inter-rank-host-sync single-terminal prefill fast path.
+    fn supports_single_terminal_prefill(&self) -> bool {
+        false
+    }
+    /// Non-blocking single-terminal prefill (GPU-side `join_stream` + GPU `read_argmax` when
+    /// `greedy` is true), returning `Ok(token)` for GPU argmax or `Err(logits)` otherwise.
+    fn prefill_single_terminal(
+        &mut self,
+        _plan: &TargetPlan<'_>,
+        _greedy: bool,
+    ) -> Result<Result<i32, Vec<f32>>, String> {
+        Err("single-terminal prefill fast path unsupported on this target".into())
+    }
     fn prefill_rank0_async(&mut self, _plan: &TargetPlan<'_>) -> Result<(), String> {
         Err("overlapped prefill unsupported on this target".into())
     }
+    /// Pre-stage Rank 1 host Engram lookups for `plan` while GPU 0 runs Rank 0 and GPU 1 is idle.
+    fn prefill_prepare_rank1_engrams(&mut self, _plan: &TargetPlan<'_>) -> Result<(), String> {
+        Ok(())
+    }
     fn prefill_handoff_finish(&mut self, _rows: usize) -> Result<(), String> {
         Err("overlapped prefill unsupported on this target".into())
+    }
+    /// Deliver the staged Rank 0 chunk's hidden streams from GPU 0 to GPU 1 asynchronously
+    /// via CUDA events / double-buffered P2P (no trailing host sync before launching Rank 1 +
+    /// next Rank 0). Defaults to [`Self::prefill_handoff_finish`].
+    fn prefill_handoff_async(&mut self, rows: usize) -> Result<(), String> {
+        self.prefill_handoff_finish(rows)
     }
     fn prefill_rank1_async(&mut self, _plan: &TargetPlan<'_>) -> Result<(), String> {
         Err("overlapped prefill unsupported on this target".into())
@@ -195,11 +300,12 @@ enum StagedPrefill {
         rows: usize,
         next: Option<i64>,
         want_drafts: bool,
+        prior_outcomes: Vec<BatchPrefillOutcome>,
     },
     Ready(Vec<BatchPrefillOutcome>),
 }
 
-pub(super) struct Backend<T, P = ()> {
+pub(super) struct Backend<T, P: Profiling = ()> {
     target: T,
     cache: CacheStore,
     sessions: Vec<Option<Session>>,
@@ -213,6 +319,8 @@ pub(super) struct Backend<T, P = ()> {
     commit_attempts: u64,
     poisoned: bool,
     staged_prefill: Option<StagedPrefill>,
+    staged_decode: Option<verification::StagedDecode<P::Work>>,
+    prefill_ids_buf: Vec<u32>,
 }
 
 fn internal(error: impl std::fmt::Display) -> ApiError {
@@ -266,6 +374,8 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             commit_attempts: 0,
             poisoned: false,
             staged_prefill: None,
+            staged_decode: None,
+            prefill_ids_buf: Vec::new(),
         }
     }
 
@@ -327,20 +437,11 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         Ok(())
     }
 
-    /// The scheduler publishes every result from a submitted step together. Once any commit
-    /// starts, a failed step cannot be replayed against the scheduler's old boundaries.
-    fn batch<R>(
+    fn retire_poisoned_slots(
         &mut self,
         slots: impl Iterator<Item = Slot>,
-        run: impl FnOnce(&mut Self) -> Result<R, ApiError>,
-    ) -> Result<R, ApiError> {
-        self.check_healthy()?;
-        let before = self.commit_attempts;
-        let mut error = match run(self) {
-            Ok(output) => return Ok(output),
-            Err(error) if self.commit_attempts == before => return Err(error),
-            Err(error) => error,
-        };
+        mut error: ApiError,
+    ) -> ApiError {
         self.poisoned = true;
         for slot in slots {
             // Target and draft operations drain before returning, even on failure. A failed
@@ -360,7 +461,24 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         error
             .message
             .push_str("; worker retired after a partial cache commit; restart sm80-serve");
-        Err(error)
+        error
+    }
+
+    /// The scheduler publishes every result from a submitted step together. Once any commit
+    /// starts, a failed step cannot be replayed against the scheduler's old boundaries.
+    fn batch<R>(
+        &mut self,
+        slots: impl Iterator<Item = Slot>,
+        run: impl FnOnce(&mut Self) -> Result<R, ApiError>,
+    ) -> Result<R, ApiError> {
+        self.check_healthy()?;
+        let before = self.commit_attempts;
+        let error = match run(self) {
+            Ok(output) => return Ok(output),
+            Err(error) if self.commit_attempts == before => return Err(error),
+            Err(error) => error,
+        };
+        Err(self.retire_poisoned_slots(slots, error))
     }
 
     /// Target staging becomes visible only after the head, sampling and decision all succeed.
@@ -711,6 +829,225 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         self.prefill_proposal(slot, anchor, next, want_drafts)
     }
 
+    fn finish_staged_rank0_async(
+        &mut self,
+        slot: Slot,
+        ticket: Ticket,
+        past: usize,
+        rows: usize,
+        next: Option<i64>,
+    ) -> Result<BatchPrefillOutcome, ApiError> {
+        if let Err(err) = self.target.prefill_handoff_async(rows) {
+            let _ = self.cache.discard(ticket);
+            let _ = self.target.drain_streams();
+            return Err(internal(err));
+        }
+        let rank1_res = self
+            .cache
+            .target(ticket)
+            .map_err(|e| e.to_string())
+            .and_then(|plan| self.target.prefill_rank1_async(&plan));
+        if let Err(err) = rank1_res {
+            let _ = self.cache.discard(ticket);
+            let _ = self.target.drain_streams();
+            return Err(internal(err));
+        }
+        self.commit_attempts = self.commit_attempts.wrapping_add(1);
+        if let Err(err) = self
+            .cache
+            .finish(&mut self.target, ticket, Decision::Prefill)
+        {
+            let _ = self.cache.discard(ticket);
+            let _ = self.target.drain_streams();
+            self.poisoned = true;
+            return Err(internal(err));
+        }
+        if self.session(slot).retain_at.last() == Some(&(past + rows)) {
+            if let Err(err) = self.cache.retain(&mut self.target, slot) {
+                let _ = self.target.drain_streams();
+                self.poisoned = true;
+                return Err(internal(err));
+            }
+            self.session_mut(slot).retain_at.pop();
+        }
+        let next_token = next.unwrap_or(0) as i32;
+        self.record_prefill_step(slot, rows, next, next_token);
+        Ok(BatchPrefillOutcome {
+            next_token,
+            drafts: Vec::new(),
+        })
+    }
+
+    fn drain_staged_rank0(
+        &mut self,
+        slot: Slot,
+        ticket: Ticket,
+        past: usize,
+        rows: usize,
+        next: Option<i64>,
+        want_drafts: bool,
+    ) -> Result<BatchPrefillOutcome, ApiError> {
+        if let Err(err) = self.target.prefill_handoff_async(rows) {
+            let _ = self.cache.discard(ticket);
+            let _ = self.target.drain_streams();
+            return Err(internal(err));
+        }
+        let head_rows = if next.is_some() {
+            HeadRows::None
+        } else {
+            HeadRows::Last
+        };
+        let logits_res = self
+            .cache
+            .target(ticket)
+            .map_err(|e| e.to_string())
+            .and_then(|plan| self.target.prefill_rank1_drain(&plan, head_rows));
+        let token_res = logits_res.and_then(|logits| match next {
+            Some(id) if logits.is_empty() => Ok(id as i32),
+            Some(_) => Err("unexpected vocabulary scores for intermediate prefill".into()),
+            None => Ok(head(&logits)?.sample(
+                &self.session(slot).sampler,
+                (past + rows) as u64,
+                &[],
+            )),
+        });
+        let token = match token_res {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = self.cache.discard(ticket);
+                return Err(internal(err));
+            }
+        };
+        self.commit_attempts = self.commit_attempts.wrapping_add(1);
+        if let Err(err) = self
+            .cache
+            .finish(&mut self.target, ticket, Decision::Prefill)
+        {
+            let _ = self.cache.discard(ticket);
+            self.poisoned = true;
+            return Err(internal(err));
+        }
+        if self.session(slot).retain_at.last() == Some(&(past + rows)) {
+            let work = self
+                .profiling
+                .work(slot, Phase::Prefill, None)
+                .map_err(internal)?;
+            if let Err(err) = self.retain_prefill_cut(slot, &work) {
+                self.poisoned = true;
+                return Err(err);
+            }
+        }
+        self.record_prefill_step(slot, rows, next, token);
+        let mtp = self.target.has_drafter();
+        let (next_token, drafts) = self.prefill_proposal(slot, token, next, mtp && want_drafts)?;
+        Ok(BatchPrefillOutcome { next_token, drafts })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pipeline_subchunk(
+        &mut self,
+        slot: Slot,
+        tokens: &[i64],
+        next: Option<i64>,
+        want_drafts: bool,
+        prev_from_this_call: bool,
+        committed_in_call: &mut bool,
+        mut emit_prev_into: Option<&mut Vec<BatchPrefillOutcome>>,
+    ) -> Result<(), ApiError> {
+        // Convert token IDs on CPU before handoff so it overlaps with in-flight GPU work.
+        self.prefill_ids_buf.clear();
+        self.prefill_ids_buf.extend(tokens.iter().map(|&t| t as u32));
+        let mut rank1_busy = false;
+        if let Some(prev) = self.staged_prefill.take() {
+            if let StagedPrefill::Rank0 {
+                slot: prev_slot,
+                ticket: prev_ticket,
+                past: prev_past,
+                rows: prev_rows,
+                next: prev_next,
+                want_drafts: prev_want_drafts,
+                ..
+            } = prev
+            {
+                let out = if prev_next.is_some() {
+                    rank1_busy = true;
+                    self.finish_staged_rank0_async(
+                        prev_slot,
+                        prev_ticket,
+                        prev_past,
+                        prev_rows,
+                        prev_next,
+                    )?
+                } else {
+                    self.drain_staged_rank0(
+                        prev_slot,
+                        prev_ticket,
+                        prev_past,
+                        prev_rows,
+                        prev_next,
+                        prev_want_drafts,
+                    )?
+                };
+                if prev_from_this_call {
+                    *committed_in_call = true;
+                }
+                if let Some(outcomes) = emit_prev_into.as_deref_mut() {
+                    outcomes.push(out);
+                }
+            }
+        }
+        // Open next chunk (after previous chunk's Rank 0 commit is enqueued on stream0) and
+        // launch Rank 0 on GPU 0 concurrently with previous chunk's Rank 1 on GPU 1.
+        // Do NOT block on handoff here: return immediately so scheduler/CPU prep overlaps
+        // with GPU execution until the next chunk or drain needs GPU 1's input buffer.
+        let past = match self.cache.committed(slot) {
+            Ok(committed) => committed.len(),
+            Err(err) => {
+                let _ = self.target.drain_streams();
+                return Err(internal(err));
+            }
+        };
+        let ticket = match self
+            .cache
+            .begin_prefill(&mut self.target, slot, &self.prefill_ids_buf)
+        {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                let _ = self.target.drain_streams();
+                return Err(internal(err));
+            }
+        };
+        let rows = self.prefill_ids_buf.len();
+        let rank0_res = self
+            .cache
+            .target(ticket)
+            .map_err(|e| e.to_string())
+            .and_then(|plan| {
+                self.target.prefill_rank0_async(&plan)?;
+                if !rank1_busy {
+                    // GPU 1 is idle while GPU 0 runs the opening chunk of a burst:
+                    // hide Rank 1 Engram host lookups behind GPU 0 execution.
+                    self.target.prefill_prepare_rank1_engrams(&plan)?;
+                }
+                Ok(())
+            });
+        if let Err(err) = rank0_res {
+            let _ = self.cache.discard(ticket);
+            let _ = self.target.drain_streams();
+            return Err(internal(err));
+        }
+        self.staged_prefill = Some(StagedPrefill::Rank0 {
+            slot,
+            ticket,
+            past,
+            rows,
+            next,
+            want_drafts,
+            prior_outcomes: Vec::new(),
+        });
+        Ok(())
+    }
+
     fn prefill_proposal(
         &mut self,
         slot: Slot,
@@ -730,6 +1067,365 @@ impl<T: Target, P: Profiling> Backend<T, P> {
         }
         Ok((anchor, drafts))
     }
+
+    fn can_batch_short_prefill(&self) -> bool {
+        self.target.supports_batched_prefill() && !self.trace.as_ref().is_some_and(|t| t.experts)
+    }
+
+    fn eligible_short_prefill_item(
+        &self,
+        input: &BatchPrefillInput<'_, Slot>,
+        max_rows: usize,
+    ) -> bool {
+        !input.token_ids.is_empty()
+            && input.token_ids.len() <= SHORT_PREFILL_MAX_TOKENS.min(max_rows)
+    }
+
+    fn open_prefill_group(
+        &mut self,
+        group: &[BatchPrefillInput<'_, Slot>],
+    ) -> Result<Vec<BatchPrefillTicket>, ApiError> {
+        let mut tickets = Vec::with_capacity(group.len());
+        for inp in group {
+            let past = match self.cache.committed(inp.slot) {
+                Ok(c) => c.len(),
+                Err(err) => {
+                    self.discard_prefill_group(&tickets);
+                    let _ = self.target.drain_streams();
+                    return Err(internal(err));
+                }
+            };
+            self.prefill_ids_buf.clear();
+            self.prefill_ids_buf
+                .extend(inp.token_ids.iter().map(|&t| t as u32));
+            let ticket = match self
+                .cache
+                .begin_prefill(&mut self.target, inp.slot, &self.prefill_ids_buf)
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    self.discard_prefill_group(&tickets);
+                    let _ = self.target.drain_streams();
+                    return Err(internal(err));
+                }
+            };
+            tickets.push(BatchPrefillTicket {
+                slot: inp.slot,
+                ticket,
+                past,
+                rows: inp.token_ids.len(),
+                next: inp.next_first,
+                want_drafts: inp.want_drafts,
+            });
+        }
+        Ok(tickets)
+    }
+
+    fn discard_prefill_group(&mut self, tickets: &[BatchPrefillTicket]) {
+        for t in tickets {
+            let _ = self.cache.discard(t.ticket);
+        }
+    }
+
+    fn run_prefill_group_rank0(&mut self, tickets: &[BatchPrefillTicket]) -> Result<(), String> {
+        let mut plans = Vec::with_capacity(tickets.len());
+        for t in tickets {
+            plans.push(self.cache.target(t.ticket).map_err(|e| e.to_string())?);
+        }
+        let refs: Vec<&TargetPlan<'_>> = plans.iter().collect();
+        self.target.forward_batch_rank0_async(&refs)
+    }
+
+    fn run_prefill_group_handoff_rank1(
+        &mut self,
+        tickets: &[BatchPrefillTicket],
+    ) -> Result<(), String> {
+        let mut plans = Vec::with_capacity(tickets.len());
+        for t in tickets {
+            plans.push(self.cache.target(t.ticket).map_err(|e| e.to_string())?);
+        }
+        let refs: Vec<&TargetPlan<'_>> = plans.iter().collect();
+        self.target.forward_batch_handoff_and_rank1_async(&refs)
+    }
+
+    fn finish_prefill_group(
+        &mut self,
+        tickets: Vec<BatchPrefillTicket>,
+        committed_in_call: &mut bool,
+        outcomes: &mut Vec<BatchPrefillOutcome>,
+    ) -> Result<(), ApiError> {
+        let row_counts: Vec<usize> = tickets.iter().map(|t| t.rows).collect();
+        let want_head: Vec<bool> = tickets.iter().map(|t| t.next.is_none()).collect();
+        let greedy = tickets
+            .iter()
+            .all(|t| t.next.is_some() || self.is_unpenalized_greedy(t.slot));
+        let head_out = match self
+            .target
+            .forward_batch_rank1_last_head(&row_counts, &want_head, greedy)
+        {
+            Ok(out) => out,
+            Err(err) => {
+                self.discard_prefill_group(&tickets);
+                return Err(internal(err));
+            }
+        };
+        let tokens_res: Result<Vec<i32>, String> = (|| match head_out {
+            BatchHeadOut::Argmax(rows) => {
+                if rows.len() != tickets.len() {
+                    return Err("batched prefill argmax count mismatch".into());
+                }
+                tickets
+                    .iter()
+                    .zip(rows)
+                    .map(|(t, ids)| match t.next {
+                        Some(id) => Ok(id as i32),
+                        None => ids
+                            .first()
+                            .copied()
+                            .ok_or_else(|| "missing argmax token for terminal prefill slot".into()),
+                    })
+                    .collect()
+            }
+            BatchHeadOut::Logits(rows) => {
+                if rows.len() != tickets.len() {
+                    return Err("batched prefill logits count mismatch".into());
+                }
+                tickets
+                    .iter()
+                    .zip(rows)
+                    .map(|(t, logits)| match t.next {
+                        Some(id) if logits.is_empty() => Ok(id as i32),
+                        Some(_) => {
+                            Err("unexpected vocabulary scores for intermediate prefill".into())
+                        }
+                        None => Ok(head(&logits)?.sample(
+                            &self.session(t.slot).sampler,
+                            (t.past + t.rows) as u64,
+                            &[],
+                        )),
+                    })
+                    .collect()
+            }
+        })();
+        let tokens = match tokens_res {
+            Ok(toks) => toks,
+            Err(err) => {
+                self.discard_prefill_group(&tickets);
+                return Err(internal(err));
+            }
+        };
+        let mtp = self.target.has_drafter();
+        for (idx, (t, token)) in tickets.iter().zip(tokens).enumerate() {
+            self.commit_attempts = self.commit_attempts.wrapping_add(1);
+            if let Err(err) = self.cache.finish(&mut self.target, t.ticket, Decision::Prefill) {
+                for rem in &tickets[idx..] {
+                    let _ = self.cache.discard(rem.ticket);
+                }
+                self.poisoned = true;
+                return Err(internal(err));
+            }
+            *committed_in_call = true;
+            // Multi-request short-prompt batching runs the whole short chunk in one pass,
+            // dropping any optional interior prefix-cache cut inside (past, end) while
+            // preserving any cut at or beyond `end`.
+            let end = t.past + t.rows;
+            self.session_mut(t.slot)
+                .retain_at
+                .retain(|&cut| cut <= t.past || cut >= end);
+            if self.session(t.slot).retain_at.last() == Some(&end) {
+                let work = match self.profiling.work(t.slot, Phase::Prefill, None) {
+                    Ok(work) => work,
+                    Err(err) => {
+                        for rem in &tickets[idx + 1..] {
+                            let _ = self.cache.discard(rem.ticket);
+                        }
+                        self.poisoned = true;
+                        return Err(internal(err));
+                    }
+                };
+                if let Err(err) = self.retain_prefill_cut(t.slot, &work) {
+                    for rem in &tickets[idx + 1..] {
+                        let _ = self.cache.discard(rem.ticket);
+                    }
+                    self.poisoned = true;
+                    return Err(err);
+                }
+            }
+            self.record_prefill_step(t.slot, t.rows, t.next, token);
+            let (next_token, drafts) =
+                match self.prefill_proposal(t.slot, token, t.next, mtp && t.want_drafts) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        for rem in &tickets[idx + 1..] {
+                            let _ = self.cache.discard(rem.ticket);
+                        }
+                        return Err(err);
+                    }
+                };
+            outcomes.push(BatchPrefillOutcome { next_token, drafts });
+        }
+        Ok(())
+    }
+
+    fn partition_short_prefill_groups<'a>(
+        run: &'a [BatchPrefillInput<'a, Slot>],
+        max_rows: usize,
+    ) -> Vec<&'a [BatchPrefillInput<'a, Slot>]> {
+        let total_rows: usize = run.iter().map(|i| i.token_ids.len()).sum();
+        if run.len() <= SHORT_PREFILL_MAX_SLOTS && total_rows <= max_rows {
+            return vec![run];
+        }
+        if run.len() <= 2 * SHORT_PREFILL_MAX_SLOTS && total_rows <= 2 * max_rows {
+            let mid = run.len().div_ceil(2);
+            let left_rows: usize = run[..mid].iter().map(|i| i.token_ids.len()).sum();
+            let right_rows: usize = run[mid..].iter().map(|i| i.token_ids.len()).sum();
+            if left_rows <= max_rows && right_rows <= max_rows {
+                return vec![&run[..mid], &run[mid..]];
+            }
+        }
+        let mut groups = Vec::new();
+        let mut start = 0usize;
+        while start < run.len() {
+            let mut end = start;
+            let mut rows = 0usize;
+            while end < run.len()
+                && end - start < SHORT_PREFILL_MAX_SLOTS
+                && (end == start || rows + run[end].token_ids.len() <= max_rows)
+            {
+                rows += run[end].token_ids.len();
+                end += 1;
+            }
+            groups.push(&run[start..end]);
+            start = end;
+        }
+        groups
+    }
+
+    fn prefill_short_batch_overlapped(
+        &mut self,
+        run: &[BatchPrefillInput<'_, Slot>],
+        committed_in_call: &mut bool,
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        let max_rows = self
+            .cache
+            .layout()
+            .max_stage_rows()
+            .min(SHORT_PREFILL_MAX_ROWS);
+        let groups = Self::partition_short_prefill_groups(run, max_rows);
+        let mut active: Option<Vec<BatchPrefillTicket>> = None;
+        let mut outcomes = Vec::with_capacity(run.len());
+        let exec = (|| -> Result<(), ApiError> {
+            let cur = self.open_prefill_group(groups[0])?;
+            if let Err(err) = self.run_prefill_group_rank0(&cur) {
+                self.discard_prefill_group(&cur);
+                return Err(internal(err));
+            }
+            active = Some(cur);
+            for next_group in &groups[1..] {
+                let cur_ref = active.as_ref().unwrap();
+                if let Err(err) = self.run_prefill_group_handoff_rank1(cur_ref) {
+                    return Err(internal(err));
+                }
+                let next = self.open_prefill_group(next_group)?;
+                if let Err(err) = self.run_prefill_group_rank0(&next) {
+                    self.discard_prefill_group(&next);
+                    return Err(internal(err));
+                }
+                let cur = active.replace(next).unwrap();
+                self.finish_prefill_group(cur, committed_in_call, &mut outcomes)?;
+            }
+            if let Some(last) = active.take() {
+                if let Err(err) = self.run_prefill_group_handoff_rank1(&last) {
+                    self.discard_prefill_group(&last);
+                    return Err(internal(err));
+                }
+                self.finish_prefill_group(last, committed_in_call, &mut outcomes)?;
+            }
+            self.target.drain_streams().map_err(internal)?;
+            Ok(())
+        })();
+        if let Err(err) = exec {
+            let _ = self.target.drain_streams();
+            if let Some(rem) = active.take() {
+                self.discard_prefill_group(&rem);
+            }
+            return Err(err);
+        }
+        Ok(outcomes)
+    }
+
+    fn prefill_single_terminal_fast(
+        &mut self,
+        input: &BatchPrefillInput<'_, Slot>,
+        committed_in_call: &mut bool,
+    ) -> Result<BatchPrefillOutcome, ApiError> {
+        let slot = input.slot;
+        let past = self.cache.committed(slot).map_err(internal)?.len();
+        self.prefill_ids_buf.clear();
+        self.prefill_ids_buf
+            .extend(input.token_ids.iter().map(|&t| t as u32));
+        let rows = self.prefill_ids_buf.len();
+        let ticket = self
+            .cache
+            .begin_prefill(&mut self.target, slot, &self.prefill_ids_buf)
+            .map_err(internal)?;
+        let greedy = self.is_unpenalized_greedy(slot);
+        let out_res = self
+            .cache
+            .target(ticket)
+            .map_err(|e| e.to_string())
+            .and_then(|plan| self.target.prefill_single_terminal(&plan, greedy));
+        let token_res = out_res.and_then(|res| match res {
+            Ok(tok) => Ok(tok),
+            Err(logits) => Ok(head(&logits)?.sample(
+                &self.session(slot).sampler,
+                (past + rows) as u64,
+                &[],
+            )),
+        });
+        let token = match token_res {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = self.cache.discard(ticket);
+                return Err(internal(err));
+            }
+        };
+        self.commit_attempts = self.commit_attempts.wrapping_add(1);
+        if let Err(err) = self.cache.finish(&mut self.target, ticket, Decision::Prefill) {
+            let _ = self.cache.discard(ticket);
+            self.poisoned = true;
+            return Err(internal(err));
+        }
+        *committed_in_call = true;
+        if self.session(slot).retain_at.last() == Some(&(past + rows)) {
+            let work = self
+                .profiling
+                .work(slot, Phase::Prefill, None)
+                .map_err(internal)?;
+            if let Err(err) = self.retain_prefill_cut(slot, &work) {
+                self.poisoned = true;
+                return Err(err);
+            }
+        }
+        self.record_prefill_step(slot, rows, None, token);
+        let mtp = self.target.has_drafter();
+        let (next_token, drafts) =
+            self.prefill_proposal(slot, token, None, mtp && input.want_drafts)?;
+        Ok(BatchPrefillOutcome { next_token, drafts })
+    }
+}
+
+const SHORT_PREFILL_MAX_TOKENS: usize = 128;
+const SHORT_PREFILL_MAX_SLOTS: usize = 8;
+const SHORT_PREFILL_MAX_ROWS: usize = 512;
+
+struct BatchPrefillTicket {
+    slot: Slot,
+    ticket: Ticket,
+    past: usize,
+    rows: usize,
+    next: Option<i64>,
+    want_drafts: bool,
 }
 
 impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
@@ -840,17 +1536,41 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
     ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
         let mtp = self.target.has_drafter();
         self.batch(inputs.iter().map(|i| i.slot), |backend| {
-            let mut pending = inputs.iter().peekable();
+            let max_rows = backend
+                .cache
+                .layout()
+                .max_stage_rows()
+                .min(SHORT_PREFILL_MAX_ROWS);
+            let batch_short = backend.can_batch_short_prefill();
             let mut outcomes = Vec::with_capacity(inputs.len());
-            while let Some(input) = pending.next() {
+            let mut i = 0usize;
+            while i < inputs.len() {
+                if batch_short {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut j = i;
+                    while j < inputs.len()
+                        && seen.insert(inputs[j].slot.index())
+                        && backend.eligible_short_prefill_item(&inputs[j], max_rows)
+                    {
+                        j += 1;
+                    }
+                    if j - i >= 2 {
+                        let mut committed = false;
+                        let batch_out =
+                            backend.prefill_short_batch_overlapped(&inputs[i..j], &mut committed)?;
+                        outcomes.extend(batch_out);
+                        i = j;
+                        continue;
+                    }
+                }
+                let input = &inputs[i];
                 if backend.overlap_prefill
-                    && let Some(other) = pending.peek()
-                    && input.slot.index() != other.slot.index()
+                    && i + 1 < inputs.len()
+                    && input.slot.index() != inputs[i + 1].slot.index()
                     && backend.single_prefill_ticket(input)?
-                    && backend.single_prefill_ticket(other)?
+                    && backend.single_prefill_ticket(&inputs[i + 1])?
                 {
-                    let other = pending.next().unwrap();
-                    let pair = [input, other];
+                    let pair = [input, &inputs[i + 1]];
                     let tokens = backend.prefill_pair(pair)?;
                     for (input, token) in pair.into_iter().zip(tokens) {
                         let (next_token, drafts) = backend.prefill_proposal(
@@ -861,6 +1581,7 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
                         )?;
                         outcomes.push(BatchPrefillOutcome { next_token, drafts });
                     }
+                    i += 2;
                 } else {
                     let (next_token, drafts) = backend.prefill_and_propose(
                         input.slot,
@@ -869,6 +1590,7 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
                         mtp && input.want_drafts,
                     )?;
                     outcomes.push(BatchPrefillOutcome { next_token, drafts });
+                    i += 1;
                 }
             }
             Ok(outcomes)
@@ -886,105 +1608,192 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
         _flattened: bool,
     ) -> Result<(), ApiError> {
         self.check_healthy()?;
-        // Only pipeline clean single-request chunks without an interior retain cut,
-        // and never overlap over a staged final chunk (`next: None`) that still needs logits.
-        let prev_is_terminal = matches!(
-            &self.staged_prefill,
-            Some(StagedPrefill::Rank0 { next: None, .. })
-        );
-        let can_pipeline = if !prev_is_terminal && inputs.len() == 1 && !inputs[0].token_ids.is_empty() {
-            let input = &inputs[0];
-            let committed_after_prev = match &self.staged_prefill {
-                Some(StagedPrefill::Rank0 {
-                    slot, past, rows, ..
-                }) if *slot == input.slot => *past + *rows,
-                _ => self.cache.committed(input.slot).map_err(internal)?.len(),
-            };
-            let end = committed_after_prev + input.token_ids.len();
-            self.session(input.slot)
-                .retain_at
-                .last()
-                .is_none_or(|&cut| cut > end)
-        } else {
-            false
-        };
-        if !can_pipeline {
-            if self.staged_prefill.is_some() {
-                let _ = self.prefill_drain()?;
-            }
-            let outcomes = self.prefill_chunks(inputs)?;
-            self.staged_prefill = Some(StagedPrefill::Ready(outcomes));
+        if inputs.is_empty() {
             return Ok(());
         }
-        let input = &inputs[0];
-        let ids: Vec<u32> = input.token_ids.iter().map(|&t| t as u32).collect();
-        let prev = self.staged_prefill.take();
-        if let Some(StagedPrefill::Rank0 {
-            slot: prev_slot,
-            ticket: prev_ticket,
-            rows: prev_rows,
-            next: prev_next,
-            ..
-        }) = prev
+        // Single-terminal fast path (e.g. warm-prefix short tail): avoids inter-rank host sync
+        // and uses 2-stage GPU argmax for unpenalized greedy requests.
+        if self.staged_prefill.is_none()
+            && inputs.len() == 1
+            && inputs[0].next_first.is_none()
+            && self.target.supports_single_terminal_prefill()
+            && !self.trace.as_ref().is_some_and(|t| t.experts)
+            && self.single_prefill_ticket(&inputs[0])?
         {
-            // 1. Launch previous chunk on GPU 1 (async!) and enqueue its commit on both streams.
-            let prev_plan_res = self
-                .cache
-                .target(prev_ticket)
-                .map_err(|e| e.to_string())
-                .and_then(|plan| self.target.prefill_rank1_async(&plan));
-            if let Err(err) = prev_plan_res {
-                let _ = self.cache.discard(prev_ticket);
-                return Err(internal(err));
+            let mut committed = false;
+            match self.prefill_single_terminal_fast(&inputs[0], &mut committed) {
+                Ok(out) => {
+                    self.staged_prefill = Some(StagedPrefill::Ready(vec![out]));
+                    return Ok(());
+                }
+                Err(err) => {
+                    if committed {
+                        self.poisoned = true;
+                    }
+                    return Err(err);
+                }
             }
-            self.commit_attempts = self.commit_attempts.wrapping_add(1);
-            if let Err(err) = self
-                .cache
-                .finish(&mut self.target, prev_ticket, Decision::Prefill)
-            {
-                let _ = self.cache.discard(prev_ticket);
-                self.poisoned = true;
-                return Err(internal(err));
-            }
-            let prev_token = prev_next.unwrap_or(0) as i32;
-            self.record_prefill_step(prev_slot, prev_rows, prev_next, prev_token);
         }
-        // 2. Open next chunk (after previous chunk's Rank 0 commit is enqueued on stream0) and
-        //    launch Rank 0 on GPU 0 concurrently with previous chunk's Rank 1 on GPU 1!
-        let past = match self.cache.committed(input.slot) {
-            Ok(committed) => committed.len(),
-            Err(err) => {
-                let _ = self.target.drain_streams();
-                return Err(internal(err));
-            }
-        };
-        let ticket = match self.cache.begin_prefill(&mut self.target, input.slot, &ids) {
-            Ok(ticket) => ticket,
-            Err(err) => {
-                let _ = self.target.drain_streams();
-                return Err(internal(err));
-            }
-        };
-        let rank0_res = self
+        let max_rows = self
             .cache
-            .target(ticket)
-            .map_err(|e| e.to_string())
-            .and_then(|plan| {
-                self.target.prefill_rank0_async(&plan)?;
-                self.target.prefill_handoff_finish(ids.len())
-            });
-        if let Err(err) = rank0_res {
-            let _ = self.cache.discard(ticket);
-            return Err(internal(err));
+            .layout()
+            .max_stage_rows()
+            .min(SHORT_PREFILL_MAX_ROWS);
+        let batch_short = self.can_batch_short_prefill();
+        let mut call_outcomes = Vec::with_capacity(inputs.len());
+        let mut prev_from_this_call = false;
+        let mut prev_is_input_tail = false;
+        let mut committed_in_call = false;
+        let result = (|| -> Result<(), ApiError> {
+            let mut idx = 0usize;
+            while idx < inputs.len() {
+                if batch_short && inputs.len() - idx >= 2 {
+                    let staged_slot = match &self.staged_prefill {
+                        Some(StagedPrefill::Rank0 { slot, .. }) => Some(*slot),
+                        _ => None,
+                    };
+                    let mut seen = std::collections::HashSet::new();
+                    let mut end_idx = idx;
+                    while end_idx < inputs.len()
+                        && staged_slot != Some(inputs[end_idx].slot)
+                        && seen.insert(inputs[end_idx].slot.index())
+                        && self.eligible_short_prefill_item(&inputs[end_idx], max_rows)
+                    {
+                        end_idx += 1;
+                    }
+                    if end_idx - idx >= 2 {
+                        if let Some(prev) = self.staged_prefill.take() {
+                            if let StagedPrefill::Rank0 {
+                                slot,
+                                ticket,
+                                past,
+                                rows,
+                                next,
+                                want_drafts,
+                                ..
+                            } = prev
+                            {
+                                let out = self.drain_staged_rank0(
+                                    slot,
+                                    ticket,
+                                    past,
+                                    rows,
+                                    next,
+                                    want_drafts,
+                                )?;
+                                if prev_from_this_call {
+                                    committed_in_call = true;
+                                }
+                                if prev_is_input_tail {
+                                    call_outcomes.push(out);
+                                }
+                            }
+                        }
+                        prev_from_this_call = false;
+                        prev_is_input_tail = false;
+                        let batch_out = self.prefill_short_batch_overlapped(
+                            &inputs[idx..end_idx],
+                            &mut committed_in_call,
+                        )?;
+                        call_outcomes.extend(batch_out);
+                        idx = end_idx;
+                        continue;
+                    }
+                }
+                let input = &inputs[idx];
+                idx += 1;
+                if input.token_ids.is_empty() {
+                    if let Some(prev) = self.staged_prefill.take() {
+                        if let StagedPrefill::Rank0 {
+                            slot,
+                            ticket,
+                            past,
+                            rows,
+                            next,
+                            want_drafts,
+                            ..
+                        } = prev
+                        {
+                            let out = self
+                                .drain_staged_rank0(slot, ticket, past, rows, next, want_drafts)?;
+                            if prev_from_this_call {
+                                committed_in_call = true;
+                            }
+                            if prev_is_input_tail {
+                                call_outcomes.push(out);
+                            }
+                        }
+                    }
+                    prev_from_this_call = false;
+                    prev_is_input_tail = false;
+                    let mtp = self.target.has_drafter();
+                    let (next_token, drafts) = self.prefill_and_propose(
+                        input.slot,
+                        input.token_ids,
+                        input.next_first,
+                        mtp && input.want_drafts,
+                    )?;
+                    committed_in_call = true;
+                    call_outcomes.push(BatchPrefillOutcome { next_token, drafts });
+                    continue;
+                }
+                let start = match &self.staged_prefill {
+                    Some(StagedPrefill::Rank0 {
+                        slot, past, rows, ..
+                    }) if *slot == input.slot => *past + *rows,
+                    _ => self.cache.committed(input.slot).map_err(internal)?.len(),
+                };
+                let end = start + input.token_ids.len();
+                let interior_marks: Vec<usize> = self
+                    .session(input.slot)
+                    .retain_at
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&cut| cut > start && cut < end)
+                    .map(|cut| cut - start)
+                    .collect();
+                let mut consumed = 0usize;
+                for mark in interior_marks {
+                    let sub_next = Some(input.token_ids[mark]);
+                    self.pipeline_subchunk(
+                        input.slot,
+                        &input.token_ids[consumed..mark],
+                        sub_next,
+                        false,
+                        prev_from_this_call,
+                        &mut committed_in_call,
+                        prev_is_input_tail.then_some(&mut call_outcomes),
+                    )?;
+                    prev_from_this_call = true;
+                    prev_is_input_tail = false;
+                    consumed = mark;
+                }
+                self.pipeline_subchunk(
+                    input.slot,
+                    &input.token_ids[consumed..],
+                    input.next_first,
+                    input.want_drafts,
+                    prev_from_this_call,
+                    &mut committed_in_call,
+                    prev_is_input_tail.then_some(&mut call_outcomes),
+                )?;
+                prev_from_this_call = true;
+                prev_is_input_tail = true;
+            }
+            if let Some(StagedPrefill::Rank0 { prior_outcomes, .. }) = &mut self.staged_prefill {
+                *prior_outcomes = call_outcomes;
+            } else {
+                self.staged_prefill = Some(StagedPrefill::Ready(call_outcomes));
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            if committed_in_call {
+                self.poisoned = true;
+            }
+            return Err(err);
         }
-        self.staged_prefill = Some(StagedPrefill::Rank0 {
-            slot: input.slot,
-            ticket,
-            past,
-            rows: ids.len(),
-            next: input.next_first,
-            want_drafts: input.want_drafts,
-        });
         Ok(())
     }
     fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
@@ -1000,54 +1809,11 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
                 rows,
                 next,
                 want_drafts,
+                mut prior_outcomes,
             } => {
-                let head_rows = if next.is_some() {
-                    HeadRows::None
-                } else {
-                    HeadRows::Last
-                };
-                let logits_res = self
-                    .cache
-                    .target(ticket)
-                    .map_err(|e| e.to_string())
-                    .and_then(|plan| self.target.prefill_rank1_drain(&plan, head_rows));
-                let token_res = logits_res.and_then(|logits| match next {
-                    Some(id) if logits.is_empty() => Ok(id as i32),
-                    Some(_) => Err("unexpected vocabulary scores for intermediate prefill".into()),
-                    None => Ok(head(&logits)?.sample(
-                        &self.session(slot).sampler,
-                        (past + rows) as u64,
-                        &[],
-                    )),
-                });
-                let token = match token_res {
-                    Ok(t) => t,
-                    Err(err) => {
-                        let _ = self.cache.discard(ticket);
-                        return Err(internal(err));
-                    }
-                };
-                self.commit_attempts = self.commit_attempts.wrapping_add(1);
-                if let Err(err) = self
-                    .cache
-                    .finish(&mut self.target, ticket, Decision::Prefill)
-                {
-                    let _ = self.cache.discard(ticket);
-                    self.poisoned = true;
-                    return Err(internal(err));
-                }
-                if self.session(slot).retain_at.last() == Some(&(past + rows)) {
-                    let work = self
-                        .profiling
-                        .work(slot, Phase::Prefill, None)
-                        .map_err(internal)?;
-                    self.retain_prefill_cut(slot, &work)?;
-                }
-                self.record_prefill_step(slot, rows, next, token);
-                let mtp = self.target.has_drafter();
-                let (next_token, drafts) =
-                    self.prefill_proposal(slot, token, next, mtp && want_drafts)?;
-                Ok(vec![BatchPrefillOutcome { next_token, drafts }])
+                let out = self.drain_staged_rank0(slot, ticket, past, rows, next, want_drafts)?;
+                prior_outcomes.push(out);
+                Ok(prior_outcomes)
             }
         }
     }
@@ -1113,5 +1879,1206 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
             })
             .collect();
         self.rounds(&plan)
+    }
+    fn decode_pipeline_enabled(&self) -> bool {
+        let capture = self.trace.as_ref().is_some_and(|t| t.experts);
+        !self.poisoned
+            && self.pipeline
+            && !capture
+            && !self.target.has_drafter()
+            && self.target.supports_decode_pipeline()
+    }
+    fn decode_pipeline_pending(&self) -> bool {
+        self.staged_decode.is_some()
+    }
+    fn decode_step_pipelined(
+        &mut self,
+        inputs: &[BatchDecodeInput<Self::Slot>],
+    ) -> Result<Vec<BatchDecodeOutcome>, ApiError> {
+        self.decode_step_pipelined_impl(inputs)
+    }
+    fn decode_pipeline_drain(&mut self) -> Result<Vec<BatchDecodeOutcome>, ApiError> {
+        self.decode_pipeline_drain_impl()
+    }
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+    use crate::hy4_cache::CacheLayout;
+
+    #[derive(Default)]
+    struct PipelineTarget {
+        events: Vec<String>,
+        split_pair: bool,
+        decode_pipeline: bool,
+        batched_prefill: bool,
+        single_terminal_prefill: bool,
+        deterministic_by_token: bool,
+        inflight_b_tokens: Vec<Vec<i32>>,
+        rank0_staged_tokens: Vec<(usize, Vec<i32>)>,
+        rank1_inflight_tokens: Vec<(usize, Vec<i32>)>,
+        next_token: i32,
+        fail_next_handoff: bool,
+        fail_next_rank1_head: bool,
+    }
+
+    impl PipelineTarget {
+        fn logits_for(token: i32) -> Vec<f32> {
+            let mut out = vec![-100.0f32; VOCAB];
+            out[token as usize] = 5.0;
+            out
+        }
+
+        fn predict_row(&self, plan: &TargetPlan<'_>) -> Vec<i32> {
+            if self.deterministic_by_token {
+                plan.rows()
+                    .iter()
+                    .map(|row| {
+                        // Deterministic per-token progression independent of slot/group,
+                        // emitting EOS when input hits a sentinel so uneven termination works.
+                        if row.token == 9000 {
+                            EOS as i32
+                        } else {
+                            ((row.token as i32) + 17) % 8000 + 100
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![(plan.slot_index() as i32) + 100; plan.rows().len()]
+            }
+        }
+    }
+
+    impl CacheIo for PipelineTarget {
+        fn copy(&mut self, ops: &[CopyOp]) -> Result<(), String> {
+            if !ops.is_empty() {
+                self.events.push(format!("copy:{}", ops.len()));
+            }
+            Ok(())
+        }
+    }
+
+    impl Target for PipelineTarget {
+        fn supports_fast_batch(&self) -> bool {
+            true
+        }
+        fn forward<G>(
+            &mut self,
+            plan: &TargetPlan<'_>,
+            _head: HeadRows,
+            _independent_q1: bool,
+            _enter: impl FnMut(Ticket, usize) -> G,
+        ) -> Result<Vec<f32>, String> {
+            self.events.push("serial_forward".into());
+            let tok = if self.deterministic_by_token {
+                self.predict_row(plan)[0]
+            } else {
+                self.next_token
+            };
+            Ok(Self::logits_for(tok))
+        }
+        fn forward_batch(
+            &mut self,
+            plans: &[&TargetPlan<'_>],
+            greedy_argmax: bool,
+        ) -> Result<BatchHeadOut, String> {
+            self.events
+                .push(format!("batch:{}:greedy={greedy_argmax}", plans.len()));
+            if greedy_argmax {
+                Ok(BatchHeadOut::Argmax(
+                    plans.iter().map(|p| self.predict_row(p)).collect(),
+                ))
+            } else {
+                Ok(BatchHeadOut::Logits(
+                    plans
+                        .iter()
+                        .map(|p| Self::logits_for(self.predict_row(p)[0]))
+                        .collect(),
+                ))
+            }
+        }
+        fn forward_batch_pair(
+            &mut self,
+            group_a: &[&TargetPlan<'_>],
+            group_b: &[&TargetPlan<'_>],
+            greedy_a: bool,
+            greedy_b: bool,
+        ) -> Result<[BatchHeadOut; 2], String> {
+            self.events.push(format!(
+                "pair:{}+{}:g={greedy_a},{greedy_b}",
+                group_a.len(),
+                group_b.len()
+            ));
+            let make = |group: &[&TargetPlan<'_>], greedy: bool| {
+                if greedy {
+                    BatchHeadOut::Argmax(group.iter().map(|p| self.predict_row(p)).collect())
+                } else {
+                    BatchHeadOut::Logits(
+                        group
+                            .iter()
+                            .map(|p| Self::logits_for(self.predict_row(p)[0]))
+                            .collect(),
+                    )
+                }
+            };
+            Ok([make(group_a, greedy_a), make(group_b, greedy_b)])
+        }
+        fn forward_batch_pair_begin(
+            &mut self,
+            group_a: &[&TargetPlan<'_>],
+            group_b: &[&TargetPlan<'_>],
+            greedy_a: bool,
+            greedy_b: bool,
+        ) -> Result<BatchPairBegin, String> {
+            if !self.split_pair {
+                return self
+                    .forward_batch_pair(group_a, group_b, greedy_a, greedy_b)
+                    .map(BatchPairBegin::Completed);
+            }
+            self.events.push(format!(
+                "pair_begin:{}+{}:g={greedy_a},{greedy_b}",
+                group_a.len(),
+                group_b.len()
+            ));
+            let out_a = if greedy_a {
+                BatchHeadOut::Argmax(
+                    group_a
+                        .iter()
+                        .map(|p| vec![(p.slot_index() as i32) + 100; p.rows().len()])
+                        .collect(),
+                )
+            } else {
+                BatchHeadOut::Logits(
+                    group_a
+                        .iter()
+                        .map(|p| Self::logits_for((p.slot_index() as i32) + 100))
+                        .collect(),
+                )
+            };
+            self.inflight_b_tokens = group_b
+                .iter()
+                .map(|p| vec![(p.slot_index() as i32) + 100; p.rows().len()])
+                .collect();
+            Ok(BatchPairBegin::GroupBInflight(out_a))
+        }
+        fn forward_batch_pair_finish(
+            &mut self,
+            group_b_rows: &[usize],
+            greedy_b: bool,
+        ) -> Result<BatchHeadOut, String> {
+            self.events.push(format!(
+                "pair_finish:{}:g={greedy_b}",
+                group_b_rows.len()
+            ));
+            let tokens = std::mem::take(&mut self.inflight_b_tokens);
+            assert_eq!(tokens.len(), group_b_rows.len());
+            if greedy_b {
+                Ok(BatchHeadOut::Argmax(tokens))
+            } else {
+                Ok(BatchHeadOut::Logits(
+                    tokens
+                        .into_iter()
+                        .map(|t| Self::logits_for(t[0]))
+                        .collect(),
+                ))
+            }
+        }
+        fn supports_decode_pipeline(&self) -> bool {
+            self.decode_pipeline
+        }
+        fn forward_batch_rank0_async(&mut self, plans: &[&TargetPlan<'_>]) -> Result<(), String> {
+            assert!(
+                self.rank0_staged_tokens.is_empty(),
+                "GPU 0 staging overwritten before handoff"
+            );
+            self.events.push(format!("r0_async:{}", plans.len()));
+            self.rank0_staged_tokens = plans
+                .iter()
+                .map(|p| (p.slot_index(), self.predict_row(p)))
+                .collect();
+            Ok(())
+        }
+        fn forward_batch_handoff_and_rank1_async(
+            &mut self,
+            plans: &[&TargetPlan<'_>],
+        ) -> Result<(), String> {
+            assert!(
+                self.rank1_inflight_tokens.is_empty(),
+                "GPU 1 overwritten before previous head read"
+            );
+            let staged = std::mem::take(&mut self.rank0_staged_tokens);
+            assert_eq!(staged.len(), plans.len());
+            for ((slot_idx, _), p) in staged.iter().zip(plans) {
+                assert_eq!(*slot_idx, p.slot_index(), "handoff slot mismatch");
+            }
+            self.events.push(format!("handoff_r1_async:{}", plans.len()));
+            self.rank1_inflight_tokens = staged;
+            Ok(())
+        }
+        fn forward_batch_rank1_head(
+            &mut self,
+            row_counts: &[usize],
+            greedy: bool,
+        ) -> Result<BatchHeadOut, String> {
+            self.events
+                .push(format!("r1_head:{}:g={greedy}", row_counts.len()));
+            let tokens = std::mem::take(&mut self.rank1_inflight_tokens);
+            if self.fail_next_rank1_head {
+                self.fail_next_rank1_head = false;
+                return Err("injected rank1 head failure".into());
+            }
+            assert_eq!(tokens.len(), row_counts.len());
+            let rows: Vec<Vec<i32>> = tokens.into_iter().map(|(_, t)| t).collect();
+            if greedy {
+                Ok(BatchHeadOut::Argmax(rows))
+            } else {
+                Ok(BatchHeadOut::Logits(
+                    rows.into_iter().map(|t| Self::logits_for(t[0])).collect(),
+                ))
+            }
+        }
+        fn supports_batched_prefill(&self) -> bool {
+            self.batched_prefill
+        }
+        fn forward_batch_rank1_last_head(
+            &mut self,
+            row_counts: &[usize],
+            want_head: &[bool],
+            greedy: bool,
+        ) -> Result<BatchHeadOut, String> {
+            self.events.push(format!(
+                "r1_last_head:{}:g={greedy}",
+                row_counts.len()
+            ));
+            let tokens = std::mem::take(&mut self.rank1_inflight_tokens);
+            if self.fail_next_rank1_head {
+                self.fail_next_rank1_head = false;
+                return Err("injected rank1 last-head failure".into());
+            }
+            assert_eq!(tokens.len(), row_counts.len());
+            assert_eq!(want_head.len(), row_counts.len());
+            for ((_, t), &r) in tokens.iter().zip(row_counts) {
+                assert_eq!(t.len(), r);
+            }
+            if greedy {
+                Ok(BatchHeadOut::Argmax(
+                    tokens
+                        .into_iter()
+                        .zip(want_head)
+                        .map(|((_, t), &want)| if want { vec![*t.last().unwrap()] } else { Vec::new() })
+                        .collect(),
+                ))
+            } else {
+                Ok(BatchHeadOut::Logits(
+                    tokens
+                        .into_iter()
+                        .zip(want_head)
+                        .map(|((_, t), &want)| {
+                            if want {
+                                Self::logits_for(*t.last().unwrap())
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                        .collect(),
+                ))
+            }
+        }
+        fn supports_single_terminal_prefill(&self) -> bool {
+            self.single_terminal_prefill
+        }
+        fn prefill_single_terminal(
+            &mut self,
+            plan: &TargetPlan<'_>,
+            greedy: bool,
+        ) -> Result<Result<i32, Vec<f32>>, String> {
+            self.events.push(format!(
+                "single_terminal:s{}:r{}:g={greedy}",
+                plan.slot_index(),
+                plan.rows().len()
+            ));
+            let tok = if self.deterministic_by_token {
+                *self.predict_row(plan).last().unwrap()
+            } else {
+                self.next_token
+            };
+            if greedy {
+                Ok(Ok(tok))
+            } else {
+                Ok(Err(Self::logits_for(tok)))
+            }
+        }
+        fn prefill_rank0_async(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
+            self.events.push(format!(
+                "r0:s{}:r{}",
+                plan.slot_index(),
+                plan.rows().len()
+            ));
+            Ok(())
+        }
+        fn prefill_prepare_rank1_engrams(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
+            self.events.push(format!(
+                "prep_r1_engram:s{}:r{}",
+                plan.slot_index(),
+                plan.rows().len()
+            ));
+            Ok(())
+        }
+        fn prefill_handoff_async(&mut self, rows: usize) -> Result<(), String> {
+            if self.fail_next_handoff {
+                self.fail_next_handoff = false;
+                return Err("injected handoff failure".into());
+            }
+            self.events.push(format!("handoff_async:{rows}"));
+            Ok(())
+        }
+        fn prefill_handoff_finish(&mut self, rows: usize) -> Result<(), String> {
+            self.events.push(format!("handoff_sync:{rows}"));
+            Ok(())
+        }
+        fn prefill_rank1_async(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
+            self.events.push(format!(
+                "r1_async:s{}:r{}",
+                plan.slot_index(),
+                plan.rows().len()
+            ));
+            Ok(())
+        }
+        fn prefill_rank1_drain(
+            &mut self,
+            plan: &TargetPlan<'_>,
+            head: HeadRows,
+        ) -> Result<Vec<f32>, String> {
+            self.events.push(format!(
+                "r1_drain:s{}:r{}:{head:?}",
+                plan.slot_index(),
+                plan.rows().len()
+            ));
+            let tok = if self.deterministic_by_token {
+                let rows = self.predict_row(plan);
+                *rows.last().unwrap()
+            } else {
+                self.next_token
+            };
+            match head {
+                HeadRows::None => Ok(Vec::new()),
+                HeadRows::Last => Ok(Self::logits_for(tok)),
+                HeadRows::All => Ok(vec![0.0; plan.rows().len() * VOCAB]),
+            }
+        }
+        fn drain_streams(&mut self) -> Result<(), String> {
+            self.rank0_staged_tokens.clear();
+            self.rank1_inflight_tokens.clear();
+            self.events.push("drain_streams".into());
+            Ok(())
+        }
+        fn forward_pair<G>(
+            &mut self,
+            _a: &TargetPlan<'_>,
+            _b: &TargetPlan<'_>,
+            _head: HeadRows,
+            _independent_q1: bool,
+            _enter: impl FnMut(Ticket, usize) -> G,
+        ) -> Result<([Vec<f32>; 2], [[usize; 2]; 2]), String> {
+            unreachable!("not used")
+        }
+        fn forward_prefill_pair<G>(
+            &mut self,
+            _a: &TargetPlan<'_>,
+            _b: &TargetPlan<'_>,
+            _heads: [HeadRows; 2],
+            _enter: impl FnMut(Ticket, usize) -> G,
+        ) -> Result<PairedForward, String> {
+            unreachable!("not used")
+        }
+        fn copy_scoped<G>(
+            &mut self,
+            ops: &[CopyOp],
+            _enter: impl FnMut(usize) -> G,
+        ) -> Result<(), String> {
+            self.copy(ops)
+        }
+        fn restored_head(&mut self, _past: &Committed<'_>) -> Result<Vec<f32>, String> {
+            Ok(Self::logits_for(self.next_token))
+        }
+        fn has_drafter(&self) -> bool {
+            false
+        }
+        fn set_routing_trace(&mut self, _enabled: bool) {}
+        fn take_routing_trace(&mut self, _ticket: Ticket) -> Option<Vec<Vec<u16>>> {
+            None
+        }
+        fn propose(
+            &mut self,
+            _past: &Committed<'_>,
+            _anchor: i32,
+            _sampling: Sampling,
+        ) -> Result<DraftBlock, String> {
+            unreachable!("no drafter")
+        }
+    }
+
+    fn make_backend(slots: usize, prefixes: usize, chunk: usize) -> Backend<PipelineTarget> {
+        let layout = CacheLayout::new(16_384, slots, prefixes, chunk).unwrap();
+        let bytes = layout.device_bytes();
+        let cache = CacheStore::new(layout, bytes).unwrap();
+        let target = PipelineTarget {
+            next_token: 42,
+            ..PipelineTarget::default()
+        };
+        Backend::new(
+            target,
+            cache,
+            prefixes,
+            true,
+            VerificationPolicy::PlainQ1,
+            None,
+            (),
+        )
+    }
+
+    #[test]
+    fn prefill_overlapped_defers_handoff_and_pipelines_interior_prefix_retain_cut() {
+        // Prompt of 300 tokens with prefixes=2 -> PAGE=64 -> retain_at = [256].
+        // Chunks of 128: [0..128], [128..256], [256..300] (exact boundary) and
+        // also test 300 tokens with chunks of 200: [0..200], [200..300] (interior cut at 256!).
+        let mut backend = make_backend(16, 2, 200);
+        let prompt: Vec<i64> = (10..310).collect();
+        let (slot, cached) = backend.admit_prompt(&prompt).unwrap();
+        assert_eq!(cached, 0);
+        assert_eq!(backend.session(slot).retain_at, vec![256]);
+
+        // Chunk 0: 0..200 -> launches Rank 0 + prepares Rank 1 engrams, returns WITHOUT handoff!
+        backend
+            .prefill_overlapped(
+                &[BatchPrefillInput {
+                    slot,
+                    token_ids: &prompt[..200],
+                    next_first: Some(prompt[200]),
+                    want_drafts: false,
+                }],
+                true,
+            )
+            .unwrap();
+        assert!(backend.prefill_staged());
+        assert_eq!(
+            backend.target.events,
+            vec!["r0:s0:r200", "prep_r1_engram:s0:r200"]
+        );
+        backend.target.events.clear();
+
+        // Chunk 1: 200..300 spans interior retain_at cut at 256 -> split into 200..256 (56 rows)
+        // overlapped with Chunk 0 Rank 1, then 256..300 (44 rows) overlapped with 200..256 Rank 1!
+        backend
+            .prefill_overlapped(
+                &[BatchPrefillInput {
+                    slot,
+                    token_ids: &prompt[200..300],
+                    next_first: None,
+                    want_drafts: false,
+                }],
+                true,
+            )
+            .unwrap();
+        let evs = &backend.target.events;
+        assert!(
+            !evs.iter().any(|e| e == "serial_forward"),
+            "must never fall back to serial forward: {evs:?}"
+        );
+        // Verify exact overlap order:
+        // handoff(200) -> r1_async(200) -> r0(56) -> handoff(56) -> r1_async(56) -> r0(44)
+        let stages: Vec<&str> = evs
+            .iter()
+            .filter(|e| !e.starts_with("copy:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            stages,
+            vec![
+                "handoff_async:200",
+                "r1_async:s0:r200",
+                "r0:s0:r56",
+                "handoff_async:56",
+                "r1_async:s0:r56",
+                "r0:s0:r44",
+            ]
+        );
+        // Prefix cut at 256 was retained automatically when 56-row subchunk committed!
+        assert!(backend.session(slot).retain_at.is_empty());
+        assert_eq!(backend.cache.retained(), 1);
+
+        backend.target.events.clear();
+        let outcomes = backend.prefill_drain().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].next_token, 42);
+        let drain_stages: Vec<&str> = backend
+            .target
+            .events
+            .iter()
+            .filter(|e| !e.starts_with("copy:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(drain_stages, vec!["handoff_async:44", "r1_drain:s0:r44:Last"]);
+        assert_eq!(backend.cache.committed(slot).unwrap().len(), 300);
+    }
+
+    #[test]
+    fn prefill_overlapped_pipelines_multi_request_batches_in_order() {
+        let mut backend = make_backend(16, 0, 128);
+        let s0 = backend.admit().unwrap();
+        let s1 = backend.admit().unwrap();
+        let s2 = backend.admit().unwrap();
+        let p0 = vec![11i64; 64];
+        let p1 = vec![22i64; 32];
+        let p2 = vec![33i64; 48];
+        // s0 is mid-prompt, s1 is terminal, s2 is terminal -> all 3 pipeline cleanly!
+        backend
+            .prefill_overlapped(
+                &[
+                    BatchPrefillInput {
+                        slot: s0,
+                        token_ids: &p0,
+                        next_first: Some(99),
+                        want_drafts: false,
+                    },
+                    BatchPrefillInput {
+                        slot: s1,
+                        token_ids: &p1,
+                        next_first: None,
+                        want_drafts: false,
+                    },
+                    BatchPrefillInput {
+                        slot: s2,
+                        token_ids: &p2,
+                        next_first: None,
+                        want_drafts: false,
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+        let outcomes = backend.prefill_drain().unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes[0].next_token, 99);
+        assert_eq!(outcomes[1].next_token, 42);
+        assert_eq!(outcomes[2].next_token, 42);
+        assert!(
+            !backend
+                .target
+                .events
+                .iter()
+                .any(|e| e == "serial_forward")
+        );
+    }
+
+    #[test]
+    fn split_phase_c16_batch_pair_commits_group_a_before_finishing_group_b() {
+        let mut backend = make_backend(16, 0, 64);
+        backend.target.split_pair = true;
+        let mut slots = Vec::with_capacity(16);
+        for i in 0..16 {
+            let slot = backend.admit().unwrap();
+            // Prefill 1 token so slots are ready for decode.
+            let _ = backend.prefill_chunk(slot, &[10 + i as i64]).unwrap();
+            if i == 0 {
+                // Make slot 0 sampled while slots 1..16 stay greedy!
+                backend
+                    .set_sampling(
+                        slot,
+                        Sampling {
+                            temperature: 0.7,
+                            ..Sampling::GREEDY
+                        },
+                        1,
+                    )
+                    .unwrap();
+            }
+            slots.push(slot);
+        }
+        backend.target.events.clear();
+        let inputs: Vec<(Slot, i64)> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, 20 + i as i64))
+            .collect();
+        let emitted = backend.decode_step(&inputs, &[]).unwrap();
+        assert_eq!(emitted.len(), 16);
+        // Every slot i returned token (100 + i) in exact caller order despite A/B regrouping!
+        for (i, &(tok, replaced)) in emitted.iter().enumerate() {
+            assert_eq!(tok, 100 + i as i32, "slot {i}");
+            assert_eq!(replaced, None);
+        }
+        let begin_pos = backend
+            .target
+            .events
+            .iter()
+            .position(|e| e == "pair_begin:8+8:g=true,false")
+            .expect("balanced 8+8 with greedy Group A");
+        let finish_pos = backend
+            .target
+            .events
+            .iter()
+            .position(|e| e == "pair_finish:8:g=false")
+            .expect("split finish for Group B");
+        // Group A's cache commit copies ran AFTER pair_begin and BEFORE pair_finish!
+        assert!(
+            backend.target.events[begin_pos + 1..finish_pos]
+                .iter()
+                .any(|e| e.starts_with("copy:")),
+            "Group A commit must overlap before Group B finishes: {:?}",
+            backend.target.events
+        );
+    }
+
+    #[test]
+    fn continuous_decode_pipeline_overlaps_c16_ab_groups_with_zero_bubble_and_exact_tokens() {
+        let mut backend = make_backend(16, 0, 64);
+        backend.target.decode_pipeline = true;
+        backend.target.deterministic_by_token = true;
+        assert!(backend.decode_pipeline_enabled());
+        assert!(!backend.decode_pipeline_pending());
+
+        let mut slots = Vec::with_capacity(16);
+        let mut anchors = Vec::with_capacity(16);
+        for i in 0..16 {
+            let slot = backend.admit().unwrap();
+            let first = backend.prefill_chunk(slot, &[10 + (i as i64) * 3]).unwrap();
+            if i == 0 {
+                // Slot 0 sampled (Group A non-greedy), Group B pure greedy!
+                backend
+                    .set_sampling(
+                        slot,
+                        Sampling {
+                            temperature: 0.7,
+                            ..Sampling::GREEDY
+                        },
+                        1,
+                    )
+                    .unwrap();
+            }
+            slots.push(slot);
+            anchors.push(i64::from(first));
+        }
+
+        let predict = |tok: i64| ((tok as i32) + 17) % 8000 + 100;
+        let make_inputs = |range: std::ops::Range<usize>, cur: &[i64], force_first: Option<i32>| {
+            range
+                .enumerate()
+                .map(|(j, i)| BatchDecodeInput {
+                    slot: slots[i],
+                    token: cur[i],
+                    forced: if j == 0 { force_first } else { None },
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Opening fill: Group A (slots 0..8) launched async on GPU 0, returns empty.
+        backend.target.events.clear();
+        let out_fill = backend
+            .decode_step_pipelined(&make_inputs(0..8, &anchors, Some(777)))
+            .unwrap();
+        assert!(out_fill.is_empty());
+        assert!(backend.decode_pipeline_pending());
+        let stages: Vec<&str> = backend
+            .target
+            .events
+            .iter()
+            .filter(|e| !e.starts_with("copy:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(stages, vec!["r0_async:8"]);
+
+        // Step 1: Submit Group B (8..16) -> overlaps with Group A (0..8) on GPU 1!
+        backend.target.events.clear();
+        let expected_a0: Vec<i32> = (0..8).map(|i| predict(anchors[i])).collect();
+        let out_a0 = backend
+            .decode_step_pipelined(&make_inputs(8..16, &anchors, None))
+            .unwrap();
+        assert_eq!(out_a0.len(), 8);
+        // Slot 0 had forced token 777 replacing its sampled token!
+        assert_eq!(out_a0[0].next_token, 777);
+        assert_eq!(out_a0[0].replaced, Some(expected_a0[0]));
+        anchors[0] = 777;
+        for i in 1..8 {
+            assert_eq!(out_a0[i].next_token, expected_a0[i], "slot {i}");
+            assert_eq!(out_a0[i].replaced, None);
+            anchors[i] = i64::from(out_a0[i].next_token);
+        }
+        // Verify exact zero-bubble overlap order: handoff_r1_async(A) -> r0_async(B) -> r1_head(A)
+        let stages: Vec<&str> = backend
+            .target
+            .events
+            .iter()
+            .filter(|e| !e.starts_with("copy:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            stages,
+            vec!["handoff_r1_async:8", "r0_async:8", "r1_head:8:g=false"]
+        );
+
+        // Step 2: Submit Group A(t+1) -> overlaps with pure-greedy Group B(t) on GPU 1!
+        backend.target.events.clear();
+        let expected_b0: Vec<i32> = (8..16).map(|i| predict(anchors[i])).collect();
+        let out_b0 = backend
+            .decode_step_pipelined(&make_inputs(0..8, &anchors, None))
+            .unwrap();
+        assert_eq!(out_b0.len(), 8);
+        for (j, i) in (8..16).enumerate() {
+            assert_eq!(out_b0[j].next_token, expected_b0[j], "slot {i}");
+            assert_eq!(out_b0[j].replaced, None);
+            anchors[i] = i64::from(out_b0[j].next_token);
+        }
+        let stages: Vec<&str> = backend
+            .target
+            .events
+            .iter()
+            .filter(|e| !e.starts_with("copy:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            stages,
+            vec!["handoff_r1_async:8", "r0_async:8", "r1_head:8:g=true"]
+        );
+
+        // Drain final staged Group A(t+1).
+        backend.target.events.clear();
+        let expected_a1: Vec<i32> = (0..8).map(|i| predict(anchors[i])).collect();
+        let out_a1 = backend.decode_pipeline_drain().unwrap();
+        assert!(!backend.decode_pipeline_pending());
+        assert_eq!(out_a1.len(), 8);
+        for i in 0..8 {
+            assert_eq!(out_a1[i].next_token, expected_a1[i], "slot {i}");
+        }
+        let stages: Vec<&str> = backend
+            .target
+            .events
+            .iter()
+            .filter(|e| !e.starts_with("copy:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            stages,
+            vec!["handoff_r1_async:8", "r1_head:8:g=false", "drain_streams"]
+        );
+        // Every slot can now be cleanly released.
+        for slot in slots {
+            backend.release(slot).unwrap();
+        }
+    }
+
+    #[test]
+    fn continuous_decode_pipeline_error_cleans_up_tickets_for_release() {
+        let mut backend = make_backend(16, 0, 64);
+        backend.target.decode_pipeline = true;
+        backend.target.deterministic_by_token = true;
+        let mut slots = Vec::with_capacity(8);
+        let mut anchors = Vec::with_capacity(8);
+        for i in 0..8 {
+            let slot = backend.admit().unwrap();
+            let first = backend.prefill_chunk(slot, &[100 + i as i64]).unwrap();
+            slots.push(slot);
+            anchors.push(i64::from(first));
+        }
+        let group_a: Vec<_> = (0..4)
+            .map(|i| BatchDecodeInput {
+                slot: slots[i],
+                token: anchors[i],
+                forced: None,
+            })
+            .collect();
+        let group_b: Vec<_> = (4..8)
+            .map(|i| BatchDecodeInput {
+                slot: slots[i],
+                token: anchors[i],
+                forced: None,
+            })
+            .collect();
+        assert!(backend.decode_step_pipelined(&group_a).unwrap().is_empty());
+        assert!(backend.decode_pipeline_pending());
+        // Inject failure during Group A's Rank 1 head read while Group B is staged on GPU 0.
+        backend.target.fail_next_rank1_head = true;
+        let err = backend.decode_step_pipelined(&group_b).unwrap_err();
+        assert!(err.message.contains("injected rank1 head failure"));
+        assert!(!backend.decode_pipeline_pending());
+        assert!(backend.target.events.iter().any(|e| e == "drain_streams"));
+        // All 8 slots (both Group A and Group B) had their cache tickets discarded cleanly!
+        for slot in slots {
+            backend.release(slot).unwrap();
+        }
+    }
+
+    #[test]
+    fn continuous_decode_pipeline_scheduler_e2e_c16_cancel_prefill_and_uneven_completion() {
+        use super::super::super::engine::{BatchEvent, BatchedEngine, BatchedScheduler};
+        use std::collections::BTreeMap;
+
+        let make_engine = |pipelined: bool| {
+            let mut backend = make_backend(16, 0, 64);
+            backend.target.decode_pipeline = pipelined;
+            backend.target.deterministic_by_token = true;
+            BatchedScheduler::new(backend, 16, 64, 16_384, vec![EOS]).with_resident_slots(16)
+        };
+
+        let run_scenario = |pipelined: bool| -> (BTreeMap<u64, Vec<i32>>, BTreeMap<u64, bool>, usize) {
+            let mut engine = make_engine(pipelined);
+            for id in 1..=16u64 {
+                let prompt = vec![20 + (id as i64) * 5, 40 + (id as i64) * 7];
+                // Uneven reply lengths (2..=9) so groups shrink asynchronously!
+                let max_tokens = 2 + (id as usize % 8);
+                engine.submit(id, prompt, max_tokens).unwrap();
+            }
+            let mut tokens: BTreeMap<u64, Vec<i32>> = BTreeMap::new();
+            let mut finished: BTreeMap<u64, bool> = BTreeMap::new();
+            let mut cancelled_once = false;
+            let mut submitted_late = false;
+            let mut steps = 0usize;
+            while !engine.is_idle() {
+                let mut evs = Vec::new();
+                engine.step(&mut evs).unwrap();
+                steps += 1;
+                for ev in evs {
+                    match ev {
+                        BatchEvent::Token { id, token } => tokens.entry(id).or_default().push(token),
+                        BatchEvent::Finished { id, stop } => {
+                            finished.insert(id, stop);
+                        }
+                        BatchEvent::Failed { id, .. } => panic!("unexpected failure for {id}"),
+                    }
+                }
+                // Once pipelining has started (after prefill + first decode steps):
+                // cancel one staged request (id 4, max_tokens=6) and one unstaged request (id 12, max_tokens=6).
+                if !cancelled_once
+                    && tokens.get(&4).is_some_and(|v| v.len() >= 2)
+                    && tokens.get(&12).is_some_and(|v| v.len() >= 2)
+                {
+                    cancelled_once = true;
+                    engine.cancel(12).unwrap();
+                    engine.cancel(4).unwrap();
+                }
+                // Submit a late request mid-decode once capacity frees up!
+                if cancelled_once && !submitted_late && engine.capacity() >= 1 {
+                    submitted_late = true;
+                    engine.submit(99, vec![300, 301, 302], 5).unwrap();
+                }
+                assert!(steps < 500, "scheduler failed to converge");
+            }
+            assert!(!engine.backend().decode_pipeline_pending());
+            let r0_async_calls = engine
+                .backend()
+                .target
+                .events
+                .iter()
+                .filter(|e| e.starts_with("r0_async:"))
+                .count();
+            (tokens, finished, r0_async_calls)
+        };
+
+        let (ref_tokens, ref_finished, ref_async) = run_scenario(false);
+        let (pipe_tokens, pipe_finished, pipe_async) = run_scenario(true);
+        assert_eq!(ref_async, 0);
+        assert!(
+            pipe_async >= 6,
+            "expected continuous A/B decode pipeline steps, saw {pipe_async}"
+        );
+        // Every non-cancelled request must match the unpipelined reference token-for-token!
+        assert_eq!(pipe_finished, ref_finished);
+        for (&id, ref_seq) in &ref_tokens {
+            if id == 4 || id == 12 {
+                continue;
+            }
+            assert_eq!(
+                pipe_tokens.get(&id),
+                Some(ref_seq),
+                "request {id} token mismatch between pipelined and unpipelined decode"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_short_prompt_prefill_c16_matches_serial_and_overlaps_ab_groups() {
+        let run = |batched: bool| -> (Vec<i32>, Vec<usize>, Vec<String>) {
+            let mut backend = make_backend(16, 2, 512);
+            backend.target.batched_prefill = batched;
+            backend.target.deterministic_by_token = true;
+            let mut slots = Vec::with_capacity(16);
+            let mut prompts: Vec<Vec<i64>> = Vec::with_capacity(16);
+            for i in 0..16usize {
+                // Variable short prompt lengths 47..=62 (mirroring c16 benchmark prompts).
+                let len = 47 + i;
+                let prompt: Vec<i64> = (0..len)
+                    .map(|k| 100 + (i as i64) * 131 + (k as i64) * 3)
+                    .collect();
+                let (slot, cached) = backend.admit_prompt(&prompt).unwrap();
+                assert_eq!(cached, 0);
+                if i == 0 {
+                    // Mix a sampled request into Group A while Group B stays pure greedy.
+                    backend
+                        .set_sampling(
+                            slot,
+                            Sampling {
+                                temperature: 0.7,
+                                ..Sampling::GREEDY
+                            },
+                            len,
+                        )
+                        .unwrap();
+                }
+                slots.push(slot);
+                prompts.push(prompt);
+            }
+            let inputs: Vec<BatchPrefillInput<'_, Slot>> = slots
+                .iter()
+                .zip(&prompts)
+                .map(|(&slot, prompt)| BatchPrefillInput {
+                    slot,
+                    token_ids: prompt,
+                    next_first: None,
+                    want_drafts: false,
+                })
+                .collect();
+            backend.target.events.clear();
+            backend.prefill_overlapped(&inputs, true).unwrap();
+            let outcomes = backend.prefill_drain().unwrap();
+            assert_eq!(outcomes.len(), 16);
+            let committed_lens: Vec<usize> = slots
+                .iter()
+                .map(|&s| backend.cache.committed(s).unwrap().len())
+                .collect();
+            for slot in slots {
+                backend.release(slot).unwrap();
+            }
+            let tokens: Vec<i32> = outcomes.into_iter().map(|o| o.next_token).collect();
+            let stages: Vec<String> = backend
+                .target
+                .events
+                .into_iter()
+                .filter(|e| !e.starts_with("copy:"))
+                .collect();
+            (tokens, committed_lens, stages)
+        };
+
+        let (serial_tokens, serial_lens, _serial_stages) = run(false);
+        let (batch_tokens, batch_lens, batch_stages) = run(true);
+        assert_eq!(batch_tokens, serial_tokens);
+        assert_eq!(batch_lens, serial_lens);
+        // Verify exact A/B PP2 overlap across 2 balanced groups of 8 prompts (Group A sampled, Group B greedy):
+        assert_eq!(
+            batch_stages,
+            vec![
+                "r0_async:8",
+                "handoff_r1_async:8",
+                "r0_async:8",
+                "r1_last_head:8:g=false",
+                "handoff_r1_async:8",
+                "r1_last_head:8:g=true",
+                "drain_streams",
+            ]
+        );
+    }
+
+    #[test]
+    fn batched_short_prompt_prefill_error_cleans_up_all_tickets() {
+        let mut backend = make_backend(16, 0, 512);
+        backend.target.batched_prefill = true;
+        backend.target.deterministic_by_token = true;
+        let mut slots = Vec::with_capacity(12);
+        let mut prompts = Vec::with_capacity(12);
+        for i in 0..12usize {
+            slots.push(backend.admit().unwrap());
+            prompts.push(vec![50 + i as i64; 50]);
+        }
+        let inputs: Vec<BatchPrefillInput<'_, Slot>> = slots
+            .iter()
+            .zip(&prompts)
+            .map(|(&slot, prompt)| BatchPrefillInput {
+                slot,
+                token_ids: prompt,
+                next_first: None,
+                want_drafts: false,
+            })
+            .collect();
+        // Fail Group A's Rank 1 last-head read while Group B is staged on GPU 0.
+        backend.target.fail_next_rank1_head = true;
+        let err = backend.prefill_overlapped(&inputs, true).unwrap_err();
+        assert!(err.message.contains("injected rank1 last-head failure"));
+        assert!(backend.target.events.iter().any(|e| e == "drain_streams"));
+        // All 12 slots (both Group A and Group B) had their open tickets discarded cleanly!
+        for slot in slots {
+            backend.release(slot).unwrap();
+        }
+    }
+
+    #[test]
+    fn single_terminal_prefill_fast_path_uses_gpu_argmax_and_commits_cleanly() {
+        let mut backend = make_backend(16, 2, 128);
+        backend.target.single_terminal_prefill = true;
+        backend.target.deterministic_by_token = true;
+        let prompt: Vec<i64> = (100..118).collect();
+        let (slot, cached) = backend.admit_prompt(&prompt).unwrap();
+        assert_eq!(cached, 0);
+        backend.target.events.clear();
+        backend
+            .prefill_overlapped(
+                &[BatchPrefillInput {
+                    slot,
+                    token_ids: &prompt,
+                    next_first: None,
+                    want_drafts: false,
+                }],
+                true,
+            )
+            .unwrap();
+        let outcomes = backend.prefill_drain().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].next_token, ((117 + 17) % 8000) + 100);
+        assert_eq!(backend.cache.committed(slot).unwrap().len(), 18);
+        let stages: Vec<&str> = backend
+            .target
+            .events
+            .iter()
+            .filter(|e| !e.starts_with("copy:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(stages, vec!["single_terminal:s0:r18:g=true"]);
+        backend.release(slot).unwrap();
+    }
+
+    #[test]
+    fn batched_short_prompt_prefill_c16_with_interior_retain_at_batches_cleanly_and_clears_stale_marks() {
+        let make_chat_prompt = |i: usize, len: usize| -> Vec<i64> {
+            // Mirrors pinned chat template: 14 system tokens + [120000, 3717, 120001, content]
+            // so `admit_prompt` registers an interior prefix-cache cut at token 18!
+            let mut prompt: Vec<i64> = (0..14).map(|k| 10 + (k as i64)).collect();
+            prompt.extend([120000, 3717, 120001, 500 + (i as i64) * 19]);
+            while prompt.len() < len {
+                let k = prompt.len() as i64;
+                prompt.push(1000 + (i as i64) * 131 + k * 3);
+            }
+            prompt
+        };
+
+        for prefixes in [1usize, 2usize] {
+            let run = |batched: bool| -> (Vec<i32>, Vec<usize>, Vec<String>) {
+                let mut backend = make_backend(16, prefixes, 512);
+                backend.target.batched_prefill = batched;
+                backend.target.deterministic_by_token = true;
+                let mut slots = Vec::with_capacity(16);
+                let mut prompts: Vec<Vec<i64>> = Vec::with_capacity(16);
+                for i in 0..16usize {
+                    let len = 47 + i;
+                    let prompt = make_chat_prompt(i, len);
+                    let (slot, cached) = backend.admit_prompt(&prompt).unwrap();
+                    assert_eq!(cached, 0);
+                    // Confirm the interior cut at 18 is present before prefill!
+                    assert_eq!(
+                        backend.session(slot).retain_at.last(),
+                        Some(&18),
+                        "prefixes={prefixes} slot {i} expected interior retain_at=18, got {:?}",
+                        backend.session(slot).retain_at
+                    );
+                    if prefixes == 2 {
+                        assert_eq!(backend.session(slot).retain_at, vec![len, 18]);
+                    } else {
+                        assert_eq!(backend.session(slot).retain_at, vec![18]);
+                    }
+                    slots.push(slot);
+                    prompts.push(prompt);
+                }
+                let inputs: Vec<BatchPrefillInput<'_, Slot>> = slots
+                    .iter()
+                    .zip(&prompts)
+                    .map(|(&slot, prompt)| BatchPrefillInput {
+                        slot,
+                        token_ids: prompt,
+                        next_first: None,
+                        want_drafts: false,
+                    })
+                    .collect();
+                backend.target.events.clear();
+                backend.prefill_overlapped(&inputs, true).unwrap();
+                let outcomes = backend.prefill_drain().unwrap();
+                assert_eq!(outcomes.len(), 16);
+                let committed_lens: Vec<usize> = slots
+                    .iter()
+                    .map(|&s| backend.cache.committed(s).unwrap().len())
+                    .collect();
+                for &s in &slots {
+                    assert!(
+                        backend.session(s).retain_at.is_empty(),
+                        "prefixes={prefixes} slot {} left stale retain_at {:?}",
+                        s.index(),
+                        backend.session(s).retain_at
+                    );
+                }
+                for slot in slots {
+                    backend.release(slot).unwrap();
+                }
+                let tokens: Vec<i32> = outcomes.into_iter().map(|o| o.next_token).collect();
+                let stages: Vec<String> = backend
+                    .target
+                    .events
+                    .into_iter()
+                    .filter(|e| !e.starts_with("copy:"))
+                    .collect();
+                (tokens, committed_lens, stages)
+            };
+
+            let (serial_tokens, serial_lens, _serial_stages) = run(false);
+            let (batch_tokens, batch_lens, batch_stages) = run(true);
+            assert_eq!(batch_tokens, serial_tokens, "prefixes={prefixes}");
+            assert_eq!(batch_lens, serial_lens, "prefixes={prefixes}");
+            // ALL 16 short prompts must enter prefill_short_batch_overlapped in 2 balanced 8+8 groups!
+            assert_eq!(
+                batch_stages,
+                vec![
+                    "r0_async:8",
+                    "handoff_r1_async:8",
+                    "r0_async:8",
+                    "r1_last_head:8:g=true",
+                    "handoff_r1_async:8",
+                    "r1_last_head:8:g=true",
+                    "drain_streams",
+                ],
+                "prefixes={prefixes}"
+            );
+        }
+
+        // Single short prompt with interior retain_at=[51, 18] must STILL keep its interior cut untouched!
+        let mut backend = make_backend(16, 2, 512);
+        backend.target.batched_prefill = true;
+        backend.target.single_terminal_prefill = true;
+        backend.target.deterministic_by_token = true;
+        let prompt = make_chat_prompt(0, 51);
+        let (slot, cached) = backend.admit_prompt(&prompt).unwrap();
+        assert_eq!(cached, 0);
+        assert_eq!(backend.session(slot).retain_at, vec![51, 18]);
+        backend.target.events.clear();
+        backend
+            .prefill_overlapped(
+                &[BatchPrefillInput {
+                    slot,
+                    token_ids: &prompt,
+                    next_first: None,
+                    want_drafts: false,
+                }],
+                true,
+            )
+            .unwrap();
+        let outcomes = backend.prefill_drain().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(backend.session(slot).retain_at.is_empty());
+        // Single-request path split at 18 then 33 (did NOT use batched short prefill).
+        assert!(
+            !backend
+                .target
+                .events
+                .iter()
+                .any(|e| e.starts_with("r0_async:")),
+            "single short prompt should not use multi-slot batch path: {:?}",
+            backend.target.events
+        );
+        backend.release(slot).unwrap();
     }
 }

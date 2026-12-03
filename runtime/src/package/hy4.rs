@@ -2,13 +2,16 @@
 
 use super::{
     DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, Manifest,
-    PackageError, Sha256, TensorProvenance, TensorWithHost, ValidatedPackage, sha256,
+    PackageError, Sha256, StructurallyValidatedPackage, TensorProvenance, TensorWithHost,
+    ValidatedPackage, sha256,
 };
 use crate::host_tensors::{HostTensorError, HostTensors};
 use crate::hy4_startup as startup;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU64;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
@@ -397,9 +400,94 @@ impl RoutedUpload {
     }
 }
 
+enum PackageBacking<'a> {
+    Validated(ValidatedPackage<'a>),
+    /// Detached manifest SHA-256 and all Hy4 pin/layout checks are verified; any
+    /// optional inline `.qep` payload (such as the 371.2 MB W8 head in `rank1.ref.qep`
+    /// that `ResidentTarget` does not consume) is SHA-256 verified on demand if read.
+    Structural(StructurallyValidatedPackage<'a>),
+}
+
+impl<'a> PackageBacking<'a> {
+    fn manifest(&self) -> &Manifest {
+        match self {
+            Self::Validated(pkg) => pkg.manifest(),
+            Self::Structural(pkg) => pkg.manifest(),
+        }
+    }
+
+    fn read_tensor_with_host<'b>(
+        &'b self,
+        name: &str,
+        external: &'b HostTensors,
+    ) -> Result<Option<TensorWithHost<'b>>, HostTensorError> {
+        match self {
+            Self::Validated(pkg) => pkg.read_tensor_with_host(name, Some(external)),
+            Self::Structural(pkg) => {
+                // On-demand FIPS 180-4 SHA-256 verification for any inline tensor read.
+                if let Some(inline) = pkg
+                    .verified_tensor_with_host(name, None)
+                    .map_err(HostTensorError::Package)?
+                {
+                    return Ok(Some(inline));
+                }
+                let manifest = pkg.manifest();
+                if let Some((descriptor, bytes)) = external.get(name) {
+                    if !manifest.host_tensors.contains(descriptor) {
+                        return Err(HostTensorError::Package(PackageError::InvalidShape(
+                            name.to_owned(),
+                        )));
+                    }
+                    return Ok(Some((
+                        descriptor.dtype,
+                        descriptor.shape.as_slice(),
+                        descriptor.layout,
+                        Cow::Borrowed(bytes),
+                    )));
+                }
+                let Some((descriptor, ranges)) = external.device(name) else {
+                    return Ok(None);
+                };
+                if !manifest.device_tensors.contains(descriptor) {
+                    return Err(HostTensorError::Package(PackageError::InvalidShape(
+                        name.to_owned(),
+                    )));
+                }
+                let mut bytes = Vec::with_capacity(
+                    ranges.iter().map(|range| range.byte_length).sum::<usize>()
+                        + descriptor.zero_tail_bytes as usize,
+                );
+                for (range, expected) in ranges.into_iter().zip(&descriptor.ranges) {
+                    let start = bytes.len();
+                    bytes.resize(start + range.byte_length, 0);
+                    range
+                        .file
+                        .read_exact_at(&mut bytes[start..], range.offset)
+                        .map_err(|source| HostTensorError::Io {
+                            path: range.path.to_owned(),
+                            source,
+                        })?;
+                    if sha256(&bytes[start..]) != expected.sha256 {
+                        return Err(HostTensorError::Package(PackageError::HashMismatch(
+                            name.to_owned(),
+                        )));
+                    }
+                }
+                bytes.resize(bytes.len() + descriptor.zero_tail_bytes as usize, 0);
+                Ok(Some((
+                    descriptor.dtype,
+                    descriptor.shape.as_slice(),
+                    descriptor.layout,
+                    Cow::Owned(bytes),
+                )))
+            }
+        }
+    }
+}
+
 /// Owns the checked external files alongside the manifest that describes them.
 pub struct ReferencePackage<'a> {
-    package: ValidatedPackage<'a>,
+    package: PackageBacking<'a>,
     external: Arc<HostTensors>,
     routed_upload: RoutedUpload,
 }
@@ -433,6 +521,27 @@ impl<'a> HostVerifiedPackage<'a, '_> {
         }
         Ok(self.source)
     }
+
+    /// Defers non-routed device range SHA-256 verification to the resident GPU upload
+    /// pass when `routed_upload.parallel()` is enabled, eliminating the redundant
+    /// `9.05 GB` upfront preverify double-read whose `VerifiedDeviceRanges` was discarded.
+    ///
+    /// Every consumed device tensor remains 100% FIPS 180-4 SHA-256 verified during upload:
+    /// - `Weights::load` (`device.rs:115-134, 291-306`) verifies every non-routed device tensor.
+    /// - `MoeLoader::native` / `checked_bytes` (`moe.rs:564-590, 888-931`) verifies every
+    ///   routed-layer native tensor and global scale via `ReferencePackage::tensor`.
+    /// - `RoutedReader::produce` / `MoeLoader::packed` (`moe.rs:519-538, 754-761`) verifies
+    ///   every routed weight/scale plane.
+    ///
+    /// Non-parallel callers (`RoutedUpload::Serial`) retain eager upfront verification.
+    pub(crate) fn defer_device_verify_to_upload(
+        self,
+    ) -> Result<ReferencePackage<'a>, HostTensorError> {
+        if !self.source.routed_upload.parallel() {
+            return self.verify_device_ranges();
+        }
+        Ok(self.source)
+    }
 }
 
 impl<'a> ReferencePackage<'a> {
@@ -456,6 +565,33 @@ impl<'a> ReferencePackage<'a> {
             for tensor in &package.manifest().tensors {
                 startup::verified("qep_inline_mmap_sha", source, tensor.byte_length);
             }
+        }
+        Ok(package)
+    }
+
+    /// Authenticates the detached manifest SHA-256 and all Hy4 structural/pin invariants
+    /// without hashing optional inline `.qep` tensors (e.g. `rank1.ref.qep`'s 371.2 MB
+    /// derived W8 head) unless a consumer reads them via `verified_tensor_with_host` or
+    /// `ReferencePackage::tensor`.
+    pub(crate) fn validate_manifest_only(
+        bytes: &'a [u8],
+        manifest_sha256: &str,
+    ) -> Result<StructurallyValidatedPackage<'a>, HostTensorError> {
+        let _time = startup::span("qep_manifest_sha");
+        let parsed = ExecutionPackage::parse_with_manifest_sha256(bytes, manifest_sha256)
+            .map_err(HostTensorError::Package)?;
+        if !matches!(parsed.manifest().shape, ExecutionShape::Hy4Flash(_)) {
+            return Err(HostTensorError::Package(invalid(
+                "expected a Hy4 reference package",
+            )));
+        }
+        let header_bytes = parsed.header_bytes;
+        let package = parsed
+            .validate_structure_only()
+            .map_err(HostTensorError::Package)?;
+        if startup::enabled() {
+            let source = Path::new(manifest_sha256);
+            startup::verified("qep_manifest_mmap_sha", source, header_bytes as u64);
         }
         Ok(package)
     }
@@ -516,7 +652,7 @@ impl<'a> ReferencePackage<'a> {
         }
         Ok(HostVerifiedPackage {
             source: Self {
-                package,
+                package: PackageBacking::Validated(package),
                 external: Arc::new(external),
                 routed_upload,
             },
@@ -527,6 +663,10 @@ impl<'a> ReferencePackage<'a> {
     /// Opens host mappings and device file descriptors immediately, deferring host-tensor
     /// SHA-256 verification into [`crate::host_tensors::DeferredHostHash`] so callers can
     /// overlap host hashing with GPU weight uploads before returning ready.
+    ///
+    /// Uses [`Self::validate_manifest_only`] so `rank1.ref.qep`'s optional 371.2 MB inline
+    /// W8 head (unused by `ResidentTarget`) is not redundantly hashed on Rank 1 open; any
+    /// inline tensor read via [`Self::tensor`] is still SHA-256 verified on demand.
     pub(crate) fn open_deferred_host<'p>(
         bytes: &'a [u8],
         manifest_sha256: &str,
@@ -534,7 +674,7 @@ impl<'a> ReferencePackage<'a> {
         routed_upload: RoutedUpload,
     ) -> Result<(HostVerifiedPackage<'a, 'p>, Option<crate::host_tensors::DeferredHostHash>), HostTensorError>
     {
-        let package = Self::validate_package(bytes, manifest_sha256)?;
+        let package = Self::validate_manifest_only(bytes, manifest_sha256)?;
         let m = package.manifest();
         if routed_upload.parallel()
             && matches!(m.shape, ExecutionShape::Hy4Flash(s) if s.part == Part::Dfly2)
@@ -558,7 +698,7 @@ impl<'a> ReferencePackage<'a> {
         Ok((
             HostVerifiedPackage {
                 source: Self {
-                    package,
+                    package: PackageBacking::Structural(package),
                     external,
                     routed_upload,
                 },
@@ -615,7 +755,7 @@ impl<'a> ReferencePackage<'a> {
         let external = HostTensors::open_with_device(&host, &device, checkpoint)?;
         verify_device_ranges(&external, &device, |_| true)?;
         Ok(Self {
-            package,
+            package: PackageBacking::Validated(package),
             external: Arc::new(external),
             routed_upload: RoutedUpload::Serial,
         })
@@ -635,8 +775,7 @@ impl<'a> ReferencePackage<'a> {
     }
 
     pub fn tensor(&self, name: &str) -> Result<Option<TensorWithHost<'_>>, HostTensorError> {
-        self.package
-            .read_tensor_with_host(name, Some(&self.external))
+        self.package.read_tensor_with_host(name, &self.external)
     }
 }
 
@@ -718,6 +857,183 @@ mod tests {
         assert!(
             matches!(verify(), Err(HostTensorError::Package(PackageError::HashMismatch(name))) if name == "sample")
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn build_structural_test_package(
+        inline_bytes: &[u8],
+        inline_override_hash: Option<Sha256>,
+        device_file: &str,
+        device_offset: u64,
+        device_bytes: &[u8],
+    ) -> (Vec<u8>, String) {
+        use crate::execution_package::{FORMAT_VERSION, TENSOR_ALIGNMENT};
+        let zero = Sha256::from_bytes([0u8; 32]).hex();
+        let data_offset = 4096usize;
+        let align = TENSOR_ALIGNMENT as usize;
+        let total_bytes = data_offset + inline_bytes.len().div_ceil(align) * align;
+        let inline_hash = inline_override_hash.unwrap_or_else(|| sha256(inline_bytes));
+        let dev_hash = sha256(device_bytes);
+
+        let mut manifest = String::new();
+        manifest.push_str(FORMAT_VERSION);
+        manifest.push('\n');
+        manifest.push_str("model synthetic-hy4-structural-test\n");
+        manifest.push_str(&format!("config_sha256 {zero}\n"));
+        manifest.push_str(&format!("checkpoint {device_file} {zero}\n"));
+        manifest.push_str(&format!("kernel test_kernel sm80 {zero}\n"));
+        manifest.push_str("exporter test-exporter rev1\n");
+        manifest.push_str("shape gdn_decode 0 1 16 4\n");
+        manifest.push_str(&format!("alignment {TENSOR_ALIGNMENT}\n"));
+        manifest.push_str(&format!("file_bytes {total_bytes}\n"));
+        manifest.push_str("state gdn_conv f32 2,2 row-major\n");
+        manifest.push_str("state gdn_recurrent f32 2,2 row-major\n");
+        manifest.push_str("state hc_streams bf16 2,2 row-major\n");
+        manifest.push_str("state position i32 2 row-major\n");
+        manifest.push_str("tolerance layer_output 0.01 0.01\n");
+        manifest.push_str("tolerance gdn_recurrent 0.01 0.01\n");
+        manifest.push_str("tolerance gdn_conv 0.01 0.01\n");
+        manifest.push_str("tolerance hc_pending 0.01 0.01\n");
+        manifest.push_str("tolerance logits 0.01 0.01\n");
+        manifest.push_str("tensor_count 1\n");
+        manifest.push_str(&format!(
+            "tensor inline_head u8 {} row-major {data_offset} {} {}\n",
+            inline_bytes.len(),
+            inline_bytes.len(),
+            inline_hash.hex()
+        ));
+        manifest.push_str(&format!(
+            "device_tensor ext_weight u8 {} row-major 1 0\n",
+            device_bytes.len()
+        ));
+        manifest.push_str(&format!(
+            "device_range ext_weight {device_file} {device_offset} {} {}\n",
+            device_bytes.len(),
+            dev_hash.hex()
+        ));
+        manifest.push_str("provenance inline_head copy inline_head\n");
+        manifest.push_str("provenance ext_weight copy ext_weight\n");
+        manifest.push_str("end\n");
+        let manifest_sha = sha256(manifest.as_bytes()).hex();
+
+        let mut pkg = manifest.into_bytes();
+        pkg.resize(total_bytes, 0);
+        pkg[data_offset..data_offset + inline_bytes.len()].copy_from_slice(inline_bytes);
+        (pkg, manifest_sha)
+    }
+
+    #[test]
+    fn structural_backing_verifies_inline_and_device_tensors_on_demand_and_defers_preverify() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm80-hy4-structural-backing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let shard_path = dir.join("shard.safetensors");
+        std::fs::write(&shard_path, b"01234567good_device_bytes").unwrap();
+
+        let (valid_pkg_bytes, valid_digest) = build_structural_test_package(
+            b"inline_w8_head_payload",
+            None,
+            "shard.safetensors",
+            8,
+            b"good_device_bytes",
+        );
+        let parsed =
+            ExecutionPackage::parse_with_manifest_sha256(&valid_pkg_bytes, &valid_digest).unwrap();
+        let structural = parsed.validate_structure_only().unwrap();
+        let external = Arc::new(
+            HostTensors::open_with_device(&[], &structural.manifest().device_tensors, &dir)
+                .unwrap(),
+        );
+        let reference = ReferencePackage {
+            package: PackageBacking::Structural(structural),
+            external,
+            routed_upload: RoutedUpload::Parallel,
+        };
+        let (_, _, _, inline_data) = reference.tensor("inline_head").unwrap().unwrap();
+        assert_eq!(inline_data.as_ref(), b"inline_w8_head_payload");
+        let (_, _, _, dev_data) = reference.tensor("ext_weight").unwrap().unwrap();
+        assert_eq!(dev_data.as_ref(), b"good_device_bytes");
+
+        // Corrupt inline payload: structural open succeeds without hashing unused inline tensor,
+        // while reading the inline tensor on demand fails closed with HashMismatch.
+        let (bad_inline_bytes, bad_inline_digest) = build_structural_test_package(
+            b"inline_w8_head_payload",
+            Some(Sha256::from_bytes([0xff; 32])),
+            "shard.safetensors",
+            8,
+            b"good_device_bytes",
+        );
+        let bad_struct =
+            ExecutionPackage::parse_with_manifest_sha256(&bad_inline_bytes, &bad_inline_digest)
+                .unwrap()
+                .validate_structure_only()
+                .unwrap();
+        let bad_ext = Arc::new(
+            HostTensors::open_with_device(&[], &bad_struct.manifest().device_tensors, &dir)
+                .unwrap(),
+        );
+        let bad_ref = ReferencePackage {
+            package: PackageBacking::Structural(bad_struct),
+            external: bad_ext,
+            routed_upload: RoutedUpload::Parallel,
+        };
+        assert!(matches!(
+            bad_ref.tensor("inline_head"),
+            Err(HostTensorError::Package(PackageError::HashMismatch(name))) if name == "inline_head"
+        ));
+
+        // Corrupt external device shard:
+        // - Serial mode (`defer_device_verify_to_upload`) falls back to upfront verification -> Err.
+        // - Parallel mode defers upfront verification -> Ok on open, then `tensor()` catches HashMismatch!
+        std::fs::write(&shard_path, b"01234567BAD__device_bytes").unwrap();
+        let serial_struct =
+            ExecutionPackage::parse_with_manifest_sha256(&valid_pkg_bytes, &valid_digest)
+                .unwrap()
+                .validate_structure_only()
+                .unwrap();
+        let serial_ext = Arc::new(
+            HostTensors::open_with_device(&[], &serial_struct.manifest().device_tensors, &dir)
+                .unwrap(),
+        );
+        let serial_hv = HostVerifiedPackage {
+            source: ReferencePackage {
+                package: PackageBacking::Structural(serial_struct),
+                external: serial_ext,
+                routed_upload: RoutedUpload::Serial,
+            },
+            checkpoint: &dir,
+        };
+        assert!(matches!(
+            serial_hv.defer_device_verify_to_upload(),
+            Err(HostTensorError::Package(PackageError::HashMismatch(name))) if name == "ext_weight"
+        ));
+
+        let par_struct =
+            ExecutionPackage::parse_with_manifest_sha256(&valid_pkg_bytes, &valid_digest)
+                .unwrap()
+                .validate_structure_only()
+                .unwrap();
+        let par_ext = Arc::new(
+            HostTensors::open_with_device(&[], &par_struct.manifest().device_tensors, &dir)
+                .unwrap(),
+        );
+        let par_hv = HostVerifiedPackage {
+            source: ReferencePackage {
+                package: PackageBacking::Structural(par_struct),
+                external: par_ext,
+                routed_upload: RoutedUpload::Parallel,
+            },
+            checkpoint: &dir,
+        };
+        let par_ref = par_hv.defer_device_verify_to_upload().unwrap();
+        assert!(matches!(
+            par_ref.tensor("ext_weight"),
+            Err(HostTensorError::Package(PackageError::HashMismatch(name))) if name == "ext_weight"
+        ));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

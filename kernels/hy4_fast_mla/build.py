@@ -32,6 +32,12 @@ SOURCES = {
 # launch formula where Q=chunk rows, H=heads, splits=KV splits, G=n_groups.
 NUM_WARPS = {
     "hy4_mla_absorbed_short_warp": 1,
+    "hy4_mla_absorbed_short_warp_meta_fast": 1,
+    "hy4_mla_absorbed_short_batch_warp_fast": 1,
+    "hy4_mla_absorbed_paged_split_warp_meta_fast": 1,
+    "hy4_mla_absorbed_q1h32_split_fast": 8,
+    "hy4_mla_absorbed_q1h32_split_meta_fast": 8,
+    "hy4_mla_absorbed_q1h32_batch_split_meta_fast": 8,
 }
 
 ABI = {
@@ -52,6 +58,20 @@ ABI = {
         "partial_out:*fp32 partial_max:*fp32 partial_den:*fp32 "
         "past:i32 window:i32 budget:i32 page_stride_rows:i32",
     ),
+    "hy4_mla_absorbed_paged_split_meta_fast": (
+        "fast_mla",
+        "(Q,H,splits)",
+        "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "partial_out:*fp32 partial_max:*fp32 partial_den:*fp32 "
+        "past_ptr:*i32 window:i32 budget:i32 page_stride_rows:i32",
+    ),
+    "hy4_mla_absorbed_paged_split_warp_meta_fast": (
+        "fast_mla",
+        "(Q,H,splits)",
+        "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "partial_out:*fp32 partial_max:*fp32 partial_den:*fp32 "
+        "past_ptr:*i32 window:i32 budget:i32 page_stride_rows:i32",
+    ),
     "hy4_mla_absorbed_split_merge": (
         "fast_mla",
         "(Q,H,1)",
@@ -63,11 +83,85 @@ ABI = {
         "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
         "sinks:*fp32 context:*fp32 past:i32 window:i32 budget:i32 page_stride_rows:i32",
     ),
+    "hy4_mla_absorbed_short_meta_fast": (
+        "fast_mla",
+        "(Q,H,1)",
+        "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "sinks:*fp32 context:*fp32 past_ptr:*i32 window:i32 budget:i32 page_stride_rows:i32",
+    ),
+    "hy4_mla_absorbed_short_batch_fast": (
+        "fast_mla",
+        "(max_rows_per_slot,H,B)",
+        "query:*bf16 absorbed:*fp32 kv_ptrs:*u64 page_ptrs:*u64 chunk_ptrs:*u64 group_ptrs:*u64 "
+        "sinks:*fp32 context:*fp32 past_arr:*i32 row_off_arr:*i32 row_cnt_arr:*i32 "
+        "window:i32 budget:i32 page_stride_rows:i32 batch_slots:i32",
+    ),
     "hy4_mla_absorbed_short_warp": (
         "fast_mla",
         "(Q,H,1)",
         "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
         "sinks:*fp32 context:*fp32 past:i32 window:i32 budget:i32 page_stride_rows:i32",
+    ),
+    "hy4_mla_absorbed_short_warp_meta_fast": (
+        "fast_mla",
+        "(Q,H,1)",
+        "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "sinks:*fp32 context:*fp32 past_ptr:*i32 window:i32 budget:i32 page_stride_rows:i32",
+    ),
+    "hy4_mla_absorbed_short_batch_warp_fast": (
+        "fast_mla",
+        "(max_rows_per_slot,H,B)",
+        "query:*bf16 absorbed:*fp32 kv_ptrs:*u64 page_ptrs:*u64 chunk_ptrs:*u64 group_ptrs:*u64 "
+        "sinks:*fp32 context:*fp32 past_arr:*i32 row_off_arr:*i32 row_cnt_arr:*i32 "
+        "window:i32 budget:i32 page_stride_rows:i32 batch_slots:i32",
+    ),
+    "hy4_mla_absorbed_mq_short_fast": (
+        "fast_mla",
+        "(1,H,1)",
+        "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "sinks:*fp32 context:*fp32 past:i32 window:i32 budget:i32 page_stride_rows:i32 rows:i32",
+    ),
+    "hy4_mla_absorbed_mq_short_meta_fast": (
+        "fast_mla",
+        "(1,H,1)",
+        "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "sinks:*fp32 context:*fp32 past_ptr:*i32 window:i32 budget:i32 page_stride_rows:i32 rows:i32",
+    ),
+    "hy4_mla_absorbed_mq_split_fast": (
+        "fast_mla",
+        "(1,H,splits)",
+        "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "partial_out:*fp32 partial_max:*fp32 partial_den:*fp32 "
+        "past:i32 window:i32 budget:i32 page_stride_rows:i32 rows:i32",
+    ),
+    "hy4_mla_absorbed_mq_split_meta_fast": (
+        "fast_mla",
+        "(1,H,splits)",
+        "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "partial_out:*fp32 partial_max:*fp32 partial_den:*fp32 "
+        "past_ptr:*i32 window:i32 budget:i32 page_stride_rows:i32 rows:i32",
+    ),
+    "hy4_mla_absorbed_q1h32_split_fast": (
+        "fast_mla",
+        "(Q,ceil(H/32),splits)",
+        "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "partial_out:*fp32 partial_max:*fp32 partial_den:*fp32 "
+        "past:i32 window:i32 budget:i32 page_stride_rows:i32 heads:i32",
+    ),
+    "hy4_mla_absorbed_q1h32_split_meta_fast": (
+        "fast_mla",
+        "(Q,ceil(H/32),splits)",
+        "query:*bf16 absorbed:*fp32 old:*bf16 pages:*i32 chunk:*bf16 groups:*i32 "
+        "partial_out:*fp32 partial_max:*fp32 partial_den:*fp32 "
+        "past_ptr:*i32 window:i32 budget:i32 page_stride_rows:i32 heads:i32",
+    ),
+    "hy4_mla_absorbed_q1h32_batch_split_meta_fast": (
+        "fast_mla",
+        "(total_rows,ceil(H/32),splits)",
+        "query:*bf16 absorbed:*fp32 kv_ptrs:*u64 page_ptrs:*u64 chunk_ptrs:*u64 group_ptrs:*u64 "
+        "partial_out:*fp32 partial_max:*fp32 partial_den:*fp32 "
+        "past_arr:*i32 row_off_arr:*i32 row_cnt_arr:*i32 "
+        "window:i32 budget:i32 page_stride_rows:i32 heads:i32 batch_slots:i32",
     ),
     "hy4_mla_project_v_gated_fast": (
         "fast_mla",
@@ -79,10 +173,43 @@ ABI = {
         "(cdiv(m,16),H,4)",
         "context:*fp32 kv_b:*bf16 gate:*bf16 output:*bf16 m:i32",
     ),
+    "hy4_cache_commit_bf16_fast": (
+        "fast_mla",
+        "(num_ops,1,1)",
+        "src_ptrs:*u64 dst_ptrs:*u64 byte_lens:*i32 num_ops:i32",
+    ),
+    "hy4_text_frequencies_meta_fast": (
+        "fast_mla",
+        "(Q,1,1)",
+        "inv_freq:*fp32 cosine:*fp32 sine:*fp32 pos_ptr:*i32 step:i32",
+    ),
+    "hy4_apply_rope_fast": (
+        "fast_mla",
+        "(Q,H,1)",
+        "input:*bf16 cosine:*fp32 sine:*fp32 output:*bf16 dim:i32",
+    ),
+    "hy4_mla_prepare_kv_fast": (
+        "fast_mla",
+        "(Q,1,1)",
+        "raw:*bf16 norm:*bf16 cosine:*fp32 sine:*fp32 chunk:*bf16 eps:fp32",
+    ),
+    "hy4_batch_rope_prepare_kv_fast": (
+        "fast_mla",
+        "(max_rows_per_slot,H+1,B)",
+        "q:*bf16 raw_kv:*bf16 kv_norm:*bf16 inv_freq:*fp32 chunk_ptrs:*u64 "
+        "pos_arr:*i32 row_off_arr:*i32 row_cnt_arr:*i32 "
+        "heads:i32 q_dim:i32 eps:fp32 batch_slots:i32",
+    ),
     "hy4_index_pool_fast": (
         "fast_indexpool",
         "(new_complete_groups,1,1)",
         "keys:*bf16 w_value:*fp32 w_gate:*fp32 ape:*fp32 norm:*fp32 group_cos:*fp32 group_sin:*fp32 "
+        "pooled:*bf16 eps:fp32",
+    ),
+    "hy4_index_pool_indirect_fast": (
+        "fast_indexpool",
+        "(new_complete_groups,1,1)",
+        "keys_ptr_slot:*u64 w_value:*fp32 w_gate:*fp32 ape:*fp32 norm:*fp32 group_cos:*fp32 group_sin:*fp32 "
         "pooled:*bf16 eps:fp32",
     ),
     "hy4_index_scores_paged_fast": (
@@ -91,10 +218,21 @@ ABI = {
         "query:*bf16 head_weights:*bf16 pooled:*bf16 pages:*i32 newly_pooled:*bf16 scores:*fp32 "
         "past:i32 n_groups:i32 page_stride_groups:i32 query_offset:i32",
     ),
+    "hy4_index_scores_paged_meta_fast": (
+        "fast_indexpool",
+        "(ceil(max_groups_bucket/16),Q,1)",
+        "query:*bf16 head_weights:*bf16 pooled:*bf16 pages:*i32 newly_pooled:*bf16 scores:*fp32 "
+        "past_ptr:*i32 rows:i32 page_stride_groups:i32 query_offset:i32",
+    ),
     "hy4_index_select_fast": (
         "fast_indexpool",
         "(Q,1,1)",
         "scores:*fp32 selected:*i32 past:i32 n_groups:i32 budget:i32",
+    ),
+    "hy4_index_select_meta_fast": (
+        "fast_indexpool",
+        "(Q,1,1)",
+        "scores:*fp32 selected:*i32 past_ptr:*i32 rows:i32 budget:i32",
     ),
 }
 

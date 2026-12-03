@@ -6,7 +6,10 @@ use super::index_scores::{IndexScores, IndexScoresSource, ScoreDispatches};
 use super::ordered_ihc::OrderedIhc;
 use super::ordered_projection_prefill::{ProjectionPrefill, ProjectionQ1};
 use super::q1_expand::Q1Expand;
-use crate::cuda::{Blas, Context, DeviceBuffer, Element, Event, Function, KernelArg, PinnedBuffer, Stream};
+use crate::cuda::{
+    Blas, Context, CublasLtLoadReport, CublasLtTuning, DeviceBuffer, Element, Event, Function,
+    KernelArg, PinnedBuffer, Stream,
+};
 use crate::execution_package::{DType, hy4::ReferencePackage};
 use crate::executor::hy4::OrderedDevice;
 use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
@@ -26,6 +29,25 @@ mod startup_tests;
 mod dequant_cache_tests;
 // Largest native FP8 projection is the sliding layer gate or output projection.
 pub(super) const DEQUANT_ELEMENTS: usize = 64 * 256 * 3072;
+
+/// Exact Hy4 BF16 GEMM batch/prefill M dimensions for standalone `--save-cublaslt-tuning`.
+pub(super) const HY4_CUBLASLT_AUTOTUNE_M: [u32; 4] = [6, 8, 1024, 2048];
+
+/// Exact Hy4 BF16 GEMM `(N, K)` weight shapes for standalone `--save-cublaslt-tuning`.
+pub(super) const HY4_CUBLASLT_AUTOTUNE_NK: [(u32, u32); 12] = [
+    (2048, 3072),
+    (576, 3072),
+    (16384, 2048),
+    (8192, 2048),
+    (3072, 16384),
+    (3072, 8192),
+    (16384, 3072),
+    (8192, 3072),
+    (1536, 3072),
+    (3072, 1536),
+    (128, 3072),
+    (512, 3072),
+];
 
 pub(super) fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -542,6 +564,17 @@ impl<'c> RankDevice<'c> {
         }
     }
 
+    pub(super) fn try_bf16(
+        &self,
+        name: &str,
+        shape: &[usize],
+    ) -> Option<&DeviceBuffer<'c, u16>> {
+        match self.weights.get(name, shape).ok()? {
+            TensorBuffer::Bf16(b) => Some(b),
+            _ => None,
+        }
+    }
+
     pub(super) fn f32(
         &self,
         name: &str,
@@ -578,6 +611,15 @@ impl<'c> RankDevice<'c> {
             .map_err(err)
     }
 
+    #[allow(dead_code)]
+    pub(super) fn cache_addr(&self, span: Span) -> Result<u64, String> {
+        let start = self.cache_range(span)?.start as u64;
+        self.cache
+            .raw_address()
+            .checked_add(start)
+            .ok_or_else(|| "cache span address overflow".to_string())
+    }
+
     pub(super) fn norm(
         &self,
         name: &str,
@@ -586,9 +628,26 @@ impl<'c> RankDevice<'c> {
         rows: usize,
         width: usize,
     ) -> Result<(), String> {
+        let weight = self.bf16(name, &[width])?;
+        self.norm_buf(weight, x, out, rows, width)
+    }
+
+    pub(super) fn norm_buf(
+        &self,
+        weight: &DeviceBuffer<'c, u16>,
+        x: &DeviceBuffer<'c, u16>,
+        out: &DeviceBuffer<'c, u16>,
+        rows: usize,
+        width: usize,
+    ) -> Result<(), String> {
         require_matrix(x, rows, width)?;
         require_matrix(out, rows, width)?;
-        let weight = self.bf16(name, &[width])?;
+        if weight.len() != width {
+            return Err(format!(
+                "invalid RMSNorm weight length {}, expected {width}",
+                weight.len()
+            ));
+        }
         if let Some(ordered) = &self.ordered {
             return ordered.norm(&self.stream, x, weight, out, rows, width);
         }
@@ -624,6 +683,126 @@ impl<'c> RankDevice<'c> {
 
     pub(super) fn dequant_scratch(&self, elements: usize) -> Result<DeviceBuffer<'c, u16>, String> {
         self.dequant.view(0, elements).map_err(err)
+    }
+
+    /// Pre-populates cuBLASLt plans for every resident 2D weight shape at `rows`
+    /// using the pre-allocated [`BLAS_BYTES`] workspace so all BF16 and head GEMMs
+    /// are 100% CUDA-Graph capturable with zero first-use planning inside capture.
+    #[allow(dead_code)]
+    pub(super) fn preplan_decode_gemms(&self, rows: usize) -> Result<(), String> {
+        let m = u32::try_from(rows)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or("invalid decode rows for cuBLASLt preplan")?;
+        let ws = self.workspace.byte_len();
+        let mut seen = std::collections::HashSet::<(u32, u32)>::new();
+        for (name, weight) in &self.weights.0 {
+            if weight.shape.len() != 2 {
+                continue;
+            }
+            if !matches!(weight.data, TensorBuffer::Bf16(_) | TensorBuffer::U8(_)) {
+                continue;
+            }
+            let Ok(n) = u32::try_from(weight.shape[0]) else {
+                continue;
+            };
+            let Ok(k) = u32::try_from(weight.shape[1]) else {
+                continue;
+            };
+            if n == 0 || k == 0 {
+                continue;
+            }
+            if name == "lm_head.weight" {
+                self.blas.preplan_bf16_to_f32(ws, m, n, k).map_err(err)?;
+            } else if seen.insert((n, k)) {
+                self.blas.preplan_bf16(ws, m, n, k).map_err(err)?;
+            }
+        }
+        // Routed MoE layers are owned by `MoeLayer` rather than `self.weights`; preplan their
+        // cuBLASLt fallback shapes too so multi-row batch graph capture never plans mid-capture.
+        for (n, k) in [(1536u32, 3072u32), (3072, 1536)] {
+            if seen.insert((n, k)) {
+                self.blas.preplan_bf16(ws, m, n, k).map_err(err)?;
+            }
+        }
+        self.blas.preplan_bf16_to_f32(ws, m, 512, 3072).map_err(err)?;
+        Ok(())
+    }
+
+    /// Loads and validates a static [`CublasLtTuning`] JSON table into this rank's cuBLASLt cache.
+    pub(super) fn load_cublaslt_tuning(
+        &mut self,
+        table: &CublasLtTuning,
+    ) -> Result<CublasLtLoadReport, String> {
+        self.blas
+            .load_tuning(table, self.workspace.byte_len())
+            .map_err(err)
+    }
+
+    /// Standalone startup autotuning for the exact Hy4 BF16 GEMM shapes at
+    /// [`HY4_CUBLASLT_AUTOTUNE_M`] x [`HY4_CUBLASLT_AUTOTUNE_NK`].
+    pub(super) fn autotune_hy4_cublaslt_shapes(&mut self) -> Result<(usize, f64), String> {
+        let mut todo = Vec::with_capacity(HY4_CUBLASLT_AUTOTUNE_M.len() * HY4_CUBLASLT_AUTOTUNE_NK.len());
+        for &(n, k) in &HY4_CUBLASLT_AUTOTUNE_NK {
+            for &m in &HY4_CUBLASLT_AUTOTUNE_M {
+                if !self.blas.has_plan(m, n, k) {
+                    todo.push((m, n, k));
+                }
+            }
+        }
+        if todo.is_empty() {
+            return Ok((0, 1.0));
+        }
+        let max_x = todo
+            .iter()
+            .map(|&(m, _, k)| (m as usize) * (k as usize))
+            .max()
+            .unwrap_or(1);
+        let max_w = todo
+            .iter()
+            .map(|&(_, n, k)| (n as usize) * (k as usize))
+            .max()
+            .unwrap_or(1);
+        let max_y = todo
+            .iter()
+            .map(|&(m, n, _)| (m as usize) * (n as usize))
+            .max()
+            .unwrap_or(1);
+        let tmp_x = self.ctx.allocate::<u16>(max_x).map_err(err)?;
+        let tmp_w = self.ctx.allocate::<u16>(max_w).map_err(err)?;
+        let tmp_y = self.ctx.allocate::<u16>(max_y).map_err(err)?;
+        let mut tuned = 0usize;
+        let mut speedup_sum = 0.0f64;
+        let tune_result = (|| -> Result<(), String> {
+            for &(m, n, k) in &todo {
+                let record = self
+                    .blas
+                    .autotune_shape(
+                        &self.stream,
+                        &self.workspace,
+                        &tmp_x,
+                        &tmp_w,
+                        &tmp_y,
+                        m,
+                        n,
+                        k,
+                    )
+                    .map_err(err)?;
+                tuned += 1;
+                speedup_sum += record.speedup;
+            }
+            Ok(())
+        })();
+        let sync = self.stream.synchronize().map_err(err);
+        drop((tmp_x, tmp_w, tmp_y));
+        tune_result?;
+        sync?;
+        let mean_speedup = if tuned > 0 {
+            speedup_sum / (tuned as f64)
+        } else {
+            1.0
+        };
+        Ok((tuned, mean_speedup))
     }
 
     pub(super) fn linear_rows(
@@ -747,7 +926,7 @@ impl<'c> RankDevice<'c> {
                     None => {
                         if self.ordered.is_none()
                             && let Some(fast) = &self.fast_decode
-                            && (1..=8).contains(&rows)
+                            && (1..=32).contains(&rows)
                             && n % 128 == 0
                             && k % 128 == 0
                         {

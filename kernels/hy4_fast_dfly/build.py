@@ -44,6 +44,12 @@ ABI = {
         "query:*bf16 absorbed:*fp32 latent:*bf16 rotary:*bf16 selected_count:*i32 "
         "partial_out:*fp32 partial_max:*fp32 partial_den:*fp32 upper:i32",
     ),
+    "hy4_dfly_mla_absorbed_split_meta_fast": (
+        "fast_dfly",
+        "(Q,H,splits)",
+        "query:*bf16 absorbed:*fp32 latent:*bf16 rotary:*bf16 selected_count:*i32 "
+        "partial_out:*fp32 partial_max:*fp32 partial_den:*fp32 upper_ptr:*i32",
+    ),
     "hy4_dfly_mla_split_merge": (
         "fast_dfly",
         "(Q,H,1)",
@@ -65,19 +71,65 @@ ABI = {
         "(cdiv(N,4),cdiv(M,6),1)",
         "x:*bf16 codes:*u8 scales:*u8 global:fp32 y:*bf16 m:i32 n:i32 k:i32",
     ),
+    "hy4_dfly_nvfp4_gate_up_swiglu_fast": (
+        "fast_dfly",
+        "(cdiv(N,4),cdiv(M,6),1)",
+        "x:*bf16 g_codes:*u8 g_scales:*u8 g_global:fp32 "
+        "u_codes:*u8 u_scales:*u8 u_global:fp32 y:*bf16 m:i32 n:i32 k:i32",
+    ),
+    "hy4_dfly_selection_fast": (
+        "fast_dfly",
+        "(1,1,1)",
+        "groups:*i32 tokens:*i32 size:*i32 past:i32 explicit_tokens:i32",
+    ),
+    "hy4_dfly_selection_meta_fast": (
+        "fast_dfly",
+        "(1,1,1)",
+        "groups:*i32 tokens:*i32 size:*i32 past_ptr:*i32 explicit_tokens:i32",
+    ),
+    "hy4_dfly_rmsnorm_fast": (
+        "fast_dfly",
+        "(rows,1,1)",
+        "x:*bf16 gain:*bf16 out:*bf16 width:i32 affine_fp32:i32",
+    ),
+    "hy4_dfly_residual_rmsnorm_fast": (
+        "fast_dfly",
+        "(rows,1,1)",
+        "hidden:*bf16 delta:*bf16 gain:*bf16 out:*bf16 width:i32 affine_fp32:i32",
+    ),
+    "hy4_dfly_frequencies_meta_fast": (
+        "fast_dfly",
+        "(Q,1,1)",
+        "inv_freq:*fp32 cosine:*fp32 sine:*fp32 pos_ptr:*i32 step:i32",
+    ),
+    "hy4_dfly_gather_meta_fast": (
+        "fast_dfly",
+        "(MAX_SELECTED+BLOCK,1,1)",
+        "page0:*u8 pages:*u32 tokens:*i32 size:*i32 block:*bf16 latent:*bf16 rope_out:*bf16 "
+        "page_stride:u64 upper_ptr:*i32",
+    ),
 }
 
 KERNEL_WARPS = {
     "hy4_dfly_absorb_q_fast": 4,
     "hy4_dfly_mla_absorbed_split": 4,
+    "hy4_dfly_mla_absorbed_split_meta_fast": 4,
     "hy4_dfly_mla_split_merge": 4,
     "hy4_dfly_project_v_gated_fast": 4,
     "hy4_dfly_wide_choose_fast": 16,
     "hy4_dfly_nvfp4_gemv_fast": 4,
+    "hy4_dfly_nvfp4_gate_up_swiglu_fast": 4,
+    "hy4_dfly_selection_fast": 4,
+    "hy4_dfly_selection_meta_fast": 4,
+    "hy4_dfly_rmsnorm_fast": 4,
+    "hy4_dfly_residual_rmsnorm_fast": 4,
+    "hy4_dfly_frequencies_meta_fast": 4,
+    "hy4_dfly_gather_meta_fast": 4,
 }
 
 KERNEL_MAX_REGISTERS = {
-    "hy4_dfly_nvfp4_gemv_fast": 48,
+    "hy4_dfly_nvfp4_gemv_fast": 64,
+    "hy4_dfly_nvfp4_gate_up_swiglu_fast": 64,
 }
 
 
@@ -186,6 +238,7 @@ def build(out=DEFAULT_OUT, nvcc=None, cuobjdump=None):
                 "-std=c++17",
                 "-O3",
                 "-arch=sm_80",
+                "--ftz=false",
                 "-Xptxas=-v",
                 "--cubin",
                 str(source),

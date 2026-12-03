@@ -23,18 +23,28 @@ from tools._cuda_test_common import parse_ptxas_v, verify_ptxas
 from tools.marlin_dense import kernel_entry
 
 BF16_GEMV_FAST = "hy4_bf16_gemv_fast"
+BF16_GEMV_V2_FAST = "hy4_bf16_gemv_v2_fast"
 BF16_GEMV_F32_FAST = "hy4_bf16_gemv_f32_fast"
+BF16_GEMM_M8_V2_FAST = "hy4_bf16_gemm_m8_v2_fast"
 BF16_GEMM_M8_F32_FAST = "hy4_bf16_gemm_m8_f32_fast"
 BF16_GEMM_M8_TC_F32_FAST = "hy4_bf16_gemm_m8_tc_f32_fast"
 BF16_GEMV_BIAS_STRIDED_FAST = "hy4_bf16_gemv_bias_strided_fast"
 MOE_INPUT_GEMV_FAST = "hy4_moe_input_gemv_fast"
+MOE_INPUT_SWIGLU_GEMV_FAST = "hy4_moe_input_swiglu_gemv_fast"
 MOE_INPUT_TC_FAST = "hy4_moe_input_tc_fast"
+MOE_INPUT_TC_V2_FAST = "hy4_moe_input_tc_v2_fast"
+MOE_INPUT_TC_SWIGLU_V2_FAST = "hy4_moe_input_tc_swiglu_v2_fast"
 MOE_OUTPUT_ADD_GEMV_FAST = "hy4_moe_output_add_gemv_fast"
+MOE_OUTPUT_ADD_REDUCE_GEMV_FAST = "hy4_moe_output_add_reduce_gemv_fast"
 MOE_OUTPUT_ADD_TC_FAST = "hy4_moe_output_add_tc_fast"
+MOE_OUTPUT_ADD_TC_V2_FAST = "hy4_moe_output_add_tc_v2_fast"
 FP8_GEMV_V2_FAST = "hy4_fp8_gemv_v2_fast"
 IHC_POST_FAST = "hy4_ihc_post_fast"
 ARGMAX_F32_STAGE1 = "hy4_argmax_f32_stage1"
 ARGMAX_F32_STAGE2 = "hy4_argmax_f32_stage2"
+ROUTER_TOP16_FAST = "hy4_router_top16_fast"
+MLA_QA_KVA_GEMV_M1_FAST = "hy4_mla_qa_kva_gemv_m1_fast"
+ROUTER_TOP16_V2_FAST = "hy4_router_top16_v2_fast"
 
 MAX_REGISTERS = 64
 NATIVE_GRID = "(M,B,N)"
@@ -48,6 +58,12 @@ BF16_GEMV_ENTRIES = {
         4,
         0,
         "(ceil(N/4), 1, 1)",
+    ),
+    BF16_GEMV_V2_FAST: (
+        [("x", "*bf16"), ("w", "*bf16"), ("y", "*bf16"), ("n", "i32"), ("k", "i32")],
+        4,
+        0,
+        "(N, 1, 1)",
     ),
     BF16_GEMV_F32_FAST: (
         [("x", "*bf16"), ("w", "*bf16"), ("y", "*fp32"), ("n", "i32"), ("k", "i32")],
@@ -156,6 +172,123 @@ BF16_GEMV_ENTRIES = {
         0,
         "(ceil(N/64), ceil(M/16), 1)",
     ),
+    BF16_GEMM_M8_V2_FAST: (
+        [
+            ("x", "*bf16"),
+            ("w", "*bf16"),
+            ("y", "*bf16"),
+            ("m", "i32"),
+            ("n", "i32"),
+            ("k", "i32"),
+        ],
+        4,
+        0,
+        "(ceil(N/4), ceil(M/8), 1)",
+    ),
+    MOE_INPUT_SWIGLU_GEMV_FAST: (
+        [
+            ("x", "*bf16"),
+            ("w_pre", "*bf16"),
+            ("w_sg", "*bf16"),
+            ("w_su", "*bf16"),
+            ("w_router", "*bf16"),
+            ("pre", "*bf16"),
+            ("sg", "*bf16"),
+            ("su", "*bf16"),
+            ("logits", "*fp32"),
+            ("m", "i32"),
+        ],
+        4,
+        0,
+        "(896, ceil(M/8), 1)",
+    ),
+    MOE_OUTPUT_ADD_TC_V2_FAST: (
+        [
+            ("routed", "*bf16"),
+            ("shared", "*bf16"),
+            ("w_post", "*bf16"),
+            ("w_sdown", "*bf16"),
+            ("joined", "*bf16"),
+            ("m", "i32"),
+        ],
+        4,
+        0,
+        "(384, ceil(M/16), 1)",
+    ),
+    MOE_INPUT_TC_V2_FAST: (
+        [
+            ("x", "*bf16"),
+            ("w_pre", "*bf16"),
+            ("w_sg", "*bf16"),
+            ("w_su", "*bf16"),
+            ("w_router", "*bf16"),
+            ("pre", "*bf16"),
+            ("sg", "*bf16"),
+            ("su", "*bf16"),
+            ("logits", "*fp32"),
+            ("m", "i32"),
+        ],
+        4,
+        0,
+        "(640, ceil(M/16), 1)",
+    ),
+    MOE_INPUT_TC_SWIGLU_V2_FAST: (
+        [
+            ("x", "*bf16"),
+            ("w_pre", "*bf16"),
+            ("w_sg", "*bf16"),
+            ("w_su", "*bf16"),
+            ("w_router", "*bf16"),
+            ("pre", "*bf16"),
+            ("sg", "*bf16"),
+            ("su", "*bf16"),
+            ("logits", "*fp32"),
+            ("m", "i32"),
+        ],
+        4,
+        0,
+        "(448, ceil(M/16), 1)",
+    ),
+    MOE_OUTPUT_ADD_REDUCE_GEMV_FAST: (
+        [
+            ("out_partial", "*fp32"),
+            ("weights", "*fp32"),
+            ("shared", "*bf16"),
+            ("w_post", "*bf16"),
+            ("w_sdown", "*bf16"),
+            ("joined", "*bf16"),
+            ("rows", "i32"),
+        ],
+        4,
+        0,
+        "(768, rows, 1)",
+    ),
+    MLA_QA_KVA_GEMV_M1_FAST: (
+        [
+            ("x", "*bf16"),
+            ("w_qa", "*bf16"),
+            ("w_kva", "*bf16"),
+            ("y_qa", "*bf16"),
+            ("y_kva", "*bf16"),
+            ("n_qa", "i32"),
+            ("n_kva", "i32"),
+            ("k", "i32"),
+        ],
+        4,
+        0,
+        "(ceil((N_qa+N_kva)/4), 1, 1)",
+    ),
+    ROUTER_TOP16_V2_FAST: (
+        [
+            ("logits", "*fp32"),
+            ("bias", "*fp32"),
+            ("ids", "*i32"),
+            ("weights", "*fp32"),
+        ],
+        8,
+        0,
+        "(rows, 1, 1)",
+    ),
 }
 
 FP8_V2_ENTRIES = {
@@ -212,6 +345,17 @@ POST_ARGMAX_ENTRIES = {
             ("tiles", "i32"),
         ],
         8,
+        0,
+        "(rows, 1, 1)",
+    ),
+    ROUTER_TOP16_FAST: (
+        [
+            ("logits", "*fp32"),
+            ("bias", "*fp32"),
+            ("ids", "*i32"),
+            ("weights", "*fp32"),
+        ],
+        4,
         0,
         "(rows, 1, 1)",
     ),
