@@ -274,6 +274,7 @@ fn check_case<'c>(
         &out,
         rows,
         None,
+        None,
         |name, buf, offset, n| {
             values.push((name, readback(stream, buf, offset, n)?));
             Ok(())
@@ -391,9 +392,9 @@ fn check_case<'c>(
     if ids == expected_ids && isolated_ids == expected_ids {
         upload(stream, &ws.pre, &case.bf("pre")?)?;
         moe.gate
-            .run(stream, kernels, &ws, &ws.pre, &ws.gate, rows, TOP, None)?;
+            .run(stream, kernels, &ws, &ws.pre, &ws.gate, rows, TOP, rows * TOP, 8, None, None)?;
         moe.up
-            .run(stream, kernels, &ws, &ws.pre, &ws.up, rows, TOP, None)?;
+            .run(stream, kernels, &ws, &ws.pre, &ws.up, rows, TOP, rows * TOP, 8, None, None)?;
         case.check_buffer(stream, "eager_operands", "routed_gate", &ws.gate)?;
         case.check_buffer(stream, "eager_operands", "routed_up", &ws.up)?;
         upload(stream, &ws.gate, &case.bf("routed_gate")?)?;
@@ -402,7 +403,7 @@ fn check_case<'c>(
         case.check_buffer(stream, "eager_operands", "routed_act", &ws.gate)?;
         upload(stream, &ws.gate, &case.bf("routed_act")?)?;
         moe.down
-            .run(stream, kernels, &ws, &ws.gate, &ws.up, rows * TOP, 1, None)?;
+            .run(stream, kernels, &ws, &ws.gate, &ws.up, rows * TOP, 1, rows * TOP, 8, None, None)?;
         case.check_buffer(stream, "eager_operands", "routed_down", &ws.up)?;
     }
     upload(stream, &ws.up, &case.bf("routed_down")?)?;

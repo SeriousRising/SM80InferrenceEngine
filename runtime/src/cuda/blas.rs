@@ -573,6 +573,7 @@ impl<'ctx> Blas<'ctx> {
                 stride_w,
                 stride_x,
                 stride_y,
+                transpose_w: true,
             },
             false,
         )
@@ -613,6 +614,49 @@ impl<'ctx> Blas<'ctx> {
                 stride_w,
                 stride_x,
                 stride_y,
+                transpose_w: true,
+            },
+            false,
+        )
+    }
+
+    /// Row-major `Y[b, m, n] = X[b, m, k] @ W[b, k, n]` (non-transposed weight).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_nn_strided_batched(
+        &self,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        x_offset: usize,
+        w_offset: usize,
+        y_offset: usize,
+        m: u32,
+        n: u32,
+        k: u32,
+        batch_count: u32,
+        stride_w: i64,
+        stride_x: i64,
+        stride_y: i64,
+    ) -> Result<()> {
+        self.gemm_strided_batched(
+            stream,
+            workspace,
+            x,
+            w,
+            y,
+            [x_offset, w_offset, y_offset],
+            BatchedShape {
+                m,
+                n,
+                k,
+                output_ld: n,
+                batch_count,
+                stride_w,
+                stride_x,
+                stride_y,
+                transpose_w: false,
             },
             false,
         )
@@ -658,6 +702,7 @@ impl<'ctx> Blas<'ctx> {
                 stride_w: 0,
                 stride_x: 0,
                 stride_y: 0,
+                transpose_w: true,
             },
             false,
         )
@@ -686,6 +731,7 @@ impl<'ctx> Blas<'ctx> {
                 stride_w,
                 stride_x,
                 stride_y,
+                transpose_w: true,
             },
             true,
         )
@@ -726,6 +772,7 @@ impl<'ctx> Blas<'ctx> {
                 stride_w,
                 stride_x,
                 stride_y,
+                transpose_w: true,
             },
             true,
         )
@@ -837,15 +884,20 @@ impl<'ctx> Blas<'ctx> {
             shape.k,
             size_of::<u16>(),
         )?;
+        let (w_rows, w_cols, w_ld) = if shape.transpose_w {
+            (shape.n, shape.k, shape.k)
+        } else {
+            (shape.k, shape.n, shape.n)
+        };
         let w_bytes = strided_bytes(
             "batched GEMM weight",
             w.len(),
             w.raw_address(),
             w_offset,
             shape.stride_w,
-            shape.n,
-            shape.k,
-            shape.k,
+            w_rows,
+            w_cols,
+            w_ld,
             size_of::<u16>(),
         )?;
         let y_bytes = strided_bytes(

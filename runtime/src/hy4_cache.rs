@@ -1439,6 +1439,13 @@ impl TargetPlan<'_> {
     /// chooses the accepted row, including when another ticket runs first. A dense
     /// shortcut must still produce the group list for each of these five target layers.
     pub fn write_selection(&self, layer: usize) -> Option<Span> {
+        self.write_selection_at(layer, 0)
+    }
+
+    /// Variant of [`Self::write_selection`] that places non-DFly shared `IndexSelection`
+    /// scratch at `scratch_row_offset` so fused multi-request batches keep per-slot group
+    /// selections disjoint across all slots before absorbed MLA consumes them.
+    pub fn write_selection_at(&self, layer: usize, scratch_row_offset: usize) -> Option<Span> {
         let l = self.layout().layer(layer)?;
         if !l.indexed {
             return None;
@@ -1446,8 +1453,14 @@ impl TargetPlan<'_> {
         if let Some(draft) = l.draft {
             self.stage(l, StageSelection, draft, 0, self.rows.len())
         } else {
-            self.layout()
-                .span(l.rank, IndexSelection, 0, 0, 0, self.rows.len())
+            self.layout().span(
+                l.rank,
+                IndexSelection,
+                0,
+                0,
+                scratch_row_offset,
+                self.rows.len(),
+            )
         }
     }
     /// Final target HyperHead and RMSNorm output, BF16 `[rows, 3072]`. The last

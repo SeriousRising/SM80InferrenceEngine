@@ -4,7 +4,7 @@
 use super::RankDevice;
 #[cfg(test)]
 mod q1_tests;
-use crate::cuda::{CudaError, DeviceBuffer, KernelArg};
+use crate::cuda::{CudaError, DeviceBuffer, KernelArg, PinnedBuffer};
 use crate::executor::hy4::{PHASE_PAIRS, RopePhaseCache};
 use crate::hy4_cache::{
     Buffer, GROUP, INDEX_BYTES, IndexedPages, KV_BYTES, PAGE, SELECTED_GROUPS, Slot, Span,
@@ -133,6 +133,7 @@ pub(super) fn visible_tokens(indexed: bool, position: usize) -> usize {
 pub(super) struct Attention<'ctx> {
     max_rows: usize,
     page_table: Vec<Option<(Slot, usize)>>,
+    page_ids_host: Vec<PinnedBuffer<'ctx, u8>>,
     q: DeviceBuffer<'ctx, u16>,
     scratch: DeviceBuffer<'ctx, u16>,
     residual: DeviceBuffer<'ctx, u16>,
@@ -191,20 +192,44 @@ impl<'ctx> Attention<'ctx> {
         self.phase_cache.as_ref().is_none_or(|cache| (absolute as usize) < cache.positions)
     }
 
+    #[cfg(test)]
     pub(super) fn workspace_bytes(max_rows: usize) -> Result<usize, String> {
+        Self::workspace_bytes_for(max_rows, false)
+    }
+
+    pub(super) fn workspace_bytes_for(max_rows: usize, fast: bool) -> Result<usize, String> {
         if max_rows == 0 || max_rows > 1_048_576 {
             return Err("invalid attention chunk length".into());
         }
+        let expanded_elems = if fast {
+            (MAX_VISIBLE * 32 * EXPANDED).max(2 * 64 * max_rows.min(512) * 512)
+        } else {
+            MAX_VISIBLE * 32 * EXPANDED
+        };
         let per_row = 2 * (2 * MAX_HEAD_WIDTH + Q_RANK) + 2 * 32 * 4;
-        let fixed = MAX_VISIBLE * (PACKED + 32 * EXPANDED) * 2 + 64 * 4;
+        let fixed = (MAX_VISIBLE * PACKED + expanded_elems) * 2 + 64 * 4;
         max_rows
             .checked_mul(per_row)
             .and_then(|n| n.checked_add(fixed))
             .ok_or_else(|| "attention workspace overflow".into())
     }
 
+    #[cfg(test)]
     pub(super) fn new(dev: &RankDevice<'ctx>, max_rows: usize) -> Result<Self, String> {
-        Self::workspace_bytes(max_rows)?;
+        Self::new_for(dev, max_rows, false)
+    }
+
+    pub(super) fn new_for(
+        dev: &RankDevice<'ctx>,
+        max_rows: usize,
+        fast: bool,
+    ) -> Result<Self, String> {
+        Self::workspace_bytes_for(max_rows, fast)?;
+        let expanded_elems = if fast {
+            (MAX_VISIBLE * 32 * EXPANDED).max(2 * 64 * max_rows.min(512) * 512)
+        } else {
+            MAX_VISIBLE * 32 * EXPANDED
+        };
         let inv = dev.ctx.allocate::<f32>(64).map_err(cuda)?;
         let mut host = dev.ctx.allocate_pinned::<f32>(64).map_err(cuda)?;
         host.as_mut_slice()
@@ -214,9 +239,15 @@ impl<'ctx> Attention<'ctx> {
             dev.stream.copy_from_host(&host, &inv)
         })
         .map_err(cuda)?;
+        let page_bytes = dev.layout.context().div_ceil(PAGE).max(1) * 4;
+        let slots = dev.layout.slots();
+        let page_ids_host = (0..slots)
+            .map(|_| dev.ctx.allocate_pinned::<u8>(page_bytes).map_err(cuda))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             max_rows,
-            page_table: vec![None; dev.layout.slots()],
+            page_table: vec![None; slots],
+            page_ids_host,
             inv,
             q: dev.ctx.allocate(max_rows * MAX_HEAD_WIDTH).map_err(cuda)?,
             scratch: dev.ctx.allocate(max_rows * MAX_HEAD_WIDTH).map_err(cuda)?,
@@ -227,10 +258,7 @@ impl<'ctx> Attention<'ctx> {
             #[cfg(test)]
             reference_phases: None,
             gathered: dev.ctx.allocate(MAX_VISIBLE * PACKED).map_err(cuda)?,
-            expanded: dev
-                .ctx
-                .allocate(MAX_VISIBLE * 32 * EXPANDED)
-                .map_err(cuda)?,
+            expanded: dev.ctx.allocate(expanded_elems).map_err(cuda)?,
         })
     }
 
@@ -359,10 +387,11 @@ impl<'ctx> Attention<'ctx> {
             plan.past()
                 .page_ids(first, &mut ids)
                 .map_err(|e| e.to_string())?;
-            let mut host = dev.ctx.allocate_pinned::<u8>(count * 4).map_err(cuda)?;
-            for (dst, id) in host
-                .as_mut_slice()
-                .map_err(cuda)?
+            let byte_offset = first * 4;
+            let byte_len = count * 4;
+            let host_buf = &mut self.page_ids_host[slot.index()];
+            let host_slice = host_buf.as_mut_slice().map_err(cuda)?;
+            for (dst, id) in host_slice[byte_offset..byte_offset + byte_len]
                 .chunks_exact_mut(4)
                 .zip(ids)
             {
@@ -370,11 +399,11 @@ impl<'ctx> Attention<'ctx> {
             }
             dev.stream
                 .copy_from_host_subrange_async(
-                    &host,
-                    0,
+                    host_buf,
+                    byte_offset,
                     &dev.cache,
-                    span.offset as usize + first * 4,
-                    count * 4,
+                    span.offset as usize + byte_offset,
+                    byte_len,
                 )
                 .map_err(cuda)?;
         }
@@ -395,6 +424,7 @@ impl<'ctx> Attention<'ctx> {
         tiled: bool,
         direct_q1: bool,
         query_phases: &PhaseRows<'ctx>,
+        selection_row_offset: usize,
     ) -> Result<Span, String> {
         let rows = plan.rows().len();
         let past = plan.past().len();
@@ -453,39 +483,87 @@ impl<'ctx> Attention<'ctx> {
                 GROUP as i32,
                 complete,
             )?;
-            dev.launch(
-                if dev.fidelity() {
-                    "hy4_fidelity_index_pool"
-                } else {
-                    "hy4_index_pool"
-                },
-                [complete as u32, 1, 1],
-                &[
-                    dev.cache_arg(
-                        plan.pool_input(layer)
-                            .ok_or("missing completed token keys")?,
-                    )?,
-                    dev.f32(&index("key_value_projection.weight"), &[128, 128])?
-                        .as_arg(),
-                    dev.f32(&index("key_gate_projection.weight"), &[128, 128])?
-                        .as_arg(),
-                    dev.f32(&index("intra_group_ape"), &[4, 128])?.as_arg(),
-                    dev.f32(&index("key_norm.weight"), &[128])?.as_arg(),
+            let keys_arg = dev.cache_arg(
+                plan.pool_input(layer)
+                    .ok_or("missing completed token keys")?,
+            )?;
+            let w_val_arg = dev.f32(&index("key_value_projection.weight"), &[128, 128])?.as_arg();
+            let w_gate_arg = dev.f32(&index("key_gate_projection.weight"), &[128, 128])?.as_arg();
+            let ape_arg = dev.f32(&index("intra_group_ape"), &[4, 128])?.as_arg();
+            let norm_arg = dev.f32(&index("key_norm.weight"), &[128])?.as_arg();
+            let dest_arg = dev.cache_arg(dest)?;
+            if !dev.fidelity()
+                && let Some(fast) = &dev.fast_decode
+            {
+                fast.index_pool_fast(
+                    &dev.stream,
+                    keys_arg,
+                    w_val_arg,
+                    w_gate_arg,
+                    ape_arg,
+                    norm_arg,
                     phases[0].as_arg(),
                     phases[1].as_arg(),
-                    dev.cache_arg(dest)?,
-                    1e-5f32.into(),
-                ],
-            )?;
+                    dest_arg,
+                    complete,
+                    1e-5f32,
+                )?;
+            } else {
+                dev.launch(
+                    if dev.fidelity() {
+                        "hy4_fidelity_index_pool"
+                    } else {
+                        "hy4_index_pool"
+                    },
+                    [complete as u32, 1, 1],
+                    &[
+                        keys_arg,
+                        w_val_arg,
+                        w_gate_arg,
+                        ape_arg,
+                        norm_arg,
+                        phases[0].as_arg(),
+                        phases[1].as_arg(),
+                        dest_arg,
+                        1e-5f32.into(),
+                    ],
+                )?;
+            }
         }
         let selected = plan
-            .write_selection(layer)
+            .write_selection_at(layer, selection_row_offset)
             .ok_or("missing staged selection")?;
         let scores = if do_score {
             let span = plan
                 .index_scores(layer)
                 .ok_or("missing index score scratch")?;
-            if tiled {
+            if !dev.fidelity()
+                && !direct_q1
+                && rows >= 2
+                && let Some(fast) = &dev.fast_decode
+                && fast.has_fast_prefill()
+            {
+                let stride = i32::try_from(physical.pooled_stride / INDEX_BYTES as u64)
+                    .map_err(|_| "invalid pooled page stride")?;
+                let fresh = match new {
+                    Some(s) => dev.cache_arg(s)?,
+                    None => 0u64.into(),
+                };
+                fast.prefill_index_scores_tc(
+                    &dev.stream,
+                    self.scratch.as_arg(),
+                    self.residual.as_arg(),
+                    dev.cache_arg(physical.pooled)?,
+                    dev.cache_arg(pages)?,
+                    fresh,
+                    dev.cache_arg(span)?,
+                    past,
+                    total_groups,
+                    stride,
+                    0,
+                    rows,
+                )?;
+            } else if tiled {
                 super::prefill::index_scores(
                     dev,
                     plan,
@@ -527,43 +605,76 @@ impl<'ctx> Attention<'ctx> {
                         continue;
                     }
                     let [query, head_weights, pooled, page_ids, fresh, destination] = operands;
-                    dev.launch(
-                        if dev.fidelity() {
-                            "hy4_fidelity_index_scores"
-                        } else {
-                            "hy4_index_scores_paged"
-                        },
-                        [total_groups.div_ceil(4) as u32, count as u32, 1],
-                        &[
+                    if !dev.fidelity()
+                        && let Some(fast) = &dev.fast_decode
+                    {
+                        fast.index_scores_paged(
+                            &dev.stream,
                             query,
                             head_weights,
                             pooled,
                             page_ids,
                             fresh,
                             destination,
-                            (past as i32).into(),
-                            (total_groups as i32).into(),
-                            stride.into(),
-                            (start as i32).into(),
-                        ],
-                    )?;
+                            past,
+                            total_groups,
+                            stride,
+                            start,
+                            count,
+                        )?;
+                    } else {
+                        dev.launch(
+                            if dev.fidelity() {
+                                "hy4_fidelity_index_scores"
+                            } else {
+                                "hy4_index_scores_paged"
+                            },
+                            [total_groups.div_ceil(4) as u32, count as u32, 1],
+                            &[
+                                query,
+                                head_weights,
+                                pooled,
+                                page_ids,
+                                fresh,
+                                destination,
+                                (past as i32).into(),
+                                (total_groups as i32).into(),
+                                stride.into(),
+                                (start as i32).into(),
+                            ],
+                        )?;
+                    }
                 }
             }
             dev.cache_arg(span)?
         } else {
             0u64.into()
         };
-        dev.launch(
-            "hy4_index_select",
-            grid,
-            &[
+        if !dev.fidelity()
+            && let Some(fast) = &dev.fast_decode
+        {
+            fast.index_select(
+                &dev.stream,
                 scores,
                 dev.cache_arg(selected)?,
-                (past as i32).into(),
-                (total_groups as i32).into(),
-                (SELECTED_GROUPS as i32).into(),
-            ],
-        )?;
+                past,
+                total_groups,
+                SELECTED_GROUPS,
+                rows,
+            )?;
+        } else {
+            dev.launch(
+                "hy4_index_select",
+                grid,
+                &[
+                    scores,
+                    dev.cache_arg(selected)?,
+                    (past as i32).into(),
+                    (total_groups as i32).into(),
+                    (SELECTED_GROUPS as i32).into(),
+                ],
+            )?;
+        }
         Ok(selected)
     }
 
@@ -648,8 +759,19 @@ impl<'ctx> Attention<'ctx> {
         )?;
         let (history, stride, pages, selected) = if let Some(physical) = layer_pages {
             let ids = self.page_ids(dev, plan)?;
-            let group_ids =
-                self.index(dev, layer, physical, plan, x, &name, ids, tiled, direct_q1, &query_phases)?;
+            let group_ids = self.index(
+                dev,
+                layer,
+                physical,
+                plan,
+                x,
+                &name,
+                ids,
+                tiled,
+                direct_q1,
+                &query_phases,
+                0,
+            )?;
             let stride = i32::try_from(physical.kv_stride / KV_BYTES as u64)
                 .map_err(|_| "invalid KV page stride")?;
             (physical.kv, stride, Some(ids), Some(group_ids))
@@ -670,7 +792,72 @@ impl<'ctx> Attention<'ctx> {
             &[heads * EXPANDED, 512],
         )?;
         let sinks = dev.f32(&format!("{name}.learnable_sink_param"), &[heads])?;
-        if tiled && dev.reuse_kv_prefill() && !plan.is_verification() {
+        if !dev.fidelity()
+            && rows <= super::fast_decode::ABSORB_MAX_ROWS
+            && let Some(fast) = &dev.fast_decode
+        {
+            let pages_arg: KernelArg<'ctx, '_> = match pages {
+                Some(p) => dev.cache_arg(p)?,
+                None => 0u64.into(),
+            };
+            let groups_arg: KernelArg<'ctx, '_> = match selected {
+                Some(s) => dev.cache_arg(s)?,
+                None => 0u64.into(),
+            };
+            fast.absorbed_mla(
+                &dev.stream,
+                &self.q,
+                kv_b,
+                dev.cache_arg(history)?,
+                pages_arg,
+                dev.cache_arg(staged)?,
+                groups_arg,
+                sinks,
+                &self.scratch,
+                &self.q,
+                rows,
+                heads,
+                past,
+                if indexed { 0 } else { WINDOW },
+                if indexed { SELECTED_GROUPS } else { 0 },
+                stride,
+            )?;
+        } else if !dev.fidelity()
+            && !independent_q1
+            && let Some(fast) = &dev.fast_decode
+            && fast.has_fast_prefill()
+            && 2 * heads * rows * 512 <= self.expanded.len()
+        {
+            let pages_arg: KernelArg<'ctx, '_> = match pages {
+                Some(p) => dev.cache_arg(p)?,
+                None => 0u64.into(),
+            };
+            let groups_arg: KernelArg<'ctx, '_> = match selected {
+                Some(s) => dev.cache_arg(s)?,
+                None => 0u64.into(),
+            };
+            fast.prefill_mla_tc(
+                &dev.stream,
+                &dev.blas,
+                &dev.workspace,
+                &self.expanded,
+                &self.q,
+                kv_b,
+                dev.cache_arg(history)?,
+                pages_arg,
+                dev.cache_arg(staged)?,
+                groups_arg,
+                sinks,
+                &self.scratch,
+                &self.q,
+                rows,
+                heads,
+                past,
+                if indexed { 0 } else { WINDOW },
+                if indexed { SELECTED_GROUPS } else { 0 },
+                stride,
+            )?;
+        } else if tiled && dev.reuse_kv_prefill() && !plan.is_verification() {
             super::reuse_prefill::attention(
                 dev, plan, layer, &self.q, &self.scratch, kv_b, sinks, pages.zip(selected),
                 &self.gathered, &self.expanded,
@@ -817,6 +1004,252 @@ impl<'ctx> Attention<'ctx> {
             &format!("{name}.o_proj"),
             &self.q,
             out,
+            3072,
+            heads * WIDTH,
+        )
+    }
+
+    /// Fused multi-request attention: shares `q_a_proj`, `q_b_proj`, `kv_a_proj`, `linear_gate`,
+    /// and `o_proj` weight reads once across all `plans`, looping only the per-slot RoPE, KV
+    /// staging, DSA indexer, and absorbed MLA attention core.
+    pub(super) fn forward_batch(
+        &mut self,
+        dev: &RankDevice<'ctx>,
+        layer: usize,
+        plans: &[&TargetPlan<'_>],
+        x: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), String> {
+        let fast = dev
+            .fast_decode
+            .as_ref()
+            .filter(|_| !dev.fidelity() && !dev.independent_q1())
+            .ok_or("batched Hy4 attention requires fast-decode mode")?;
+        if plans.is_empty() {
+            return Err("invalid batched Hy4 attention tensor or ticket capacity".into());
+        }
+        let total_rows: usize = plans.iter().map(|p| p.rows().len()).sum();
+        let layer_pages = plans[0].layout().indexed_pages(layer);
+        let indexed = layer_pages.is_some();
+        let heads = if indexed { 32 } else { 64 };
+        if total_rows == 0
+            || total_rows > self.max_rows
+            || x.len() < total_rows * 3072
+            || out.len() < total_rows * 3072
+            || plans.iter().any(|p| {
+                p.rows().is_empty()
+                    || p.rows().len() > super::fast_decode::ABSORB_MAX_ROWS
+                    || p.layout() != &dev.layout
+            })
+        {
+            return Err("invalid batched Hy4 attention tensor or ticket capacity".into());
+        }
+        let name = format!("model.layers.{layer}.self_attn");
+        // 1. Shared Q_a, Q_a norm, Q_b, and KV_a across all slots.
+        dev.linear_rows(&format!("{name}.q_a_proj"), x, &self.scratch, total_rows, Q_RANK, 3072)?;
+        dev.norm(
+            &format!("{name}.q_a_layernorm.weight"),
+            &self.scratch,
+            &self.residual,
+            total_rows,
+            Q_RANK,
+        )?;
+        dev.linear_rows(
+            &format!("{name}.q_b_proj"),
+            &self.residual,
+            &self.q,
+            total_rows,
+            heads * WIDTH,
+            Q_RANK,
+        )?;
+        if indexed {
+            // Preserve normalized q_a across per-slot DSA indexing (which reuses self.residual).
+            dev.stream
+                .copy_device_range(&self.residual, 0, &self.expanded, 0, total_rows * Q_RANK)
+                .map_err(cuda)?;
+        }
+        dev.linear_rows(
+            &format!("{name}.kv_a_proj_with_mqa"),
+            x,
+            &self.scratch,
+            total_rows,
+            PACKED,
+            3072,
+        )?;
+
+        // 2. Per-slot RoPE + KV staging (reads self.scratch[off * PACKED..]).
+        let kv_norm = dev.bf16(&format!("{name}.kv_a_layernorm.weight"), &[512])?;
+        let mut off = 0usize;
+        for plan in plans {
+            let r = plan.rows().len();
+            let staged = plan.write_kv(layer).ok_or("invalid attention layer")?;
+            let q_view = self
+                .q
+                .view(off * heads * WIDTH, r * heads * WIDTH)
+                .map_err(cuda)?;
+            let query_phases = self.phases(dev, indexed, plan.rows()[0].position.absolute, 1, r)?;
+            self.rotate(dev, &q_view, r, heads, WIDTH as i32, &query_phases)?;
+            dev.launch(
+                "hy4_mla_prepare_kv",
+                [r as u32, 1, 1],
+                &[
+                    self.scratch.as_arg_at(off * PACKED).map_err(cuda)?,
+                    kv_norm.as_arg(),
+                    query_phases[0].as_arg(),
+                    query_phases[1].as_arg(),
+                    dev.cache_arg(staged)?,
+                    1e-5f32.into(),
+                ],
+            )?;
+            off += r;
+        }
+
+        // 3. Per-slot DSA indexer (if indexed layer; restores q_a slice from self.expanded).
+        let mut slot_meta = Vec::with_capacity(plans.len());
+        if let Some(physical) = layer_pages {
+            let stride = i32::try_from(physical.kv_stride / KV_BYTES as u64)
+                .map_err(|_| "invalid KV page stride")?;
+            let mut off = 0usize;
+            for plan in plans {
+                let r = plan.rows().len();
+                let ids = self.page_ids(dev, plan)?;
+                let x_view = x.view(off * 3072, r * 3072).map_err(cuda)?;
+                let query_phases =
+                    self.phases(dev, true, plan.rows()[0].position.absolute, 1, r)?;
+                dev.stream
+                    .copy_device_range(&self.expanded, off * Q_RANK, &self.residual, 0, r * Q_RANK)
+                    .map_err(cuda)?;
+                let group_ids = self.index(
+                    dev,
+                    layer,
+                    physical,
+                    plan,
+                    &x_view,
+                    &name,
+                    ids,
+                    false,
+                    false,
+                    &query_phases,
+                    off,
+                )?;
+                slot_meta.push((physical.kv, stride, Some(ids), Some(group_ids)));
+                off += r;
+            }
+        } else {
+            for plan in plans {
+                let ring = plan.past().swa_ring(layer).ok_or("missing SWA ring")?;
+                slot_meta.push((ring, 0, None, None));
+            }
+        }
+
+        // 4. Shared linear_gate across all slots into self.scratch.
+        dev.linear_rows(
+            &format!("{name}.linear_gate"),
+            x,
+            &self.scratch,
+            total_rows,
+            heads * WIDTH,
+            3072,
+        )?;
+
+        // 5. Hoisted absorb_q + per-slot absorbed MLA core + hoisted project_v_gated.
+        // Hoisting absorb_q and project_v_gated out of the per-slot loop reads W_UK and W_UV
+        // once across all slots in L2 instead of B times from HBM.
+        let kv_b = dev.bf16(&format!("{name}.kv_b_proj.weight"), &[heads * EXPANDED, 512])?;
+        let sinks = dev.f32(&format!("{name}.learnable_sink_param"), &[heads])?;
+        if total_rows <= super::fast_decode::BATCH_ABSORB_MAX_ROWS {
+            let q_all = self.q.view(0, total_rows * heads * WIDTH).map_err(cuda)?;
+            let gate_all = self
+                .scratch
+                .view(0, total_rows * heads * WIDTH)
+                .map_err(cuda)?;
+            fast.absorb_q(&dev.stream, &q_all, kv_b, total_rows, heads)?;
+            let mut off = 0usize;
+            for (plan, (history, stride, pages, selected)) in plans.iter().zip(slot_meta) {
+                let r = plan.rows().len();
+                let past = plan.past().len();
+                let staged = plan.write_kv(layer).ok_or("invalid attention layer")?;
+                let q_view = self
+                    .q
+                    .view(off * heads * WIDTH, r * heads * WIDTH)
+                    .map_err(cuda)?;
+                let pages_arg: KernelArg<'ctx, '_> = match pages {
+                    Some(p) => dev.cache_arg(p)?,
+                    None => 0u64.into(),
+                };
+                let groups_arg: KernelArg<'ctx, '_> = match selected {
+                    Some(s) => dev.cache_arg(s)?,
+                    None => 0u64.into(),
+                };
+                fast.absorbed_mla_core_at(
+                    &dev.stream,
+                    &q_view,
+                    off,
+                    dev.cache_arg(history)?,
+                    pages_arg,
+                    dev.cache_arg(staged)?,
+                    groups_arg,
+                    sinks,
+                    r,
+                    heads,
+                    past,
+                    if indexed { 0 } else { WINDOW },
+                    if indexed { SELECTED_GROUPS } else { 0 },
+                    stride,
+                )?;
+                off += r;
+            }
+            fast.project_v_gated(&dev.stream, kv_b, &gate_all, &q_all, total_rows, heads)?;
+        } else {
+            let mut off = 0usize;
+            for (plan, (history, stride, pages, selected)) in plans.iter().zip(slot_meta) {
+                let r = plan.rows().len();
+                let past = plan.past().len();
+                let staged = plan.write_kv(layer).ok_or("invalid attention layer")?;
+                let q_view = self
+                    .q
+                    .view(off * heads * WIDTH, r * heads * WIDTH)
+                    .map_err(cuda)?;
+                let gate_view = self
+                    .scratch
+                    .view(off * heads * WIDTH, r * heads * WIDTH)
+                    .map_err(cuda)?;
+                let pages_arg: KernelArg<'ctx, '_> = match pages {
+                    Some(p) => dev.cache_arg(p)?,
+                    None => 0u64.into(),
+                };
+                let groups_arg: KernelArg<'ctx, '_> = match selected {
+                    Some(s) => dev.cache_arg(s)?,
+                    None => 0u64.into(),
+                };
+                fast.absorbed_mla(
+                    &dev.stream,
+                    &q_view,
+                    kv_b,
+                    dev.cache_arg(history)?,
+                    pages_arg,
+                    dev.cache_arg(staged)?,
+                    groups_arg,
+                    sinks,
+                    &gate_view,
+                    &q_view,
+                    r,
+                    heads,
+                    past,
+                    if indexed { 0 } else { WINDOW },
+                    if indexed { SELECTED_GROUPS } else { 0 },
+                    stride,
+                )?;
+                off += r;
+            }
+        }
+
+        // 6. Shared o_proj across all slots.
+        dev.linear_rows(
+            &format!("{name}.o_proj"),
+            &self.q,
+            out,
+            total_rows,
             3072,
             heads * WIDTH,
         )

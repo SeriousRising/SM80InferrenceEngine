@@ -39,7 +39,7 @@ fn resident_upload_with_startup_trace_preserves_driver_calls_and_rejects_bad_sha
         assert_eq!(
             calls
                 .iter()
-                .filter(|&&c| c == Operation::StreamSynchronize)
+                .filter(|&&c| c == Operation::EventSynchronize)
                 .count(),
             2
         );

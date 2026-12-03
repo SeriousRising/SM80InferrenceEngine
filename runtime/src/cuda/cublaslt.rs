@@ -173,6 +173,7 @@ pub(crate) struct BatchedShape {
     pub(crate) stride_w: i64,
     pub(crate) stride_x: i64,
     pub(crate) stride_y: i64,
+    pub(crate) transpose_w: bool,
 }
 
 impl BatchedShape {
@@ -635,6 +636,7 @@ impl CublasLt {
                 shape.k,
                 shape.output_ld,
                 output_type,
+                shape.transpose_w,
             )?;
             for (layout, stride) in [
                 (plan.weight, shape.stride_w),
@@ -688,7 +690,7 @@ impl CublasLt {
     ) -> Result<Plan> {
         let mut plan = Plan::EMPTY;
         let result = self
-            .init_descriptors_with_output_type(&mut plan, m, n, k, n, output_type)
+            .init_descriptors_with_output_type(&mut plan, m, n, k, n, output_type, true)
             .and_then(|()| self.select_plan(&mut plan, handle, workspace_limit, false));
         if let Err(error) = result {
             let _ = self.destroy_plan(&plan);
@@ -799,9 +801,10 @@ impl CublasLt {
     }
 
     fn init_descriptors(&self, plan: &mut Plan, m: u32, n: u32, k: u32) -> Result<()> {
-        self.init_descriptors_with_output_type(plan, m, n, k, n, R_16BF)
+        self.init_descriptors_with_output_type(plan, m, n, k, n, R_16BF, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn init_descriptors_with_output_type(
         &self,
         plan: &mut Plan,
@@ -810,6 +813,7 @@ impl CublasLt {
         k: u32,
         output_ld: u32,
         output_type: c_int,
+        transpose_w: bool,
     ) -> Result<()> {
         let (m, n, k) = (u64::from(m), u64::from(n), u64::from(k));
         // SAFETY: output pointer is valid; enum values match cublasLt.h.
@@ -817,7 +821,8 @@ impl CublasLt {
             unsafe { (self.api.desc_create)(&mut plan.desc, COMPUTE_32F, R_32F) },
             "cublasLtMatmulDescCreate",
         )?;
-        for (attribute, value) in [(DESC_TRANSA, OP_T), (DESC_TRANSB, OP_N)] {
+        let trans_a = if transpose_w { OP_T } else { OP_N };
+        for (attribute, value) in [(DESC_TRANSA, trans_a), (DESC_TRANSB, OP_N)] {
             // SAFETY: desc is live; value is an int32 cublasOperation_t of the declared size.
             self.check(
                 unsafe {
@@ -831,8 +836,9 @@ impl CublasLt {
                 "cublasLtMatmulDescSetAttribute",
             )?;
         }
+        let (w_rows, w_cols, w_ld) = if transpose_w { (k, n, k) } else { (n, k, n) };
         for (layout, data_type, rows, cols, ld) in [
-            (&mut plan.weight, R_16BF, k, n, k),
+            (&mut plan.weight, R_16BF, w_rows, w_cols, w_ld),
             (&mut plan.input, R_16BF, k, m, k),
             (&mut plan.output, output_type, n, m, u64::from(output_ld)),
         ] {
@@ -908,7 +914,7 @@ impl CublasLt {
         workspace_limit: usize,
         max_candidates: usize,
     ) -> Result<Vec<Candidate>> {
-        self.init_descriptors_with_output_type(plan, m, n, k, n, output_type)?;
+        self.init_descriptors_with_output_type(plan, m, n, k, n, output_type, true)?;
         let mut preference = ptr::null_mut();
         // SAFETY: output pointer is valid.
         self.check(

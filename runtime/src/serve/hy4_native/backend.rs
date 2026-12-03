@@ -6,7 +6,7 @@ use super::nvtx::{Phase, Profiling, RankRanges};
 use super::trace::{PrefillForward, PrefillPair, RequestTrace, Trace, group_id};
 use crate::executor::generate::MtpDraftStop;
 use crate::executor::hy4::{EOS, VOCAB};
-use crate::executor::hy4_resident::{HeadRows, PairedForward, PrefillHandoff};
+use crate::executor::hy4_resident::{BatchHeadOut, HeadRows, PairedForward, PrefillHandoff};
 use crate::executor::mtp::{ForcedRows, forced_rows_of};
 use crate::executor::sample::{Sampling, SlotSampler};
 use crate::hy4_cache::{
@@ -29,6 +29,52 @@ pub(super) trait Target: CacheIo {
         independent_q1: bool,
         enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<Vec<f32>, String>;
+    fn forward_argmax<G>(
+        &mut self,
+        _plan: &TargetPlan<'_>,
+        _head: HeadRows,
+        _enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<Option<Vec<i32>>, String> {
+        Ok(None)
+    }
+    fn supports_fast_batch(&self) -> bool {
+        false
+    }
+    fn forward_batch(
+        &mut self,
+        _plans: &[&TargetPlan<'_>],
+        _greedy_argmax: bool,
+    ) -> Result<BatchHeadOut, String> {
+        Err("batched forward unsupported on this target".into())
+    }
+    fn forward_batch_pair(
+        &mut self,
+        _group_a: &[&TargetPlan<'_>],
+        _group_b: &[&TargetPlan<'_>],
+        _greedy_a: bool,
+        _greedy_b: bool,
+    ) -> Result<[BatchHeadOut; 2], String> {
+        Err("paired batched forward unsupported on this target".into())
+    }
+    fn prefill_rank0_async(&mut self, _plan: &TargetPlan<'_>) -> Result<(), String> {
+        Err("overlapped prefill unsupported on this target".into())
+    }
+    fn prefill_handoff_finish(&mut self, _rows: usize) -> Result<(), String> {
+        Err("overlapped prefill unsupported on this target".into())
+    }
+    fn prefill_rank1_async(&mut self, _plan: &TargetPlan<'_>) -> Result<(), String> {
+        Err("overlapped prefill unsupported on this target".into())
+    }
+    fn prefill_rank1_drain(
+        &mut self,
+        _plan: &TargetPlan<'_>,
+        _head: HeadRows,
+    ) -> Result<Vec<f32>, String> {
+        Err("overlapped prefill unsupported on this target".into())
+    }
+    fn drain_streams(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn forward_prefill<G>(
         &mut self,
         plan: &TargetPlan<'_>,
@@ -141,6 +187,18 @@ impl<W: RankRanges> PrefillTicket<'_, W> {
     }
 }
 
+enum StagedPrefill {
+    Rank0 {
+        slot: Slot,
+        ticket: Ticket,
+        past: usize,
+        rows: usize,
+        next: Option<i64>,
+        want_drafts: bool,
+    },
+    Ready(Vec<BatchPrefillOutcome>),
+}
+
 pub(super) struct Backend<T, P = ()> {
     target: T,
     cache: CacheStore,
@@ -154,6 +212,7 @@ pub(super) struct Backend<T, P = ()> {
     verification: VerificationPolicy,
     commit_attempts: u64,
     poisoned: bool,
+    staged_prefill: Option<StagedPrefill>,
 }
 
 fn internal(error: impl std::fmt::Display) -> ApiError {
@@ -206,6 +265,7 @@ impl<T: Target, P: Profiling> Backend<T, P> {
             verification,
             commit_attempts: 0,
             poisoned: false,
+            staged_prefill: None,
         }
     }
 
@@ -813,6 +873,183 @@ impl<T: Target, P: Profiling> BatchBackend for Backend<T, P> {
             }
             Ok(outcomes)
         })
+    }
+    fn prefill_overlap_enabled(&self) -> bool {
+        self.target.supports_fast_batch()
+    }
+    fn prefill_staged(&self) -> bool {
+        self.staged_prefill.is_some()
+    }
+    fn prefill_overlapped(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Slot>],
+        _flattened: bool,
+    ) -> Result<(), ApiError> {
+        self.check_healthy()?;
+        // Only pipeline clean single-request chunks without an interior retain cut,
+        // and never overlap over a staged final chunk (`next: None`) that still needs logits.
+        let prev_is_terminal = matches!(
+            &self.staged_prefill,
+            Some(StagedPrefill::Rank0 { next: None, .. })
+        );
+        let can_pipeline = if !prev_is_terminal && inputs.len() == 1 && !inputs[0].token_ids.is_empty() {
+            let input = &inputs[0];
+            let committed_after_prev = match &self.staged_prefill {
+                Some(StagedPrefill::Rank0 {
+                    slot, past, rows, ..
+                }) if *slot == input.slot => *past + *rows,
+                _ => self.cache.committed(input.slot).map_err(internal)?.len(),
+            };
+            let end = committed_after_prev + input.token_ids.len();
+            self.session(input.slot)
+                .retain_at
+                .last()
+                .is_none_or(|&cut| cut > end)
+        } else {
+            false
+        };
+        if !can_pipeline {
+            if self.staged_prefill.is_some() {
+                let _ = self.prefill_drain()?;
+            }
+            let outcomes = self.prefill_chunks(inputs)?;
+            self.staged_prefill = Some(StagedPrefill::Ready(outcomes));
+            return Ok(());
+        }
+        let input = &inputs[0];
+        let ids: Vec<u32> = input.token_ids.iter().map(|&t| t as u32).collect();
+        let prev = self.staged_prefill.take();
+        if let Some(StagedPrefill::Rank0 {
+            slot: prev_slot,
+            ticket: prev_ticket,
+            rows: prev_rows,
+            next: prev_next,
+            ..
+        }) = prev
+        {
+            // 1. Launch previous chunk on GPU 1 (async!) and enqueue its commit on both streams.
+            let prev_plan_res = self
+                .cache
+                .target(prev_ticket)
+                .map_err(|e| e.to_string())
+                .and_then(|plan| self.target.prefill_rank1_async(&plan));
+            if let Err(err) = prev_plan_res {
+                let _ = self.cache.discard(prev_ticket);
+                return Err(internal(err));
+            }
+            self.commit_attempts = self.commit_attempts.wrapping_add(1);
+            if let Err(err) = self
+                .cache
+                .finish(&mut self.target, prev_ticket, Decision::Prefill)
+            {
+                let _ = self.cache.discard(prev_ticket);
+                self.poisoned = true;
+                return Err(internal(err));
+            }
+            let prev_token = prev_next.unwrap_or(0) as i32;
+            self.record_prefill_step(prev_slot, prev_rows, prev_next, prev_token);
+        }
+        // 2. Open next chunk (after previous chunk's Rank 0 commit is enqueued on stream0) and
+        //    launch Rank 0 on GPU 0 concurrently with previous chunk's Rank 1 on GPU 1!
+        let past = match self.cache.committed(input.slot) {
+            Ok(committed) => committed.len(),
+            Err(err) => {
+                let _ = self.target.drain_streams();
+                return Err(internal(err));
+            }
+        };
+        let ticket = match self.cache.begin_prefill(&mut self.target, input.slot, &ids) {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                let _ = self.target.drain_streams();
+                return Err(internal(err));
+            }
+        };
+        let rank0_res = self
+            .cache
+            .target(ticket)
+            .map_err(|e| e.to_string())
+            .and_then(|plan| {
+                self.target.prefill_rank0_async(&plan)?;
+                self.target.prefill_handoff_finish(ids.len())
+            });
+        if let Err(err) = rank0_res {
+            let _ = self.cache.discard(ticket);
+            return Err(internal(err));
+        }
+        self.staged_prefill = Some(StagedPrefill::Rank0 {
+            slot: input.slot,
+            ticket,
+            past,
+            rows: ids.len(),
+            next: input.next_first,
+            want_drafts: input.want_drafts,
+        });
+        Ok(())
+    }
+    fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        let Some(staged) = self.staged_prefill.take() else {
+            return Ok(Vec::new());
+        };
+        match staged {
+            StagedPrefill::Ready(outcomes) => Ok(outcomes),
+            StagedPrefill::Rank0 {
+                slot,
+                ticket,
+                past,
+                rows,
+                next,
+                want_drafts,
+            } => {
+                let head_rows = if next.is_some() {
+                    HeadRows::None
+                } else {
+                    HeadRows::Last
+                };
+                let logits_res = self
+                    .cache
+                    .target(ticket)
+                    .map_err(|e| e.to_string())
+                    .and_then(|plan| self.target.prefill_rank1_drain(&plan, head_rows));
+                let token_res = logits_res.and_then(|logits| match next {
+                    Some(id) if logits.is_empty() => Ok(id as i32),
+                    Some(_) => Err("unexpected vocabulary scores for intermediate prefill".into()),
+                    None => Ok(head(&logits)?.sample(
+                        &self.session(slot).sampler,
+                        (past + rows) as u64,
+                        &[],
+                    )),
+                });
+                let token = match token_res {
+                    Ok(t) => t,
+                    Err(err) => {
+                        let _ = self.cache.discard(ticket);
+                        return Err(internal(err));
+                    }
+                };
+                self.commit_attempts = self.commit_attempts.wrapping_add(1);
+                if let Err(err) = self
+                    .cache
+                    .finish(&mut self.target, ticket, Decision::Prefill)
+                {
+                    let _ = self.cache.discard(ticket);
+                    self.poisoned = true;
+                    return Err(internal(err));
+                }
+                if self.session(slot).retain_at.last() == Some(&(past + rows)) {
+                    let work = self
+                        .profiling
+                        .work(slot, Phase::Prefill, None)
+                        .map_err(internal)?;
+                    self.retain_prefill_cut(slot, &work)?;
+                }
+                self.record_prefill_step(slot, rows, next, token);
+                let mtp = self.target.has_drafter();
+                let (next_token, drafts) =
+                    self.prefill_proposal(slot, token, next, mtp && want_drafts)?;
+                Ok(vec![BatchPrefillOutcome { next_token, drafts }])
+            }
+        }
     }
     fn decode_step(
         &mut self,

@@ -308,12 +308,19 @@ fn plan_host_hash_batches(
             rem => rem,
         };
         let tail_workers = workers - ((batches.len() + full_batches - 1) % workers);
-        let split_tail = workers > 1
+        let split_huge_solo =
+            workers > 1 && target_len >= 256 * 1024 * 1024 && run_len > 1 && run_len <= workers;
+        let split_tail = !split_huge_solo
+            && workers > 1
             && target_len >= LARGE_RUN_TAIL_SPLIT_MIN_BYTES
             && run_len > HOST_HASH_MAX_BATCH
             && batches.len() + full_batches > workers
             && tail_workers >= tail_len;
-        if split_tail {
+        if split_huge_solo {
+            for pos in run_start..run_end {
+                batches.push(pos..pos + 1);
+            }
+        } else if split_tail {
             let bulk_end = run_end - tail_len;
             let mut pos = run_start;
             while pos < bulk_end {
@@ -492,8 +499,7 @@ fn stream_hash_large_range(
     byte_length: usize,
     chunk_buf: &mut [u8],
 ) -> Result<Sha256, HostTensorError> {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
+    let mut hasher = crate::fast_sha256::FastSha256::new();
     let mut remaining = byte_length;
     let mut pos = offset;
     while remaining > 0 {
@@ -507,7 +513,7 @@ fn stream_hash_large_range(
         remaining -= step;
         pos += step as u64;
     }
-    Ok(Sha256::from_bytes(hasher.finalize().into()))
+    Ok(Sha256::from_bytes(hasher.finalize()))
 }
 
 fn hash_device_batches(
@@ -868,7 +874,7 @@ impl DeferredHostHash {
     /// worker threads using 8-wide AVX2 multi-buffer SHA-256, preserving deterministic
     /// lowest-lexicographic `PackageError::HashMismatch` reporting.
     pub fn verify(self, max_workers: usize) -> Result<(), HostTensorError> {
-        let cap = self.distinct_file_count.clamp(1, max_workers.clamp(1, 4));
+        let cap = self.items.len().clamp(1, max_workers.clamp(1, 16));
         let mut work: Vec<(&str, &[u8], &Sha256, Option<CacheKey>)> = self
             .items
             .iter()
@@ -1183,6 +1189,8 @@ impl HostTensors {
             Some(cache),
             None,
             false,
+            false,
+            false,
             max_workers,
         )?;
         debug_assert!(deferred.is_none());
@@ -1208,10 +1216,34 @@ impl HostTensors {
             None,
             cache,
             true,
+            false,
+            false,
             eager_max_workers,
         )
     }
 
+    /// Opens host/device checkpoint files with startup identity tracking and defers ALL
+    /// host-tensor SHA-256 verification into [`DeferredHostHash`] so Rank 0 and Rank 1
+    /// Engram/embedding hashes can overlap with GPU weight uploads before readiness.
+    pub(crate) fn open_deferred_all_with_startup_identities(
+        descriptors: &[HostTensorDescriptor],
+        device_descriptors: &[DeviceTensorDescriptor],
+        directory: &Path,
+    ) -> Result<(Arc<Self>, Option<DeferredHostHash>), HostTensorError> {
+        Self::open_with_device_split_shared_cache(
+            descriptors,
+            device_descriptors,
+            directory,
+            None,
+            None,
+            false,
+            true,
+            true,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_with_device_split_shared_cache(
         descriptors: &[HostTensorDescriptor],
         device_descriptors: &[DeviceTensorDescriptor],
@@ -1219,6 +1251,8 @@ impl HostTensors {
         borrowed_cache: Option<&Mutex<VerifiedHostCache>>,
         owned_cache: Option<Arc<Mutex<VerifiedHostCache>>>,
         defer_ple_shards: bool,
+        defer_all_host: bool,
+        track_startup: bool,
         max_workers: Option<usize>,
     ) -> Result<(Arc<Self>, Option<DeferredHostHash>), HostTensorError> {
         let mut files: Vec<String> = Vec::new();
@@ -1297,7 +1331,7 @@ impl HostTensors {
         }
         let cache_ref: Option<&Mutex<VerifiedHostCache>> =
             borrowed_cache.or(owned_cache.as_deref());
-        let identities = if cache_ref.is_some() {
+        let identities = if cache_ref.is_some() || track_startup {
             let mut ids = Vec::with_capacity(files.len());
             for (path, source) in paths.iter().zip(&sources) {
                 let id = FileIdentity::from_open_file(path, source).map_err(|source| {
@@ -1321,7 +1355,7 @@ impl HostTensors {
             let mut guard =
                 cache_ref.map(|mutex| mutex.lock().expect("verified host cache mutex poisoned"));
             for (descriptor, index) in tensors.values() {
-                let key = identities.as_ref().map(|ids| {
+                let key = identities.as_ref().filter(|_| cache_ref.is_some()).map(|ids| {
                     (
                         ids[*index].clone(),
                         descriptor.offset,
@@ -1346,7 +1380,7 @@ impl HostTensors {
                 }
                 let start = descriptor.offset as usize;
                 let end = start + descriptor.byte_length as usize;
-                if defer_ple_shards && is_deferred_ple_shard_name(&descriptor.name) {
+                if defer_all_host || (defer_ple_shards && is_deferred_ple_shard_name(&descriptor.name)) {
                     deferred_file_set.insert(*index);
                     deferred_items.push(DeferredHostItem {
                         name: descriptor.name.clone(),
@@ -1418,7 +1452,7 @@ impl HostTensors {
             host_file_flags,
             tensors,
             device_tensors,
-            startup_identities: None,
+            startup_identities: identities.filter(|_| track_startup),
         });
         let deferred = if deferred_items.is_empty() {
             None

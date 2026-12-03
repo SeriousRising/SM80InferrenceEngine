@@ -68,6 +68,7 @@ fn dry_run_authenticates_both_ranks_and_counts_the_three_profiles() {
         reuse_kv_prefill: false,
         rope_phase_cache: None,
         fidelity: false,
+        fast_decode: false,
     };
     let draft = MappedFile::open(&temp.0.join("dfly2.ref.qep")).unwrap();
     let digest = fs::read_to_string(temp.0.join("dfly2.ref.qep.manifest.sha256")).unwrap();

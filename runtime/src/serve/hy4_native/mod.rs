@@ -73,6 +73,53 @@ impl Target for Device<'_> {
         }
         self.target.forward_scoped(plan, head, enter)
     }
+    fn forward_argmax<G>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        head: HeadRows,
+        enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<Option<Vec<i32>>, String> {
+        self.target.forward_argmax_scoped(plan, head, enter)
+    }
+    fn supports_fast_batch(&self) -> bool {
+        self.target.supports_fast_batch()
+    }
+    fn forward_batch(
+        &mut self,
+        plans: &[&TargetPlan<'_>],
+        greedy_argmax: bool,
+    ) -> Result<crate::executor::hy4_resident::BatchHeadOut, String> {
+        self.target.forward_batch_out(plans, greedy_argmax)
+    }
+    fn forward_batch_pair(
+        &mut self,
+        group_a: &[&TargetPlan<'_>],
+        group_b: &[&TargetPlan<'_>],
+        greedy_a: bool,
+        greedy_b: bool,
+    ) -> Result<[crate::executor::hy4_resident::BatchHeadOut; 2], String> {
+        self.target
+            .forward_batch_pair_out(group_a, group_b, greedy_a, greedy_b)
+    }
+    fn prefill_rank0_async(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
+        self.target.prefill_rank0_async(plan)
+    }
+    fn prefill_handoff_finish(&mut self, rows: usize) -> Result<(), String> {
+        self.target.prefill_handoff_finish(rows)
+    }
+    fn prefill_rank1_async(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
+        self.target.prefill_rank1_async(plan)
+    }
+    fn prefill_rank1_drain(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        head: HeadRows,
+    ) -> Result<Vec<f32>, String> {
+        self.target.prefill_rank1_drain(plan, head)
+    }
+    fn drain_streams(&mut self) -> Result<(), String> {
+        self.target.drain_streams()
+    }
     fn forward_prefill<G>(
         &mut self,
         plan: &TargetPlan<'_>,
@@ -460,6 +507,11 @@ fn start(
         let span = options.split.span(rank);
         [span.start, span.end]
     });
+    if options.fast_decode
+        && let Some(packs) = options.packs.as_deref()
+    {
+        crate::executor::hy4_resident::validate_fast_decode_packs(packs)?;
+    }
     let mut plan = json!({
         "mode":if options.execute {"execute"} else {"dry_run"}, "target":"hy4_resident",
         "profile":p.name, "max_context":p.context,"slots":p.slots,"max_batch":p.batch,
@@ -496,9 +548,10 @@ fn start(
         "dfly2_cubin_entries":draft_pack.as_ref().map(DflyKernelPack::entry_count),
         "round_trace_requested":options.trace.is_some(),"expert_capture_requested":options.experts,
         "nvtx_requested":options.nvtx, "nvtx_library_checked":nvtx.is_some(),
-        "paired_decode_dispatch":options.pipeline,"fused_multi_request_batch":false,"hardware_qualification":"unverified"
+        "paired_decode_dispatch":options.pipeline,"fused_multi_request_batch":options.fast_decode,"hardware_qualification":"unverified"
     });
     plan["pp_overlap_prefill"] = json!(options.overlap_prefill);
+    plan["fast_decode"] = json!(options.fast_decode);
     plan["paired_prefill_dispatch"] = json!(options.overlap_prefill && p.batch > 1);
     plan["rank_layer_spans"] = json!(rank_layer_spans);
     plan["host_allocation_plan"] = json!(host_memory);
@@ -635,27 +688,46 @@ fn start(
                 )
             })
             .transpose()?;
-        let target = startup::timed("resident_target_load", || {
-            ResidentTarget::load_with_experiments(
-                ctx, &config, &layout, draft_bytes, options.projection_prefill.as_ref(),
-                options.projection_q1.as_ref(), options.q1_expand.as_ref(),
-                options.ordered_expert_prefill.as_ref(),
-                options.ordered_head.as_ref(),
-                options.ordered_ihc.as_ref(),
-                options.index_scores.as_ref(),
-                options.pp_prefill.as_ref(),
-                options.pack32_expert.as_ref(),
-                options.cyclic32.as_ref(),
-                options.packed_consumer.as_ref(),
-            )
+        let (target, preloaded_draft_model) = std::thread::scope(|scope| {
+            let dfly_worker = options.draft.as_ref().map(|draft| {
+                let observer = startup::observer();
+                let source = &draft.source;
+                let checkpoint = &config.checkpoint;
+                scope.spawn(move || {
+                    let _scope = observer.as_ref().map(|o| o.enter("dfly2"));
+                    startup::timed("dfly_model_open", || {
+                        DflyModel::load(&source.package, &source.manifest_sha256, checkpoint)
+                    })
+                })
+            });
+            let target_res = startup::timed("resident_target_load", || {
+                ResidentTarget::load_with_experiments(
+                    ctx, &config, &layout, draft_bytes, options.projection_prefill.as_ref(),
+                    options.projection_q1.as_ref(), options.q1_expand.as_ref(),
+                    options.ordered_expert_prefill.as_ref(),
+                    options.ordered_head.as_ref(),
+                    options.ordered_ihc.as_ref(),
+                    options.index_scores.as_ref(),
+                    options.pp_prefill.as_ref(),
+                    options.pack32_expert.as_ref(),
+                    options.cyclic32.as_ref(),
+                    options.packed_consumer.as_ref(),
+                )
+            });
+            // Always join the background DFly2 loader before leaving the scope.
+            let draft_res = dfly_worker.map(|h| {
+                h.join()
+                    .map_err(|_| "DFly2 model authentication worker panicked".to_owned())?
+            });
+            let target = target_res?;
+            let model = draft_res.transpose()?;
+            Ok::<_, String>((target, model))
         })?;
         let draft = if let Some(draft) = options.draft {
             let _scope = startup::scope("dfly2");
             let _time = startup::span("dfly_load");
-            let source = &draft.source;
-            let model = startup::timed("dfly_model_open", || {
-                DflyModel::load(&source.package, &source.manifest_sha256, &config.checkpoint)
-            })?;
+            let model = preloaded_draft_model
+                .ok_or_else(|| "missing preloaded DFly2 model".to_owned())?;
             let (ctx1, stream, _, _, _) = target.rank1_device();
             let mut resident = startup::timed("dfly_resident_load", || {
                 ResidentDfly::load_with_projections(
@@ -670,6 +742,28 @@ fn start(
                     draft.kv_projection.as_ref(),
                 )
             })?;
+            if config.fast_decode
+                && draft.backend() == crate::executor::hy4::Backend::Cuda
+            {
+                let mapped_r1 = crate::host_tensors::MappedFile::open(&config.ranks[1].package)
+                    .map_err(|e| e.to_string())?;
+                let validated_r1 = crate::execution_package::hy4::ReferencePackage::validate_package(
+                    mapped_r1.bytes(),
+                    &config.ranks[1].manifest_sha256,
+                )
+                .map_err(|e| e.to_string())?;
+                let w8_head = validated_r1
+                    .tensor("lm_head.sm80_w8a16_q")
+                    .zip(validated_r1.tensor("lm_head.sm80_w8a16_scale"))
+                    .map(|((_, q), (_, s))| (q, s));
+                let active = startup::timed("dfly_fast_load", || {
+                    resident.install_fast_dfly(stream, &config.packs, w8_head)
+                })?;
+                eprintln!(
+                    "Hy4 DFly fast absorbed MLA active={active} w8_head={}",
+                    w8_head.is_some()
+                );
+            }
             if draft.correction_graph {
                 let active = startup::timed("dfly_correction_graph_prepare", || {
                     resident.prepare_correction_graph(stream)

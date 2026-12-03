@@ -524,6 +524,50 @@ impl<'a> ReferencePackage<'a> {
         })
     }
 
+    /// Opens host mappings and device file descriptors immediately, deferring host-tensor
+    /// SHA-256 verification into [`crate::host_tensors::DeferredHostHash`] so callers can
+    /// overlap host hashing with GPU weight uploads before returning ready.
+    pub(crate) fn open_deferred_host<'p>(
+        bytes: &'a [u8],
+        manifest_sha256: &str,
+        checkpoint: &'p Path,
+        routed_upload: RoutedUpload,
+    ) -> Result<(HostVerifiedPackage<'a, 'p>, Option<crate::host_tensors::DeferredHostHash>), HostTensorError>
+    {
+        let package = Self::validate_package(bytes, manifest_sha256)?;
+        let m = package.manifest();
+        if routed_upload.parallel()
+            && matches!(m.shape, ExecutionShape::Hy4Flash(s) if s.part == Part::Dfly2)
+        {
+            return Err(HostTensorError::Package(invalid(
+                "expected a Hy4 target rank",
+            )));
+        }
+        let (external, deferred) = startup::timed("host_map_open_deferred", || {
+            HostTensors::open_deferred_all_with_startup_identities(
+                &m.host_tensors,
+                &m.device_tensors,
+                checkpoint,
+            )
+        })?;
+        if startup::enabled() {
+            for t in &m.host_tensors {
+                startup::verified("host_mmap_sha", &checkpoint.join(&t.file), t.byte_length);
+            }
+        }
+        Ok((
+            HostVerifiedPackage {
+                source: Self {
+                    package,
+                    external,
+                    routed_upload,
+                },
+                checkpoint,
+            },
+            deferred,
+        ))
+    }
+
     /// Diagnostic replay of complete target layers. Validate the original detached package,
     /// then open and hash only the external ranges of those layers. The manifest remains the
     /// original authenticated manifest. Shared embedding/head and unselected layers are absent

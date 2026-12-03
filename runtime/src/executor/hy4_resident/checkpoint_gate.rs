@@ -348,6 +348,7 @@ fn rank_config_and_devices() -> Result<(ResidentConfig, [Context; 2]), String> {
         rope_phase_cache,
         strict_q1: flag("HY4_RESIDENT_STRICT_Q1")?,
         fidelity: fidelity()?,
+        fast_decode: false,
     };
     config.inspect()?;
     let selected = env_string("DEVICES")?;

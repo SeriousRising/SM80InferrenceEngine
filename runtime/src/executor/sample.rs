@@ -394,6 +394,95 @@ fn dense_weights(
     sampling: &Sampling,
     count: impl Fn(i32) -> u32,
 ) -> (Vec<(i32, f64)>, f64) {
+    // Fast exact nucleus path for top-p < 1.0 on large vocabularies: any token
+    // more than 18*T below the peak has relative weight < 1.53e-8, so when the
+    // hot subset already contains >= top_p of the total mass (including the exact
+    // tail sum down to 42*T where exp(-42) = 5.7e-19), no cold token can enter
+    // the nucleus and we sort only ~50-500 hot entries instead of 120,832.
+    let top_k = (sampling.top_k as usize).clamp(1, row.len());
+    if row.len() >= 1024 && sampling.top_p < 1.0 && top_k == row.len() {
+        let uses_history = sampling.uses_history();
+        let temperature = f64::from(sampling.temperature);
+        let mut peak = f64::NEG_INFINITY;
+        if uses_history {
+            for (i, &x) in row.iter().enumerate() {
+                if x.is_finite() {
+                    let s = penalized(x, i as i32, sampling, &count);
+                    if s > peak {
+                        peak = s;
+                    }
+                }
+            }
+        } else {
+            for &x in row {
+                if x.is_finite() {
+                    let s = f64::from(x);
+                    if s > peak {
+                        peak = s;
+                    }
+                }
+            }
+        }
+        if peak.is_finite() && temperature > 0.0 {
+            let hot_floor = peak - 18.0 * temperature;
+            let tail_floor = peak - 42.0 * temperature;
+            let mut hot: Vec<(f64, i32)> = Vec::with_capacity(256);
+            let mut tail_sum = 0.0f64;
+            if uses_history {
+                for (i, &x) in row.iter().enumerate() {
+                    if x.is_finite() {
+                        let s = penalized(x, i as i32, sampling, &count);
+                        if s >= hot_floor {
+                            hot.push((s, i as i32));
+                        } else if s >= tail_floor {
+                            tail_sum += ((s - peak) / temperature).exp();
+                        }
+                    }
+                }
+            } else {
+                for (i, &x) in row.iter().enumerate() {
+                    if x.is_finite() {
+                        let s = f64::from(x);
+                        if s >= hot_floor {
+                            hot.push((s, i as i32));
+                        } else if s >= tail_floor {
+                            tail_sum += ((s - peak) / temperature).exp();
+                        }
+                    }
+                }
+            }
+            if !hot.is_empty() && hot.len() < row.len() / 2 {
+                let order = |a: &(f64, i32), b: &(f64, i32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+                hot.sort_unstable_by(order);
+                let weights: Vec<f64> = hot
+                    .iter()
+                    .map(|(logit, _)| ((logit - peak) / temperature).exp())
+                    .collect();
+                let hot_sum: f64 = weights.iter().sum();
+                let total = hot_sum + tail_sum;
+                let threshold = f64::from(sampling.top_p) * total;
+                if hot_sum >= threshold {
+                    let (mut nucleus, mut mass) = (0, 0.0);
+                    for &w in &weights {
+                        if w == 0.0 {
+                            break;
+                        }
+                        mass += w;
+                        nucleus += 1;
+                        if mass >= threshold {
+                            break;
+                        }
+                    }
+                    let kept = hot[..nucleus]
+                        .iter()
+                        .zip(&weights)
+                        .map(|((_, id), &weight)| (*id, weight))
+                        .collect();
+                    return (kept, mass);
+                }
+            }
+        }
+    }
     let scored = row
         .iter()
         .enumerate()

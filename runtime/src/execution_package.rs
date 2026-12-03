@@ -1729,9 +1729,7 @@ impl fmt::Display for PackageError {
 impl Error for PackageError {}
 
 pub(crate) fn sha256(bytes: &[u8]) -> Sha256 {
-    use sha2::Digest;
-
-    Sha256(sha2::Sha256::digest(bytes).into())
+    Sha256(crate::fast_sha256::digest(bytes))
 }
 
 #[cfg(test)]

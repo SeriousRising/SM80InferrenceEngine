@@ -6,7 +6,7 @@ use super::index_scores::{IndexScores, IndexScoresSource, ScoreDispatches};
 use super::ordered_ihc::OrderedIhc;
 use super::ordered_projection_prefill::{ProjectionPrefill, ProjectionQ1};
 use super::q1_expand::Q1Expand;
-use crate::cuda::{Blas, Context, DeviceBuffer, Element, Function, KernelArg, Stream};
+use crate::cuda::{Blas, Context, DeviceBuffer, Element, Event, Function, KernelArg, PinnedBuffer, Stream};
 use crate::execution_package::{DType, hy4::ReferencePackage};
 use crate::executor::hy4::OrderedDevice;
 use crate::host_tensors::{DeviceRangeSource, drop_device_range_page_cache};
@@ -55,6 +55,119 @@ pub(super) fn alloc<'c, T: Element>(
     ctx.allocate(len).map_err(err)
 }
 
+struct UploadStaging<'c> {
+    bufs: [PinnedBuffer<'c, u8>; 2],
+    events: [Option<Event<'c>>; 2],
+    slot: usize,
+}
+
+impl<'c> UploadStaging<'c> {
+    fn new(ctx: &'c Context) -> Result<Self, String> {
+        let chunk = 4 << 20;
+        Ok(Self {
+            bufs: [
+                ctx.allocate_pinned(chunk).map_err(err)?,
+                ctx.allocate_pinned(chunk).map_err(err)?,
+            ],
+            events: [None, None],
+            slot: 0,
+        })
+    }
+
+    fn wait(&mut self, slot: usize) -> Result<(), String> {
+        if let Some(ev) = self.events[slot].take() {
+            startup::timed("existing_stream_sync", || ev.synchronize()).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        self.wait(0)?;
+        self.wait(1)?;
+        Ok(())
+    }
+
+    fn upload<T: Element>(
+        &mut self,
+        ctx: &'c Context,
+        stream: &Stream<'c>,
+        range: &DeviceRangeSource<'_>,
+        expected: &[u8; 32],
+        name: &str,
+    ) -> Result<DeviceBuffer<'c, T>, String> {
+        let width = size_of::<T>();
+        let bytes = range.byte_length;
+        if bytes == 0 || !bytes.is_multiple_of(width) {
+            return Err(format!("invalid byte count for native tensor {name}"));
+        }
+        let buffer = ctx.allocate::<T>(bytes / width).map_err(err)?;
+        let chunk_bytes = (self.bufs[0].len() / width) * width;
+        let mut sha = crate::fast_sha256::FastSha256::new();
+        for start in (0..bytes).step_by(chunk_bytes) {
+            let len = chunk_bytes.min(bytes - start);
+            let slot = self.slot;
+            self.wait(slot)?;
+            let chunk = &mut self.bufs[slot].as_mut_bytes().map_err(err)?[..len];
+            let offset = range
+                .offset
+                .checked_add(start as u64)
+                .ok_or("tensor range offset overflow")?;
+            startup::timed("device_upload_read_sha", || {
+                range.file.read_exact_at(chunk, offset)?;
+                sha.update(chunk);
+                std::io::Result::Ok(())
+            })
+            .map_err(|e| format!("{name}: {e}"))?;
+            let dst_view = buffer.view(start / width, len / width).map_err(err)?;
+            startup::h2d("h2d_enqueue", len, || {
+                stream.copy_from_host_bytes_async(&self.bufs[slot], 0, &dst_view)
+            })
+            .map_err(err)?;
+            self.events[slot] = Some(stream.record_event().map_err(err)?);
+            self.slot = 1 - slot;
+        }
+        if &sha.finalize() != expected {
+            return Err(format!(
+                "checkpoint SHA-256 mismatch during upload of {name}"
+            ));
+        }
+        startup::verified("device_upload_pread_sha", range.path, bytes as u64);
+        drop_device_range_page_cache(range);
+        Ok(buffer)
+    }
+
+    fn upload_verified<T: Element>(
+        &mut self,
+        ctx: &'c Context,
+        stream: &Stream<'c>,
+        bytes: &[u8],
+        name: &str,
+    ) -> Result<DeviceBuffer<'c, T>, String> {
+        let width = size_of::<T>();
+        if bytes.is_empty() || !bytes.len().is_multiple_of(width) {
+            return Err(format!("invalid byte count for native tensor {name}"));
+        }
+        let buffer = ctx.allocate::<T>(bytes.len() / width).map_err(err)?;
+        let chunk_bytes = (self.bufs[0].len() / width) * width;
+        for start in (0..bytes.len()).step_by(chunk_bytes) {
+            let len = chunk_bytes.min(bytes.len() - start);
+            let slot = self.slot;
+            self.wait(slot)?;
+            let chunk = &mut self.bufs[slot].as_mut_bytes().map_err(err)?[..len];
+            chunk.copy_from_slice(&bytes[start..start + len]);
+            let dst_view = buffer.view(start / width, len / width).map_err(err)?;
+            startup::h2d("h2d_enqueue", len, || {
+                stream.copy_from_host_bytes_async(&self.bufs[slot], 0, &dst_view)
+            })
+            .map_err(err)?;
+            self.events[slot] = Some(stream.record_event().map_err(err)?);
+            self.slot = 1 - slot;
+        }
+        Ok(buffer)
+    }
+}
+
+#[cfg(test)]
 fn upload<'c, T: Element>(
     ctx: &'c Context,
     stream: &Stream<'c>,
@@ -62,44 +175,10 @@ fn upload<'c, T: Element>(
     expected: &[u8; 32],
     name: &str,
 ) -> Result<DeviceBuffer<'c, T>, String> {
-    let width = size_of::<T>();
-    let bytes = range.byte_length;
-    if bytes == 0 || !bytes.is_multiple_of(width) {
-        return Err(format!("invalid byte count for native tensor {name}"));
-    }
-    let buffer = ctx.allocate::<T>(bytes / width).map_err(err)?;
-    let mut staging = ctx
-        .allocate_pinned::<T>(buffer.len().min((4 << 20) / width))
-        .map_err(err)?;
-    let chunk_bytes = staging.byte_len();
-    let mut sha = Sha256::new();
-    for start in (0..bytes).step_by(chunk_bytes) {
-        let len = chunk_bytes.min(bytes - start);
-        let chunk = &mut staging.as_mut_bytes().map_err(err)?[..len];
-        let offset = range
-            .offset
-            .checked_add(start as u64)
-            .ok_or("tensor range offset overflow")?;
-        startup::timed("device_upload_read_sha", || {
-            range.file.read_exact_at(chunk, offset)?;
-            sha.update(chunk);
-            std::io::Result::Ok(())
-        })
-        .map_err(|e| format!("{name}: {e}"))?;
-        startup::h2d("h2d_enqueue", len, || {
-            stream.copy_from_host_subrange_async(&staging, 0, &buffer, start / width, len / width)
-        })
-        .map_err(err)?;
-        startup::timed("existing_stream_sync", || stream.synchronize()).map_err(err)?;
-    }
-    if &<[u8; 32]>::from(sha.finalize()) != expected {
-        return Err(format!(
-            "checkpoint SHA-256 mismatch during upload of {name}"
-        ));
-    }
-    startup::verified("device_upload_pread_sha", range.path, bytes as u64);
-    drop_device_range_page_cache(range);
-    Ok(buffer)
+    let mut staging = UploadStaging::new(ctx)?;
+    let buf = staging.upload(ctx, stream, range, expected, name)?;
+    staging.finish()?;
+    Ok(buf)
 }
 
 pub(super) fn routed_parameter(name: &str) -> bool {
@@ -124,6 +203,17 @@ impl<'c> Weights<'c> {
         span: &std::ops::Range<usize>,
     ) -> Result<Self, String> {
         let mut weights = HashMap::new();
+        let mut staging = UploadStaging::new(ctx)?;
+        struct Pending<'a> {
+            name: &'a str,
+            dtype: DType,
+            shape: Vec<usize>,
+            range: DeviceRangeSource<'a>,
+            expected: &'a [u8; 32],
+        }
+        let mut small = Vec::new();
+        let mut large = Vec::new();
+        const PARALLEL_MAX_BYTES: usize = 64 << 20;
         for desc in &source.manifest().device_tensors {
             // Full ranks own every layer in this span. A checked one-layer replay maps
             // only that layer's authenticated sources from the same complete manifest.
@@ -154,26 +244,163 @@ impl<'c> Weights<'c> {
                 .iter()
                 .map(|v| usize::try_from(v.get()).map_err(err))
                 .collect::<Result<Vec<_>, _>>()?;
-            let data = match desc.dtype {
-                DType::Bf16 => {
-                    TensorBuffer::Bf16(upload(ctx, stream, range, expected, &desc.name)?)
+            if !matches!(desc.dtype, DType::Bf16 | DType::F32 | DType::Fp8E4m3) {
+                return Err(format!(
+                    "unexpected native dtype {:?} for {}",
+                    desc.dtype, desc.name
+                ));
+            }
+            let item = Pending {
+                name: desc.name.as_str(),
+                dtype: desc.dtype,
+                shape,
+                range: DeviceRangeSource {
+                    file: range.file,
+                    path: range.path,
+                    offset: range.offset,
+                    byte_length: range.byte_length,
+                    is_device_only_file: range.is_device_only_file,
+                },
+                expected,
+            };
+            if item.range.byte_length <= PARALLEL_MAX_BYTES {
+                small.push(item);
+            } else {
+                large.push(item);
+            }
+        }
+        if small.len() >= 16 {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::mpsc::sync_channel;
+            let next = AtomicUsize::new(0);
+            let cancel = AtomicBool::new(false);
+            let (tx, rx) = sync_channel::<Result<(usize, Vec<u8>), String>>(8);
+            let workers = 4usize.min(small.len());
+            let small_ref = &small;
+            let upload_res = std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let tx = tx.clone();
+                    let next = &next;
+                    let cancel = &cancel;
+                    scope.spawn(move || {
+                        while !cancel.load(Ordering::Relaxed) {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(item) = small_ref.get(idx) else {
+                                break;
+                            };
+                            let read_res = (|| -> Result<Vec<u8>, String> {
+                                let mut buf = vec![0u8; item.range.byte_length];
+                                startup::timed("device_upload_read_sha", || {
+                                    item.range.file.read_exact_at(&mut buf, item.range.offset)?;
+                                    let mut sha = crate::fast_sha256::FastSha256::new();
+                                    sha.update(&buf);
+                                    let digest = sha.finalize();
+                                    if &digest != item.expected {
+                                        return Err(std::io::Error::other(format!(
+                                            "checkpoint SHA-256 mismatch during upload of {}",
+                                            item.name
+                                        )));
+                                    }
+                                    Ok(())
+                                })
+                                .map_err(|e| format!("{}: {e}", item.name))?;
+                                startup::verified(
+                                    "device_upload_pread_sha",
+                                    item.range.path,
+                                    item.range.byte_length as u64,
+                                );
+                                drop_device_range_page_cache(&item.range);
+                                Ok(buf)
+                            })();
+                            let is_err = read_res.is_err();
+                            if tx.send(read_res.map(|buf| (idx, buf))).is_err() || is_err {
+                                cancel.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    });
                 }
-                DType::F32 => TensorBuffer::F32(upload(ctx, stream, range, expected, &desc.name)?),
-                DType::Fp8E4m3 => {
-                    TensorBuffer::U8(upload(ctx, stream, range, expected, &desc.name)?)
+                drop(tx);
+                for msg in rx {
+                    let (idx, buf) = match msg {
+                        Ok(v) => v,
+                        Err(e) => {
+                            cancel.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    };
+                    let item = &small_ref[idx];
+                    let data = match item.dtype {
+                        DType::Bf16 => TensorBuffer::Bf16(
+                            staging.upload_verified(ctx, stream, &buf, item.name)?,
+                        ),
+                        DType::F32 => TensorBuffer::F32(
+                            staging.upload_verified(ctx, stream, &buf, item.name)?,
+                        ),
+                        DType::Fp8E4m3 => TensorBuffer::U8(
+                            staging.upload_verified(ctx, stream, &buf, item.name)?,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    weights.insert(
+                        item.name.to_owned(),
+                        Weight {
+                            shape: item.shape.clone(),
+                            data,
+                            prefill_bf16: None,
+                        },
+                    );
                 }
-                dtype => {
-                    return Err(format!(
-                        "unexpected native dtype {dtype:?} for {}",
-                        desc.name
-                    ));
-                }
+                Ok::<_, String>(())
+            });
+            upload_res?;
+        } else {
+            for item in small {
+                let data = match item.dtype {
+                    DType::Bf16 => TensorBuffer::Bf16(
+                        staging.upload(ctx, stream, &item.range, item.expected, item.name)?,
+                    ),
+                    DType::F32 => TensorBuffer::F32(
+                        staging.upload(ctx, stream, &item.range, item.expected, item.name)?,
+                    ),
+                    DType::Fp8E4m3 => TensorBuffer::U8(
+                        staging.upload(ctx, stream, &item.range, item.expected, item.name)?,
+                    ),
+                    _ => unreachable!(),
+                };
+                weights.insert(
+                    item.name.to_owned(),
+                    Weight {
+                        shape: item.shape,
+                        data,
+                        prefill_bf16: None,
+                    },
+                );
+            }
+        }
+        for item in large {
+            let data = match item.dtype {
+                DType::Bf16 => TensorBuffer::Bf16(
+                    staging.upload(ctx, stream, &item.range, item.expected, item.name)?,
+                ),
+                DType::F32 => TensorBuffer::F32(
+                    staging.upload(ctx, stream, &item.range, item.expected, item.name)?,
+                ),
+                DType::Fp8E4m3 => TensorBuffer::U8(
+                    staging.upload(ctx, stream, &item.range, item.expected, item.name)?,
+                ),
+                _ => unreachable!(),
             };
             weights.insert(
-                desc.name.clone(),
-                Weight { shape, data, prefill_bf16: None },
+                item.name.to_owned(),
+                Weight {
+                    shape: item.shape,
+                    data,
+                    prefill_bf16: None,
+                },
             );
         }
+        staging.finish()?;
         Ok(Self(weights))
     }
 
@@ -217,6 +444,7 @@ pub(super) struct RankDevice<'ctx> {
     pub(super) packed_consumer: Option<super::reuse_prefill::PackedConsumer<'ctx>>,
     pub(super) index_scores: Option<IndexScores<'ctx>>,
     pub(super) score_dispatches: Cell<ScoreDispatches>,
+    pub(super) fast_decode: Option<super::fast_decode::FastDecode<'ctx>>,
     // Set by the checked single-ticket verification scope on this CUDA thread.
     pub(super) independent_q1: bool,
     pub(super) workspace: DeviceBuffer<'ctx, u8>,
@@ -283,6 +511,7 @@ impl<'c> RankDevice<'c> {
             packed_consumer: None,
             index_scores: None,
             score_dispatches: Cell::default(),
+            fast_decode: None,
             independent_q1: false,
             workspace,
             cache,
@@ -363,6 +592,11 @@ impl<'c> RankDevice<'c> {
         if let Some(ordered) = &self.ordered {
             return ordered.norm(&self.stream, x, weight, out, rows, width);
         }
+        if let Some(fast) = &self.fast_decode
+            && let Some(res) = fast.try_rmsnorm(&self.stream, x, weight, out, rows, width)
+        {
+            return res;
+        }
         self.launch(
             "hy4_ihc_rmsnorm",
             [rows as u32, 1, 1],
@@ -386,6 +620,27 @@ impl<'c> RankDevice<'c> {
         k: usize,
     ) -> Result<(), String> {
         self.linear_with_policy(base, x, out, rows, n, k, ProjectionScope::Other)
+    }
+
+    pub(super) fn dequant_scratch(&self, elements: usize) -> Result<DeviceBuffer<'c, u16>, String> {
+        self.dequant.view(0, elements).map_err(err)
+    }
+
+    pub(super) fn linear_rows(
+        &self,
+        base: &str,
+        x: &DeviceBuffer<'c, u16>,
+        out: &DeviceBuffer<'c, u16>,
+        rows: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), String> {
+        let scope = if rows > 32 {
+            ProjectionScope::MultirowPrefill
+        } else {
+            ProjectionScope::Other
+        };
+        self.linear_with_policy(base, x, out, rows, n, k, scope)
     }
 
     pub(super) fn backbone_linear(
@@ -490,6 +745,22 @@ impl<'c> RankDevice<'c> {
                 match resident.prefill_bf16.as_ref().filter(|_| multirow_prefill) {
                     Some(expanded) => expanded,
                     None => {
+                        if self.ordered.is_none()
+                            && let Some(fast) = &self.fast_decode
+                            && (1..=8).contains(&rows)
+                            && n % 128 == 0
+                            && k % 128 == 0
+                        {
+                            let scales = self.f32(
+                                &format!("{base}.weight_scale_inv"),
+                                &[n.div_ceil(128), k.div_ceil(128)],
+                            )?;
+                            if let Some(res) = fast.try_fp8_linear(
+                                &self.stream, x, codes, scales, out, rows, n, k,
+                            ) {
+                                return res;
+                            }
+                        }
                         self.dequantize(base, codes, &self.dequant, n, k)?;
                         &self.dequant
                     }
@@ -530,6 +801,12 @@ impl<'c> RankDevice<'c> {
                 return Ok(());
             }
             return ordered.run(&self.stream, x, weight, out, rows, n, k);
+        }
+        if rows == 1
+            && let Some(fast) = &self.fast_decode
+            && let Some(res) = fast.try_bf16_gemv(&self.stream, x, weight, out, n, k)
+        {
+            return res;
         }
         self.blas
             .gemm_bf16(

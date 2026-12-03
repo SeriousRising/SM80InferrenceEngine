@@ -17,6 +17,13 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from kernels.hy4_fast_dfly.build import build as build_fast_dfly
+from kernels.hy4_fast_fp8_ihc.build import build_hy4_fast_fp8_ihc
+from kernels.hy4_fast_gemv.build import build_hy4_fast_gemv
+from kernels.hy4_fast_mla.build import build as build_fast_mla
+from kernels.hy4_fast_moe.build import build_hy4_fast_moe
+from kernels.hy4_fast_nvfp4_gemv.build import build_hy4_fast_nvfp4_gemv as build_fast_nvfp4_gemv
+from kernels.hy4_fast_prefill.build import build as build_fast_prefill
 from kernels.hy4_fp8_marlin.build import build_hy4_fp8_marlin
 from kernels.hy4_mla_cuda.pack import build as build_attention
 from kernels.hy4_mla_cuda.pack import build_fidelity as build_ordered_attention
@@ -191,6 +198,7 @@ def main():
     parser.add_argument("--build", action="store_true", help="compile offline, then audit")
     parser.add_argument("--audit", action="store_true", help="audit existing manifests and cubins")
     parser.add_argument("--prefill", action="store_true", help="include the optional tiled prefill pack")
+    parser.add_argument("--fast", action="store_true", help="include the opt-in fast native decode/MLA packs")
     parser.add_argument("--fidelity", action="store_true", help="include the ordered Engram and attention packs")
     parser.add_argument("--strict-q1", action="store_true", help="include the separately pinned ordered direct-Q1 pack")
     parser.add_argument("--reuse-kv-prefill", action="store_true", help="include bounded multirow KV reuse and its W8 scorer/control")
@@ -219,6 +227,14 @@ def main():
         packs[REUSE_PACK] = build_reuse
     if args.prefill:
         packs["prefill"] = build_prefill
+    if args.fast:
+        packs["fast_dfly"] = build_fast_dfly
+        packs["fast_fp8_ihc"] = build_hy4_fast_fp8_ihc
+        packs["fast_gemv"] = build_hy4_fast_gemv
+        packs["fast_mla"] = build_fast_mla
+        packs["fast_moe"] = build_hy4_fast_moe
+        packs["fast_nvfp4_gemv"] = build_fast_nvfp4_gemv
+        packs["fast_prefill"] = build_fast_prefill
     for name, builder in packs.items():
         directory = args.out / name
         if args.build:

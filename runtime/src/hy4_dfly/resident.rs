@@ -83,6 +83,8 @@ macro_rules! scratch_buffers {
         struct Scratch<'c> {
             $( $field: DeviceBuffer<'c, $ty>, )+
             shortlist: [DeviceBuffer<'c,u64>; 2],
+            pages_host: std::cell::RefCell<crate::cuda::PinnedBuffer<'c, u32>>,
+            record_host: std::cell::RefCell<crate::cuda::PinnedBuffer<'c, u64>>,
         }
         impl<'c> Scratch<'c> {
             const BYTES: u64 = (2 * VOCAB * size_of::<u64>() $( + $count * size_of::<$ty>() )+) as u64;
@@ -90,6 +92,8 @@ macro_rules! scratch_buffers {
                 Ok(Self {
                     $( $field: ctx.allocate::<$ty>($count).map_err(err)?, )+
                     shortlist: [ctx.allocate(VOCAB).map_err(err)?,ctx.allocate(VOCAB).map_err(err)?],
+                    pages_host: std::cell::RefCell::new(ctx.allocate_pinned::<u32>(MAX_POSITIONS / PAGE).map_err(err)?),
+                    record_host: std::cell::RefCell::new(ctx.allocate_pinned::<u64>(NARROW_WORDS).map_err(err)?),
                 })
             }
         }
@@ -273,7 +277,13 @@ impl<'c> DeviceSampler<'_, 'c> {
         Ok(&self.shortlist[index])
     }
 
-    fn choose_wide(&self, slot: usize, position: u64, sampling: &Sampling) -> Result<(), String> {
+    fn choose_wide(
+        &self,
+        slot: usize,
+        position: u64,
+        sampling: &Sampling,
+        fast_wide_choose: Option<&Function<'c>>,
+    ) -> Result<(), String> {
         let n = VOCAB as i32;
         let k = sampling.top_k as i32;
         let launch = |name, blocks: usize, args: &[KernelArg<'c, '_>]| {
@@ -314,22 +324,43 @@ impl<'c> DeviceSampler<'_, 'c> {
                 k.into(),
             ],
         )?;
-        launch(
-            "dfly_wide_choose",
-            1,
-            &[
-                sorted.as_arg(),
-                self.logits.as_arg(),
-                self.weights.as_arg(),
-                self.proposal.as_arg(),
-                (slot as i32).into(),
-                n.into(),
-                k.into(),
-                sampling.top_p.into(),
-                sampling.seed.into(),
-                position.into(),
-            ],
-        )?;
+        if let Some(fast_choose) = fast_wide_choose {
+            self.stream
+                .launch(
+                    fast_choose,
+                    LaunchConfig::new([1, 1, 1], [512, 1, 1], 0),
+                    &[
+                        sorted.as_arg(),
+                        self.logits.as_arg(),
+                        self.weights.as_arg(),
+                        self.proposal.as_arg(),
+                        (slot as i32).into(),
+                        n.into(),
+                        k.into(),
+                        sampling.top_p.into(),
+                        sampling.seed.into(),
+                        position.into(),
+                    ],
+                )
+                .map_err(|e| format!("hy4_dfly_wide_choose_fast: {e}"))?;
+        } else {
+            launch(
+                "dfly_wide_choose",
+                1,
+                &[
+                    sorted.as_arg(),
+                    self.logits.as_arg(),
+                    self.weights.as_arg(),
+                    self.proposal.as_arg(),
+                    (slot as i32).into(),
+                    n.into(),
+                    k.into(),
+                    sampling.top_p.into(),
+                    sampling.seed.into(),
+                    position.into(),
+                ],
+            )?;
+        }
         launch(
             "dfly_wide_pack",
             blocks,
@@ -343,9 +374,20 @@ impl<'c> DeviceSampler<'_, 'c> {
         )
     }
 
+    #[cfg(test)]
     fn choose(&self, i: usize, position: u64, sampling: &Sampling) -> Result<(), String> {
+        self.choose_with_fast(i, position, sampling, None)
+    }
+
+    fn choose_with_fast(
+        &self,
+        i: usize,
+        position: u64,
+        sampling: &Sampling,
+        fast_wide_choose: Option<&Function<'c>>,
+    ) -> Result<(), String> {
         if !sampling.is_greedy() && sampling.top_k as usize > TOP_K_MAX {
-            return self.choose_wide(i, position, sampling);
+            return self.choose_wide(i, position, sampling, fast_wide_choose);
         }
         let top = self.shortlist()?;
         self.kernels.launch(
@@ -367,6 +409,187 @@ impl<'c> DeviceSampler<'_, 'c> {
     }
 }
 
+struct FastDflyHead<'c> {
+    q: DeviceBuffer<'c, u8>,
+    scale: DeviceBuffer<'c, f32>,
+    gemv: Function<'c>,
+}
+
+struct FastDfly<'c> {
+    absorb_q: Function<'c>,
+    absorbed_split: Function<'c>,
+    split_merge: Function<'c>,
+    project_v_gated: Function<'c>,
+    wide_choose: Option<Function<'c>>,
+    nvfp4_gemv: Option<Function<'c>>,
+    fp8_gemv_m1: Option<Function<'c>>,
+    fp8_gemm_m8_tc: Option<Function<'c>>,
+    fp8_gemm_m8_tc_sk4: Option<Function<'c>>,
+    absorbed: DeviceBuffer<'c, f32>,
+    partial_out: DeviceBuffer<'c, f32>,
+    partial_max: DeviceBuffer<'c, f32>,
+    partial_den: DeviceBuffer<'c, f32>,
+    context: DeviceBuffer<'c, f32>,
+    w8_head: Option<FastDflyHead<'c>>,
+}
+
+impl<'c> FastDfly<'c> {
+    const MAX_SPLITS: usize = 8;
+
+    fn load(
+        ctx: &'c Context,
+        stream: &Stream<'c>,
+        packs: &Path,
+        w8_head_bytes: Option<(&[u8], &[u8])>,
+    ) -> Result<Option<Self>, String> {
+        let dir = packs.join("fast_dfly");
+        if !dir.join("manifest.json").is_file() {
+            return Ok(None);
+        }
+        use crate::executor::manifest::{KernelManifest, verify_cubins};
+        let manifest = KernelManifest::read_native(&dir, "fast_dfly").map_err(err)?;
+        let required = [
+            "hy4_dfly_absorb_q_fast",
+            "hy4_dfly_mla_absorbed_split",
+            "hy4_dfly_mla_split_merge",
+            "hy4_dfly_project_v_gated_fast",
+        ];
+        let specs: Vec<_> = required
+            .iter()
+            .map(|&name| {
+                manifest
+                    .kernels
+                    .iter()
+                    .find(|k| k.name == name)
+                    .ok_or_else(|| format!("missing fast_dfly kernel {name}"))
+            })
+            .collect::<Result<_, _>>()?;
+        let images = verify_cubins(&dir, specs.iter().copied()).map_err(err)?;
+        let module = ctx.load_module(&images[&specs[0].cubin].0).map_err(err)?;
+        let absorb_q = module.get_function(required[0]).map_err(err)?;
+        let absorbed_split = module.get_function(required[1]).map_err(err)?;
+        let split_merge = module.get_function(required[2]).map_err(err)?;
+        let project_v_gated = module.get_function(required[3]).map_err(err)?;
+        let wide_choose = manifest
+            .kernels
+            .iter()
+            .any(|k| k.name == "hy4_dfly_wide_choose_fast")
+            .then(|| module.get_function("hy4_dfly_wide_choose_fast").map_err(err))
+            .transpose()?;
+        let nvfp4_gemv = manifest
+            .kernels
+            .iter()
+            .any(|k| k.name == "hy4_dfly_nvfp4_gemv_fast")
+            .then(|| module.get_function("hy4_dfly_nvfp4_gemv_fast").map_err(err))
+            .transpose()?;
+
+        let w8_head = if let Some((q_bytes, scale_bytes)) = w8_head_bytes
+            && q_bytes.len() == VOCAB * HIDDEN
+            && scale_bytes.len() == VOCAB * size_of::<f32>()
+            && packs.join("fast_moe").join("manifest.json").is_file()
+        {
+            let moe_dir = packs.join("fast_moe");
+            let moe_manifest = KernelManifest::read_native(&moe_dir, "fast_moe").map_err(err)?;
+            let head_spec = moe_manifest
+                .kernels
+                .iter()
+                .find(|k| k.name == "hy4_w8a16_head_gemv_f32")
+                .ok_or("missing hy4_w8a16_head_gemv_f32 in fast_moe")?;
+            let moe_images = verify_cubins(&moe_dir, [head_spec]).map_err(err)?;
+            let head_mod = ctx.load_module(&moe_images[&head_spec.cubin].0).map_err(err)?;
+            let gemv = head_mod
+                .get_function("hy4_w8a16_head_gemv_f32")
+                .map_err(err)?;
+            let q = upload::<u8>(ctx, stream, q_bytes)?;
+            let scale = upload::<f32>(ctx, stream, scale_bytes)?;
+            Some(FastDflyHead { q, scale, gemv })
+        } else {
+            None
+        };
+
+        let (fp8_gemv_m1, fp8_gemm_m8_tc, fp8_gemm_m8_tc_sk4) =
+            if packs.join("fast_fp8_ihc").join("manifest.json").is_file() {
+                let fp8_dir = packs.join("fast_fp8_ihc");
+                let fp8_manifest =
+                    KernelManifest::read_native(&fp8_dir, "fast_fp8_ihc").map_err(err)?;
+                let m1_spec = fp8_manifest
+                    .kernels
+                    .iter()
+                    .find(|k| k.name == "hy4_fp8_gemv_m1_fast");
+                let tc_spec = fp8_manifest
+                    .kernels
+                    .iter()
+                    .find(|k| k.name == "hy4_fp8_gemm_m8_tc_fast");
+                let sk4_spec = fp8_manifest
+                    .kernels
+                    .iter()
+                    .find(|k| k.name == "hy4_fp8_gemm_m8_tc_sk4_fast");
+                let mut specs_to_verify = Vec::new();
+                if let Some(s) = m1_spec {
+                    specs_to_verify.push(s);
+                }
+                if let Some(s) = tc_spec {
+                    specs_to_verify.push(s);
+                }
+                if let Some(s) = sk4_spec {
+                    specs_to_verify.push(s);
+                }
+                if !specs_to_verify.is_empty() {
+                    let fp8_images = verify_cubins(&fp8_dir, specs_to_verify).map_err(err)?;
+                    let m1 = m1_spec
+                        .map(|s| {
+                            ctx.load_module(&fp8_images[&s.cubin].0)
+                                .map_err(err)?
+                                .get_function("hy4_fp8_gemv_m1_fast")
+                                .map_err(err)
+                        })
+                        .transpose()?;
+                    let tc = tc_spec
+                        .map(|s| {
+                            ctx.load_module(&fp8_images[&s.cubin].0)
+                                .map_err(err)?
+                                .get_function("hy4_fp8_gemm_m8_tc_fast")
+                                .map_err(err)
+                        })
+                        .transpose()?;
+                    let sk4 = sk4_spec
+                        .map(|s| {
+                            ctx.load_module(&fp8_images[&s.cubin].0)
+                                .map_err(err)?
+                                .get_function("hy4_fp8_gemm_m8_tc_sk4_fast")
+                                .map_err(err)
+                        })
+                        .transpose()?;
+                    (m1, tc, sk4)
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            };
+
+        Ok(Some(Self {
+            absorb_q,
+            absorbed_split,
+            split_merge,
+            project_v_gated,
+            wide_choose,
+            nvfp4_gemv,
+            fp8_gemv_m1,
+            fp8_gemm_m8_tc,
+            fp8_gemm_m8_tc_sk4,
+            absorbed: ctx.allocate(BLOCK * HEADS * KV_RANK).map_err(err)?,
+            partial_out: ctx
+                .allocate(BLOCK * HEADS * Self::MAX_SPLITS * KV_RANK)
+                .map_err(err)?,
+            partial_max: ctx.allocate(BLOCK * HEADS * Self::MAX_SPLITS).map_err(err)?,
+            partial_den: ctx.allocate(BLOCK * HEADS * Self::MAX_SPLITS).map_err(err)?,
+            context: ctx.allocate(BLOCK * HEADS * KV_RANK).map_err(err)?,
+            w8_head,
+        }))
+    }
+}
+
 pub struct ResidentDfly<'ctx> {
     // The graph only references allocations and kernels owned by this model.
     correction_graph: Option<GraphExec<'ctx>>,
@@ -379,6 +602,7 @@ pub struct ResidentDfly<'ctx> {
     embeddings: Embeddings<'ctx>,
     inverse: DeviceBuffer<'ctx, f32>,
     kv_projection: Option<kv_projection::Candidate<'ctx>>,
+    fast_dfly: Option<FastDfly<'ctx>>,
 }
 
 impl<'c> ResidentDfly<'c> {
@@ -509,7 +733,22 @@ impl<'c> ResidentDfly<'c> {
             embeddings,
             inverse: upload(ctx, stream, &inverse)?,
             kv_projection: None,
+            fast_dfly: None,
         })
+    }
+
+    /// Opt-in fast absorbed MLA + lossless W8A16 draft head for `Backend::Cuda` (`--hy4-fast-decode`).
+    pub(crate) fn install_fast_dfly(
+        &mut self,
+        stream: &Stream<'c>,
+        packs: &Path,
+        w8_head_bytes: Option<(&[u8], &[u8])>,
+    ) -> Result<bool, String> {
+        if self.backend != Backend::Cuda {
+            return Ok(false);
+        }
+        self.fast_dfly = FastDfly::load(self.ctx, stream, packs, w8_head_bytes)?;
+        Ok(self.fast_dfly.is_some())
     }
 
     pub(crate) fn prepare_correction_graph(&mut self, stream: &Stream<'c>) -> Result<bool, String> {
@@ -716,6 +955,93 @@ impl<'c> DeviceRun<'_, 'c> {
                 }
                 if let Some(Parameter::Scales(scales)) = weights.get(&format!("{name}_scale_inv")) {
                     if self.model.backend == Backend::Cuda {
+                        if m == 1
+                            && n % 128 == 0
+                            && k % 128 == 0
+                            && let Some(fp8_m1) = self
+                                .model
+                                .fast_dfly
+                                .as_ref()
+                                .and_then(|f| f.fp8_gemv_m1.as_ref())
+                        {
+                            return self
+                                .stream
+                                .launch(
+                                    fp8_m1,
+                                    LaunchConfig::new([n.div_ceil(4) as u32, 1, 1], [256, 1, 1], 0),
+                                    &[
+                                        x.as_arg(),
+                                        codes.as_arg(),
+                                        scales.as_arg(),
+                                        out.as_arg(),
+                                        (n as i32).into(),
+                                        (k as i32).into(),
+                                    ],
+                                )
+                                .map_err(|e| format!("hy4_fp8_gemv_m1_fast: {e}"));
+                        }
+                        if (2..=32).contains(&m)
+                            && n % 128 == 0
+                            && k % 128 == 0
+                            && n < 8192
+                            && k >= 2048
+                            && let Some(fp8_sk4) = self
+                                .model
+                                .fast_dfly
+                                .as_ref()
+                                .and_then(|f| f.fp8_gemm_m8_tc_sk4.as_ref())
+                        {
+                            return self
+                                .stream
+                                .launch(
+                                    fp8_sk4,
+                                    LaunchConfig::new(
+                                        [n.div_ceil(16) as u32, m.div_ceil(8) as u32, 1],
+                                        [128, 1, 1],
+                                        0,
+                                    ),
+                                    &[
+                                        x.as_arg(),
+                                        codes.as_arg(),
+                                        scales.as_arg(),
+                                        out.as_arg(),
+                                        (m as i32).into(),
+                                        (n as i32).into(),
+                                        (k as i32).into(),
+                                    ],
+                                )
+                                .map_err(|e| format!("hy4_fp8_gemm_m8_tc_sk4_fast: {e}"));
+                        }
+                        if (2..=32).contains(&m)
+                            && n % 128 == 0
+                            && k % 128 == 0
+                            && let Some(fp8_tc) = self
+                                .model
+                                .fast_dfly
+                                .as_ref()
+                                .and_then(|f| f.fp8_gemm_m8_tc.as_ref())
+                        {
+                            return self
+                                .stream
+                                .launch(
+                                    fp8_tc,
+                                    LaunchConfig::new(
+                                        [n.div_ceil(64) as u32, m.div_ceil(8) as u32, 1],
+                                        [128, 1, 1],
+                                        0,
+                                    ),
+                                    &[
+                                        x.as_arg(),
+                                        codes.as_arg(),
+                                        scales.as_arg(),
+                                        out.as_arg(),
+                                        (m as i32).into(),
+                                        (n as i32).into(),
+                                        (k as i32).into(),
+                                    ],
+                                )
+                                .map_err(|e| format!("hy4_fp8_gemm_m8_tc_fast: {e}"));
+                        }
                         return self.launch(
                             "hy4_fp8_gemm",
                             [n.div_ceil(32) as u32, m.div_ceil(16) as u32, 1],
@@ -748,6 +1074,36 @@ impl<'c> DeviceRun<'_, 'c> {
                     ) else {
                         return Err(format!("missing NVFP4 scales for {key}"));
                     };
+                    if self.model.backend == Backend::Cuda
+                        && k % 16 == 0
+                        && let Some(nvfp4_gemv) = self
+                            .model
+                            .fast_dfly
+                            .as_ref()
+                            .and_then(|f| f.nvfp4_gemv.as_ref())
+                    {
+                        return self
+                            .stream
+                            .launch(
+                                nvfp4_gemv,
+                                LaunchConfig::new(
+                                    [n.div_ceil(4) as u32, m.div_ceil(6) as u32, 1],
+                                    [128, 1, 1],
+                                    0,
+                                ),
+                                &[
+                                    x.as_arg(),
+                                    codes.as_arg(),
+                                    scales.as_arg(),
+                                    (*g).into(),
+                                    out.as_arg(),
+                                    (m as i32).into(),
+                                    (n as i32).into(),
+                                    (k as i32).into(),
+                                ],
+                            )
+                            .map_err(|e| format!("hy4_dfly_nvfp4_gemv_fast: {e}"));
+                    }
                     self.launch(
                         "dfly_nvfp4",
                         [((n * k / 2).div_ceil(128)) as u32, 1, 1],
@@ -971,6 +1327,91 @@ impl<'c> DeviceRun<'_, 'c> {
                 (upper as i32).into(),
             ],
         )?;
+        if self.model.backend == Backend::Cuda
+            && trace.is_none()
+            && let Some(fast) = &self.model.fast_dfly
+        {
+            self.mul(
+                &format!("{key}.linear_gate"),
+                &s.norm,
+                &s.gate,
+                BLOCK,
+                HEADS * QK,
+                HIDDEN,
+            )?;
+            let kv_b = self.model.bf(&format!("{key}.kv_b_proj.weight"))?;
+            self.stream
+                .launch(
+                    &fast.absorb_q,
+                    LaunchConfig::new([BLOCK as u32, HEADS as u32, 8], [128, 1, 1], 0),
+                    &[s.q.as_arg(), kv_b.as_arg(), fast.absorbed.as_arg()],
+                )
+                .map_err(err)?;
+            let splits = (upper + BLOCK).div_ceil(256).clamp(1, FastDfly::MAX_SPLITS);
+            self.stream
+                .launch(
+                    &fast.absorbed_split,
+                    LaunchConfig::new([BLOCK as u32, HEADS as u32, splits as u32], [128, 1, 1], 0),
+                    &[
+                        s.q.as_arg(),
+                        fast.absorbed.as_arg(),
+                        s.latent.as_arg(),
+                        s.rotary.as_arg(),
+                        s.selected_count.as_arg(),
+                        fast.partial_out.as_arg(),
+                        fast.partial_max.as_arg(),
+                        fast.partial_den.as_arg(),
+                        (upper as i32).into(),
+                    ],
+                )
+                .map_err(err)?;
+            self.stream
+                .launch(
+                    &fast.split_merge,
+                    LaunchConfig::new([BLOCK as u32, HEADS as u32, 1], [128, 1, 1], 0),
+                    &[
+                        fast.partial_out.as_arg(),
+                        fast.partial_max.as_arg(),
+                        fast.partial_den.as_arg(),
+                        self.model
+                            .bf(&format!("{key}.learnable_sink_param"))?
+                            .as_arg(),
+                        fast.context.as_arg(),
+                        (splits as i32).into(),
+                    ],
+                )
+                .map_err(err)?;
+            self.stream
+                .launch(
+                    &fast.project_v_gated,
+                    LaunchConfig::new([BLOCK as u32, HEADS as u32, 8], [128, 1, 1], 0),
+                    &[
+                        fast.context.as_arg(),
+                        kv_b.as_arg(),
+                        s.gate.as_arg(),
+                        s.up.as_arg(),
+                    ],
+                )
+                .map_err(err)?;
+            self.mul(
+                &format!("{key}.o_proj"),
+                &s.up,
+                &s.delta,
+                BLOCK,
+                HIDDEN,
+                HEADS * QK,
+            )?;
+            self.norm(
+                "dfly_mla_norm",
+                &format!("{key}.post_proj_norm"),
+                s.delta.as_arg(),
+                s.delta.as_arg(),
+                BLOCK,
+                HIDDEN,
+            )?;
+            self.add(&s.hidden, &s.delta, None, BLOCK * HIDDEN)?;
+            return Ok(false);
+        }
         let projected = if let Some(candidate) = &self.model.kv_projection
             && self.model.backend == Backend::CudaOrdered
             && input.prefix.position == input.prefix.len
@@ -1155,20 +1596,21 @@ impl<'c> DeviceRun<'_, 'c> {
         {
             return Err("invalid committed DFly prefix or pending anchor".into());
         }
-        let mut pages = self
-            .model
-            .ctx
-            .allocate_pinned::<u32>(input.prefix.pages.len())
-            .map_err(err)?;
+        let n_pages = input.prefix.pages.len();
+        let mut pages = s.pages_host.borrow_mut();
+        if n_pages > pages.len() {
+            return Err("DFly prefix page table exceeds pinned scratch".into());
+        }
         pages
             .as_mut_slice()
-            .map_err(err)?
+            .map_err(err)?[..n_pages]
             .copy_from_slice(&input.prefix.pages);
         let block = coarse::device(self.stream, "dfly_block", None);
         let backbone = coarse::device(self.stream, "dfly_backbone", None);
         self.stream
-            .copy_from_host_prefix_async(&pages, &s.pages, pages.len())
+            .copy_from_host_prefix_async(&pages, &s.pages, n_pages)
             .map_err(err)?;
+        drop(pages);
         self.embedding(Some(anchor), 0, 0)?;
         self.stream
             .copy_device_range(&s.token, 0, &s.hidden, 0, HIDDEN)
@@ -1272,9 +1714,47 @@ impl<'c> DeviceRun<'_, 'c> {
             drop(correction);
             {
                 let _head = coarse::device(self.stream, "dfly_head", Some(i));
-                self.model
-                    .ordered_head
-                    .launch(self.stream, &s.head_input, input.head, &s.logits)?;
+                if self.model.backend == Backend::Cuda
+                    && let Some(w8) = self
+                        .model
+                        .fast_dfly
+                        .as_ref()
+                        .and_then(|f| f.w8_head.as_ref())
+                {
+                    self.stream
+                        .launch(
+                            &w8.gemv,
+                            LaunchConfig::new([(VOCAB / 4) as u32, 1, 1], [128, 1, 1], 0),
+                            &[
+                                s.norm.as_arg(),
+                                w8.q.as_arg(),
+                                w8.scale.as_arg(),
+                                s.logits.as_arg(),
+                                1i32.into(),
+                                (VOCAB as i32).into(),
+                                (HIDDEN as i32).into(),
+                            ],
+                        )
+                        .map_err(err)?;
+                } else if self.model.backend == Backend::Cuda
+                    && let Some((blas, workspace)) = self.blas
+                {
+                    blas.gemm_bf16_to_f32(
+                        self.stream,
+                        workspace,
+                        &s.norm,
+                        input.head,
+                        &s.logits,
+                        1,
+                        VOCAB as u32,
+                        HIDDEN as u32,
+                    )
+                    .map_err(err)?;
+                } else {
+                    self.model
+                        .ordered_head
+                        .launch(self.stream, &s.head_input, input.head, &s.logits)?;
+                }
             }
             let draw = coarse::device(self.stream, "dfly_draw", Some(i));
             DeviceSampler {
@@ -1285,7 +1765,15 @@ impl<'c> DeviceRun<'_, 'c> {
                 proposal: &s.proposal,
                 weights: &s.weights,
             }
-            .choose(i, (at + i + 1) as u64, &sampling)?;
+            .choose_with_fast(
+                i,
+                (at + i + 1) as u64,
+                &sampling,
+                self.model
+                    .fast_dfly
+                    .as_ref()
+                    .and_then(|f| f.wide_choose.as_ref()),
+            )?;
             drop(draw);
             if trace.is_some() {
                 self.launch(
@@ -1309,7 +1797,14 @@ impl<'c> DeviceRun<'_, 'c> {
                 logits.extend_from_slice(l.as_slice().map_err(err)?);
             }
         }
-        let packed = read_record(self.model.ctx, self.stream, &s.proposal, &sampling, || drop(block))?;
+        let packed = read_record(
+            self.model.ctx,
+            self.stream,
+            &s.proposal,
+            &s.record_host.borrow(),
+            &sampling,
+            || drop(block),
+        )?;
         let proposals = unpack(&packed, at, &sampling)?;
         if let Some(tr) = trace {
             let greedy_ids = (0..SLOTS)
@@ -1390,6 +1885,7 @@ fn read_record<'c>(
     ctx: &'c Context,
     stream: &Stream<'c>,
     source: &DeviceBuffer<'c, u64>,
+    header: &crate::cuda::PinnedBuffer<'c, u64>,
     s: &Sampling,
     before_fence: impl FnOnce(),
 ) -> Result<Vec<u64>, String> {
@@ -1401,17 +1897,16 @@ fn read_record<'c>(
     } else {
         NARROW_WORDS
     };
-    let header = ctx.allocate_pinned::<u64>(n).map_err(err)?;
     {
         let _timing = coarse::device(stream, "dfly_record_d2h", Some(0));
-        stream.copy_to_host_range_len_async(source, 0, &header, n).map_err(err)?;
+        stream.copy_to_host_range_len_async(source, 0, header, n).map_err(err)?;
     }
     before_fence();
     {
         let _fence = coarse::host("dfly_record_fence");
         stream.record_event().map_err(err)?.synchronize().map_err(err)?;
     }
-    let mut words = header.as_slice().map_err(err)?.to_vec();
+    let mut words = header.as_slice().map_err(err)?[..n].to_vec();
     if wide {
         let ends = wide_ends(&words, s.top_k as usize)?;
         let payload = ctx

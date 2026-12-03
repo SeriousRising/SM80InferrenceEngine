@@ -4,6 +4,7 @@ mod attention;
 mod dequant_cache;
 mod direct_q1;
 mod device;
+mod fast_decode;
 mod independent_q1;
 mod index_scores;
 mod kernels;
@@ -25,7 +26,7 @@ mod tests;
 mod startup_probe;
 
 use super::hy4::{HIDDEN, LAYERS, ResidentSplit, RopePhaseCache, RopePhaseSource, STREAMS, VOCAB};
-use crate::cuda::{Blas, Context, DeviceBuffer, PinnedBuffer, Stream, profile::{self, coarse}};
+use crate::cuda::{Blas, Context, DeviceBuffer, PinnedBuffer, Stream, SyncEvent, profile::{self, coarse}};
 use crate::execution_package::{
     ExecutionPackage, ExecutionShape, Manifest,
     hy4::{ReferencePackage, RoutedUpload},
@@ -60,6 +61,7 @@ use pp_prefill::{Allocation as PpAllocation, PrefillCodec};
 pub use prefill::{ORDERED_PREFILL_CUBIN_SHA256, ORDERED_PREFILL_MANIFEST_SHA256};
 pub use reuse_prefill::{REUSE_PREFILL_CUBIN_SHA256, REUSE_PREFILL_MANIFEST_SHA256};
 pub use kernels::validate_reuse_prefill_packs;
+pub(crate) use fast_decode::validate_packs as validate_fast_decode_packs;
 pub(crate) use startup_packages::RANK_HOST_OVERLAP_STACK_BYTES;
 
 #[cfg(test)]
@@ -120,6 +122,8 @@ pub struct ResidentConfig {
     pub rope_phase_cache: Option<RopePhaseSource>,
     /// Select ordered CUDA arithmetic for comparison against the pinned production reference.
     pub fidelity: bool,
+    /// Opt-in fast SM80 native decode/verify kernels (fused FP8 GEMV/GEMM, absorbed split-KV MLA, multi-CTA iHC).
+    pub fast_decode: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -176,6 +180,11 @@ pub enum HeadRows {
     None,
     Last,
     All,
+}
+
+pub enum BatchHeadOut {
+    Argmax(Vec<Vec<i32>>),
+    Logits(Vec<Vec<f32>>),
 }
 
 pub(crate) struct PairedForward {
@@ -243,6 +252,7 @@ impl ResidentConfig {
 }
 
 const HEAD_TILE: usize = 6;
+const ARGMAX_TILES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RankMemory {
@@ -291,6 +301,7 @@ fn memory(
     mode: MathMode,
     rope_bytes: u64,
     prefill_dequant_cache_mib: u64,
+    fast_decode: bool,
 ) -> Result<RankMemory, String> {
     weights_for_rank(manifest, rank, layout.split())?;
     let rows = layout.max_stage_rows();
@@ -314,8 +325,8 @@ fn memory(
     } else {
         0
     };
-    let workspaces = (Attention::workspace_bytes(rows)?
-        + MoeWorkspace::device_bytes(rows, sms)
+    let workspaces = (Attention::workspace_bytes_for(rows, fast_decode)?
+        + MoeWorkspace::device_bytes_for(rows, sms, fast_decode)
         + LayerScratch::bytes(rank, rows)
         + Graph::joined_engram_bytes(span.clone())
         + device::BLAS_BYTES
@@ -390,12 +401,17 @@ impl ResidentConfig {
                     .map_err(err)?;
             let mut plan = memory(
                 package.manifest(), rank, layout, sms[rank], mode, rope_bytes,
-                self.prefill_dequant_cache_mib,
+                self.prefill_dequant_cache_mib, self.fast_decode,
             )?;
             let device_bytes = allocation.map_or(0, |a| a.device_bytes()[rank]);
             let pinned_bytes = allocation.map_or(0, |a| a.host_bytes()[rank]);
             let ihc_bytes = if ordered_ihc { ordered_ihc::SCRATCH_BYTES } else { 0 };
-            plan.workspaces = plan.workspaces.checked_add(device_bytes + ihc_bytes)
+            let fast_bytes = if self.fast_decode {
+                fast_decode::FastDecode::workspace_bytes(layout.max_stage_rows()) as u64
+            } else {
+                0
+            };
+            plan.workspaces = plan.workspaces.checked_add(device_bytes + ihc_bytes + fast_bytes)
                 .ok_or("Hy4 workspace footprint overflow")?;
             plan.host_pinned = plan.host_pinned.checked_add(pinned_bytes)
                 .ok_or("Hy4 pinned footprint overflow")?;
@@ -429,7 +445,7 @@ impl<'c> Rank<'c> {
         weights_for_rank(package.manifest(), rank, config.split)?;
         let mode = config.math_mode()?;
         plan.check_free(ctx, rank, draft_bytes)?;
-        let mut result = Self::from_source(
+        let mut result = Self::from_source_with_fast(
             ctx,
             rank,
             layout,
@@ -438,7 +454,16 @@ impl<'c> Rank<'c> {
             &config.packs,
             mode,
             Blas::new(ctx, config.cublaslt.as_deref()).map_err(err)?,
+            config.fast_decode,
         )?;
+        if config.fast_decode {
+            if mode.ordered() {
+                return Err("--hy4-fast-decode requires native (non-fidelity) target arithmetic".into());
+            }
+            result.dev.fast_decode = Some(startup::timed("fast_decode_load", || {
+                fast_decode::FastDecode::load(ctx, &config.packs, layout.max_stage_rows())
+            })?);
+        }
         if let Some(cache) = phase_cache {
             result.graph.attention.install_phase_cache(&result.dev, cache)?;
         }
@@ -461,9 +486,13 @@ impl<'c> Rank<'c> {
                 "matrices": selected.entries.len(),
             }));
         }
+        // Reclaim page cache from one-shot GPU-only checkpoint shards so host-resident
+        // Engram tables (~66.7 GiB) stay hot in host RAM without runtime NVMe page faults.
+        package.host_tensors().drop_all_device_only_page_cache();
         Ok((result, package.host_tensors().clone()))
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn from_source(
         ctx: &'c Context,
@@ -474,6 +503,21 @@ impl<'c> Rank<'c> {
         packs: &Path,
         mode: MathMode,
         blas: Blas<'c>,
+    ) -> Result<Self, String> {
+        Self::from_source_with_fast(ctx, rank, layout, span, source, packs, mode, blas, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_source_with_fast(
+        ctx: &'c Context,
+        rank: usize,
+        layout: &CacheLayout,
+        span: Range<usize>,
+        source: &ReferencePackage<'_>,
+        packs: &Path,
+        mode: MathMode,
+        blas: Blas<'c>,
+        fast_decode: bool,
     ) -> Result<Self, String> {
         let assigned = layout.split().span(rank);
         if span.is_empty() || span.start < assigned.start || span.end > assigned.end {
@@ -497,8 +541,19 @@ impl<'c> Rank<'c> {
         let uploads = startup::span("target_weights_load");
         let weights = Weights::load(ctx, &stream, source, &span)?;
         let mut routed = std::collections::BTreeMap::new();
-        for layer in span.clone().filter(|i| *i != 0) {
-            routed.insert(layer, MoeLayer::load(ctx, &stream, &moe, source, layer)?);
+        {
+            let mut moe_loader = moe::MoeLoader::new(ctx, &stream, &moe)?;
+            let layers: Vec<usize> = span.clone().filter(|i| *i != 0).collect();
+            if fast_decode && source.routed_upload().parallel() {
+                for (layer, loaded) in moe_loader.load_layers_pipelined(source, &layers)? {
+                    routed.insert(layer, loaded);
+                }
+            } else {
+                for layer in layers {
+                    routed.insert(layer, moe_loader.load_layer(source, layer)?);
+                }
+            }
+            moe_loader.finish()?;
         }
         drop(uploads);
         let _setup = startup::span("rank_graph_workspace_setup");
@@ -510,6 +565,7 @@ impl<'c> Rank<'c> {
             moe,
             source.host_tensors().clone(),
             layout.max_stage_rows(),
+            fast_decode,
         )?;
         source.host_tensors().verify_startup_identities().map_err(err)?;
         Ok(Self { dev, graph })
@@ -569,6 +625,43 @@ impl<'c> Input<'c> {
         Ok(())
     }
 
+    fn embed_batch(
+        &mut self,
+        dev: &RankDevice<'c>,
+        state: &LayerScratch<'c>,
+        plans: &[&TargetPlan<'_>],
+    ) -> Result<(), String> {
+        let table = self.tensors.bytes_at(self.table);
+        let total_rows: usize = plans.iter().map(|p| p.rows().len()).sum();
+        let dst = self.upload.as_mut_bytes().map_err(err)?;
+        for (row, out) in plans
+            .iter()
+            .flat_map(|p| p.rows().iter())
+            .zip(dst.chunks_exact_mut(HIDDEN * 2))
+        {
+            let off = row.token as usize * HIDDEN * 2;
+            out.copy_from_slice(&table[off..off + HIDDEN * 2]);
+        }
+        dev.stream
+            .copy_from_host_prefix_async(&self.upload, &state.hidden, total_rows * HIDDEN)
+            .map_err(err)?;
+        for h in 0..STREAMS {
+            dev.stream
+                .copy_device_strided(
+                    &state.hidden,
+                    0,
+                    HIDDEN,
+                    &state.streams,
+                    h * HIDDEN,
+                    STREAMS * HIDDEN,
+                    HIDDEN,
+                    total_rows,
+                )
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
     fn row(&self, id: u32) -> Result<&[u8], String> {
         let start = (id as usize)
             .checked_mul(HIDDEN * 2)
@@ -587,6 +680,11 @@ struct Head<'c> {
     input: DeviceBuffer<'c, u16>,
     logits: DeviceBuffer<'c, f32>,
     download: PinnedBuffer<'c, f32>,
+    argmax_val: Option<DeviceBuffer<'c, f32>>,
+    argmax_idx: Option<DeviceBuffer<'c, i32>>,
+    argmax_fin: Option<DeviceBuffer<'c, i32>>,
+    argmax_out: Option<DeviceBuffer<'c, i32>>,
+    argmax_host: Option<PinnedBuffer<'c, i32>>,
     tile: usize,
 }
 
@@ -594,6 +692,11 @@ impl<'c> Head<'c> {
     fn new(rank: &Rank<'c>, rows: usize) -> Result<Self, String> {
         let ctx = rank.dev.ctx;
         let tile = HEAD_TILE.min(rows);
+        let has_argmax = rank
+            .dev
+            .fast_decode
+            .as_ref()
+            .is_some_and(|f| !rank.dev.fidelity() && f.has_fast_gemv());
         Ok(Self {
             singleton: None,
             wide: if rank.dev.fidelity() {
@@ -605,6 +708,19 @@ impl<'c> Head<'c> {
             input: alloc(ctx, tile, HIDDEN)?,
             logits: alloc(ctx, tile, VOCAB)?,
             download: ctx.allocate_pinned(tile * VOCAB).map_err(err)?,
+            argmax_val: has_argmax
+                .then(|| alloc(ctx, tile, ARGMAX_TILES))
+                .transpose()?,
+            argmax_idx: has_argmax
+                .then(|| alloc(ctx, tile, ARGMAX_TILES))
+                .transpose()?,
+            argmax_fin: has_argmax
+                .then(|| alloc(ctx, tile, ARGMAX_TILES))
+                .transpose()?,
+            argmax_out: has_argmax.then(|| alloc(ctx, 2, tile)).transpose()?,
+            argmax_host: has_argmax
+                .then(|| ctx.allocate_pinned(2 * tile).map_err(err))
+                .transpose()?,
             tile,
         })
     }
@@ -668,6 +784,18 @@ impl<'c> Head<'c> {
                         )?;
                     }
                 }
+            } else if let Some(fast) = &dev.fast_decode
+                && let Some(res) = fast.try_bf16_gemv_f32(
+                    &dev.stream,
+                    &self.input,
+                    &self.weight,
+                    &self.logits,
+                    m,
+                    VOCAB,
+                    HIDDEN,
+                )
+            {
+                res?;
             } else {
                 dev.blas
                     .gemm_bf16_to_f32(
@@ -700,6 +828,108 @@ impl<'c> Head<'c> {
             logits.extend_from_slice(block);
         }
         Ok(logits)
+    }
+
+    fn read_argmax<T: crate::cuda::Element>(
+        &self,
+        dev: &RankDevice<'c>,
+        source: &DeviceBuffer<'c, T>,
+        offset: usize,
+        rows: usize,
+    ) -> Result<Option<Vec<i32>>, String> {
+        let (
+            Some(fast),
+            Some(pval),
+            Some(pidx),
+            Some(pfin),
+            Some(out),
+            Some(host),
+        ) = (
+            dev.fast_decode.as_ref().filter(|f| !dev.fidelity() && f.has_fast_gemv()),
+            self.argmax_val.as_ref(),
+            self.argmax_idx.as_ref(),
+            self.argmax_fin.as_ref(),
+            self.argmax_out.as_ref(),
+            self.argmax_host.as_ref(),
+        )
+        else {
+            return Ok(None);
+        };
+        let mut ids = Vec::with_capacity(rows);
+        for first in (0..rows).step_by(self.tile) {
+            let head = coarse::device(&dev.stream, "target_head", Some(first));
+            let m = (rows - first).min(self.tile);
+            dev.stream
+                .copy_device_bytes(
+                    source,
+                    offset + first * HIDDEN * 2,
+                    &self.input,
+                    0,
+                    m * HIDDEN * 2,
+                )
+                .map_err(err)?;
+            if let Some(res) = fast.try_bf16_gemv_f32(
+                &dev.stream,
+                &self.input,
+                &self.weight,
+                &self.logits,
+                m,
+                VOCAB,
+                HIDDEN,
+            ) {
+                res?;
+            } else {
+                dev.blas
+                    .gemm_bf16_to_f32(
+                        &dev.stream,
+                        &dev.workspace,
+                        &self.input,
+                        &self.weight,
+                        &self.logits,
+                        m as u32,
+                        VOCAB as u32,
+                        HIDDEN as u32,
+                    )
+                    .map_err(err)?;
+            }
+            let out_ids = out.view(0, self.tile).map_err(err)?;
+            let out_fin = out.view(self.tile, self.tile).map_err(err)?;
+            fast.argmax_f32(
+                &dev.stream,
+                &self.logits,
+                pval,
+                pidx,
+                pfin,
+                &out_ids,
+                &out_fin,
+                m,
+                VOCAB,
+                ARGMAX_TILES,
+            )?;
+            drop(head);
+            {
+                let _timing = coarse::device(&dev.stream, "target_logits_d2h", Some(first));
+                dev.stream
+                    .copy_to_host_range_len_async(out, 0, host, 2 * self.tile)
+                    .map_err(err)?;
+            }
+            {
+                let _timing = coarse::host("target_logits_fence");
+                dev.stream.record_event().map_err(err)?.synchronize().map_err(err)?;
+            }
+            let slice = host.as_slice().map_err(err)?;
+            for row in 0..m {
+                if slice[self.tile + row] == 0 {
+                    return Err("non-finite native BF16-head logits".into());
+                }
+                let id = slice[row];
+                if !(0..VOCAB as i32).contains(&id) {
+                    return Err(format!("invalid GPU argmax token id {id}"));
+                }
+                ids.push(id);
+            }
+        }
+        Ok(Some(ids))
     }
 }
 
@@ -796,6 +1026,7 @@ pub struct ResidentTarget<'ctx> {
     input: Input<'ctx>,
     head: Head<'ctx>,
     transfer: Transfer<'ctx>,
+    peer_event: SyncEvent<'ctx>,
     prefill_codec: PrefillCodec<'ctx>,
     pending: Option<Ticket>,
     trace_enabled: bool,
@@ -1080,6 +1311,7 @@ impl<'c> ResidentTarget<'c> {
             input,
             head,
             transfer,
+            peer_event: ctx[0].sync_event().map_err(err)?,
             prefill_codec,
             pending: None,
             trace_enabled: false,
@@ -1388,15 +1620,433 @@ impl<'c> ResidentTarget<'c> {
         self.forward_observed::<true, _>(plan, which, enter, |_, _, _| Ok(()))
     }
 
+    /// Fast greedy verification/decode path: runs `lm_head` + 2-stage GPU argmax and copies
+    /// only `2 * m * 4` bytes over PCIe instead of `m * 120,832 * 4` bytes. Returns `Ok(None)`
+    /// when GPU argmax is unavailable (fidelity mode or non-fast-decode).
+    pub fn forward_argmax_scoped<G>(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        which: HeadRows,
+        mut enter: impl FnMut(Ticket, usize) -> G,
+    ) -> Result<Option<Vec<i32>>, String> {
+        if !(self.ranks[0].dev.fast_decode.is_some()
+            && self.ranks[1]
+                .dev
+                .fast_decode
+                .as_ref()
+                .is_some_and(|f| !self.ranks[1].dev.fidelity() && f.has_fast_gemv())
+            && matches!(self.transfer, Transfer::Peer)
+            && plan.is_verification()
+            && which != HeadRows::None)
+        {
+            return Ok(None);
+        }
+        self.validate(plan)?;
+        if self.pending.is_some() {
+            return Err("Hy4 rank 1 has an unconsumed handoff".into());
+        }
+        self.start_trace(&[plan.ticket()]);
+        let result = (|| {
+            {
+                let _scope = enter(plan.ticket(), 0);
+                let _timing = coarse::device(&self.ranks[0].dev.stream, "target_rank0", None);
+                self.rank_layers(0, plan, |_, _, _| Ok(()))?;
+            }
+            {
+                let [left, right] = &self.ranks;
+                let elements = handoff_elements(
+                    &left.graph.scratch.streams,
+                    &right.graph.scratch.streams,
+                    plan.rows().len(),
+                )?;
+                right
+                    .dev
+                    .stream
+                    .join_stream(&left.dev.stream, &self.peer_event)
+                    .map_err(err)?;
+                let _timing = coarse::device(&right.dev.stream, "handoff_peer", None);
+                right
+                    .dev
+                    .stream
+                    .copy_peer_range(
+                        &left.graph.scratch.streams,
+                        left.dev.ctx,
+                        0,
+                        &right.graph.scratch.streams,
+                        0,
+                        elements,
+                    )
+                    .map_err(err)?;
+            }
+            {
+                let _scope = enter(plan.ticket(), 1);
+                let _timing = coarse::device(&self.ranks[1].dev.stream, "target_rank1", None);
+                self.rank_layers(1, plan, |_, _, _| Ok(()))?;
+            }
+            let r = &self.ranks[1];
+            let n = plan.rows().len();
+            let (first, count) = match which {
+                HeadRows::None => return Ok(Some(Vec::new())),
+                HeadRows::Last => (n - 1, 1),
+                HeadRows::All => (0, n),
+            };
+            self.head
+                .read_argmax(&r.dev, &r.graph.scratch.hidden, first * HIDDEN * 2, count)
+        })();
+        match result {
+            Ok(ids) => Ok(ids),
+            Err(e) => self.drained(Err(e)),
+        }
+    }
+
     pub(crate) fn forward_prefill_scoped<G>(
         &mut self,
         plan: &TargetPlan<'_>,
         which: HeadRows,
         mut enter: impl FnMut(Ticket, usize) -> G,
     ) -> Result<(Vec<f32>, Option<PrefillHandoff>), String> {
+        if self.ranks[0].dev.fast_decode.is_some()
+            && matches!(self.transfer, Transfer::Peer)
+            && !matches!(self.prefill_codec, PrefillCodec::Ready(_))
+        {
+            self.validate(plan)?;
+            if self.pending.is_some() {
+                return Err("Hy4 rank 1 has an unconsumed handoff".into());
+            }
+            self.start_trace(&[plan.ticket()]);
+            let result = (|| {
+                {
+                    let _scope = enter(plan.ticket(), 0);
+                    let _timing = coarse::device(&self.ranks[0].dev.stream, "target_rank0", None);
+                    self.rank_layers(0, plan, |_, _, _| Ok(()))?;
+                }
+                {
+                    let [left, right] = &self.ranks;
+                    let elements = handoff_elements(
+                        &left.graph.scratch.streams,
+                        &right.graph.scratch.streams,
+                        plan.rows().len(),
+                    )?;
+                    right
+                        .dev
+                        .stream
+                        .join_stream(&left.dev.stream, &self.peer_event)
+                        .map_err(err)?;
+                    let _timing = coarse::device(&right.dev.stream, "handoff_peer", None);
+                    right
+                        .dev
+                        .stream
+                        .copy_peer_range(
+                            &left.graph.scratch.streams,
+                            left.dev.ctx,
+                            0,
+                            &right.graph.scratch.streams,
+                            0,
+                            elements,
+                        )
+                        .map_err(err)?;
+                }
+                {
+                    let _scope = enter(plan.ticket(), 1);
+                    let _timing = coarse::device(&self.ranks[1].dev.stream, "target_rank1", None);
+                    self.rank_layers(1, plan, |_, _, _| Ok(()))?;
+                }
+                self.logits::<true>(plan, which)
+            })();
+            let logits = self.drained(result)?;
+            return Ok((logits, None));
+        }
         let handoff = self.rank0_scoped(plan, &mut enter, |_, _, _| Ok(()))?;
         let logits = self.rank1::<true, _>(plan, which, enter, |_, _, _| Ok(()))?;
         Ok((logits, handoff))
+    }
+
+    pub fn supports_fast_batch(&self) -> bool {
+        self.ranks[0].dev.fast_decode.is_some()
+            && self.ranks[1].dev.fast_decode.is_some()
+            && !self.ranks[0].dev.fidelity()
+            && !self.ranks[1].dev.fidelity()
+            && matches!(self.transfer, Transfer::Peer)
+    }
+
+    /// Enqueue Rank 0 layers for a single prefill chunk asynchronously on GPU 0.
+    pub fn prefill_rank0_async(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
+        self.validate(plan)?;
+        if self.pending.is_some() {
+            return Err("Hy4 rank 1 has an unconsumed handoff".into());
+        }
+        self.start_trace(&[plan.ticket()]);
+        self.rank_layers(0, plan, |_, _, _| Ok(()))
+            .or_else(|e| self.drained(Err(e)))
+    }
+
+    /// Synchronize both ranks (completing the previous chunk's Rank 1 + commit and this chunk's
+    /// Rank 0) and P2P-copy this chunk's hidden streams GPU 0 -> GPU 1.
+    pub fn prefill_handoff_finish(&mut self, rows: usize) -> Result<(), String> {
+        let result = (|| {
+            let [left, right] = &self.ranks;
+            let elements =
+                handoff_elements(&left.graph.scratch.streams, &right.graph.scratch.streams, rows)?;
+            left.dev.stream.synchronize().map_err(err)?;
+            right.dev.stream.synchronize().map_err(err)?;
+            right
+                .dev
+                .stream
+                .copy_peer_range(
+                    &left.graph.scratch.streams,
+                    left.dev.ctx,
+                    0,
+                    &right.graph.scratch.streams,
+                    0,
+                    elements,
+                )
+                .map_err(err)?;
+            right.dev.stream.synchronize().map_err(err)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => self.drained(Err(e)),
+        }
+    }
+
+    /// Enqueue Rank 1 layers for the staged prefill chunk asynchronously on GPU 1 so the
+    /// next chunk's Rank 0 can run concurrently on GPU 0.
+    pub fn prefill_rank1_async(&mut self, plan: &TargetPlan<'_>) -> Result<(), String> {
+        self.validate(plan)?;
+        self.rank_layers(1, plan, |_, _, _| Ok(()))
+            .or_else(|e| self.drained(Err(e)))
+    }
+
+    /// Run Rank 1 + optional head logits for the final staged prefill chunk and drain both GPUs.
+    pub fn prefill_rank1_drain(
+        &mut self,
+        plan: &TargetPlan<'_>,
+        which: HeadRows,
+    ) -> Result<Vec<f32>, String> {
+        self.validate(plan)?;
+        let result = self
+            .rank_layers(1, plan, |_, _, _| Ok(()))
+            .and_then(|()| self.logits::<true>(plan, which));
+        self.drained(result)
+    }
+
+    /// Synchronize both rank streams (used on overlapped prefill error cleanup).
+    pub fn drain_streams(&mut self) -> Result<(), String> {
+        self.drained(Ok(()))
+    }
+
+    fn validate_batch_plans(&self, groups: &[&[&TargetPlan<'_>]]) -> Result<(), String> {
+        let mut seen_slots = std::collections::HashSet::new();
+        let max_rows = self.ranks[0].dev.layout.max_stage_rows();
+        for group in groups {
+            let mut total_rows = 0usize;
+            for plan in *group {
+                self.validate(plan)?;
+                if !seen_slots.insert(plan.slot_index()) {
+                    return Err("Hy4 fused batch requires distinct cache slots".into());
+                }
+                total_rows = total_rows.saturating_add(plan.rows().len());
+            }
+            if total_rows == 0 || total_rows > max_rows {
+                return Err("Hy4 fused batch row count exceeds stage capacity".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn read_batch_head(
+        &self,
+        plans: &[&TargetPlan<'_>],
+        greedy_argmax: bool,
+    ) -> Result<BatchHeadOut, String> {
+        let r = &self.ranks[1];
+        let total_rows: usize = plans.iter().map(|p| p.rows().len()).sum();
+        if greedy_argmax
+            && let Some(ids) =
+                self.head
+                    .read_argmax(&r.dev, &r.graph.scratch.hidden, 0, total_rows)?
+        {
+            let mut out = Vec::with_capacity(plans.len());
+            let mut off = 0usize;
+            for plan in plans {
+                let n = plan.rows().len();
+                out.push(ids[off..off + n].to_vec());
+                off += n;
+            }
+            return Ok(BatchHeadOut::Argmax(out));
+        }
+        let flat = self
+            .head
+            .read::<true, _>(&r.dev, &r.graph.scratch.hidden, 0, total_rows, total_rows)?;
+        let mut out = Vec::with_capacity(plans.len());
+        let mut off = 0usize;
+        for plan in plans {
+            let n = plan.rows().len() * VOCAB;
+            out.push(flat[off..off + n].to_vec());
+            off += n;
+        }
+        Ok(BatchHeadOut::Logits(out))
+    }
+
+    /// Fused multi-request forward pass across `plans` (single PP2 group).
+    pub fn forward_batch_out(
+        &mut self,
+        plans: &[&TargetPlan<'_>],
+        greedy_argmax: bool,
+    ) -> Result<BatchHeadOut, String> {
+        if !self.supports_fast_batch() || plans.is_empty() {
+            return Err("Hy4 fused batch requires fast-decode peer access and non-empty plans".into());
+        }
+        self.validate_batch_plans(&[plans])?;
+        if self.pending.is_some() {
+            return Err("Hy4 rank 1 has an unconsumed handoff".into());
+        }
+        let total_rows: usize = plans.iter().map(|p| p.rows().len()).sum();
+        let result = (|| {
+            {
+                let r0 = &mut self.ranks[0];
+                self.input.embed_batch(&r0.dev, &r0.graph.scratch, plans)?;
+                r0.graph.forward_batch(&r0.dev, plans)?;
+            }
+            {
+                let [left, right] = &self.ranks;
+                let elements = handoff_elements(
+                    &left.graph.scratch.streams,
+                    &right.graph.scratch.streams,
+                    total_rows,
+                )?;
+                right
+                    .dev
+                    .stream
+                    .join_stream(&left.dev.stream, &self.peer_event)
+                    .map_err(err)?;
+                right
+                    .dev
+                    .stream
+                    .copy_peer_range(
+                        &left.graph.scratch.streams,
+                        left.dev.ctx,
+                        0,
+                        &right.graph.scratch.streams,
+                        0,
+                        elements,
+                    )
+                    .map_err(err)?;
+            }
+            {
+                let r1 = &mut self.ranks[1];
+                r1.graph.forward_batch(&r1.dev, plans)?;
+            }
+            self.read_batch_head(plans, greedy_argmax)
+        })();
+        match result {
+            Ok(out) => Ok(out),
+            Err(e) => self.drained(Err(e)),
+        }
+    }
+
+    /// Two-group A/B PP2 ping-pong fused batching: overlaps Group B's Rank 0 on GPU 0
+    /// simultaneously with Group A's Rank 1 on GPU 1.
+    pub fn forward_batch_pair_out(
+        &mut self,
+        group_a: &[&TargetPlan<'_>],
+        group_b: &[&TargetPlan<'_>],
+        greedy_a: bool,
+        greedy_b: bool,
+    ) -> Result<[BatchHeadOut; 2], String> {
+        if !self.supports_fast_batch() || group_a.is_empty() || group_b.is_empty() {
+            return Err("Hy4 fused batch pair requires fast-decode peer access and two non-empty groups".into());
+        }
+        self.validate_batch_plans(&[group_a, group_b])?;
+        if self.pending.is_some() {
+            return Err("Hy4 rank 1 has an unconsumed handoff".into());
+        }
+        let rows_a: usize = group_a.iter().map(|p| p.rows().len()).sum();
+        let rows_b: usize = group_b.iter().map(|p| p.rows().len()).sum();
+        let result = (|| {
+            // 1. Group A on Rank 0.
+            {
+                let r0 = &mut self.ranks[0];
+                self.input.embed_batch(&r0.dev, &r0.graph.scratch, group_a)?;
+                r0.graph.forward_batch(&r0.dev, group_a)?;
+            }
+            // 2. Deliver Group A streams GPU 0 -> GPU 1, then sync GPU 0 only so Rank 0's
+            //    pinned staging buffers can be reused immediately for Group B while GPU 1
+            //    executes Group A's Rank 1 in parallel.
+            {
+                let [left, right] = &self.ranks;
+                let elements = handoff_elements(
+                    &left.graph.scratch.streams,
+                    &right.graph.scratch.streams,
+                    rows_a,
+                )?;
+                left.dev.stream.synchronize().map_err(err)?;
+                right
+                    .dev
+                    .stream
+                    .copy_peer_range(
+                        &left.graph.scratch.streams,
+                        left.dev.ctx,
+                        0,
+                        &right.graph.scratch.streams,
+                        0,
+                        elements,
+                    )
+                    .map_err(err)?;
+                // Drain the ~30 us P2P copy before Group B overwrites Rank 0's streams buffer.
+                right.dev.stream.synchronize().map_err(err)?;
+            }
+            // 3. Submit Group A on GPU 1 (async!) AND Group B on GPU 0 (concurrent!).
+            {
+                let r1 = &mut self.ranks[1];
+                r1.graph.forward_batch(&r1.dev, group_a)?;
+            }
+            {
+                let r0 = &mut self.ranks[0];
+                self.input.embed_batch(&r0.dev, &r0.graph.scratch, group_b)?;
+                r0.graph.forward_batch(&r0.dev, group_b)?;
+            }
+            // 4. Read Group A head on GPU 1 (drains Group A on GPU 1).
+            let out_a = self.read_batch_head(group_a, greedy_a)?;
+            // 5. Deliver Group B streams GPU 0 -> GPU 1 via peer_event (no extra host sync!).
+            {
+                let [left, right] = &self.ranks;
+                let elements = handoff_elements(
+                    &left.graph.scratch.streams,
+                    &right.graph.scratch.streams,
+                    rows_b,
+                )?;
+                right
+                    .dev
+                    .stream
+                    .join_stream(&left.dev.stream, &self.peer_event)
+                    .map_err(err)?;
+                right
+                    .dev
+                    .stream
+                    .copy_peer_range(
+                        &left.graph.scratch.streams,
+                        left.dev.ctx,
+                        0,
+                        &right.graph.scratch.streams,
+                        0,
+                        elements,
+                    )
+                    .map_err(err)?;
+            }
+            // 6. Execute Group B on GPU 1 and read head.
+            {
+                let r1 = &mut self.ranks[1];
+                r1.graph.forward_batch(&r1.dev, group_b)?;
+            }
+            let out_b = self.read_batch_head(group_b, greedy_b)?;
+            Ok([out_a, out_b])
+        })();
+        match result {
+            Ok(out) => Ok(out),
+            Err(e) => self.drained(Err(e)),
+        }
     }
 
     fn forward_observed<const CHECK_FINITE: bool, G>(
@@ -1406,6 +2056,60 @@ impl<'c> ResidentTarget<'c> {
         mut enter: impl FnMut(Ticket, usize) -> G,
         mut observe: impl FnMut(&RankDevice<'c>, usize, &DeviceBuffer<'c, u16>) -> Result<(), String>,
     ) -> Result<Vec<f32>, String> {
+        if self.ranks[0].dev.fast_decode.is_some()
+            && matches!(self.transfer, Transfer::Peer)
+            && plan.is_verification()
+            && which != HeadRows::None
+        {
+            self.validate(plan)?;
+            if self.pending.is_some() {
+                return Err("Hy4 rank 1 has an unconsumed handoff".into());
+            }
+            self.start_trace(&[plan.ticket()]);
+            let result = (|| {
+                {
+                    let _scope = enter(plan.ticket(), 0);
+                    let _timing = coarse::device(&self.ranks[0].dev.stream, "target_rank0", None);
+                    self.rank_layers(0, plan, &mut observe)?;
+                }
+                {
+                    let [left, right] = &self.ranks;
+                    let elements = handoff_elements(
+                        &left.graph.scratch.streams,
+                        &right.graph.scratch.streams,
+                        plan.rows().len(),
+                    )?;
+                    right
+                        .dev
+                        .stream
+                        .join_stream(&left.dev.stream, &self.peer_event)
+                        .map_err(err)?;
+                    let _timing = coarse::device(&right.dev.stream, "handoff_peer", None);
+                    right
+                        .dev
+                        .stream
+                        .copy_peer_range(
+                            &left.graph.scratch.streams,
+                            left.dev.ctx,
+                            0,
+                            &right.graph.scratch.streams,
+                            0,
+                            elements,
+                        )
+                        .map_err(err)?;
+                }
+                {
+                    let _scope = enter(plan.ticket(), 1);
+                    let _timing = coarse::device(&self.ranks[1].dev.stream, "target_rank1", None);
+                    self.rank_layers(1, plan, &mut observe)?;
+                }
+                self.logits::<CHECK_FINITE>(plan, which)
+            })();
+            return match result {
+                Ok(logits) => Ok(logits),
+                Err(e) => self.drained(Err(e)),
+            };
+        }
         self.rank0_scoped(plan, &mut enter, &mut observe)?;
         self.rank1::<CHECK_FINITE, _>(plan, which, enter, observe)
     }
@@ -1575,6 +2279,9 @@ impl<'c> ResidentTarget<'c> {
             }
             Ok(())
         })();
+        if result.is_ok() && self.ranks[0].dev.fast_decode.is_some() {
+            return Ok(());
+        }
         self.drained(result)
     }
 }
@@ -1600,6 +2307,9 @@ impl CacheIo for ResidentTarget<'_> {
                 .ok_or("invalid Hy4 cache rank")?;
             submit_cache_copy(&r.dev, op)
         });
+        if result.is_ok() && self.ranks[0].dev.fast_decode.is_some() {
+            return Ok(());
+        }
         self.drained(result)
     }
 }

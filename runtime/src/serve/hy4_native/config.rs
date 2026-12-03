@@ -23,6 +23,7 @@ The default prints a checked allocation plan without opening CUDA or a socket.
 --prefill-dequant-cache-mib N retain up to N MiB per rank of expanded FP8 attention weights
                               for multirow prefill (default 0, requires both rank manifests)
 --hy4-tiled-prefill           use the experimental SM80 prefill pack (default off)
+--hy4-fast-decode             use opt-in fast SM80 native decode/verify kernels (fused FP8, absorbed MLA, multi-CTA iHC; default off)
 --hy4-strict-q1               use experimental direct-Q1 scoring and attention on the ordered backbone (default off)
 --hy4-q1-expand-kv DIR        use the sealed SM80 expansion for selected strict Q1 visible counts (default off)
 --hy4-ordered-prefill         use the W8-pinned multirow scorer and attention with ordered target arithmetic (default off)
@@ -226,6 +227,7 @@ pub(super) struct Options {
     pub packed_consumer: Option<crate::executor::hy4_resident::PackedConsumerSource>,
     pub strict_q1: bool,
     pub fidelity: bool,
+    pub fast_decode: bool,
     pub prefixes: usize,
     pub pipeline: bool,
     pub overlap_prefill: bool,
@@ -345,6 +347,7 @@ impl Options {
         let mut ordered_expert_prefill = None;
         let mut pack32_expert = None;
         let mut fidelity = false;
+        let mut fast_decode = false;
         let mut prefixes = 0;
         let mut pipeline = None;
         let mut overlap_prefill = false;
@@ -380,6 +383,7 @@ impl Options {
             let number = |s: String| s.parse::<usize>().map_err(|_| format!("invalid {flag}"));
             match flag.as_str() {
                 "--hy4-tiled-prefill" => tiled_prefill = true,
+                "--hy4-fast-decode" => fast_decode = true,
                 "--hy4-ordered-prefill" => ordered_prefill = true,
                 "--hy4-pp-prefill-lossless" => {
                     if pp_prefill.replace(PathBuf::from(value()?)).is_some() {
@@ -642,6 +646,9 @@ impl Options {
                     .into(),
             );
         }
+        if fidelity && fast_decode {
+            return Err("--hy4-fast-decode requires native (non-fidelity) target arithmetic".into());
+        }
         if pipeline && profile.batch == 1 {
             return Err("paired rank dispatch requires two active request slots".into());
         }
@@ -840,6 +847,7 @@ impl Options {
                 rope_phase_cache,
                 strict_q1,
                 fidelity,
+                fast_decode,
             }),
             (None, None) if !execute && rope_phase_cache.is_none() && prefill_dequant_cache_mib == 0 => None,
             _ => {
@@ -873,6 +881,7 @@ impl Options {
             packed_consumer,
             strict_q1,
             fidelity,
+            fast_decode,
             prefixes,
             pipeline,
             overlap_prefill,

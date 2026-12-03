@@ -1,0 +1,271 @@
+{
+  "schema": "hy4-cmp170hx-champion/v1",
+  "date": "2026-12-02",
+  "release": "hy4-flash-native-w7-champ",
+  "environment_scope": "vm131_dual_cmp170hx_pp2_qualification",
+  "hardware": {
+    "gpus": "2x NVIDIA GA100 CMP 170HX (64 GiB HBM2e each = 128 GiB total, 74 SMs, 175 W enforced power cap, SM80)",
+    "pcie": "PCIe Gen2 x16 (GPU 0, 6.177 GB/s H2D) + PCIe Gen2 x4 (GPU 1, 1.632 GB/s H2D)",
+    "cpu": "16x Intel Xeon E5-2697 v4 @ 2.30 GHz (AVX2, no SHA-NI), ~104 GiB guest RAM",
+    "storage": "Solidigm NVMe (/mnt/cmpmodel, 3.035 GB/s 4-worker direct read median)",
+    "calibrated_175w_ceilings": {
+      "sm_streaming_read_gb_s": [1533.61, 1528.54],
+      "practical_sustained_hbm_gb_s": 1230.0,
+      "bf16_tc_8192_tflops": [166.44, 165.85],
+      "nvme_4worker_read_gb_s": 3.035,
+      "cold_160gb_nvme_read_only_floor_s": 52.77
+    },
+    "testing_caveat": "Tested and qualified on VM131 2x NVIDIA CMP 170HX (SM80) at 175 W power cap."
+  },
+  "model": {
+    "name": "tencent/Hy4-flash (Avifenesh/Hy4-flash-NVFP4)",
+    "checkpoint_repo": "Avifenesh/Hy4-flash-NVFP4",
+    "checkpoint_revision": "f9eac06cf022cfd3dc2e8ed423922466b2adcd87",
+    "tokenizer_repo": "tencent/Hy4-flash",
+    "tokenizer_revision": "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
+    "checkpoint_bytes": 161078497990,
+    "quantization": "Lossless native checkpoint: two-level NVFP4 routed MoE + block-FP8 attention (L1-41) + native BF16 L0 / BF16 target LM head with FP32 logits + host-resident 66.7 GiB Engram tables + optional GPU-1 DFly2 k=5 drafter (W8A16 draft proposal head, lossless exact target verification)",
+    "parallelism": "PP=2 (--pp-split 22: L0-21 on GPU 0, L22-41 + DFly2 on GPU 1)"
+  },
+  "git_base_commit": "4ca9cf4d43502d896c89c363d2ebb560db6f82a9",
+  "release_binary": {
+    "path": "runtime/target/release/sm80-serve",
+    "sha256": "fcf94b50bcc054901f817f6c12b5ea738fc05bea236ede502d2522790719c711",
+    "size_mb": 18.75,
+    "rust_warnings": 0
+  },
+  "verification_suites": {
+    "rust_unit_and_integration": "527 unit + execution_package + hy4_package + lifecycle + lifecycle_differential + policy_differential PASSED (0 failed, 0 warnings)",
+    "python_unittest": "564 tests OK (skipped=76)",
+    "bend_formal_proofs": "ALL PROOFS CHECK (4,225 + 8,609 + 69,905 cases + Native C PASS)",
+    "independent_audit": "Gemini 4 Neon (High) read-only audit of all 29 cubins / 166 functions + full Rust runtime diff; 1 P0 (TargetPlan::write_selection_at per-slot DSA selection), 2 P1, 4 P2 fixed and re-verified on VM131"
+  },
+  "kernels_verified_sm80": {
+    "status": "PASS",
+    "cubin_count": 29,
+    "function_count": 166,
+    "stack_frame_bytes": 0,
+    "local_spill_bytes": 0,
+    "ldl_stl_spill_instructions": 0,
+    "max_registers_per_thread": 64,
+    "additive_packs": {
+      "fast_fp8_ihc": {
+        "manifest_sha256": "6906a999f7879658e21c5968a9463d194391a5be629a41fbd0402d3663958e17",
+        "cubins": ["hy4_fast_fp8-0b05aab336d26b3e.cubin", "hy4_fast_ihc-f0192c91de35d04b.cubin"],
+        "tests": "tests/test_hy4_fast_fp8_ihc.py (12/12)"
+      },
+      "fast_mla": {
+        "manifest_sha256": "3fab5bcefbc4bbadaf49c3a5b1243058fcb12a8f4647b61ab0bcada174a4a930",
+        "cubins": ["fast_indexpool.cubin", "fast_mla.cubin"],
+        "tests": "tests/test_hy4_fast_mla.py (10/10)"
+      },
+      "fast_moe": {
+        "manifest_sha256": "7ee81cfa5f3990ec2fe263407ac6d17f8a75966ebb6376b95e5d3571f3c718cb",
+        "cubins": ["hy4_align_fast-054f0d85a205d15d.cubin", "hy4_epilogue_fast-f6d912d03c40eac8.cubin", "hy4_marlin_fast-82e804b87ce53205.cubin", "hy4_w8a16_head-6453633d1d1a084b.cubin"],
+        "tests": "tests/test_hy4_fast_moe.py (9/9)"
+      },
+      "fast_prefill": {
+        "manifest_sha256": "c7c08406535e6f0135978d8cfc09e8923fc778e73f1112c38cd0bb0f7c595152",
+        "cubins": ["fast_prefill_index.cubin", "fast_prefill_mla.cubin"],
+        "tests": "tests/test_hy4_fast_prefill.py (8/8)"
+      },
+      "fast_gemv": {
+        "manifest_sha256": "e6ff3e4dfe35d9d87a913155d3f4c55752d59aaf0b21f0d88d024d5f20fc5582",
+        "cubins": ["hy4_fast_bf16_gemv-ff6bc12dae4c827f.cubin", "hy4_fast_fp8_v2-119a421cb3a4daef.cubin", "hy4_fast_post_argmax-872a13d569e31aa3.cubin"],
+        "tests": "tests/test_hy4_fast_gemv.py (12/12)"
+      },
+      "fast_dfly": {
+        "manifest_sha256": "74132cc2e0e3ba39c601c9ba3437be6049ab5145030c266df79ed165770a33a9",
+        "cubins": ["fast_dfly.cubin"],
+        "tests": "tests/test_hy4_fast_dfly.py (12/12)"
+      },
+      "fast_nvfp4_gemv": {
+        "manifest_sha256": "4f42108debf1b75d2951fcf9ec54df77486183623882ef4f877db2cde19b7ee3",
+        "cubins": ["hy4_fast_nvfp4_gemv-d3fff122c771d296.cubin"],
+        "tests": "tests/test_hy4_fast_nvfp4_gemv.py (9/9)"
+      }
+    },
+    "pruned_dispatch_candidates": [
+      "hy4_nvfp4_moe_grouped_* (+6.66 ms/round due to 16.9 KiB static smem reducing occupancy from 100% to 25%; dispatch reverted to ungrouped hy4_nvfp4_moe_gate_up_swiglu_fast + hy4_nvfp4_moe_gemv_fast)",
+      "hy4_ihc_pre_rmsnorm_fast for rows < 32 (+4 ms/round at rows=6 due to 6/74 SM under-occupancy; gated to rows >= 32)",
+      "hy4_mla_absorbed_short_warp (+0.16 ms/round vs 4-warp pipelined hy4_mla_absorbed_short_fast; dispatch kept on short_fast)"
+    ]
+  },
+  "champion_launch_flags": {
+    "common": [
+      "sm80-serve hy4",
+      "--pp-split 22",
+      "--prefill-chunk 512",
+      "--prefix-cache 1",
+      "--hy4-tiled-prefill",
+      "--hy4-fast-decode",
+      "--hy4-parallel-routed-upload",
+      "--hy4-overlap-rank-host-verify",
+      "--hy4-offset-routed-readers",
+      "--execute"
+    ],
+    "profile_a_speculative_k5": [
+      "--profile A",
+      "--dfly-k 5",
+      "--dfly2-arithmetic tensor-core"
+    ],
+    "profile_1m_speculative_k5": [
+      "--profile 1M",
+      "--dfly-k 5",
+      "--dfly2-arithmetic tensor-core"
+    ],
+    "profile_b_concurrent_k0": [
+      "--profile B",
+      "--dfly-k 0"
+    ],
+    "note": "Default launch without --execute remains a dry-run validation."
+  },
+  "frozen_baseline_native_k0": {
+    "receipt": ".local/hillclimb-hy4/native-base-k0.json",
+    "profile": "A",
+    "dfly_k": 0,
+    "prefill_chunk": 64,
+    "startup_s": 362.84,
+    "idle_vram_mib": [56494, 51606],
+    "c1_greedy_median_tok_s": 1.78,
+    "c1_sampled_median_tok_s": 1.76,
+    "cold_prefill_26647t_tok_s": 47.46,
+    "cold_prefill_26647t_ttft_s": 561.45,
+    "deep_decode_26647t_tok_s": 0.241,
+    "warm_ttft_26647t_ms": 739.3
+  },
+  "champion_qualification_results": {
+    "profile_a_k5_post_audit_qual": {
+      "receipt": ".local/hillclimb-hy4/qual-hy4-champ-profileA.json",
+      "cool_thermal_reference_receipt": ".local/hillclimb-hy4/native-w7b-dfly-k5-c512.json",
+      "startup_s": 114.40,
+      "best_startup_s": 98.50,
+      "idle_vram_mib": [56840, 53856],
+      "post_247k_vram_mib": [56846, 53862],
+      "checks": {
+        "warmup_42_sha16": "38ca7f6dba62a0d6",
+        "math_high_think_391_sha16": "1d2d37d7ba6f4cc9",
+        "math_reasoning_len": 104,
+        "tool_call_paris_sha16": "316deeb28892b1cd"
+      },
+      "c1_greedy_6rep_median_tok_s": 99.05,
+      "c1_greedy_cool_thermal_median_tok_s": 104.16,
+      "c1_greedy_domains_tok_s": {
+        "json_warm": 142.52,
+        "json_cool_best": 144.60,
+        "math_warm": 106.09,
+        "math_cool_best": 108.17,
+        "code": 75.79,
+        "prose": 34.05
+      },
+      "c1_sampled_t06_median_tok_s": 78.55,
+      "c1_sampled_cool_thermal_median_tok_s": 80.90,
+      "c1_sampled_ttft_ms": 202.1,
+      "dual_needles_50_and_99_pct": {
+        "passed": "12/12 (cold + warm across 14.5K, 50.6K, 247K)",
+        "ctx_14498t": {
+          "cold_prefill_tok_s": 766.13,
+          "warm_cached_tokens": 14464,
+          "warm_ttft_ms": 297.2,
+          "deep_decode_tok_s": 79.69,
+          "sha16": "0f77ffcf0aa87734",
+          "needle_50_ok": true,
+          "needle_99_ok": true
+        },
+        "ctx_50598t": {
+          "cold_prefill_tok_s": 1438.72,
+          "warm_cached_tokens": 50560,
+          "warm_ttft_ms": 409.2,
+          "deep_decode_tok_s": 78.39,
+          "sha16": "972f1b92ca9e2d5f",
+          "needle_50_ok": true,
+          "needle_99_ok": true
+        },
+        "ctx_247058t_near_262k": {
+          "cold_prefill_tok_s": 1541.22,
+          "cold_prefill_cool_best_tok_s": 1756.58,
+          "cold_ttft_s": 160.30,
+          "warm_cached_tokens": 247040,
+          "warm_ttft_ms": 693.2,
+          "deep_decode_tok_s": 72.73,
+          "sha16": "0a8f8b9877b53bbf",
+          "needle_50_ok": true,
+          "needle_99_ok": true
+        }
+      },
+      "concurrency_c4_agg_tok_s": 69.91,
+      "spec_mean_accepted": 2.424,
+      "spec_mean_emitted": 3.393,
+      "qwen_auth_probe_ok": true
+    },
+    "profile_1m_k5_dual_needle": {
+      "receipt": ".local/hillclimb-hy4/native-w7b-1m-needle.json",
+      "startup_s": 105.33,
+      "idle_vram_mib": [55002, 52592],
+      "post_988k_vram_mib": [55008, 52598],
+      "ctx_988058t": {
+        "cold_prefill_tok_s": 1333.64,
+        "cold_ttft_s": 740.87,
+        "cold_deep_decode_tok_s": 60.85,
+        "warm_prompt_tokens": 988096,
+        "warm_cached_tokens": 988032,
+        "warm_ttft_s": 2.628,
+        "warm_deep_decode_tok_s": 58.87,
+        "sha16_cold_and_warm_exact": "37c7ea8814104c47",
+        "needle_50_ok": true,
+        "needle_99_ok": true
+      },
+      "qwen_auth_probe_ok": true
+    },
+    "profile_b_k0_post_audit_qual": {
+      "receipt": ".local/hillclimb-hy4/qual-hy4-champ-profileB.json",
+      "cool_thermal_reference_receipt": ".local/hillclimb-hy4/native-w7b-profileB-k0.json",
+      "startup_s": 94.01,
+      "best_startup_s": 91.73,
+      "idle_vram_mib": [48466, 46110],
+      "post_vram_mib": [48472, 46116],
+      "cross_profile_bit_exact_sha16_match_with_k5": {
+        "warmup_42": "38ca7f6dba62a0d6",
+        "math_high_think_391": "1d2d37d7ba6f4cc9",
+        "tool_call_paris": "316deeb28892b1cd",
+        "c1_greedy_json": "935f66c5a9d01086",
+        "ctx_14498t_dual_needle": "0f77ffcf0aa87734"
+      },
+      "c1_greedy_6rep_median_tok_s": 56.11,
+      "c1_greedy_cool_best_tok_s": 56.56,
+      "c1_sampled_t06_median_tok_s": 53.49,
+      "c1_sampled_cool_best_tok_s": 53.86,
+      "ctx_14498t_dual_needle": {
+        "cold_prefill_tok_s": 1883.71,
+        "cold_prefill_cool_best_tok_s": 2001.96,
+        "warm_cached_tokens": 14464,
+        "warm_ttft_ms": 281.4,
+        "deep_decode_tok_s": 43.25,
+        "needle_50_ok": true,
+        "needle_99_ok": true
+      },
+      "concurrency_agg_tok_s": {
+        "c4": 82.95,
+        "c4_cool_best": 83.92,
+        "c8": 116.60,
+        "c8_cool_best": 117.80,
+        "c16": 129.80,
+        "c16_cool_best": 142.37
+      },
+      "qwen_auth_probe_ok": true
+    }
+  },
+  "speedups_vs_frozen_baseline_native_k0": {
+    "c1_greedy_k5_median": "55.6x - 58.5x (1.78 -> 99.05 - 104.16 tok/s; 81.2x JSON peak 144.60 tok/s)",
+    "c1_greedy_k0_median": "31.5x - 31.8x (1.78 -> 56.11 - 56.56 tok/s)",
+    "c1_sampled_k5_median": "44.6x - 46.0x (1.76 -> 78.55 - 80.90 tok/s)",
+    "deep_decode_k5_50k_to_247k": "302x - 325x (0.241 -> 72.73 - 78.39 tok/s; 252x at 988K depth: 60.85 tok/s)",
+    "cold_prefill": "32.5x - 42.2x (47.46 -> 1,541 - 2,002 tok/s; 1,333.6 tok/s at 988K)",
+    "startup_verified_sha256": "3.17x - 3.96x (362.84 -> 91.73 - 114.40 s)"
+  },
+  "ceiling_attainment_honest": {
+    "speculative_verify_round_ms": "~16.4 ms/round observed vs 17.55 ms/round 1,230 GB/s practical sustained HBM model (~95% sustained HBM ceiling; target BF16 lm_head TC kernel measured 1,453 GB/s = 95% peak HBM)",
+    "unspeculated_k0_c1": "53.9% of 1,230 GB/s weight-only floor (104.98 tok/s) / 43.3% of 1,533 GB/s isolated SM read (130.68 tok/s), reflecting serial PP=2 synchronization, host Engram lookup, KV/indexer traffic, and M=1 kernel launch overhead",
+    "startup_100pct_sha256": "57.5% of bare 4-worker NVMe-read-only floor (52.77 s for 160.14 GB at 3.035 GB/s), incorporating full FIPS 180-4 SHA-256 verification on Broadwell Xeon (no SHA-NI), Marlin NVFP4 repacking, and 1.632 GB/s PCIe Gen2 x4 upload to GPU 1"
+  }
+}

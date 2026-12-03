@@ -4,6 +4,7 @@ pub mod cuda;
 pub mod execution_package;
 pub mod executor;
 pub mod fake_worker;
+mod fast_sha256;
 pub mod host_tensors;
 pub mod hy4_cache;
 pub mod hy4_engram;
