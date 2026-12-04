@@ -1,5 +1,6 @@
 mod abi;
 pub mod compare;
+pub mod dflash2_taps;
 pub mod e1;
 pub(crate) mod gdn_chunk_cuda;
 mod gdn_cuda;
@@ -34,7 +35,7 @@ pub use skinny_gemm::SkinnyBf16Mode;
 pub(crate) mod small_gemm_cuda;
 pub mod spec;
 pub use spec::QwenModelSpec;
-mod topk_cuda;
+pub(crate) mod topk_cuda;
 pub mod tree_spec;
 pub use tree_spec::{MtpTreeConfig, MtpTreeTopology, TreeProposals, TreeSpec, TreeVerifyOutcome};
 mod tuning;
@@ -2184,6 +2185,16 @@ pub fn top2_margin(logits_bf16: &[u16]) -> TokenMargin {
 /// head with the target's, so rank 1 loads it once and the drafter shares it.
 pub struct SharedLmHead<'ctx> {
     buffer: DeviceBuffer<'ctx, u16>,
+}
+
+impl<'ctx> SharedLmHead<'ctx> {
+    pub fn buffer(&self) -> &DeviceBuffer<'ctx, u16> {
+        &self.buffer
+    }
+
+    pub fn from_buffer(buffer: DeviceBuffer<'ctx, u16>) -> Self {
+        Self { buffer }
+    }
 }
 
 /// A shareable handle to an executor's `--qwen-slim-scratch` QSA step-scratch
@@ -4705,6 +4716,8 @@ pub struct Layer0Executor<'ctx> {
     /// Present when the range starts at layer 0 and the package has `embed_tokens.weight`.
     embedding: Option<Arc<HostTensors>>,
     embed_ref: Option<HostTensorRef>,
+    /// Opt-in GPU-0 target hidden taps for `Qwen4-35B-A3B-Dflash2` (0 B and 0 launches when off).
+    dflash2_taps: Option<dflash2_taps::DFlash2Taps<'ctx>>,
     /// Present with [`ExecutorOptions::layer_inputs`].
     layer_inputs: Option<LayerInputs<'ctx>>,
     footprint: DeviceFootprint,
@@ -8908,6 +8921,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa_scores_cuda,
                 embedding,
                 embed_ref,
+                dflash2_taps: None,
                 layer_inputs: if options.layer_inputs {
                     Some(LayerInputs::new(ctx, model, layers_len, flat)?)
                 } else {
@@ -9083,6 +9097,22 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// A shared handle to this executor's uploaded `lm_head.weight`, for an
     /// executor on the same context loaded with `external_lm_head` (the MTP
     /// drafter sharing rank 1's head, docs/mtp.md). None without one.
+    #[cfg(test)]
+    pub(crate) fn load_non_strict_for_test(
+        ctx: &'ctx Context,
+        package: ExecutionPackage<'_>,
+        kernels_dir: &Path,
+        options: &ExecutorOptions,
+    ) -> Result<Self, ExecutorError> {
+        let (exec, _) = Self::load_timed_impl(ctx, package, kernels_dir, false, options)?;
+        Ok(exec)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn head_argmax_address(&self) -> u64 {
+        self.scratch.head_argmax.address()
+    }
+
     pub fn shared_lm_head(&self) -> Option<SharedLmHead<'ctx>> {
         match self.tensors.get("lm_head.weight") {
             Some(TensorBuffer::Bf16(buffer)) => Some(SharedLmHead {
@@ -9090,6 +9120,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             }),
             _ => None,
         }
+    }
+
+    pub fn host_embedding(&self) -> Option<Arc<HostTensors>> {
+        self.embedding.clone()
+    }
+
+    pub fn stream(&self) -> &Stream<'ctx> {
+        &self.stream
     }
 
     /// A shared handle to this executor's `--qwen-slim-scratch` QSA step-scratch
@@ -11091,7 +11129,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         let fast_d2h = self.fast_draft_sampling;
         let has_extra_post_launch = extra_post_launch.is_some();
         let batched = batch.len() > 1;
-        let all_argmax_rows = self.generation_multi.is_some() || batched;
+        let all_argmax_rows =
+            self.generation_multi.is_some() || self.dflash2_taps.is_some() || batched;
         let total_rows = batch
             .iter()
             .map(|decode| decode.token_count_for(self.model))
@@ -11307,7 +11346,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             // pre-mixer multi rows in streams_a feed the drafter.
             let mut argmax = Vec::new();
             let mut multi_bf16 = Vec::new();
-            if let (Some(ids), Some(multi)) = (&self.generation_argmax, &self.generation_multi) {
+            if let Some(ids) = &self.generation_argmax
+                && (self.generation_multi.is_some() || self.dflash2_taps.is_some())
+            {
                 if batch_head_compacted {
                     argmax.resize(token_count, 0);
                     argmax[token_count - 1] = ids.as_slice()?[req_idx];
@@ -11316,21 +11357,23 @@ impl<'ctx> Layer0Executor<'ctx> {
                     argmax.extend_from_slice(
                         &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
                     );
-                    let len = token_count * hc_w;
-                    if !fast_d2h && download_multi && !batched {
-                        let download_started = Instant::now();
-                        self.stream.copy_to_host_range_len(
-                            &self.scratch.streams_a,
-                            first * hc_w,
-                            multi,
-                            len,
-                        )?;
-                        multi_download_seconds += download_started.elapsed().as_secs_f64();
-                    }
-                    if download_multi {
-                        multi_bf16.extend_from_slice(
-                            &multi.as_slice()?[first * hc_w..first * hc_w + len],
-                        );
+                    if let Some(multi) = &self.generation_multi {
+                        let len = token_count * hc_w;
+                        if !fast_d2h && download_multi && !batched {
+                            let download_started = Instant::now();
+                            self.stream.copy_to_host_range_len(
+                                &self.scratch.streams_a,
+                                first * hc_w,
+                                multi,
+                                len,
+                            )?;
+                            multi_download_seconds += download_started.elapsed().as_secs_f64();
+                        }
+                        if download_multi {
+                            multi_bf16.extend_from_slice(
+                                &multi.as_slice()?[first * hc_w..first * hc_w + len],
+                            );
+                        }
                     }
                 }
             }
@@ -12743,6 +12786,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     where
         F: FnMut(&Self) -> Result<(), ExecutorError>,
     {
+        self.invalidate_dflash2_taps();
         if self.qwen_slim_scratch && (!self.step_kind.get().is_generation() || injections.is_some())
         {
             self.skip_prefill_lm_head.set(false);
@@ -12955,6 +12999,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             return Err(error);
         }
+        let total_rows: usize = batch
+            .iter()
+            .map(|decode| decode.token_count_for(self.model))
+            .sum();
+        self.finish_dflash2_taps(total_rows);
         result
     }
 
@@ -16321,6 +16370,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
             }
             self.launch_moe(position, layer, tokens, &self.scratch.mlp_input)?;
+            if !isolated {
+                self.capture_dflash2_layer(layer, tokens)?;
+            }
             // Generation steps never read the per-layer step outputs
             // (payload/head come straight from scratch), so the five
             // snapshot copies per layer are pure overhead there. Full
@@ -26629,21 +26681,21 @@ fn validate_owned_state(state: &StateBuffer, spec: &OwnedStateSpec) -> Result<()
     Ok(())
 }
 
-struct OwnedTensorSpec {
-    name: &'static str,
-    dtype: DType,
-    shape: Vec<u64>,
-    layout: Layout,
+pub(crate) struct OwnedTensorSpec {
+    pub(crate) name: &'static str,
+    pub(crate) dtype: DType,
+    pub(crate) shape: Vec<u64>,
+    pub(crate) layout: Layout,
 }
 
-struct OwnedStateSpec {
-    name: &'static str,
-    dtype: DType,
-    shape: Vec<u64>,
-    layout: Layout,
+pub(crate) struct OwnedStateSpec {
+    pub(crate) name: &'static str,
+    pub(crate) dtype: DType,
+    pub(crate) shape: Vec<u64>,
+    pub(crate) layout: Layout,
 }
 
-fn head_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
+pub(crate) fn head_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
     let h = model.hidden_size as u64;
     let hc_w = model.hc_width() as u64;
     let r = model.hc_lowrank as u64;
@@ -26676,7 +26728,7 @@ fn head_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
     ]
 }
 
-fn tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
+pub(crate) fn tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
     let h = model.hidden_size as u64;
     let hc_w = model.hc_width() as u64;
     let r = model.hc_lowrank as u64;
@@ -26844,7 +26896,7 @@ fn tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
     ]
 }
 
-fn ple_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
+pub(crate) fn ple_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
     let hc_w = model.hc_width() as u64;
     let kv_w = model.ple_kv_width() as u64;
     let ple_e = model.ple_embed as u64;
@@ -26912,7 +26964,7 @@ fn ple_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
     ]
 }
 
-fn qsa_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
+pub(crate) fn qsa_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
     let h = model.hidden_size as u64;
     vec![
         OwnedTensorSpec {
@@ -26954,7 +27006,7 @@ fn qsa_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
     ]
 }
 
-fn state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
+pub(crate) fn state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
     vec![
         OwnedStateSpec {
             name: "gdn_conv",
@@ -26988,7 +27040,7 @@ fn state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
     ]
 }
 
-fn ple_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
+pub(crate) fn ple_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
     vec![
         OwnedStateSpec {
             name: "ple_conv",
@@ -27005,7 +27057,7 @@ fn ple_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
     ]
 }
 
-fn qsa_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
+pub(crate) fn qsa_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
     let max_positions = model.max_position_embeddings as u64;
     let compressed_positions = (model.max_position_embeddings / qsa::COMPRESS_RATIO) as u64;
     vec![

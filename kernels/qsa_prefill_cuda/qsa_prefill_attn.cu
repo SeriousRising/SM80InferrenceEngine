@@ -146,6 +146,26 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     );
 }
 
+#if GROUP <= 8
+__device__ __forceinline__ void mma_m16n8k16_bf16_top8(
+    float (&d)[2],
+    uint32_t a0,
+    uint32_t a2,
+    uint32_t b0,
+    uint32_t b1
+) {
+    float sink2 = 0.0f;
+    float sink3 = 0.0f;
+    const uint32_t zero = 0u;
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(sink2), "+f"(sink3)
+        : "r"(a0), "r"(zero), "r"(a2), "r"(zero), "r"(b0), "r"(b1)
+    );
+}
+#endif
+
 __device__ __forceinline__ float warp_reduce_max(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -232,14 +252,17 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
     const int tile_start = DIRECT ? 0 : ((split * num_tiles) / eff_splits);
     const int tile_end = DIRECT ? num_tiles : (((split + 1) * num_tiles) / eff_splits);
 
-    // Output accumulator O[16, 64] for this warp's D slice (32 float regs/thread).
-    float o_acc[8][4];
+    // Output accumulator O[GROUP, 64] for this warp's D slice (32 regs for GROUP>8, 16 regs for GROUP<=8).
+    constexpr int O_REGS = (GROUP > 8) ? 4 : 2;
+    float o_acc[8][O_REGS];
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
         o_acc[nt][0] = 0.0f;
         o_acc[nt][1] = 0.0f;
-        o_acc[nt][2] = 0.0f;
-        o_acc[nt][3] = 0.0f;
+        if constexpr (GROUP > 8) {
+            o_acc[nt][2] = 0.0f;
+            o_acc[nt][3] = 0.0f;
+        }
     }
 
     // Per-warp online softmax state for HEADS_PER_WARP heads: head_local = warp * HEADS_PER_WARP + r_idx.
@@ -289,8 +312,9 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
     };
 
     if (tile_start < tile_end) {
-        // Load Q[GROUP, 64] slice for this warp directly into MMA A-fragment registers (16 regs/thread).
-        uint32_t q_reg[4][4];
+        // Load Q[GROUP, 64] slice for this warp directly into MMA A-fragment registers.
+        constexpr int Q_REGS = (GROUP > 8) ? 4 : 2;
+        uint32_t q_reg[4][Q_REGS];
         const int r0 = g_id;
         const int r1 = g_id + 8;
         const int64_t q_row0_base =
@@ -301,9 +325,9 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
         for (int kt = 0; kt < 4; ++kt) {
             const int k_col0 = warp * D_PER_WARP + kt * 16 + 2 * tid_g;
             const int k_col1 = k_col0 + 8;
-            q_reg[kt][0] = *reinterpret_cast<const uint32_t*>(q_ptr + q_row0_base + k_col0);
-            q_reg[kt][2] = *reinterpret_cast<const uint32_t*>(q_ptr + q_row0_base + k_col1);
             if constexpr (GROUP > 8) {
+                q_reg[kt][0] = *reinterpret_cast<const uint32_t*>(q_ptr + q_row0_base + k_col0);
+                q_reg[kt][2] = *reinterpret_cast<const uint32_t*>(q_ptr + q_row0_base + k_col1);
                 q_reg[kt][1] = (r1 < GROUP)
                                    ? *reinterpret_cast<const uint32_t*>(q_ptr + q_row1_base + k_col0)
                                    : 0u;
@@ -311,8 +335,8 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
                                    ? *reinterpret_cast<const uint32_t*>(q_ptr + q_row1_base + k_col1)
                                    : 0u;
             } else {
-                q_reg[kt][1] = 0u;
-                q_reg[kt][3] = 0u;
+                q_reg[kt][0] = *reinterpret_cast<const uint32_t*>(q_ptr + q_row0_base + k_col0);
+                q_reg[kt][1] = *reinterpret_cast<const uint32_t*>(q_ptr + q_row0_base + k_col1);
             }
         }
 
@@ -342,13 +366,15 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
             __syncthreads();
 
             // 1. Partial Q @ K[tile]^T for this warp's 64-dim slice: [16, 64] x [64, 32] -> [16, 32].
-            float s_acc[4][4];
+            float s_acc[4][O_REGS];
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 s_acc[nt][0] = 0.0f;
                 s_acc[nt][1] = 0.0f;
-                s_acc[nt][2] = 0.0f;
-                s_acc[nt][3] = 0.0f;
+                if constexpr (GROUP > 8) {
+                    s_acc[nt][2] = 0.0f;
+                    s_acc[nt][3] = 0.0f;
+                }
             }
             #pragma unroll
             for (int kt = 0; kt < 4; ++kt) {
@@ -361,8 +387,13 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
                     const uint32_t k_addr = smem_u32(s_k + k_row * D + swiz_chunk * 8);
                     uint32_t b0_0, b1_0, b0_1, b1_1;
                     ldmatrix_x4(b0_0, b1_0, b0_1, b1_1, k_addr);
+#if GROUP > 8
                     mma_m16n8k16_bf16(s_acc[nt_pair * 2 + 0], q_reg[kt], b0_0, b1_0);
                     mma_m16n8k16_bf16(s_acc[nt_pair * 2 + 1], q_reg[kt], b0_1, b1_1);
+#else
+                    mma_m16n8k16_bf16_top8(s_acc[nt_pair * 2 + 0], q_reg[kt][0], q_reg[kt][1], b0_0, b1_0);
+                    mma_m16n8k16_bf16_top8(s_acc[nt_pair * 2 + 1], q_reg[kt][0], q_reg[kt][1], b0_1, b1_1);
+#endif
                 }
             }
 
@@ -437,8 +468,10 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
             for (int nt = 0; nt < 8; ++nt) {
                 o_acc[nt][0] *= a0;
                 o_acc[nt][1] *= a0;
-                o_acc[nt][2] *= a1;
-                o_acc[nt][3] *= a1;
+                if constexpr (GROUP > 8) {
+                    o_acc[nt][2] *= a1;
+                    o_acc[nt][3] *= a1;
+                }
             }
 
             #pragma unroll
@@ -461,8 +494,13 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
                     const uint32_t v_addr = smem_u32(s_v + v_row * D + swiz_chunk * 8);
                     uint32_t vb0_0, vb1_0, vb0_1, vb1_1;
                     ldmatrix_x4_trans(vb0_0, vb1_0, vb0_1, vb1_1, v_addr);
+#if GROUP > 8
                     mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 0], p_reg, vb0_0, vb1_0);
                     mma_m16n8k16_bf16(o_acc[nt_pair * 2 + 1], p_reg, vb0_1, vb1_1);
+#else
+                    mma_m16n8k16_bf16_top8(o_acc[nt_pair * 2 + 0], p_reg[0], p_reg[2], vb0_0, vb1_0);
+                    mma_m16n8k16_bf16_top8(o_acc[nt_pair * 2 + 1], p_reg[0], p_reg[2], vb0_1, vb1_1);
+#endif
                 }
             }
 

@@ -645,18 +645,58 @@ const QWEN_TEMPLATE_SHA256: [u8; 32] = [
     0xc3, 0xcf, 0x9e, 0x34, 0xab, 0xf4, 0xf9, 0xe3, 0x6c, 0x2d, 0x72, 0x16, 0x5a, 0xa9, 0xc1, 0x32,
     0xd3, 0xe2, 0xa7, 0x25, 0xb6, 0xc2, 0x58, 0x6a, 0xaa, 0x3a, 0x8a, 0xf9, 0xd7, 0xa8, 0x10, 0x41,
 ];
+// Qwen4-35B-A3B checkpoint tokenizer-compat/chat_template.jinja, including whitespace.
+// SHA-256: 50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78
+const QWEN4_TEMPLATE_SHA256: [u8; 32] = [
+    0x50, 0x38, 0x38, 0x41, 0xda, 0x44, 0xf2, 0x07, 0xc2, 0x96, 0x3a, 0x78, 0x51, 0x71, 0xaf, 0x04,
+    0x35, 0x76, 0xcd, 0x16, 0x0e, 0x90, 0x51, 0x40, 0x87, 0x85, 0x37, 0xcf, 0x72, 0xdd, 0x4e, 0x78,
+];
 const QWEN_REASONING_INSTRUCTIONS: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
 const QWEN_TEMPLATE_ATOMS: [&str; 4] = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"];
 const PIECE_CACHE_CAPACITY: usize = 65_536;
 const MAX_CACHED_PIECE_BYTES: usize = 64;
 const SHORT_PIECE_BYTES: usize = 16;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatTemplateKind {
+    Qwen38,
+    Qwen4,
+}
+
+impl ChatTemplateKind {
+    fn detect(template: &str) -> Option<Self> {
+        let digest = Sha256::digest(template.as_bytes());
+        Self::detect_digest(digest.as_slice())
+    }
+
+    fn detect_digest(digest: &[u8]) -> Option<Self> {
+        if digest == QWEN_TEMPLATE_SHA256 {
+            Some(Self::Qwen38)
+        } else if digest == QWEN4_TEMPLATE_SHA256 {
+            Some(Self::Qwen4)
+        } else {
+            None
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Qwen38 => "qwen3.8",
+            Self::Qwen4 => "qwen4",
+        }
+    }
+}
+
 type PieceCache = HashMap<Box<[u8]>, Box<[i64]>>;
 type MergeTable = HashMap<(u32, u32), (u32, u32)>;
 
 #[derive(Debug)]
 struct NativeByteLevelTokenizer {
+    template: ChatTemplateKind,
     bytes: [u32; 128],
+    /// Populated only when `model.ignore_merges == true` (Qwen4 / tiktoken-compat):
+    /// whole ASCII pre-tokenized pieces in `model.vocab` bypass BPE merge rules.
+    whole_piece: HashMap<Box<[u8]>, u32>,
     merges: MergeTable,
     added: HashMap<String, i64>,
     special_ids: Vec<i64>,
@@ -670,29 +710,36 @@ impl NativeByteLevelTokenizer {
         config: Option<&Value>,
     ) -> Result<Self, String> {
         let config = config.ok_or("tokenizer_config.json is required for native encoding")?;
-        let verified =
-            |template: &str| Sha256::digest(template.as_bytes()).as_slice() == QWEN_TEMPLATE_SHA256;
         // HuggingFace prioritizes `chat_template.jinja` over `tokenizer_config.json["chat_template"]`
         // (including `tokenizer-compat/chat_template.jinja` checkpoints where `tokenizer_config.json`
         // omits inline `chat_template`). Any unrecognized template falls back cleanly to the Python
         // tokenizer helper subprocess.
-        match std::fs::read_to_string(tokenizer_dir.join("chat_template.jinja")) {
-            Ok(template) if verified(&template) => {}
-            Ok(_) => return Err("unrecognized chat_template.jinja override".to_owned()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if !config["chat_template"].as_str().is_some_and(verified) {
-                    return Err("unrecognized Qwen3.8 chat template".to_owned());
-                }
-            }
+        let template = match std::fs::read_to_string(tokenizer_dir.join("chat_template.jinja")) {
+            Ok(text) => ChatTemplateKind::detect(&text)
+                .ok_or_else(|| "unrecognized chat_template.jinja override".to_owned())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => config["chat_template"]
+                .as_str()
+                .and_then(ChatTemplateKind::detect)
+                .ok_or_else(|| "unrecognized Qwen chat template".to_owned())?,
             Err(error) => return Err(format!("could not read chat_template.jinja: {error}")),
-        }
-        for name in [
-            "chat_templates",
-            "added_tokens.json",
-            "special_tokens_map.json",
-            "vocab.json",
-            "merges.txt",
-        ] {
+        };
+        // Qwen4's `tokenizer-compat/` ships `vocab.json` and `merges.txt` alongside `tokenizer.json`
+        // with `tokenizer_class: "TokenizersBackend"`, which loads `tokenizer.json` directly.
+        let forbidden_overrides: &[&str] = match template {
+            ChatTemplateKind::Qwen38 => &[
+                "chat_templates",
+                "added_tokens.json",
+                "special_tokens_map.json",
+                "vocab.json",
+                "merges.txt",
+            ],
+            ChatTemplateKind::Qwen4 => &[
+                "chat_templates",
+                "added_tokens.json",
+                "special_tokens_map.json",
+            ],
+        };
+        for name in forbidden_overrides {
             if tokenizer_dir
                 .join(name)
                 .try_exists()
@@ -701,10 +748,19 @@ impl NativeByteLevelTokenizer {
                 return Err(format!("unsupported tokenizer override {name}"));
             }
         }
-        Self::from_values(root, config)
+        Self::from_values_with_template(root, config, template)
     }
 
+    #[cfg(test)]
     fn from_values(root: &Value, config: &Value) -> Result<Self, String> {
+        Self::from_values_with_template(root, config, ChatTemplateKind::Qwen38)
+    }
+
+    fn from_values_with_template(
+        root: &Value,
+        config: &Value,
+        template: ChatTemplateKind,
+    ) -> Result<Self, String> {
         let byte_level = json!({
             "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false
         });
@@ -715,23 +771,37 @@ impl NativeByteLevelTokenizer {
                 byte_level,
             ]
         });
+        let normalizer_ok = match template {
+            ChatTemplateKind::Qwen38 => root["normalizer"] == json!({"type": "NFC"}),
+            ChatTemplateKind::Qwen4 => {
+                root["normalizer"].is_null() || root["normalizer"] == json!({"type": "NFC"})
+            }
+        };
         if root["version"] != "1.0"
-            || root["normalizer"] != json!({"type": "NFC"})
+            || !normalizer_ok
             || root["pre_tokenizer"] != pre_tokenizer
             || root["post_processor"] != byte_level
             || !root["padding"].is_null()
             || !root["truncation"].is_null()
         {
-            return Err("unsupported Qwen3.8 ByteLevel tokenizer pipeline".to_owned());
+            return Err(format!(
+                "unsupported {} ByteLevel tokenizer pipeline",
+                template.name()
+            ));
         }
         let model = &root["model"];
+        let ignore_merges = match &model["ignore_merges"] {
+            Value::Null | Value::Bool(false) => false,
+            Value::Bool(true) if template == ChatTemplateKind::Qwen4 => true,
+            _ => return Err("unsupported tokenizer BPE settings".to_owned()),
+        };
         if model["type"] != "BPE"
             || !model["dropout"].is_null()
             || !model["unk_token"].is_null()
             || ["continuing_subword_prefix", "end_of_word_suffix"]
                 .iter()
                 .any(|key| !model[key].is_null() && model[key] != "")
-            || ["fuse_unk", "byte_fallback", "ignore_merges"]
+            || ["fuse_unk", "byte_fallback"]
                 .iter()
                 .any(|key| !matches!(model[key], Value::Null | Value::Bool(false)))
         {
@@ -740,9 +810,29 @@ impl NativeByteLevelTokenizer {
         let vocab = model["vocab"].as_object().ok_or("missing model.vocab")?;
         let merge_rows = model["merges"].as_array().ok_or("missing model.merges")?;
         let mut vocab_ids = HashSet::with_capacity(vocab.len());
-        for id in vocab.values() {
-            if !vocab_ids.insert(parse_token_id(id, "model.vocab")?) {
+        let mut whole_piece: HashMap<Box<[u8]>, u32> = HashMap::new();
+        let mut scratch = Vec::with_capacity(64);
+        for (token_str, id_val) in vocab {
+            let id = parse_token_id(id_val, "model.vocab")?;
+            if !vocab_ids.insert(id) {
                 return Err("duplicate tokenizer vocabulary ID".to_owned());
+            }
+            if ignore_merges {
+                scratch.clear();
+                let mut ascii_bytes = true;
+                for ch in token_str.chars() {
+                    if let Some(byte) = gpt2_char_to_byte(ch)
+                        && byte.is_ascii()
+                    {
+                        scratch.push(byte);
+                    } else {
+                        ascii_bytes = false;
+                        break;
+                    }
+                }
+                if ascii_bytes && scratch.len() > 1 {
+                    whole_piece.insert(scratch.as_slice().into(), id as u32);
+                }
             }
         }
         let id_for = |token: &str| {
@@ -826,30 +916,59 @@ impl NativeByteLevelTokenizer {
             }
         }
 
-        // Qwen2 can reconstruct the pipeline from tokenizer_config.json and
+        // Qwen2/TokenizersBackend can reconstruct the pipeline from tokenizer_config.json and
         // register more tokens. Accept only the verified config's options.
-        let config_keys = [
-            "tokenizer_class",
-            "chat_template",
-            "model_max_length",
-            "added_tokens_decoder",
-            "add_bos_token",
-            "add_prefix_space",
-            "split_special_tokens",
-            "errors",
-            "clean_up_tokenization_spaces",
-            "pretokenize_regex",
-            "bos_token",
-            "eos_token",
-            "pad_token",
-            "unk_token",
-            "additional_special_tokens",
-            "extra_special_tokens",
-        ];
+        let config_keys: &[&str] = match template {
+            ChatTemplateKind::Qwen38 => &[
+                "tokenizer_class",
+                "chat_template",
+                "model_max_length",
+                "added_tokens_decoder",
+                "add_bos_token",
+                "add_prefix_space",
+                "split_special_tokens",
+                "errors",
+                "clean_up_tokenization_spaces",
+                "pretokenize_regex",
+                "bos_token",
+                "eos_token",
+                "pad_token",
+                "unk_token",
+                "additional_special_tokens",
+                "extra_special_tokens",
+            ],
+            ChatTemplateKind::Qwen4 => &[
+                "tokenizer_class",
+                "chat_template",
+                "model_max_length",
+                "model_input_names",
+                "response_template",
+                "added_tokens_decoder",
+                "add_bos_token",
+                "add_prefix_space",
+                "split_special_tokens",
+                "errors",
+                "clean_up_tokenization_spaces",
+                "pretokenize_regex",
+                "bos_token",
+                "eos_token",
+                "pad_token",
+                "unk_token",
+                "additional_special_tokens",
+                "extra_special_tokens",
+            ],
+        };
+        let tokenizer_class_ok = match template {
+            ChatTemplateKind::Qwen38 => config["tokenizer_class"] == "Qwen2Tokenizer",
+            ChatTemplateKind::Qwen4 => matches!(
+                config["tokenizer_class"].as_str(),
+                Some("TokenizersBackend" | "Qwen2Tokenizer" | "Qwen2TokenizerFast")
+            ),
+        };
         if !config
             .as_object()
             .is_some_and(|cfg| cfg.keys().all(|key| config_keys.contains(&key.as_str())))
-            || config["tokenizer_class"] != "Qwen2Tokenizer"
+            || !tokenizer_class_ok
             || config["pretokenize_regex"] != QWEN_SPLIT
             || config["errors"] != "replace"
             || [
@@ -861,7 +980,10 @@ impl NativeByteLevelTokenizer {
             .iter()
             .any(|key| config[key] != false)
         {
-            return Err("unsupported Qwen3.8 tokenizer_config.json settings".to_owned());
+            return Err(format!(
+                "unsupported {} tokenizer_config.json settings",
+                template.name()
+            ));
         }
         let is_special = |value: &Value| {
             value
@@ -879,17 +1001,22 @@ impl NativeByteLevelTokenizer {
                 .as_object()
                 .is_some_and(|items| items.values().all(is_special))
         {
-            return Err("unsupported Qwen3.8 special token registration".to_owned());
+            return Err(format!(
+                "unsupported {} special token registration",
+                template.name()
+            ));
         }
 
         special_ids.sort_unstable();
         let [Some(start), Some(end), Some(think), Some(think_end)] =
             QWEN_TEMPLATE_ATOMS.map(|atom| added.get(atom).copied())
         else {
-            return Err("missing Qwen3.8 chat template markers".to_owned());
+            return Err(format!("missing {} chat template markers", template.name()));
         };
         Ok(Self {
+            template,
             bytes,
+            whole_piece,
             merges,
             added,
             special_ids,
@@ -910,6 +1037,12 @@ impl NativeByteLevelTokenizer {
             })
     }
 
+    fn has_partial_added_token_edge(&self, text: &str) -> bool {
+        self.added.keys().any(|token| {
+            (1..token.len()).any(|i| text.starts_with(&token[i..]) || text.ends_with(&token[..i]))
+        })
+    }
+
     fn try_encode_raw(&self, text: &str, cache: &mut PieceCache) -> Option<Vec<i64>> {
         if !self.supports_text(text) {
             return None;
@@ -920,6 +1053,19 @@ impl NativeByteLevelTokenizer {
     }
 
     fn try_encode_chat(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        kwargs: Option<&Value>,
+        cache: &mut PieceCache,
+    ) -> Option<Vec<i64>> {
+        match self.template {
+            ChatTemplateKind::Qwen38 => self.try_encode_chat_qwen38(messages, tools, kwargs, cache),
+            ChatTemplateKind::Qwen4 => self.try_encode_chat_qwen4(messages, tools, kwargs, cache),
+        }
+    }
+
+    fn try_encode_chat_qwen38(
         &self,
         messages: &[Message],
         tools: &[Value],
@@ -949,10 +1095,7 @@ impl NativeByteLevelTokenizer {
             let text = trim_template_text(&message.content);
             // The helper's prompt guard switches to piecewise encoding on a
             // partial added token at a message edge. Let it handle those seams.
-            if self.added.keys().any(|token| {
-                (1..token.len())
-                    .any(|i| text.starts_with(&token[i..]) || text.ends_with(&token[..i]))
-            }) {
+            if self.has_partial_added_token_edge(text) {
                 return None;
             }
             bytes += text.len();
@@ -1004,6 +1147,199 @@ impl NativeByteLevelTokenizer {
         Some(ids)
     }
 
+    fn try_encode_chat_qwen4(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        kwargs: Option<&Value>,
+        cache: &mut PieceCache,
+    ) -> Option<Vec<i64>> {
+        if !tools.is_empty() || messages.is_empty() {
+            return None;
+        }
+        // Match `tools/tokenize_prompt.py:encode_chat` (starts with `enable_thinking=False` and
+        // overlays `chat_template_kwargs`) plus `tokenizer-compat/chat_template.jinja` lines 99-124.
+        let (enable_thinking, reasoning_effort, preserve_thinking) = match kwargs {
+            None | Some(Value::Null) => (Some(false), None, true),
+            Some(Value::Object(map)) => {
+                if map.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "enable_thinking" | "reasoning_effort" | "preserve_thinking"
+                    )
+                }) {
+                    return None;
+                }
+                let enable_thinking = match map.get("enable_thinking") {
+                    None => Some(false),
+                    Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(_) => return None,
+                };
+                let reasoning_effort = match map.get("reasoning_effort") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s))
+                        if matches!(s.as_str(), "xhigh" | "high" | "low" | "off") =>
+                    {
+                        Some(s.as_str())
+                    }
+                    Some(_) => return None,
+                };
+                let preserve_thinking = match map.get("preserve_thinking") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return None,
+                };
+                (enable_thinking, reasoning_effort, preserve_thinking)
+            }
+            Some(_) => return None,
+        };
+        let effort = match (enable_thinking, reasoning_effort) {
+            (None, Some(e)) => e,
+            (None, None) => "high",
+            (Some(true), Some("off")) => return None,
+            (Some(true), Some(e)) => e,
+            (Some(true), None) => "high",
+            (Some(false), None | Some("off")) => "off",
+            (Some(false), Some(_)) => return None,
+        };
+
+        let mut bytes = 0usize;
+        for message in messages {
+            if message.native_fallback
+                || !self.supports_text(&message.content)
+                || self.has_partial_added_token_edge(&message.content)
+                || self.has_partial_added_token_edge(trim_template_text(&message.content))
+            {
+                return None;
+            }
+            match message.role.as_str() {
+                "system" | "developer" | "user" => {
+                    if !message.extra.is_empty() {
+                        return None;
+                    }
+                    bytes += message.content.len();
+                }
+                "assistant" => {
+                    for (key, value) in &message.extra {
+                        if !matches!(key.as_str(), "reasoning_content" | "reasoning") {
+                            return None;
+                        }
+                        match value {
+                            Value::Null => {}
+                            Value::String(text) => {
+                                if !self.supports_text(text)
+                                    || self.has_partial_added_token_edge(text)
+                                    || self.has_partial_added_token_edge(trim_template_text(text))
+                                {
+                                    return None;
+                                }
+                                bytes += text.len();
+                            }
+                            _ => return None,
+                        }
+                    }
+                    bytes += trim_template_text(&message.content).len();
+                }
+                _ => return None,
+            }
+        }
+
+        let last_user = if preserve_thinking {
+            None
+        } else {
+            messages.iter().rposition(|message| message.role == "user")
+        };
+
+        let [start, end, think, think_end] = self.atoms;
+        let mut ids = Vec::with_capacity(bytes / 4 + messages.len() * 8 + 20);
+        ids.push(start);
+        self.append_plain(
+            &mut ids,
+            match effort {
+                "xhigh" => "system\nReasoning effort is set to xhigh.",
+                "high" => "system\nReasoning effort is set to high.",
+                "low" => "system\nReasoning effort is set to low.",
+                "off" => "system\nReasoning effort is set to off.",
+                _ => unreachable!(),
+            },
+            cache,
+        );
+        ids.push(end);
+        self.append_plain(&mut ids, "\n", cache);
+
+        for (index, message) in messages.iter().enumerate() {
+            ids.push(start);
+            match message.role.as_str() {
+                "system" | "developer" => {
+                    self.append_role_content(&mut ids, "system", &message.content, cache);
+                }
+                "user" => {
+                    self.append_role_content(&mut ids, "user", &message.content, cache);
+                }
+                "assistant" => {
+                    let reasoning = if last_user.is_some_and(|lu| index < lu) {
+                        ""
+                    } else if let Some(val) = message.extra.get("reasoning_content") {
+                        val.as_str().map(trim_template_text).unwrap_or("")
+                    } else if let Some(val) = message.extra.get("reasoning") {
+                        val.as_str().map(trim_template_text).unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    let content = trim_template_text(&message.content);
+                    self.append_plain(&mut ids, "assistant\n", cache);
+                    ids.push(think);
+                    if !reasoning.is_empty() {
+                        self.append_plain(&mut ids, reasoning, cache);
+                    }
+                    ids.push(think_end);
+                    if !content.is_empty() {
+                        self.append_plain(&mut ids, content, cache);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            ids.push(end);
+            self.append_plain(&mut ids, "\n", cache);
+        }
+
+        ids.push(start);
+        self.append_plain(&mut ids, "assistant\n", cache);
+        ids.push(think);
+        if effort == "off" {
+            ids.push(think_end);
+        }
+        Some(ids)
+    }
+
+    fn append_role_content(
+        &self,
+        ids: &mut Vec<i64>,
+        role: &str,
+        content: &str,
+        cache: &mut PieceCache,
+    ) {
+        // Qwen4 does not trim `system`/`developer`/`user` content. When content begins with
+        // ASCII whitespace (e.g. `\n` or ` \n`), the preceding `\n` can merge into the same
+        // pre-tokenization piece, so encode `{role}\n{content}` as one span.
+        if content
+            .as_bytes()
+            .first()
+            .is_some_and(|&byte| qwen_ascii_space(byte))
+        {
+            let mut joined = String::with_capacity(role.len() + 1 + content.len());
+            joined.push_str(role);
+            joined.push('\n');
+            joined.push_str(content);
+            self.append_plain(ids, &joined, cache);
+        } else {
+            self.append_plain(ids, role, cache);
+            self.append_plain(ids, "\n", cache);
+            self.append_plain(ids, content, cache);
+        }
+    }
+
     fn append_after_newlines(
         &self,
         ids: &mut Vec<i64>,
@@ -1025,6 +1361,12 @@ impl NativeByteLevelTokenizer {
             rest = &rest[end..];
             if let [byte] = piece {
                 ids.push(i64::from(self.bytes[usize::from(*byte)]));
+                continue;
+            }
+            if !self.whole_piece.is_empty()
+                && let Some(&id) = self.whole_piece.get(piece)
+            {
+                ids.push(i64::from(id));
                 continue;
             }
             if let Some(cached) = cache.get(piece) {
@@ -1376,7 +1718,10 @@ impl NativeTokenizerModels {
             })
             .and_then(|encoder| match encoder {
                 Ok(encoder) => {
-                    eprintln!("native byte-level tokenizer: on");
+                    eprintln!(
+                        "native byte-level tokenizer: on (template={})",
+                        encoder.template.name()
+                    );
                     Some(Arc::new(encoder))
                 }
                 Err(reason) => {
@@ -2377,5 +2722,335 @@ for line in sys.stdin:
         assert!(models.decoder.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn qwen4_tokenizer_fixture() -> (Value, Value) {
+        let (mut root, mut config) = native_tokenizer_fixture();
+        // Match RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/{tokenizer.json,tokenizer_config.json}:
+        // - normalizer: null
+        // - model.ignore_merges: true
+        // - vocab contains a whole-piece token (`foo`, id 260) with no merge rule, plus `\n\n` merge
+        // - added_tokens mark <think>, </think>, <tool_call>, </tool_call> as special=true
+        // - tokenizer_config.json uses TokenizersBackend, model_input_names, and response_template
+        let mut vocab: serde_json::Map<_, _> = (0u8..=255)
+            .map(|byte| (gpt2_byte_to_char(byte).to_string(), json!(byte)))
+            .collect();
+        let nl = gpt2_byte_to_char(b'\n').to_string();
+        let dnl = format!("{nl}{nl}");
+        vocab.insert("foo".to_owned(), json!(256)); // direct vocab token with NO merge rule (tests ignore_merges)
+        vocab.insert(dnl.clone(), json!(257));
+        root["model"]["vocab"] = Value::Object(vocab);
+        root["model"]["merges"] = json!([format!("{nl} {nl}")]);
+        root["model"]["ignore_merges"] = json!(true);
+        root["normalizer"] = Value::Null;
+
+        let added = root["added_tokens"].as_array_mut().unwrap();
+        for (offset, row) in added.iter_mut().enumerate() {
+            row["id"] = json!(258 + offset);
+            row["special"] = json!(true);
+        }
+        let config_rows = root["added_tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let mut definition = row.as_object().unwrap().clone();
+                let id = definition.remove("id").unwrap().to_string();
+                (id, Value::Object(definition))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        config["tokenizer_class"] = json!("TokenizersBackend");
+        config["added_tokens_decoder"] = Value::Object(config_rows);
+        config["model_input_names"] = json!(["input_ids", "attention_mask"]);
+        config["response_template"] = json!({"start_anchor": "<|im_start|>assistant\n"});
+        config["additional_special_tokens"] = json!([
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>"
+        ]);
+        config.as_object_mut().unwrap().remove("chat_template");
+        (root, config)
+    }
+
+    fn decode_prompt_verbatim(detok: &NativeByteLevelDetokenizer, ids: &[i64]) -> String {
+        let ids_i32: Vec<i32> = ids.iter().map(|&id| i32::try_from(id).unwrap()).collect();
+        detok.decode_ids(&ids_i32, false).unwrap()
+    }
+
+    #[test]
+    fn qwen4_template_sha256_and_pipeline_detection() {
+        let hex: String = QWEN4_TEMPLATE_SHA256
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"
+        );
+        assert_eq!(
+            ChatTemplateKind::detect_digest(&QWEN4_TEMPLATE_SHA256),
+            Some(ChatTemplateKind::Qwen4)
+        );
+        assert_eq!(
+            ChatTemplateKind::detect_digest(&QWEN_TEMPLATE_SHA256),
+            Some(ChatTemplateKind::Qwen38)
+        );
+        assert_eq!(ChatTemplateKind::detect("unrecognized template"), None);
+
+        let (root, config) = qwen4_tokenizer_fixture();
+        // Qwen4 accepts TokenizersBackend + normalizer:null + ignore_merges:true + extra metadata keys.
+        let qwen4 =
+            NativeByteLevelTokenizer::from_values_with_template(&root, &config, ChatTemplateKind::Qwen4)
+                .unwrap();
+        assert_eq!(qwen4.template, ChatTemplateKind::Qwen4);
+        // Qwen3.8 keeps its strict pipeline/config validation and rejects Qwen4's settings.
+        assert!(
+            NativeByteLevelTokenizer::from_values_with_template(
+                &root,
+                &config,
+                ChatTemplateKind::Qwen38,
+            )
+            .is_err()
+        );
+
+        // Verify `ignore_merges: true` emits the direct vocab ID (256) for `foo` without BPE merges.
+        let mut cache = PieceCache::new();
+        assert_eq!(qwen4.try_encode_raw("foo", &mut cache).unwrap(), vec![256]);
+    }
+
+    #[test]
+    fn qwen4_native_chat_renders_all_efforts_and_roles_exactly() {
+        let (root, config) = qwen4_tokenizer_fixture();
+        let qwen4 =
+            NativeByteLevelTokenizer::from_values_with_template(&root, &config, ChatTemplateKind::Qwen4)
+                .unwrap();
+        let detok = NativeByteLevelDetokenizer::from_value(&root).unwrap();
+        let mut cache = PieceCache::new();
+        let user_hi = vec![message("user", "hi")];
+
+        let cases: &[(Option<Value>, &str, &str)] = &[
+            (None, "off", "</think>"),
+            (Some(json!({})), "off", "</think>"),
+            (Some(json!({"enable_thinking": false})), "off", "</think>"),
+            (
+                Some(json!({"enable_thinking": false, "reasoning_effort": "off"})),
+                "off",
+                "</think>",
+            ),
+            (
+                Some(json!({"enable_thinking": null, "reasoning_effort": "off"})),
+                "off",
+                "</think>",
+            ),
+            (Some(json!({"enable_thinking": true})), "high", ""),
+            (Some(json!({"enable_thinking": null})), "high", ""),
+            (
+                Some(json!({"enable_thinking": true, "reasoning_effort": "high"})),
+                "high",
+                "",
+            ),
+            (
+                Some(json!({"enable_thinking": true, "reasoning_effort": "xhigh"})),
+                "xhigh",
+                "",
+            ),
+            (
+                Some(json!({"enable_thinking": true, "reasoning_effort": "low"})),
+                "low",
+                "",
+            ),
+            (
+                Some(json!({"enable_thinking": null, "reasoning_effort": "xhigh"})),
+                "xhigh",
+                "",
+            ),
+        ];
+        for (kwargs, effort, close_think) in cases {
+            let ids = qwen4
+                .try_encode_chat(&user_hi, &[], kwargs.as_ref(), &mut cache)
+                .expect("supported Qwen4 effort must encode natively");
+            let rendered = decode_prompt_verbatim(&detok, &ids);
+            let expected = format!(
+                "<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n\
+                 <|im_start|>user\nhi<|im_end|>\n\
+                 <|im_start|>assistant\n<think>{close_think}"
+            );
+            assert_eq!(rendered, expected, "kwargs={kwargs:?}");
+        }
+
+        // System + developer roles both render as separate `<|im_start|>system` blocks after the
+        // effort header, and system/developer/user content is NOT trimmed (matching Jinja line 192).
+        let msgs = vec![
+            message("system", "sys prompt"),
+            message("developer", "dev rules"),
+            message("user", "  keep spaces\n"),
+        ];
+        let ids = qwen4
+            .try_encode_chat(
+                &msgs,
+                &[],
+                Some(&json!({"enable_thinking": true, "reasoning_effort": "high"})),
+                &mut cache,
+            )
+            .unwrap();
+        assert_eq!(
+            decode_prompt_verbatim(&detok, &ids),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+             <|im_start|>system\nsys prompt<|im_end|>\n\
+             <|im_start|>system\ndev rules<|im_end|>\n\
+             <|im_start|>user\n  keep spaces\n<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
+
+        // Leading newline in user content merges with `user\n` into the single `\n\n` token (257).
+        let leading_nl = vec![message("user", "\nhi")];
+        let ids = qwen4
+            .try_encode_chat(&leading_nl, &[], None, &mut cache)
+            .unwrap();
+        assert!(
+            ids.contains(&257),
+            "expected merged double-newline token 257 in {ids:?}"
+        );
+        assert_eq!(
+            decode_prompt_verbatim(&detok, &ids),
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+             <|im_start|>user\n\nhi<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>"
+        );
+    }
+
+    #[test]
+    fn qwen4_native_chat_respects_preserve_thinking_and_trims_assistant_history() {
+        let (root, config) = qwen4_tokenizer_fixture();
+        let qwen4 =
+            NativeByteLevelTokenizer::from_values_with_template(&root, &config, ChatTemplateKind::Qwen4)
+                .unwrap();
+        let detok = NativeByteLevelDetokenizer::from_value(&root).unwrap();
+        let mut cache = PieceCache::new();
+
+        let mut a1 = message("assistant", "  ans1  ");
+        a1.extra
+            .insert("reasoning_content".to_owned(), json!("  thought1 \n"));
+        let mut a2 = message("assistant", "\nans2\n");
+        a2.extra.insert("reasoning".to_owned(), json!(" thought2 "));
+        let messages = vec![
+            message("user", "q1"),
+            a1,
+            message("user", "q2"),
+            a2,
+        ];
+
+        // Default preserve_thinking=true keeps reasoning on ALL assistant turns (no newlines around <think>).
+        for kwargs in [
+            json!({"enable_thinking": true}),
+            json!({"enable_thinking": true, "preserve_thinking": true}),
+            json!({"enable_thinking": true, "preserve_thinking": null}),
+        ] {
+            let ids = qwen4
+                .try_encode_chat(&messages, &[], Some(&kwargs), &mut cache)
+                .unwrap();
+            assert_eq!(
+                decode_prompt_verbatim(&detok, &ids),
+                "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+                 <|im_start|>user\nq1<|im_end|>\n\
+                 <|im_start|>assistant\n<think>thought1</think>ans1<|im_end|>\n\
+                 <|im_start|>user\nq2<|im_end|>\n\
+                 <|im_start|>assistant\n<think>thought2</think>ans2<|im_end|>\n\
+                 <|im_start|>assistant\n<think>",
+                "kwargs={kwargs:?}"
+            );
+        }
+
+        // preserve_thinking=false drops reasoning on assistant turns BEFORE the last user turn,
+        // while keeping reasoning on assistant turns AFTER the last user turn.
+        let ids = qwen4
+            .try_encode_chat(
+                &messages,
+                &[],
+                Some(&json!({"enable_thinking": true, "preserve_thinking": false})),
+                &mut cache,
+            )
+            .unwrap();
+        assert_eq!(
+            decode_prompt_verbatim(&detok, &ids),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+             <|im_start|>user\nq1<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>ans1<|im_end|>\n\
+             <|im_start|>user\nq2<|im_end|>\n\
+             <|im_start|>assistant\n<think>thought2</think>ans2<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
+    }
+
+    #[test]
+    fn qwen4_native_chat_falls_back_cleanly_on_tools_tool_calls_media_and_conflicts() {
+        let (root, config) = qwen4_tokenizer_fixture();
+        let qwen4 =
+            NativeByteLevelTokenizer::from_values_with_template(&root, &config, ChatTemplateKind::Qwen4)
+                .unwrap();
+        let mut cache = PieceCache::new();
+        let hi = vec![message("user", "hi")];
+
+        // Non-empty tools -> fallback.
+        let tool = json!({"type": "function", "function": {"name": "ls"}});
+        assert!(
+            qwen4
+                .try_encode_chat(&hi, &[tool], Some(&json!({"enable_thinking": true})), &mut cache)
+                .is_none()
+        );
+
+        // Assistant tool_calls, tool role, media/native_fallback, unknown role, empty messages,
+        // non-ASCII, and added-token seams -> fallback.
+        let mut with_tool_calls = message("assistant", "");
+        with_tool_calls.extra.insert(
+            "tool_calls".to_owned(),
+            json!([{"id": "1", "function": {"name": "ls", "arguments": {}}}]),
+        );
+        let mut with_media = message("user", "look");
+        with_media.native_fallback = true;
+        let mut bad_reasoning = message("assistant", "ok");
+        bad_reasoning
+            .extra
+            .insert("reasoning_content".to_owned(), json!("caf\u{e9}"));
+
+        for msgs in [
+            vec![],
+            vec![message("user", "hi"), with_tool_calls],
+            vec![message("user", "hi"), message("tool", "output")],
+            vec![with_media],
+            vec![message("custom", "hi")],
+            vec![message("user", "caf\u{e9}")],
+            vec![message("user", "use <think> tag")],
+            vec![message("user", "edge<thi")],
+            vec![message("user", "/think>edge")],
+            vec![message("user", "hi"), bad_reasoning],
+        ] {
+            assert!(
+                qwen4
+                    .try_encode_chat(&msgs, &[], Some(&json!({"enable_thinking": true})), &mut cache)
+                    .is_none(),
+                "expected fallback for {msgs:?}"
+            );
+        }
+
+        // Conflicting or invalid chat_template_kwargs -> fallback so Python raises the exact error.
+        for bad_kwargs in [
+            json!({"enable_thinking": true, "reasoning_effort": "off"}),
+            json!({"enable_thinking": false, "reasoning_effort": "high"}),
+            json!({"enable_thinking": true, "reasoning_effort": "medium"}),
+            json!({"enable_thinking": true, "unknown_key": 1}),
+            json!({"preserve_thinking": "yes"}),
+            json!("not-an-object"),
+        ] {
+            assert!(
+                qwen4
+                    .try_encode_chat(&hi, &[], Some(&bad_kwargs), &mut cache)
+                    .is_none(),
+                "expected fallback for kwargs={bad_kwargs:?}"
+            );
+        }
     }
 }

@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use serde_json::Value;
 
-use crate::cuda::{Context, CublasLtTuning};
+use crate::cuda::{Blas, Context, CublasLtTuning};
 use crate::execution_package::{ExecutionPackage, PackageError, ValidatedPackage};
 use crate::executor::generate::{
-    BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpDraftStop, MtpPipelineFinish,
-    PeerAccess, PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput,
-    SingleRankGenerator, TwoRankGenerator, absorb_prefill,
+    BatchedGenerator, BatchedRequest, BatchedVerifyTiming, DFlash2VerifyOutcome, MtpDraftStop,
+    MtpPipelineFinish, PeerAccess, PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb,
+    PrefillStepInput, SingleRankGenerator, TwoRankGenerator, absorb_prefill,
     draft_with_async_prefetch_and_post_launch,
 };
 use crate::executor::mtp::{
@@ -40,6 +40,10 @@ use crate::executor::{
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
+use crate::qwen_dflash2::{
+    DFLASH2_SELECTOR_TOP_K, DFLASH2_STEPS, DFlash2KernelPack, DFlash2Manifest, DFlash2Weights,
+    Qwen4DFlash2Drafter,
+};
 
 use super::lookup_shadow::{LookupShadow, LookupTotals};
 use super::openai::ApiError;
@@ -62,6 +66,18 @@ pub struct EngineConfig {
     pub rank1_package: Option<PathBuf>,
     pub mtp_package: Option<PathBuf>,
     pub mtp: usize,
+    /// Native SM80 `Qwen4-35B-A3B-Dflash2` drafter package manifest (`--dflash2-package FILE`,
+    /// single-GPU `--package` mode only, mutually exclusive with `--mtp-package`).
+    pub dflash2_package: Option<PathBuf>,
+    /// Directory containing `model.safetensors` for `--dflash2-package`
+    /// (`--dflash2-checkpoint-dir DIR`; defaults to parent directory of `--dflash2-package`).
+    pub dflash2_checkpoint_dir: Option<PathBuf>,
+    /// Directory containing compiled `qwen4_dflash2.cubin` + `manifest.json`
+    /// (`--dflash2-kernels DIR`; defaults to sibling `qwen4_dflash2` next to `--kernels`).
+    pub dflash2_kernels: Option<PathBuf>,
+    /// Number of DFlash2 draft steps verified per round (`--dflash2-draft-steps 1..=7`,
+    /// default `7`).
+    pub dflash2_draft_steps: Option<usize>,
     /// Optional single-request (`c1`) Qwen 3.8 MTP draft width (`--mtp-c1-drafts N`, `1..=7`,
     /// Wave Q27). When set, solo requests draft `N` tokens while batched (`c2+`) requests draft
     /// `--mtp` tokens. Default `None` keeps fixed `--mtp` at all concurrencies.
@@ -185,6 +201,10 @@ impl Default for EngineConfig {
             rank1_package: None,
             mtp_package: None,
             mtp: 0,
+            dflash2_package: None,
+            dflash2_checkpoint_dir: None,
+            dflash2_kernels: None,
+            dflash2_draft_steps: None,
             mtp_c1_drafts: None,
             mtp_c1_adaptive_ema: false,
             mtp_c1_deep_drafts: None,
@@ -287,6 +307,10 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-dense-batch-decode  Wave P1b opt-in M=9..64 multi-CTA occupancy + coalesced Split-K=4 3-stage SM80 batch-decode tiles with exact shared memory (leaves M<=8 and M>64 untouched; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
  --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
+ --dflash2-package FILE.json  native SM80 Qwen4-35B-A3B-Dflash2 drafter manifest (single-GPU --package mode only; mutually exclusive with --mtp / --mtp-package; default off)\n\
+ --dflash2-checkpoint-dir DIR  directory containing DFlash2 model.safetensors (defaults to parent of --dflash2-package)\n\
+ --dflash2-kernels DIR        directory containing qwen4_dflash2.cubin + manifest.json (defaults to sibling qwen4_dflash2 next to --kernels)\n\
+ --dflash2-draft-steps N      DFlash2 speculative draft steps per verify round, 1..=7 (default 7)\n\
  --mtp-c1-drafts N            batch-aware Qwen 3.8 c1 MTP draft width (1..=7; requires --mtp; drafts N at c1 and --mtp at c2+, default off)\n\
  --mtp-c1-adaptive-ema        Wave D10d/D11c opt-in host-EMA adaptive c1 draft length (alpha=0.25, init=4.0, 2-bucket 2.45/2.65 -> 4/c1_drafts; requires --mtp-c1-drafts >= 6; 0 B VRAM; default off)\n\
  --mtp-c1-deep-drafts N       Wave D13b opt-in deterministic deep-context solo c1 draft width once slot position >= --mtp-c1-deep-context (1..=--mtp-c1-drafts; requires --mtp and --mtp-c1-drafts; incompatible with --mtp-c1-adaptive-ema; 0 B VRAM; default off)\n\
@@ -541,6 +565,10 @@ impl EngineConfig {
             | "--rank0-package"
             | "--rank1-package"
             | "--mtp-package"
+            | "--dflash2-package"
+            | "--dflash2-checkpoint-dir"
+            | "--dflash2-kernels"
+            | "--dflash2-draft-steps"
             | "--pp-peer"
             | "--pp-split"
             | "--prefill-dequant-cache-mib"
@@ -625,6 +653,20 @@ impl EngineConfig {
             "--rank0-package" => self.rank0_package = Some(PathBuf::from(value)),
             "--rank1-package" => self.rank1_package = Some(PathBuf::from(value)),
             "--mtp-package" => self.mtp_package = Some(PathBuf::from(value)),
+            "--dflash2-package" => self.dflash2_package = Some(PathBuf::from(value)),
+            "--dflash2-checkpoint-dir" => self.dflash2_checkpoint_dir = Some(PathBuf::from(value)),
+            "--dflash2-kernels" => self.dflash2_kernels = Some(PathBuf::from(value)),
+            "--dflash2-draft-steps" => {
+                self.dflash2_draft_steps = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|steps| (1..=DFLASH2_STEPS).contains(steps))
+                        .ok_or_else(|| {
+                            format!("--dflash2-draft-steps must be in 1..={DFLASH2_STEPS}")
+                        })?,
+                )
+            }
             "--pp-peer" => {
                 self.pp_peer_cli = true;
                 self.pp_peer = match value.as_str() {
@@ -953,6 +995,14 @@ impl EngineConfig {
         self.package.is_some()
     }
 
+    pub fn dflash2_enabled(&self) -> bool {
+        self.dflash2_package.is_some()
+    }
+
+    pub fn dflash2_draft_steps(&self) -> usize {
+        self.dflash2_draft_steps.unwrap_or(DFLASH2_STEPS)
+    }
+
     pub fn require_single_gpu_package(&self) -> Result<(&Path, &Path), String> {
         Ok((
             self.package
@@ -1014,6 +1064,35 @@ impl EngineConfig {
         }
         if self.mtp > MAX_EXTENDED_DRAFTS {
             return Err(format!("--mtp must be in 1..={MAX_EXTENDED_DRAFTS}"));
+        }
+        if let Some(steps) = self.dflash2_draft_steps
+            && !(1..=DFLASH2_STEPS).contains(&steps)
+        {
+            return Err(format!(
+                "--dflash2-draft-steps must be in 1..={DFLASH2_STEPS}"
+            ));
+        }
+        if self.dflash2_package.is_none() {
+            if self.dflash2_checkpoint_dir.is_some() {
+                return Err("--dflash2-checkpoint-dir requires --dflash2-package".to_owned());
+            }
+            if self.dflash2_kernels.is_some() {
+                return Err("--dflash2-kernels requires --dflash2-package".to_owned());
+            }
+            if self.dflash2_draft_steps.is_some() {
+                return Err("--dflash2-draft-steps requires --dflash2-package".to_owned());
+            }
+        } else {
+            if self.mtp_package.is_some() || self.mtp > 0 {
+                return Err(
+                    "--dflash2-package is mutually exclusive with --mtp / --mtp-package".to_owned(),
+                );
+            }
+            if self.package.is_none() {
+                return Err(
+                    "--dflash2-package requires --package (single-GPU mode)".to_owned(),
+                );
+            }
         }
         if let Some(min_drafts) = self.adaptive_mtp_min_drafts
             && min_drafts > MAX_EXTENDED_DRAFTS
@@ -1906,12 +1985,19 @@ impl EngineConfig {
         self.fast_ple_stage = fast_ple_stage;
         self.options.fast_ple_stage = fast_ple_stage;
         // Wave Q27: keep `max_decode_tokens == None` (5 tokens, 0 B extra VRAM) unless
-        // Qwen MTP explicitly asks for > 4 drafts via `--mtp 5..=7` or `--mtp-c1-drafts 5..=7`.
-        if (self.max_mtp_drafts() > MAX_DRAFTS || self.mtp_tree)
+        // Qwen MTP explicitly asks for > 4 drafts via `--mtp 5..=7` or `--mtp-c1-drafts 5..=7`,
+        // or Qwen4 DFlash2 asks for > 4 draft steps (default 7 -> 8 verify tokens).
+        let dflash2_steps = if self.dflash2_enabled() {
+            self.dflash2_draft_steps()
+        } else {
+            0
+        };
+        if (self.max_mtp_drafts() > MAX_DRAFTS || dflash2_steps > MAX_DRAFTS || self.mtp_tree)
             && self.options.max_decode_tokens.is_none()
         {
             let target = self
                 .max_mtp_drafts()
+                .max(dflash2_steps)
                 .saturating_add(1)
                 .max(if self.mtp_tree { MAX_TREE_NODES } else { 0 });
             self.options.max_decode_tokens = Some(target);
@@ -2444,6 +2530,246 @@ pub struct LoadedSingleRankEngine<'ctx> {
     pub drafter: Option<MtpDrafter<'ctx>>,
     pub draft_vocab: Option<Arc<DraftVocab>>,
     pub draft_head_additional_device_bytes: usize,
+}
+
+/// A fully loaded single-GPU `Qwen4-35B-A3B` target plus its co-resident GPU-0
+/// native SM80 `Qwen4DFlash2Drafter`.
+pub struct LoadedSingleRankDFlash2Engine<'ctx> {
+    pub generator: SingleRankGenerator<'ctx>,
+    pub drafter: Qwen4DFlash2Drafter<'ctx>,
+}
+
+/// Loads one full-model `Qwen4-35B-A3B` package on `device_ordinal` with GPU-0
+/// DFlash2 target hidden taps enabled, and loads the pure native Rust + SM80 CUDA
+/// [`Qwen4DFlash2Drafter`] on the same device sharing `lm_head` and `embed_tokens`.
+pub fn load_single_gpu_dflash2_engine<'ctx>(
+    contexts: &'ctx mut EngineContexts,
+    config: &EngineConfig,
+    device_ordinal: i32,
+    record_margins: bool,
+) -> Result<LoadedSingleRankDFlash2Engine<'ctx>, Box<dyn Error>> {
+    let (package_path, kernels) = config
+        .require_single_gpu_package()
+        .map_err(Box::<dyn Error>::from)?;
+    let dflash2_pkg_path = config
+        .dflash2_package
+        .as_deref()
+        .ok_or("--dflash2-package is required")?;
+    let dflash2_checkpoint_dir = config
+        .dflash2_checkpoint_dir
+        .clone()
+        .or_else(|| dflash2_pkg_path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dflash2_kernels_dir = config.dflash2_kernels.clone().unwrap_or_else(|| {
+        kernels
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("qwen4_dflash2")
+    });
+    let topk_kernels_dir = config.options.topk_cuda_kernels.clone().unwrap_or_else(|| {
+        kernels
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("topk_cuda")
+    });
+    let small_gemm_kernels_dir = config
+        .options
+        .small_gemm_cuda_kernels
+        .clone()
+        .unwrap_or_else(|| {
+            kernels
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("small_gemm_cuda")
+        });
+
+    let dflash2_manifest = DFlash2Manifest::load_file(dflash2_pkg_path)?;
+    let mapped = MappedFile::open(package_path)?;
+    let pkg = ExecutionPackage::parse(mapped.bytes())?;
+    let model = QwenModelSpec::from_manifest(pkg.manifest())?;
+    if model != QwenModelSpec::QWEN4_35B_A3B {
+        return Err(format!(
+            "Qwen4 DFlash2 requires target model {}, got {}",
+            QwenModelSpec::QWEN4_35B_A3B.name,
+            model.name
+        )
+        .into());
+    }
+
+    let fast_startup_parallel = config.fast_startup_parallel;
+    let host_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
+    let defer_lm_head_drop = config.options.replaces_target_head();
+    let base_options = ExecutorOptions {
+        pipeline_payload: false,
+        final_head: true,
+        head_multi: false,
+        head_margins: record_margins,
+        head_topk_check: config.check_topk,
+        layers: Some((0, model.last_layer)),
+        save_cublaslt_tuning: None,
+        fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
+        pp_peer_double_buffer: false,
+        pp_prefill_async_dma: false,
+        pp_prefill_lossless_pack: false,
+        mtp_fc_w8a16: false,
+        mtp_fc_overlap: false,
+        mtp_single_graph: false,
+        mtp_batch_fast: false,
+        mtp_reuse_qsa_selection: false,
+        mtp_prefill_cache_only: false,
+        mtp_tree: MtpTreeConfig::default(),
+        mtp_tree_implicit_short_selection: false,
+        defer_replaced_lm_head_drop: defer_lm_head_drop,
+        fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
+        fast_packed_lookahead: false,
+        router_cuda_kernels: if config.options.moe_zero_copy_overlap
+            || ((config.prefill_chunk > MAX_STEP_TOKENS
+                || config.options.qwen_moe_block_size.max_block_size() > 8
+                || config.options.qwen_fast_moe_align
+                || config.options.qwen_fast_moe_align_decode)
+                && config.options.moe_backend.uses_marlin())
+        {
+            config.options.router_cuda_kernels.clone()
+        } else {
+            None
+        },
+        ..config.options.clone()
+    };
+
+    *contexts = EngineContexts::default();
+    let context = contexts.rank0.insert(Context::new(device_ordinal)?);
+    require_sm80(context)?;
+    let cubins = crate::executor::StartupCubins::default();
+    let (mut executor, shared_cublaslt_tuning) = cubins.during(
+        || -> Result<(Layer0Executor<'ctx>, Option<CublasLtTuning>), Box<dyn Error>> {
+            let mut executor = if fast_startup_parallel {
+                let (options, deferred_ple, _) = open_host_tensors_deferred_ple_shared_cache(
+                    pkg.manifest(),
+                    &base_options,
+                    Some(Arc::clone(&host_cache)),
+                )?;
+                if let Some(deferred) = deferred_ple {
+                    let (load_res, ple_res) = std::thread::scope(|scope| {
+                        let ple_handle = scope.spawn(move || deferred.verify(4));
+                        let load_res =
+                            Layer0Executor::load_with_options(context, pkg, kernels, &options);
+                        let ple_res = ple_handle.join().unwrap_or_else(|_| {
+                            Err(crate::host_tensors::HostTensorError::Package(
+                                PackageError::HashMismatch(
+                                    "PLE shard verification worker panicked".to_owned(),
+                                ),
+                            ))
+                        });
+                        (load_res, ple_res)
+                    });
+                    let (executor, _) = load_res?;
+                    if let Err(err) = ple_res {
+                        drop(executor);
+                        return Err(ExecutorError::Ple(err.to_string()).into());
+                    }
+                    executor
+                } else {
+                    let (executor, _) =
+                        Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
+                    executor
+                }
+            } else {
+                let (options, _) = {
+                    let mut guard = host_cache
+                        .lock()
+                        .expect("verified host cache mutex poisoned");
+                    open_host_tensors_from_manifest_cached(
+                        pkg.manifest(),
+                        &base_options,
+                        &mut guard,
+                    )?
+                };
+                let (executor, _) =
+                    Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
+                executor
+            };
+            if !executor.has_embedding() {
+                return Err("single-GPU package has no embed_tokens.weight".into());
+            }
+            let (combine_mean_fn, num_warps, smem) =
+                DFlash2KernelPack::load_combine_mean_function(context, &dflash2_kernels_dir)?;
+            executor.enable_dflash2_taps(
+                combine_mean_fn,
+                num_warps,
+                smem,
+                dflash2_manifest.config.target_layers_array()?,
+            )?;
+            let shared_cublaslt_tuning = executor
+                .export_cublaslt_tuning()
+                .filter(|table| !table.entries.is_empty());
+            Ok((executor, shared_cublaslt_tuning))
+        },
+    )?;
+
+    let shared_lm_head = executor
+        .shared_lm_head()
+        .ok_or("single-GPU executor has no BF16 lm_head to share with DFlash2 drafter")?;
+    let host_embed = executor
+        .host_embedding()
+        .ok_or("single-GPU executor has no host embed_tokens.weight for DFlash2 drafter")?;
+    if defer_lm_head_drop {
+        executor.drop_replaced_bf16_lm_head();
+    }
+
+    let kernel_pack = DFlash2KernelPack::load(context, &dflash2_kernels_dir)?;
+    let drafter_stream = context.stream()?;
+    let weights = DFlash2Weights::load(
+        context,
+        &drafter_stream,
+        &dflash2_manifest,
+        &dflash2_checkpoint_dir,
+        &host_embed,
+    )?;
+    let mut blas = Blas::new(context, config.cublaslt.as_deref())?;
+    if let Some(table) = &shared_cublaslt_tuning {
+        let _ = blas.load_tuning(
+            table,
+            crate::qwen_dflash2::DFLASH2_BLAS_WORKSPACE_BYTES,
+        );
+    }
+    let topk = crate::executor::topk_cuda::TopkCudaBackend::load_with_spec(
+        context,
+        &topk_kernels_dir,
+        model,
+    )?;
+    let small_gemm = if small_gemm_kernels_dir.join("manifest.json").exists() {
+        Some(crate::executor::small_gemm_cuda::SmallGemmCudaBackend::load(
+            context,
+            &small_gemm_kernels_dir,
+        )?)
+    } else {
+        None
+    };
+    let slots = executor.slot_count();
+    let max_project_rows = executor.max_step_tokens();
+    let drafter = Qwen4DFlash2Drafter::new(
+        context,
+        drafter_stream,
+        blas,
+        kernel_pack,
+        weights,
+        shared_lm_head,
+        topk,
+        small_gemm,
+        slots,
+        slots,
+        max_project_rows,
+        config.options.cuda_graph,
+    )?;
+    eprintln!(
+        "loaded single-GPU {} + native SM80 Qwen4 DFlash2 drafter on device {} (draft_steps={}, {:.3} GiB drafter VRAM)",
+        model.name,
+        device_ordinal,
+        config.dflash2_draft_steps(),
+        drafter.device_bytes() as f64 / (1u64 << 30) as f64,
+    );
+    let generator = SingleRankGenerator::new(executor)?;
+    Ok(LoadedSingleRankDFlash2Engine { generator, drafter })
 }
 
 /// Loads one full-model package (`layers 0..=last_layer` + embedding + PLE + final_head)
@@ -5715,6 +6041,544 @@ impl BatchBackend for SingleRankMtpBackend<'_> {
             })
             .collect();
         self.note_acceptance(&counts);
+        Ok(verified
+            .into_iter()
+            .zip(next_drafts)
+            .map(|(outcome, next_drafts)| MtpRoundOutcome {
+                emitted: outcome.accepted.emitted,
+                accepted: outcome.accepted.count,
+                next_drafts,
+                replaced: outcome.replaced,
+            })
+            .collect())
+    }
+}
+
+/// Builds exact lossless [`Proposal`] distributions for one DFlash2 draft block
+/// from the GPU selector's `draft_tokens`, top-16 `cand_ids`, and normalized `q_rows`.
+///
+/// Returns an empty `Vec` if any active step's `q_rows` is degenerate or omits the
+/// drawn draft token, allowing [`crate::executor::sample::SlotSampler`] to fall back
+/// safely to exact `Stream::Plain` target sampling without distribution distortion.
+pub fn build_dflash2_proposals(
+    anchor_pos: u64,
+    draft_tokens: &[u32; DFLASH2_STEPS],
+    cand_ids: &[[u32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS],
+    q_rows: &[[f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS],
+    draft_steps: usize,
+) -> Vec<Proposal> {
+    let steps = draft_steps.min(DFLASH2_STEPS);
+    let mut proposals = Vec::with_capacity(steps);
+    for s in 0..steps {
+        let token = draft_tokens[s] as i32;
+        let mut q: Vec<(i32, f64)> = Vec::with_capacity(DFLASH2_SELECTOR_TOP_K);
+        let mut sum = 0.0f64;
+        for k in 0..DFLASH2_SELECTOR_TOP_K {
+            let p = f64::from(q_rows[s][k]);
+            if !(p > 0.0 && p.is_finite()) {
+                continue;
+            }
+            let id = cand_ids[s][k] as i32;
+            if let Some((_, existing)) = q.iter_mut().find(|(cid, _)| *cid == id) {
+                *existing += p;
+            } else {
+                q.push((id, p));
+            }
+            sum += p;
+        }
+        if !(sum > 0.0 && sum.is_finite()) {
+            return Vec::new();
+        }
+        for (_, p) in &mut q {
+            *p /= sum;
+        }
+        if !q.iter().any(|&(id, p)| id == token && p > 0.0) {
+            return Vec::new();
+        }
+        proposals.push(Proposal {
+            position: anchor_pos + 1 + s as u64,
+            token,
+            q,
+        });
+    }
+    proposals
+}
+
+/// Single-GPU `BatchBackend` pairing a full-model [`SingleRankGenerator`] with a
+/// co-resident GPU-0 [`Qwen4DFlash2Drafter`]: supports prefix caching, continuous
+/// batching, greedy + exact lossless sampled verification via `SlotSampler`,
+/// streaming, and cancellation with zero PCIe tap transfers.
+pub struct SingleRankDFlash2Backend<'ctx> {
+    generator: SingleRankGenerator<'ctx>,
+    drafter: Qwen4DFlash2Drafter<'ctx>,
+    draft_steps: usize,
+    pending_proposals: [Vec<Proposal>; MAX_REQUESTS],
+    stats: MtpAcceptanceStats,
+    logged_stats: MtpAcceptanceStats,
+}
+
+impl<'ctx> SingleRankDFlash2Backend<'ctx> {
+    pub fn new(
+        generator: SingleRankGenerator<'ctx>,
+        drafter: Qwen4DFlash2Drafter<'ctx>,
+        draft_steps: usize,
+    ) -> Result<Self, String> {
+        if !generator.dflash2_taps_enabled() {
+            return Err("SingleRankDFlash2Backend requires DFlash2 target taps enabled".to_owned());
+        }
+        let max_supported = generator
+            .max_decode_tokens()
+            .saturating_sub(1)
+            .min(DFLASH2_STEPS);
+        if draft_steps == 0 || draft_steps > max_supported {
+            return Err(format!(
+                "SingleRankDFlash2Backend draft_steps must be in 1..={max_supported}, got {draft_steps}"
+            ));
+        }
+        if drafter.slot_count() < generator.slot_count() {
+            return Err(format!(
+                "DFlash2 drafter slots {} < target slots {}",
+                drafter.slot_count(),
+                generator.slot_count()
+            ));
+        }
+        Ok(Self {
+            generator,
+            drafter,
+            draft_steps,
+            pending_proposals: std::array::from_fn(|_| Vec::new()),
+            stats: MtpAcceptanceStats::default(),
+            logged_stats: MtpAcceptanceStats::default(),
+        })
+    }
+
+    pub fn stats(&self) -> MtpAcceptanceStats {
+        self.stats
+    }
+
+    pub fn generator(&self) -> &SingleRankGenerator<'ctx> {
+        &self.generator
+    }
+
+    pub fn generator_mut(&mut self) -> &mut SingleRankGenerator<'ctx> {
+        &mut self.generator
+    }
+
+    pub fn drafter(&self) -> &Qwen4DFlash2Drafter<'ctx> {
+        &self.drafter
+    }
+
+    pub fn drafter_mut(&mut self) -> &mut Qwen4DFlash2Drafter<'ctx> {
+        &mut self.drafter
+    }
+
+    fn draft_for_slots(
+        &mut self,
+        slots: &[Request],
+        anchors: &[u32],
+        anchor_positions: &[u32],
+    ) -> Result<Vec<Vec<i32>>, ApiError> {
+        let batch = slots.len();
+        if batch == 0 {
+            return Ok(Vec::new());
+        }
+        let mut slot_indices = Vec::with_capacity(batch);
+        let mut greedy_mask = Vec::with_capacity(batch);
+        let mut temperatures = Vec::with_capacity(batch);
+        let mut uniforms = Vec::with_capacity(batch);
+        for b in 0..batch {
+            slot_indices.push(slots[b].slot_index() as u32);
+            if let Some(sampling) = self.generator.slot_sampling(slots[b]) {
+                greedy_mask.push(false);
+                temperatures.push(sampling.temperature);
+                let mut u_row = [0.0f64; DFLASH2_STEPS];
+                for (s, cell) in u_row.iter_mut().enumerate() {
+                    *cell = crate::executor::sample::uniform(
+                        sampling.seed,
+                        u64::from(anchor_positions[b]) + 1 + s as u64,
+                        crate::executor::sample::Stream::Draft,
+                    );
+                }
+                uniforms.push(u_row);
+            } else {
+                greedy_mask.push(true);
+                temperatures.push(0.0);
+                uniforms.push([0.0; DFLASH2_STEPS]);
+            }
+        }
+
+        let out = self
+            .drafter
+            .draft_block_with_candidates(
+                &slot_indices,
+                anchors,
+                anchor_positions,
+                &greedy_mask,
+                &temperatures,
+                &uniforms,
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+        let mut drafts_out = Vec::with_capacity(batch);
+        for b in 0..batch {
+            let slot_idx = slots[b].slot_index();
+            let drafts: Vec<i32> = out.draft_tokens[b][..self.draft_steps]
+                .iter()
+                .map(|&id| id as i32)
+                .collect();
+            if !greedy_mask[b] {
+                self.pending_proposals[slot_idx] = build_dflash2_proposals(
+                    u64::from(anchor_positions[b]),
+                    &out.draft_tokens[b],
+                    &out.cand_ids[b],
+                    &out.q_rows[b],
+                    self.draft_steps,
+                );
+            } else {
+                self.pending_proposals[slot_idx].clear();
+            }
+            drafts_out.push(drafts);
+        }
+        Ok(drafts_out)
+    }
+
+    fn note_acceptance(&mut self, counts: &[(usize, usize, usize)]) {
+        for &(drafted, accepted, emitted) in counts {
+            self.stats.rounds += 1;
+            self.stats.drafted_tokens += drafted as u64;
+            self.stats.accepted_drafts += accepted as u64;
+            self.stats.emitted_tokens += emitted as u64;
+        }
+        if self.stats.rounds.saturating_sub(self.logged_stats.rounds) < MTP_STATS_LOG_INTERVAL {
+            return;
+        }
+        let delta = MtpAcceptanceStats {
+            rounds: self.stats.rounds - self.logged_stats.rounds,
+            drafted_tokens: self.stats.drafted_tokens - self.logged_stats.drafted_tokens,
+            accepted_drafts: self.stats.accepted_drafts - self.logged_stats.accepted_drafts,
+            emitted_tokens: self.stats.emitted_tokens - self.logged_stats.emitted_tokens,
+        };
+        self.logged_stats = self.stats;
+        eprintln!(
+            "single-GPU DFlash2 acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds)",
+            delta.mean_drafted_per_round(),
+            delta.mean_accepted_per_round(),
+            delta.mean_emitted_per_round(),
+            delta.rounds,
+        );
+    }
+}
+
+impl BatchBackend for SingleRankDFlash2Backend<'_> {
+    type Slot = Request;
+
+    fn slots(&self) -> usize {
+        self.generator.slot_count().min(self.drafter.slot_count())
+    }
+
+    fn admit(&mut self) -> Result<Self::Slot, ApiError> {
+        let slot = self
+            .generator
+            .admit()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let idx = slot.slot_index();
+        self.pending_proposals[idx].clear();
+        if let Err(err) = self.drafter.release_slot(idx) {
+            let _ = self.generator.release(slot);
+            return Err(ApiError::internal(err.to_string()));
+        }
+        Ok(slot)
+    }
+
+    fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        self.retain(source)
+    }
+
+    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let src_idx = source.slot_index();
+        let prefix_len = self.drafter.slot_ctx_len(src_idx).map_err(internal)?;
+        let dst = self.generator.fork(source).map_err(internal)?;
+        let dst_idx = dst.slot_index();
+        self.pending_proposals[dst_idx].clear();
+        if let Err(err) = self.drafter.fork_slot(src_idx, dst_idx, prefix_len) {
+            let _ = self.generator.release(dst);
+            return Err(internal(err));
+        }
+        Ok(dst)
+    }
+
+    fn set_sampling(
+        &mut self,
+        slot: Self::Slot,
+        sampling: Sampling,
+        reply_start: usize,
+    ) -> Result<(), ApiError> {
+        self.pending_proposals[slot.slot_index()].clear();
+        self.generator
+            .set_sampling(slot, sampling, reply_start)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
+        let (next_token, _) = self.prefill_chunk_mtp(slot, token_ids, None, false)?;
+        Ok(next_token)
+    }
+
+    fn decode_step(
+        &mut self,
+        inputs: &[(Self::Slot, i64)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let mut start_positions = Vec::with_capacity(inputs.len());
+        for &(slot, _) in inputs {
+            let pos = self.generator.committed_position(slot).map_err(internal)?;
+            start_positions.push((pos + 1).max(0) as u32);
+        }
+        let next = self.generator.decode_step(inputs).map_err(internal)?;
+        let taps_buf = self
+            .generator
+            .dflash2_taps_buffer()
+            .ok_or_else(|| ApiError::internal("missing DFlash2 target taps buffer"))?;
+        let proj_slots: Vec<u32> = inputs
+            .iter()
+            .map(|(slot, _)| slot.slot_index() as u32)
+            .collect();
+        self.drafter
+            .project_contiguous_rows(taps_buf, 0, &proj_slots, &start_positions)
+            .map_err(internal)?;
+        settle_decoded(next, forced)
+    }
+
+    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
+        let idx = slot.slot_index();
+        self.pending_proposals[idx].clear();
+        let target = self.generator.release(slot);
+        let drafter = self.drafter.release_slot(idx);
+        target
+            .and(drafter)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn draft_count(&self) -> usize {
+        self.draft_steps
+    }
+
+    fn prefill_chunk_mtp(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+        want_drafts: bool,
+    ) -> Result<(i32, Vec<i32>), ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let start_pos = (self.generator.committed_position(slot).map_err(internal)? + 1).max(0)
+            as u32;
+        self.generator
+            .set_skip_prefill_lm_head(next_first.is_some());
+        let next_token = self
+            .generator
+            .prefill_chunk(slot, token_ids)
+            .map_err(internal)?;
+
+        let n = token_ids.len();
+        let slot_idx = slot.slot_index() as u32;
+        let proj_slots = vec![slot_idx; n];
+        let proj_positions: Vec<u32> = (0..n).map(|r| start_pos + r as u32).collect();
+        let taps_buf = self
+            .generator
+            .dflash2_taps_buffer()
+            .ok_or_else(|| ApiError::internal("missing DFlash2 target taps buffer"))?;
+        self.drafter
+            .project_contiguous_rows(taps_buf, 0, &proj_slots, &proj_positions)
+            .map_err(internal)?;
+
+        let drafts = if want_drafts {
+            let anchor_pos = start_pos + n as u32;
+            let mut drafted =
+                self.draft_for_slots(&[slot], &[next_token as u32], &[anchor_pos])?;
+            drafted.pop().unwrap_or_default()
+        } else {
+            self.pending_proposals[slot.slot_index()].clear();
+            Vec::new()
+        };
+        Ok((next_token, drafts))
+    }
+
+    fn prefill_chunks(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let mut start_positions = Vec::with_capacity(inputs.len());
+        let mut total_rows = 0usize;
+        for input in inputs {
+            let pos = self
+                .generator
+                .committed_position(input.slot)
+                .map_err(internal)?;
+            start_positions.push((pos + 1).max(0) as u32);
+            total_rows += input.token_ids.len();
+        }
+        self.generator
+            .set_skip_prefill_lm_head(inputs.iter().all(|i| i.next_first.is_some()));
+        let target_chunks: Vec<_> = inputs
+            .iter()
+            .map(|input| (input.slot, input.token_ids))
+            .collect();
+        let next_tokens = self
+            .generator
+            .prefill_chunks(&target_chunks)
+            .map_err(internal)?;
+
+        // Project every committed prefill tap row across the batch in one GPU-0 call.
+        let mut proj_slots = Vec::with_capacity(total_rows);
+        let mut proj_positions = Vec::with_capacity(total_rows);
+        for (input, &start_pos) in inputs.iter().zip(&start_positions) {
+            let slot_idx = input.slot.slot_index() as u32;
+            for r in 0..input.token_ids.len() {
+                proj_slots.push(slot_idx);
+                proj_positions.push(start_pos + r as u32);
+            }
+        }
+        let taps_buf = self
+            .generator
+            .dflash2_taps_buffer()
+            .ok_or_else(|| ApiError::internal("missing DFlash2 target taps buffer"))?;
+        self.drafter
+            .project_contiguous_rows(taps_buf, 0, &proj_slots, &proj_positions)
+            .map_err(internal)?;
+
+        // Batched GPU-0 draft for all requests whose prompt finished on this chunk.
+        let mut draft_req_indices = Vec::new();
+        let mut draft_slots = Vec::new();
+        let mut draft_anchors = Vec::new();
+        let mut draft_anchor_positions = Vec::new();
+        for (idx, ((input, &next_tok), &start_pos)) in inputs
+            .iter()
+            .zip(&next_tokens)
+            .zip(&start_positions)
+            .enumerate()
+        {
+            if input.want_drafts {
+                draft_req_indices.push(idx);
+                draft_slots.push(input.slot);
+                draft_anchors.push(next_tok as u32);
+                draft_anchor_positions.push(start_pos + input.token_ids.len() as u32);
+            } else {
+                self.pending_proposals[input.slot.slot_index()].clear();
+            }
+        }
+        let mut all_drafts = vec![Vec::new(); inputs.len()];
+        if !draft_slots.is_empty() {
+            let drafted =
+                self.draft_for_slots(&draft_slots, &draft_anchors, &draft_anchor_positions)?;
+            for (req_idx, drafts) in draft_req_indices.into_iter().zip(drafted) {
+                all_drafts[req_idx] = drafts;
+            }
+        }
+
+        Ok(next_tokens
+            .into_iter()
+            .zip(all_drafts)
+            .map(|(next_token, drafts)| BatchPrefillOutcome { next_token, drafts })
+            .collect())
+    }
+
+    fn mtp_round(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        self.mtp_round_with_stop(inputs, forced, &MtpDraftStop::default())
+    }
+
+    fn mtp_round_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let verify_inputs: Vec<_> = inputs
+            .iter()
+            .map(|(slot, current, drafts)| (*slot, *current, drafts.as_slice()))
+            .collect();
+        for (slot, _, _) in inputs {
+            let proposals = std::mem::take(&mut self.pending_proposals[slot.slot_index()]);
+            self.generator
+                .set_draft_proposals(*slot, proposals)
+                .map_err(internal)?;
+        }
+        let (verified, _verify_timing): (Vec<DFlash2VerifyOutcome>, _) = self
+            .generator
+            .verify_step_dflash2_timed(&verify_inputs, forced)
+            .map_err(internal)?;
+
+        // Project every committed tap row (`0..=accepted.count` per request) into
+        // DFlash2's ring KV cache on GPU 0 (zero PCIe).
+        let mut row_ranges = Vec::with_capacity(verified.len());
+        let mut proj_slots = Vec::new();
+        let mut proj_positions = Vec::new();
+        for ((slot, _, _), outcome) in inputs.iter().zip(&verified) {
+            let committed_rows = outcome.accepted.count + 1;
+            row_ranges.push((outcome.first_tap_row, committed_rows));
+            let slot_idx = slot.slot_index() as u32;
+            for r in 0..committed_rows {
+                proj_slots.push(slot_idx);
+                proj_positions.push((outcome.committed_start_pos + r) as u32);
+            }
+        }
+        let taps_buf = self
+            .generator
+            .dflash2_taps_buffer()
+            .ok_or_else(|| ApiError::internal("missing DFlash2 target taps buffer"))?;
+        self.drafter
+            .project_committed_rows(taps_buf, &row_ranges, &proj_slots, &proj_positions)
+            .map_err(internal)?;
+
+        // Batched GPU-0 draft for all requests that did not finish on this round.
+        let mut active_indices = Vec::with_capacity(inputs.len());
+        let mut active_slots = Vec::with_capacity(inputs.len());
+        let mut active_anchors = Vec::with_capacity(inputs.len());
+        let mut active_anchor_positions = Vec::with_capacity(inputs.len());
+        for (idx, ((slot, _, _), outcome)) in inputs.iter().zip(&verified).enumerate() {
+            if !draft_stop.finishes(idx, &outcome.accepted.emitted) {
+                active_indices.push(idx);
+                active_slots.push(*slot);
+                active_anchors.push(outcome.accepted.bonus as u32);
+                active_anchor_positions
+                    .push((outcome.committed_start_pos + outcome.accepted.count + 1) as u32);
+            } else {
+                self.pending_proposals[slot.slot_index()].clear();
+            }
+        }
+        let mut next_drafts = vec![Vec::new(); inputs.len()];
+        if !active_slots.is_empty() {
+            let drafted =
+                self.draft_for_slots(&active_slots, &active_anchors, &active_anchor_positions)?;
+            for (req_idx, drafts) in active_indices.into_iter().zip(drafted) {
+                next_drafts[req_idx] = drafts;
+            }
+        }
+
+        let acceptance_counts: Vec<_> = inputs
+            .iter()
+            .zip(&verified)
+            .map(|((_, _, drafts), outcome)| {
+                (
+                    drafts.len(),
+                    outcome.accepted.count,
+                    outcome.accepted.emitted.len(),
+                )
+            })
+            .collect();
+        self.note_acceptance(&acceptance_counts);
+
         Ok(verified
             .into_iter()
             .zip(next_drafts)
@@ -10510,6 +11374,41 @@ pub fn native_single_gpu_batched_engine<'ctx>(
             .with_thinking_budget(budget),
         )),
     }
+}
+
+/// Builds a batched [`BatchedScheduler`] backed by a single-GPU full-model
+/// `Qwen4-35B-A3B` target + co-resident GPU-0 [`SingleRankDFlash2Backend`].
+#[allow(clippy::too_many_arguments)]
+pub fn native_single_gpu_dflash2_engine<'ctx>(
+    loaded: LoadedSingleRankDFlash2Engine<'ctx>,
+    config: &EngineConfig,
+    max_batch: usize,
+    batched_prefill: bool,
+    prefix_cache: usize,
+    eos_ids: Vec<i64>,
+    header: Option<HeaderIds>,
+    budget: Option<ThinkingBudget>,
+) -> Result<Box<dyn BatchedEngine + 'ctx>, String> {
+    let LoadedSingleRankDFlash2Engine { generator, drafter } = loaded;
+    let backend = SingleRankDFlash2Backend::new(generator, drafter, config.dflash2_draft_steps())?;
+    Ok(Box::new(
+        BatchedScheduler::new(
+            backend,
+            max_batch,
+            config.prefill_chunk,
+            config.max_context(),
+            eos_ids,
+        )
+        .with_batched_prefill(batched_prefill)
+        .with_prefix_cache_options(
+            prefix_cache,
+            config.group_prefix_cache,
+            config.prefix_cache_fine_cut,
+        )
+        .with_lookup_shadow(config.lookup_shadow)
+        .with_tool_call_header_newline(header)
+        .with_thinking_budget(budget),
+    ))
 }
 
 #[derive(Clone)]
