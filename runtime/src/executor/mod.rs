@@ -27006,17 +27006,27 @@ fn ple_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
 }
 
 fn qsa_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
+    let max_positions = model.max_position_embeddings as u64;
+    let compressed_positions = (model.max_position_embeddings / qsa::COMPRESS_RATIO) as u64;
     vec![
         OwnedStateSpec {
             name: "qsa_key",
             dtype: DType::Bf16,
-            shape: vec![262144, model.qsa_kv_heads as u64, model.qsa_head_dim as u64],
+            shape: vec![
+                max_positions,
+                model.qsa_kv_heads as u64,
+                model.qsa_head_dim as u64,
+            ],
             layout: Layout::QsaPagedV1,
         },
         OwnedStateSpec {
             name: "qsa_value",
             dtype: DType::Bf16,
-            shape: vec![262144, model.qsa_kv_heads as u64, model.qsa_head_dim as u64],
+            shape: vec![
+                max_positions,
+                model.qsa_kv_heads as u64,
+                model.qsa_head_dim as u64,
+            ],
             layout: Layout::QsaPagedV1,
         },
         OwnedStateSpec {
@@ -27028,7 +27038,7 @@ fn qsa_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
         OwnedStateSpec {
             name: "qsa_index_compressed",
             dtype: DType::Bf16,
-            shape: vec![65536, model.qsa_index_dim as u64],
+            shape: vec![compressed_positions, model.qsa_index_dim as u64],
             layout: Layout::QsaPagedV1,
         },
     ]
