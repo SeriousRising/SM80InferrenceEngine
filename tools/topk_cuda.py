@@ -14,6 +14,13 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "topk_cuda"
 ARCH_CHOICES = ("qwen38", "qwen4_35b")
+SM_CHOICES = (80, 86)
+
+
+def _validate_sm(sm: int) -> int:
+    if isinstance(sm, bool) or sm not in SM_CHOICES:
+        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
+    return sm
 ARCH_HIDDEN_SIZE = {
     "qwen38": 2560,
     "qwen4_35b": 2048,
@@ -186,13 +193,16 @@ def compile_cubin(
     source: Path,
     output: Path,
     defines: tuple[str, ...] = (),
+    *,
+    sm: int = 80,
 ) -> None:
+    _validate_sm(sm)
     subprocess.run(
         [
             nvcc,
             "-std=c++17",
             "-O3",
-            "-arch=sm_80",
+            f"-arch=sm_{sm}",
             *defines,
             "-cubin",
             "-o",
@@ -204,7 +214,8 @@ def compile_cubin(
     )
 
 
-def manifest_for_digest(digest: str, arch: str = "qwen38") -> dict[str, Any]:
+def manifest_for_digest(digest: str, arch: str = "qwen38", *, sm: int = 80) -> dict[str, Any]:
+    _validate_sm(sm)
     hidden_size = _arch_hidden_size(arch)
     kernels = [
         {
@@ -442,7 +453,7 @@ def manifest_for_digest(digest: str, arch: str = "qwen38") -> dict[str, Any]:
 
     return {
         "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
         "kernels": kernels,
     }
 
@@ -451,8 +462,11 @@ def build_topk_cuda(
     out: Path,
     nvcc: str | None = None,
     arch: str = "qwen38",
+    *,
+    sm: int = 80,
 ) -> dict[str, Any]:
     defines = arch_defines(arch)
+    _validate_sm(sm)
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -460,10 +474,10 @@ def build_topk_cuda(
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / "lm_topk_splitv.cubin"
-    compile_cubin(nvcc, SOURCE_DIR / "lm_topk_splitv.cu", cubin, defines=defines)
+    compile_cubin(nvcc, SOURCE_DIR / "lm_topk_splitv.cu", cubin, defines=defines, sm=sm)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
 
-    manifest = manifest_for_digest(digest, arch=arch)
+    manifest = manifest_for_digest(digest, arch=arch, sm=sm)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -488,18 +502,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Target model geometry (default: qwen38).",
     )
     parser.add_argument(
+        "--sm",
+        type=int,
+        choices=SM_CHOICES,
+        default=80,
+        help="Target CUDA SM architecture (default: 80).",
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="Compile cubin and write manifest.json (default is dry-run).",
     )
     args = parser.parse_args(argv)
     if not args.execute:
-        manifest = manifest_for_digest("0" * 64, arch=args.arch)
+        manifest = manifest_for_digest("0" * 64, arch=args.arch, sm=args.sm)
         print(
             json.dumps(
                 {
                     "mode": "dry-run",
                     "arch": args.arch,
+                    "sm": args.sm,
                     "out": str(args.out),
                     "defines": list(arch_defines(args.arch)),
                     "manifest": manifest,
@@ -509,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
-    manifest = build_topk_cuda(args.out, args.nvcc, arch=args.arch)
+    manifest = build_topk_cuda(args.out, args.nvcc, arch=args.arch, sm=args.sm)
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
     return 0
 

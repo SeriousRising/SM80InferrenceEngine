@@ -45,6 +45,13 @@ class KernelSpec:
 
 
 ARCH_CHOICES = ("qwen38", "qwen4_35b")
+SM_CHOICES = (80, 86)
+
+
+def _validate_sm(sm: int) -> int:
+    if isinstance(sm, bool) or sm not in SM_CHOICES:
+        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
+    return sm
 
 ARCH_CONFIGS: dict[str, dict[str, Any]] = {
     "qwen38": {
@@ -818,7 +825,10 @@ def gdn_batch_variant(spec: KernelSpec) -> KernelSpec:
                    grid=f"(1, 8, B * {hv})")
 
 
-def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict[str, Any]:
+def compile_kernel(
+    spec: KernelSpec, out: Path, stem: str | None = None, *, sm: int = 80,
+) -> dict[str, Any]:
+    _validate_sm(sm)
     triton, GPUTarget, ASTSource = triton_compiler()
     stem = stem or spec.name
     params = {param.name: param for param in spec.function.params}
@@ -834,7 +844,7 @@ def compile_kernel(spec: KernelSpec, out: Path, stem: str | None = None) -> dict
     source = ASTSource(fn=spec.function, signature=signature, constexprs=spec.constants)
     compiled = triton.compile(
         source,
-        target=GPUTarget("cuda", 80, 32),
+        target=GPUTarget("cuda", sm, 32),
         options={
             "num_warps": spec.num_warps, "num_stages": spec.num_stages,
             **({} if spec.fp_fusion else {"enable_fp_fusion": False}),
@@ -903,17 +913,19 @@ def matches_qsa_abi(actual: dict, expected: dict) -> bool:
     )
 
 
-def check_qsa_cubin(path: Path, data: bytes, sha256: str | None) -> None:
+def check_qsa_cubin(path: Path, data: bytes, sha256: str | None, *, sm: int = 80) -> None:
+    _validate_sm(sm)
     if hashlib.sha256(data).hexdigest() != sha256:
         raise ValueError(f"{path}: SHA-256 mismatch")
     if (len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xbe\0"
-            or data[48] != 80):
-        raise ValueError(f"{path}: expected an SM80 cubin")
+            or data[48] != sm):
+        raise ValueError(f"{path}: expected an SM{sm} cubin")
 
 
 def checked_qsa_base(
-    base: Path, reference: dict, optional: dict, selected: dict, arch: str = "qwen38",
+    base: Path, reference: dict, optional: dict, selected: dict, arch: str = "qwen38", *, sm: int = 80,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
+    _validate_sm(sm)
     output_files = {entry[key] for entry in selected.values() for key in ("cubin", "ptx")}
     files = {}
     for path in base.iterdir():
@@ -928,11 +940,12 @@ def checked_qsa_base(
     if not isinstance(manifest, dict) or not isinstance(manifest.get("kernels"), list):
         raise ValueError(f"{base}: expected a QSA kernel manifest")
     target = manifest.get("target")
+    expected_target = {**reference["target"], "architecture": sm}
     if (not isinstance(target, dict)
             or any(type(target.get(k)) is not type(v) or target[k] != v
-                   for k, v in reference["target"].items())
+                   for k, v in expected_target.items())
             or any(manifest.get(k) != reference[k] for k in ("format", "triton_version"))):
-        raise ValueError(f"{base}: expected an SM80 Triton 3.7.1 QSA pack")
+        raise ValueError(f"{base}: expected an SM{sm} Triton 3.7.1 QSA pack")
     stock = reference["kernels"]
     hidden = stock[0]["hidden_arguments"]
     selectors = qsa_parallel_kernel_specs(arch=arch)[len(stock):]
@@ -990,7 +1003,7 @@ def checked_qsa_base(
             filename = image["cubin"]
             if filename not in files:
                 raise ValueError(f"{base}: missing {filename}")
-            check_qsa_cubin(base / filename, files[filename], image.get("sha256"))
+            check_qsa_cubin(base / filename, files[filename], image.get("sha256"), sm=sm)
     return manifest, files
 
 
@@ -1029,8 +1042,9 @@ def publish_pack(stage: Path, out: Path) -> None:
         raise OSError(error, os.strerror(error), out)
 
 
-def extend_qsa(out: Path, base: Path, mode: str, arch: str = "qwen38") -> dict[str, Any]:
+def extend_qsa(out: Path, base: Path, mode: str, arch: str = "qwen38", *, sm: int = 80) -> dict[str, Any]:
     _arch_config(arch)
+    _validate_sm(sm)
     parent = out.parent.resolve()
     out = parent.parent if out.name == ".." else parent / out.name
     base = base.resolve()
@@ -1039,7 +1053,7 @@ def extend_qsa(out: Path, base: Path, mode: str, arch: str = "qwen38") -> dict[s
     if os.path.lexists(out):
         raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), out)
     triton, _, _ = triton_compiler()
-    if arch == "qwen38":
+    if arch == "qwen38" and sm == 80:
         if triton.__version__ != "3.7.1":
             raise ValueError("full-80 QSA requires Triton 3.7.1")
         from triton.backends.nvidia.compiler import get_ptxas_version
@@ -1067,7 +1081,7 @@ def extend_qsa(out: Path, base: Path, mode: str, arch: str = "qwen38") -> dict[s
         attention.name: (abis[attention.name],),
     }
     selected = {name: abis[name] for name in FULL80_MODES[mode]}
-    manifest, files = checked_qsa_base(base, reference, optional, selected, arch=arch)
+    manifest, files = checked_qsa_base(base, reference, optional, selected, arch=arch, sm=sm)
 
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".qsa-build-") as scratch:
@@ -1084,13 +1098,13 @@ def extend_qsa(out: Path, base: Path, mode: str, arch: str = "qwen38") -> dict[s
                 if spec.name not in selected:
                     continue
                 knobs.compilation.disable_line_info = disable_line_info
-                entry = compile_kernel(spec, stage, stem)
+                entry = compile_kernel(spec, stage, stem) if sm == 80 else compile_kernel(spec, stage, stem, sm=sm)
                 if arch == "qwen38" and not matches_qsa_abi(entry, selected[spec.name]):
                     raise ValueError(f"{spec.name}: invalid rebuilt full-80 QSA ABI")
                 path = stage / entry["cubin"]
                 cubin = path.read_bytes()
-                check_qsa_cubin(path, cubin, entry.get("sha256"))
-                if arch == "qwen38" and digest(cubin) != expected:
+                check_qsa_cubin(path, cubin, entry.get("sha256"), sm=sm)
+                if arch == "qwen38" and sm == 80 and digest(cubin) != expected:
                     raise ValueError(f"{spec.name}: rebuilt cubin differs from the measured kernel")
                 manifest["kernels"].append(entry)
         for name, data in files.items():
@@ -1100,9 +1114,10 @@ def extend_qsa(out: Path, base: Path, mode: str, arch: str = "qwen38") -> dict[s
     return manifest
 
 
-def extend_qsa_decode_fast(out: Path, base: Path, arch: str = "qwen38") -> dict[str, Any]:
+def extend_qsa_decode_fast(out: Path, base: Path, arch: str = "qwen38", *, sm: int = 80) -> dict[str, Any]:
     """Copy a verified QSA pack (e.g. qsa-full80) and add Unit P4a decode-fast kernels."""
     _arch_config(arch)
+    _validate_sm(sm)
     parent = out.parent.resolve()
     out = parent.parent if out.name == ".." else parent / out.name
     base = base.resolve()
@@ -1122,10 +1137,10 @@ def extend_qsa_decode_fast(out: Path, base: Path, arch: str = "qwen38") -> dict[
         manifest.get("format") != "sm80-triton-kernels/v1"
         or not isinstance(target, dict)
         or target.get("backend") != "cuda"
-        or target.get("architecture") != 80
+        or target.get("architecture") != sm
         or target.get("warp_size") != 32
     ):
-        raise ValueError(f"{base}: expected an SM80 sm80-triton-kernels/v1 QSA pack")
+        raise ValueError(f"{base}: expected an SM{sm} sm80-triton-kernels/v1 QSA pack")
     if not all(isinstance(entry, dict) and isinstance(entry.get("name"), str) for entry in manifest["kernels"]):
         raise ValueError(f"{base}: invalid kernel entry in manifest")
     existing_names = {entry["name"] for entry in manifest["kernels"]}
@@ -1159,7 +1174,7 @@ def extend_qsa_decode_fast(out: Path, base: Path, arch: str = "qwen38") -> dict[
                 raise ValueError(f"{base}: cubin filename collision with {cubin_name}")
             cubin_path = base / cubin_name
             data = cubin_path.read_bytes()
-            check_qsa_cubin(cubin_path, data, build_entry.get("sha256"))
+            check_qsa_cubin(cubin_path, data, build_entry.get("sha256"), sm=sm)
             files[cubin_name] = data
             ptx_name = Path(cubin_name).with_suffix(".ptx").name
             if ptx_name in reserved_files:
@@ -1182,71 +1197,78 @@ def extend_qsa_decode_fast(out: Path, base: Path, arch: str = "qwen38") -> dict[
             knobs.compilation.override = False
             knobs.language.default_fp_fusion = True
             for spec in new_specs:
-                entry = compile_kernel(spec, stage, spec.name)
+                entry = compile_kernel(spec, stage, spec.name) if sm == 80 else compile_kernel(spec, stage, spec.name, sm=sm)
                 path = stage / entry["cubin"]
                 cubin = path.read_bytes()
-                check_qsa_cubin(path, cubin, entry.get("sha256"))
+                check_qsa_cubin(path, cubin, entry.get("sha256"), sm=sm)
                 manifest["kernels"].append(entry)
         write_manifest(stage, manifest)
         publish_pack(stage, out)
     return manifest
 
 
-def build(out: Path, kernel_set: str = "layer0", arch: str = "qwen38") -> dict[str, Any]:
+def build(out: Path, kernel_set: str = "layer0", arch: str = "qwen38", *, sm: int = 80) -> dict[str, Any]:
     cfg = _arch_config(arch)
+    _validate_sm(sm)
+    arch_sm_kwargs: dict[str, Any] = {}
+    if arch != "qwen38":
+        arch_sm_kwargs["arch"] = arch
+    if sm != 80:
+        arch_sm_kwargs["sm"] = sm
+    sm_kwargs: dict[str, Any] = {"sm": sm} if sm != 80 else {}
     if kernel_set == "marlin_moe":
         from tools.marlin_moe import build_marlin
 
-        return build_marlin(out, arch=arch) if arch != "qwen38" else build_marlin(out)
+        return build_marlin(out, **arch_sm_kwargs)
     if kernel_set == "marlin_moe_fast":
         from tools.marlin_moe_fast import build_marlin_fast
 
-        return build_marlin_fast(out)
+        return build_marlin_fast(out, **sm_kwargs)
     if kernel_set == "marlin_dense":
         from tools.marlin_dense import build_marlin_dense
 
-        return build_marlin_dense(out)
+        return build_marlin_dense(out, **sm_kwargs)
     if kernel_set == "router_cuda":
         from tools.router_cuda import build_router_cuda
 
-        return build_router_cuda(out, arch=arch) if arch != "qwen38" else build_router_cuda(out)
+        return build_router_cuda(out, **arch_sm_kwargs)
     if kernel_set == "qsa_cuda":
         from tools.qsa_cuda import build_qsa_cuda
 
-        return build_qsa_cuda(out, arch=arch) if arch != "qwen38" else build_qsa_cuda(out)
+        return build_qsa_cuda(out, **arch_sm_kwargs)
     if kernel_set == "qsa_prefill_cuda":
         from tools.qsa_prefill_cuda import build_qsa_prefill_cuda
 
-        return build_qsa_prefill_cuda(out, arch=arch) if arch != "qwen38" else build_qsa_prefill_cuda(out)
+        return build_qsa_prefill_cuda(out, **arch_sm_kwargs)
     if kernel_set == "qsa_scores_cuda":
         from tools.qsa_scores_cuda import build_qsa_scores_cuda
 
-        return build_qsa_scores_cuda(out)
+        return build_qsa_scores_cuda(out, **sm_kwargs)
     if kernel_set == "gdn_cuda":
         from tools.gdn_cuda import build_gdn_cuda
 
-        return build_gdn_cuda(out, arch=arch) if arch != "qwen38" else build_gdn_cuda(out)
+        return build_gdn_cuda(out, **arch_sm_kwargs)
     if kernel_set == "gdn_chunk_cuda":
         from tools.gdn_chunk_cuda import build_gdn_chunk_cuda
 
-        return build_gdn_chunk_cuda(out, arch=arch) if arch != "qwen38" else build_gdn_chunk_cuda(out)
+        return build_gdn_chunk_cuda(out, **arch_sm_kwargs)
     if kernel_set == "hc_cuda":
         from tools.hc_cuda import build_hc_cuda
 
-        return build_hc_cuda(out, arch=arch) if arch != "qwen38" else build_hc_cuda(out)
+        return build_hc_cuda(out, **arch_sm_kwargs)
     if kernel_set == "topk_cuda":
         from tools.topk_cuda import build_topk_cuda
 
-        return build_topk_cuda(out, arch=arch) if arch != "qwen38" else build_topk_cuda(out)
+        return build_topk_cuda(out, **arch_sm_kwargs)
     if kernel_set == "small_gemm_cuda":
         from tools.small_gemm_cuda import build_small_gemm_cuda
 
-        return build_small_gemm_cuda(out)
+        return build_small_gemm_cuda(out, **sm_kwargs)
     triton, _, _ = triton_compiler()
     out.mkdir(parents=True, exist_ok=True)
     kernels = []
     for spec in KERNEL_SETS[kernel_set](arch=arch):
-        entry = compile_kernel(spec, out)
+        entry = compile_kernel(spec, out) if sm == 80 else compile_kernel(spec, out, sm=sm)
         variants = []
         if spec.name == "w8a16_gemm":
             variants = w8a16_variants(spec)
@@ -1296,14 +1318,18 @@ def build(out: Path, kernel_set: str = "layer0", arch: str = "qwen38") -> dict[s
         if variants:
             entry["variants"] = []
             for label, variant in variants:
-                compiled = compile_kernel(variant, out, f"{spec.name}.{label}")
+                compiled = (
+                    compile_kernel(variant, out, f"{spec.name}.{label}")
+                    if sm == 80
+                    else compile_kernel(variant, out, f"{spec.name}.{label}", sm=sm)
+                )
                 del compiled["arguments"]
                 compiled["name"] = label
                 entry["variants"].append(compiled)
         kernels.append(entry)
     manifest = {
         "format": "sm80-triton-kernels/v1",
-        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
         "triton_version": triton.__version__,
         "kernels": kernels,
     }
@@ -1319,11 +1345,12 @@ def write_manifest(out: Path, manifest: dict[str, Any]) -> None:
     )
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="default: build/kernels/SET")
     parser.add_argument("--set", choices=sorted(KERNEL_SETS), help="default: layer0")
     parser.add_argument("--arch", choices=ARCH_CHOICES, default="qwen38", help="target model geometry (default: qwen38)")
+    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80, help="target CUDA SM architecture (default: 80)")
     parser.add_argument("--qsa-base", type=Path, help="existing stock QSA or parallel QSA pack")
     parser.add_argument("--full80", choices=FULL80_MODES, help="add full-80 QSA kernels to a copy of --qsa-base")
     parser.add_argument(
@@ -1333,18 +1360,19 @@ def main() -> None:
     )
     parser.add_argument("--qsa-prefill-fast-exp2", action="store_true",
                         help="use the native SM80 base-2 exponential for normal softmax weights")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.qsa_prefill_fast_exp2:
         if args.set != "qsa_prefill_cuda" or args.qsa_base or args.full80 or args.decode_fast:
             parser.error("--qsa-prefill-fast-exp2 requires --set qsa_prefill_cuda")
         from tools.qsa_prefill_cuda import build_qsa_prefill_cuda
 
         args.out = args.out or Path("build/kernels/qsa_prefill_cuda_fast_exp2")
-        manifest = (
-            build_qsa_prefill_cuda(args.out, fast_exp2=True, arch=args.arch)
-            if args.arch != "qwen38"
-            else build_qsa_prefill_cuda(args.out, fast_exp2=True)
-        )
+        prefill_kwargs: dict[str, Any] = {"fast_exp2": True}
+        if args.arch != "qwen38":
+            prefill_kwargs["arch"] = args.arch
+        if args.sm != 80:
+            prefill_kwargs["sm"] = args.sm
+        manifest = build_qsa_prefill_cuda(args.out, **prefill_kwargs)
     elif args.qsa_base is not None or args.full80 is not None or args.decode_fast:
         if args.full80 is not None and args.decode_fast:
             parser.error("--full80 and --decode-fast are mutually exclusive")
@@ -1356,16 +1384,16 @@ def main() -> None:
             )
         try:
             manifest = (
-                extend_qsa_decode_fast(args.out, args.qsa_base, arch=args.arch)
+                extend_qsa_decode_fast(args.out, args.qsa_base, arch=args.arch, sm=args.sm)
                 if args.decode_fast
-                else extend_qsa(args.out, args.qsa_base, args.full80, arch=args.arch)
+                else extend_qsa(args.out, args.qsa_base, args.full80, arch=args.arch, sm=args.sm)
             )
         except (OSError, ValueError) as error:
             parser.error(str(error))
     else:
         kernel_set = args.set or "layer0"
         args.out = args.out or Path("build/kernels") / kernel_set
-        manifest = build(args.out, kernel_set, arch=args.arch)
+        manifest = build(args.out, kernel_set, arch=args.arch, sm=args.sm)
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out}")
 
 

@@ -6850,6 +6850,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 source,
             })?;
         let manifest = KernelManifest::parse(&manifest_text)?;
+        manifest.validate_device(&ctx.device_info())?;
         let triton_dual_w13_global_scale = manifest.triton_gate_up_dual_w13_global_scale()?;
         let mut functions = HashMap::new();
         let mut kernels = HashMap::new();
@@ -23469,6 +23470,7 @@ fn load_qsa_kernels<'ctx>(
     functions: &mut HashMap<String, Function<'ctx>>,
     kernels: &mut HashMap<String, KernelSpec>,
 ) -> Result<(), ExecutorError> {
+    manifest.validate_device(&ctx.device_info())?;
     let names = QSA_KERNEL_NAMES
         .into_iter()
         .chain(qsa::PARALLEL_KERNEL_NAMES)

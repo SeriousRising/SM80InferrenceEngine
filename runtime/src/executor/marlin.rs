@@ -172,6 +172,7 @@ impl<'ctx> MarlinBackend<'ctx> {
             source,
         })?;
         let manifest = KernelManifest::parse_any(&text)?;
+        manifest.validate_device(&ctx.device_info())?;
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
             validate_abi(&spec, &model)?;
@@ -299,7 +300,7 @@ impl<'ctx> MarlinBackend<'ctx> {
             }
             if allow > best_count {
                 let shared = if allow > 1 {
-                    self.max_shared as u32 / allow - 1024
+                    (self.max_shared as u32 / allow).saturating_sub(1024)
                 } else {
                     self.max_shared as u32
                 };
@@ -870,5 +871,36 @@ mod tests {
             hybrid_layer_extra_bytes(true) - hybrid_layer_extra_bytes(false),
             2 * EXPERTS * 4
         );
+    }
+
+    #[test]
+    fn sm86_max_shared_memory_validates_all_marlin_moe_gemms() {
+        const SM86_MAX_SHARED: i32 = 101_376;
+        for (name, tk, tn, threads, shared) in [
+            ("marlin_nvfp4_m8_k128_n128_t256", 128, 128, 256, 57_600),
+            ("marlin_nvfp4_m8_k64_n128_t128", 64, 128, 128, 28_928),
+            ("marlin_nvfp4_m8_k128_n64_t128", 128, 64, 128, 37_120),
+        ] {
+            let mut constexprs = std::collections::BTreeMap::new();
+            constexprs.insert("MOE_BLOCK_SIZE".to_owned(), 8);
+            constexprs.insert("THREAD_K".to_owned(), tk);
+            constexprs.insert("THREAD_N".to_owned(), tn);
+            constexprs.insert("THREADS".to_owned(), threads);
+            constexprs.insert("STAGES".to_owned(), 4);
+            constexprs.insert("GROUP_BLOCKS".to_owned(), 1);
+            let spec = KernelSpec {
+                name: name.to_owned(),
+                entry_symbol: name.to_owned(),
+                arguments: Vec::new(),
+                grid: super::super::grid::Grid::parse("(1, 1, 1)").unwrap(),
+                cubin: "marlin_moe.cubin".to_owned(),
+                sha256: [0; 32],
+                num_warps: threads / 32,
+                shared_memory_bytes: shared,
+                variants: Vec::new(),
+                constexprs,
+            };
+            validate_gemm_config(&spec, SM86_MAX_SHARED - 512).unwrap();
+        }
     }
 }

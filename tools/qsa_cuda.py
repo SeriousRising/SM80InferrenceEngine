@@ -46,6 +46,13 @@ QSA_PAGE = 64
 QSA_MAX_TREE_DEPTH = 8
 QSA_MAX_CLOSED_BLOCKS = 2
 ARCH_CHOICES = ("qwen38", "qwen4_35b")
+SM_CHOICES = (80, 86)
+
+
+def _validate_sm(sm: int) -> int:
+    if isinstance(sm, bool) or sm not in SM_CHOICES:
+        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
+    return sm
 ARCH_GEOMETRY: dict[str, dict[str, int]] = {
     "qwen38": {"HEADS": 24, "HC_WIDTH": 10240, "QKV_STRIDE": 13952},
     "qwen4_35b": {"HEADS": 16, "HC_WIDTH": 8192, "QKV_STRIDE": 9856},
@@ -363,13 +370,15 @@ def compile_cubin(
     output: Path,
     *,
     extra_flags: tuple[str, ...] = (),
+    sm: int = 80,
 ) -> tuple[str, dict[str, dict[str, int]]]:
+    _validate_sm(sm)
     proc = subprocess.run(
         [
             nvcc,
             "-std=c++17",
             "-O3",
-            "-arch=sm_80",
+            f"-arch=sm_{sm}",
             "-cubin",
             "-Xptxas=-v",
             *extra_flags,
@@ -393,7 +402,9 @@ def manifest_for_digest(
     tree_sha256_hex: str | None = None,
     prep_sha256_hex: str | None = None,
     arch: str = "qwen38",
+    sm: int = 80,
 ) -> dict[str, Any]:
+    _validate_sm(sm)
     geom = _arch_geometry(arch)
     kernels = []
     for name, args, constexprs, grid in KERNEL_CONFIGS:
@@ -444,7 +455,7 @@ def manifest_for_digest(
         kernels.append(entry)
     manifest: dict[str, Any] = {
         "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
         "kernels": kernels,
     }
     if ptxas_stats:
@@ -458,8 +469,10 @@ def build_qsa_cuda(
     *,
     check_spills: bool = True,
     arch: str = "qwen38",
+    sm: int = 80,
 ) -> dict[str, Any]:
     _arch_geometry(arch)
+    _validate_sm(sm)
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -467,14 +480,14 @@ def build_qsa_cuda(
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
+    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, sm=sm)
     tree_cubin = out / TREE_CUBIN_NAME
     _, tree_ptxas_stats = compile_cubin(
-        nvcc, TREE_SOURCE_FILE, tree_cubin, extra_flags=arch_defines_for_source("tree", arch)
+        nvcc, TREE_SOURCE_FILE, tree_cubin, extra_flags=arch_defines_for_source("tree", arch), sm=sm
     )
     prep_cubin = out / PREP_CUBIN
     _, prep_stats = compile_cubin(
-        nvcc, PREP_SOURCE, prep_cubin, extra_flags=arch_defines_for_source("prep", arch)
+        nvcc, PREP_SOURCE, prep_cubin, extra_flags=arch_defines_for_source("prep", arch), sm=sm
     )
     combined_ptxas = dict(ptxas_stats)
     combined_ptxas.update(prep_stats)
@@ -493,6 +506,7 @@ def build_qsa_cuda(
         tree_sha256_hex=tree_digest,
         prep_sha256_hex=hashlib.sha256(prep_cubin.read_bytes()).hexdigest(),
         arch=arch,
+        sm=sm,
     )
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -507,19 +521,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "qsa_cuda")
     parser.add_argument("--nvcc", type=str, default=None)
     parser.add_argument("--arch", choices=ARCH_CHOICES, default="qwen38")
+    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
     parser.add_argument("--execute", action="store_true", help="compile cubins and write manifest (default: dry-run)")
     args = parser.parse_args(argv)
     if not args.execute:
-        manifest = manifest_for_digest("0" * 64, tree_sha256_hex="0" * 64, prep_sha256_hex="0" * 64, arch=args.arch)
+        manifest = manifest_for_digest(
+            "0" * 64, tree_sha256_hex="0" * 64, prep_sha256_hex="0" * 64, arch=args.arch, sm=args.sm
+        )
         print(json.dumps({
             "dry_run": True,
             "arch": args.arch,
+            "sm": args.sm,
+            "target": manifest["target"],
             "tree_defines": list(arch_defines_for_source("tree", args.arch)),
             "prep_defines": list(arch_defines_for_source("prep", args.arch)),
             "kernels": len(manifest["kernels"]),
         }))
         return 0
-    manifest = build_qsa_cuda(args.out, nvcc=args.nvcc, arch=args.arch)
+    manifest = build_qsa_cuda(args.out, nvcc=args.nvcc, arch=args.arch, sm=args.sm)
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
     return 0
 

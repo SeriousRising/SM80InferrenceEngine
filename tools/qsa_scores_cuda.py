@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -31,6 +32,13 @@ BK = 32
 NUM_WARPS = 4
 NUM_STAGES = 2
 MAX_STATIC_SMEM_BYTES = 48 * 1024
+SM_CHOICES = (80, 86)
+
+
+def _validate_sm(sm: int) -> int:
+    if isinstance(sm, bool) or sm not in SM_CHOICES:
+        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
+    return sm
 
 SCORES_ARGUMENTS: list[tuple[str, str]] = [
     ("index_q_ptr", "*bf16"),
@@ -75,13 +83,16 @@ def verify_ptxas_stats(
     verify_ptxas(ptxas_stats, expected_names=expected, max_smem_bytes=max_smem_bytes)
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path, *flags: str) -> tuple[str, dict[str, dict[str, int]]]:
+def compile_cubin(
+    nvcc: str, source: Path, output: Path, *flags: str, sm: int = 80
+) -> tuple[str, dict[str, dict[str, int]]]:
+    _validate_sm(sm)
     proc = subprocess.run(
         [
             nvcc,
             "-std=c++17",
             "-O3",
-            "-arch=sm_80",
+            f"-arch=sm_{sm}",
             "--cubin",
             "-Xptxas=-v",
             *flags,
@@ -104,7 +115,9 @@ def manifest_for_digest(
     ptxas_stats: dict[str, dict[str, int]] | None = None,
     *,
     variant_digest: str | None = None,
+    sm: int = 80,
 ) -> dict[str, Any]:
+    _validate_sm(sm)
     kernels = []
     for name, block_m, grid in KERNEL_CONFIGS + (VARIANT_CONFIGS if variant_digest else []):
         variant = (name, block_m, grid) in VARIANT_CONFIGS
@@ -136,7 +149,7 @@ def manifest_for_digest(
         kernels.append(entry)
     manifest: dict[str, Any] = {
         "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
         "kernels": kernels,
     }
     if ptxas_stats:
@@ -149,7 +162,9 @@ def build_qsa_scores_cuda(
     nvcc: str | None = None,
     *,
     check_spills: bool = True,
+    sm: int = 80,
 ) -> dict[str, Any]:
+    _validate_sm(sm)
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -157,19 +172,52 @@ def build_qsa_scores_cuda(
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
+    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, sm=sm)
     variants = out / VARIANT_CUBIN
-    _, variant_stats = compile_cubin(nvcc, SOURCE_FILE, variants, "-DQSA_SCORE_VARIANTS_ONLY")
+    _, variant_stats = compile_cubin(nvcc, SOURCE_FILE, variants, "-DQSA_SCORE_VARIANTS_ONLY", sm=sm)
     ptxas_stats.update(variant_stats)
     if check_spills:
         if not ptxas_stats:
             raise RuntimeError("ptxas -v produced no resource stats; cannot verify 0 B spills")
         verify_ptxas_stats(ptxas_stats, require_all_kernels=True)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats or None, variant_digest=hashlib.sha256(variants.read_bytes()).hexdigest())
+    manifest = manifest_for_digest(
+        digest,
+        ptxas_stats or None,
+        variant_digest=hashlib.sha256(variants.read_bytes()).hexdigest(),
+        sm=sm,
+    )
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
         newline="\n",
     )
     return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "qsa_scores_cuda")
+    parser.add_argument("--nvcc", type=str, default=None)
+    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
+    parser.add_argument("--no-check-spills", action="store_true")
+    parser.add_argument("--execute", action="store_true", help="compile cubins and write manifest (default: dry-run)")
+    args = parser.parse_args(argv)
+    if not args.execute:
+        manifest = manifest_for_digest("0" * 64, variant_digest="0" * 64, sm=args.sm)
+        print(json.dumps({
+            "dry_run": True,
+            "sm": args.sm,
+            "target": manifest["target"],
+            "kernels": len(manifest["kernels"]),
+        }))
+        return 0
+    manifest = build_qsa_scores_cuda(
+        args.out, nvcc=args.nvcc, check_spills=not args.no_check_spills, sm=args.sm
+    )
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

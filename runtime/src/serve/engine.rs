@@ -2126,6 +2126,20 @@ fn require_sm80(context: &Context) -> Result<(), String> {
     Ok(())
 }
 
+fn require_supported_ampere_sm(context: &Context) -> Result<(), String> {
+    let info = context.device_info();
+    if !matches!(
+        (info.compute_capability_major, info.compute_capability_minor),
+        (8, 0) | (8, 6)
+    ) {
+        return Err(format!(
+            "device {} is not SM80 or SM86 (found SM{}{})",
+            info.ordinal, info.compute_capability_major, info.compute_capability_minor
+        ));
+    }
+    Ok(())
+}
+
 /// Gentle worker cap for background CPU pre-validation of `rank1` and `mtp`
 /// inline tensors so Rank 0's PLE verification and H2D upload keep the bulk of
 /// host cores while still finishing both packages well before Rank 0 completes.
@@ -2518,7 +2532,7 @@ fn load_single_gpu_engine_with<'ctx>(
 
     *contexts = EngineContexts::default();
     let context = contexts.rank0.insert(Context::new(device_ordinal)?);
-    require_sm80(context)?;
+    require_supported_ampere_sm(context)?;
     let cubins = crate::executor::StartupCubins::default();
     let (executor, drafter, shared_cublaslt_tuning) = cubins.during(
         || -> Result<
@@ -2841,7 +2855,7 @@ fn load_rank_pair<'ctx, T>(
     *contexts = EngineContexts::default();
     let load_device1 = |seed, used| {
         let ctx = contexts.rank1.insert(create_context(config.device1)?);
-        require_sm80(ctx)?;
+        require_supported_ampere_sm(ctx)?;
         load1(ctx, seed, used)
     };
     let cubins = crate::executor::StartupCubins::default();
@@ -2851,7 +2865,7 @@ fn load_rank_pair<'ctx, T>(
             || config.options.cublaslt_autotune_startup
         {
             let ctx = contexts.rank0.insert(create_context(config.device0)?);
-            require_sm80(ctx)?;
+            require_supported_ampere_sm(ctx)?;
             let rank = load0(ctx).map_err(|error| -> Box<dyn Error> { error })?;
             let seed = rank
                 .export_cublaslt_tuning()
@@ -2869,7 +2883,7 @@ fn load_rank_pair<'ctx, T>(
                 cubins.during(
                     || -> Result<StartupRank0<'ctx>, Box<dyn Error + Send + Sync>> {
                         let ctx = slot.init(create_context(config.device0)?);
-                        require_sm80(ctx)?;
+                        require_supported_ampere_sm(ctx)?;
                         assert!(ctx.exclusively_owned());
                         let rank = load0(ctx)?;
                         rank.drain_for_startup_transfer()?;
