@@ -5991,53 +5991,54 @@ impl<'ctx> Layer0Executor<'ctx> {
         });
         let marlin_dual_global_scale = options.moe_backend.uses_marlin()
             && marlin::MarlinBackend::peek_dual_w13_global_scale(&marlin_dir);
-        let (marlin_repack, marlin_offload_peak_extra) = match options.moe_backend {
-            MoeBackend::Marlin if has_offloaded_layers => {
-                // One reusable full-layer GPU staging buffer (`staging_bytes`) plus optional
-                // per-layer LRU expert caches (`expert_cache_bytes`) stay resident, allocated
-                // after per-layer offloaded repacking finishes and `tmp_tensors` is dropped.
-                // During repacking of one offloaded layer, `tmp_tensors` (raw w13 + w2)
-                // coexists with `w13_out`, adding `w13_repack_bytes` above `staging_bytes`
-                // before `expert_cache_bytes` is allocated.
-                let staging_bytes =
-                    model.marlin_hybrid_layer_extra_bytes(marlin_dual_global_scale);
-                let expert_cache_bytes = options.moe_expert_cache_slots.map_or(0, |slots| {
-                    offloaded_layer_count
-                        * moe_offload::MarlinOffloadStaging::bytes_for_slots(
-                            model,
-                            marlin_dual_global_scale,
-                            slots,
-                        )
-                });
-                let w13_repack_bytes = model.experts
-                    * (model.moe_gate_up_n() * (model.hidden_size / 2)
-                        + model.moe_gate_up_n() * (model.hidden_size / 16)
-                        + if marlin_dual_global_scale { 8 } else { 4 });
-                let gpu_dual_scale_bytes = if marlin_dual_global_scale {
-                    gpu_moe_layer_count * model.experts * 4
-                } else {
-                    0
-                };
-                (
-                    staging_bytes + expert_cache_bytes + gpu_dual_scale_bytes,
-                    w13_repack_bytes.saturating_sub(expert_cache_bytes),
-                )
-            }
-            MoeBackend::Marlin => (
-                model.marlin_repack_peak_bytes()
-                    + if marlin_dual_global_scale {
-                        layers.len() * model.experts * 4
+        let (marlin_repack, offload_post_replace_bytes, marlin_offload_repack_transient) =
+            match options.moe_backend {
+                MoeBackend::Marlin if has_offloaded_layers => {
+                    // `staging_bytes` + `expert_cache_bytes` are allocated AFTER `marlin_dense`
+                    // replaces BF16 projections, so they never coexist with `projection_peak`
+                    // or with per-layer `w13_repack_bytes`.
+                    let staging_bytes =
+                        model.marlin_hybrid_layer_extra_bytes(marlin_dual_global_scale);
+                    let expert_cache_bytes = options.moe_expert_cache_slots.map_or(0, |slots| {
+                        offloaded_layer_count
+                            * moe_offload::MarlinOffloadStaging::bytes_for_slots(
+                                model,
+                                marlin_dual_global_scale,
+                                slots,
+                            )
+                    });
+                    let w13_repack_bytes = model.experts
+                        * (model.moe_gate_up_n() * (model.hidden_size / 2)
+                            + model.moe_gate_up_n() * (model.hidden_size / 16)
+                            + if marlin_dual_global_scale { 8 } else { 4 });
+                    let gpu_dual_scale_bytes = if marlin_dual_global_scale {
+                        gpu_moe_layer_count * model.experts * 4
                     } else {
                         0
-                    },
-                0,
-            ),
-            MoeBackend::MarlinHybrid => (
-                layers.len() * model.marlin_hybrid_layer_extra_bytes(marlin_dual_global_scale),
-                0,
-            ),
-            MoeBackend::Triton => (0, 0),
-        };
+                    };
+                    (
+                        staging_bytes + expert_cache_bytes + gpu_dual_scale_bytes,
+                        staging_bytes + expert_cache_bytes,
+                        w13_repack_bytes,
+                    )
+                }
+                MoeBackend::Marlin => (
+                    model.marlin_repack_peak_bytes()
+                        + if marlin_dual_global_scale {
+                            layers.len() * model.experts * 4
+                        } else {
+                            0
+                        },
+                    0,
+                    0,
+                ),
+                MoeBackend::MarlinHybrid => (
+                    layers.len() * model.marlin_hybrid_layer_extra_bytes(marlin_dual_global_scale),
+                    0,
+                    0,
+                ),
+                MoeBackend::Triton => (0, 0, 0),
+            };
         let marlin_scratch = marlin_sms
             .map(|sms| {
                 marlin::MarlinBackend::device_bytes_for_model(
@@ -6461,14 +6462,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         options
             .validate_qsa_score_options()
             .map_err(ExecutorError::Manifest)?;
-        // The grouped head is installed after the executor has finished repacking its layers.
+        // The grouped head is installed after the executor has finished repacking its layers,
+        // and offloaded MoE staging + LRU expert caches are allocated after BF16 projections
+        // have been quantized and replaced.
         let before_draft = raw_weights_bytes - if w4_draft { draft_head_bytes } else { 0 };
-        let peak_weights_bytes = (before_draft
+        let peak_before_offload = before_draft.saturating_sub(offload_post_replace_bytes)
             + projection_peak
             + hc_up_repack_transient
             + mtp_fc_repack
-            + marlin_offload_peak_extra)
-            .max(resident_weights_bytes + draft_staging);
+            + marlin_offload_repack_transient;
+        let peak_weights_bytes =
+            peak_before_offload.max(resident_weights_bytes + draft_staging);
         if options.qsa_cuda_select_split && !options.qsa_cuda_select {
             return Err(ExecutorError::Manifest(
                 "--qsa-cuda-select-split requires --qsa-cuda-select".to_owned(),
@@ -7562,7 +7566,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
         }
-        let (marlin, moe_offload) = if options.moe_backend.uses_marlin() {
+        let (marlin, pending_offloaded_layers) = if options.moe_backend.uses_marlin() {
             let directory = options.marlin_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
                     .parent()
@@ -7689,37 +7693,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
             drop(offload_uploader);
-            let offload_state = if !offloaded_layers.is_empty() {
-                let state = moe_offload::MarlinOffloadState::new(
-                    ctx,
-                    offloaded_layers,
-                    model,
-                    marlin_max_block as usize,
-                    options.moe_expert_cache_slots,
-                )?;
-                let pinned = state.pinned_layer_count();
-                let pageable = state.offloaded_layer_count() - pinned;
-                let cache_info = match state.expert_cache_slots() {
-                    Some(slots) => format!(
-                        ", expert_cache={slots} slots/layer ({:.1} MiB)",
-                        state.expert_cache_total_bytes() as f64 / (1024.0 * 1024.0),
-                    ),
-                    None => String::new(),
-                };
-                eprintln!(
-                    "moe_offload: {gpu_moe_layer_count} GPU layer(s), {} host-offloaded layer(s) \
-                     ({pinned} pinned, {pageable} pageable, {:.1} MiB host), staging {:.1} MiB{cache_info}",
-                    state.offloaded_layer_count(),
-                    state.host_total_bytes() as f64 / (1024.0 * 1024.0),
-                    state.staging.total_bytes() as f64 / (1024.0 * 1024.0),
-                );
-                Some(state)
-            } else {
-                None
-            };
-            (Some(backend), offload_state)
+            (Some(backend), offloaded_layers)
         } else {
-            (None, None)
+            (None, HashMap::new())
         };
         let mut prefill_dequant_cache = HashMap::new();
         let marlin_dense = if marlin_dense_sms.is_some() {
@@ -7878,6 +7854,34 @@ impl<'ctx> Layer0Executor<'ctx> {
                 stream.synchronize()?;
             }
             Some(backend)
+        } else {
+            None
+        };
+        let moe_offload = if !pending_offloaded_layers.is_empty() {
+            let state = moe_offload::MarlinOffloadState::new(
+                ctx,
+                pending_offloaded_layers,
+                model,
+                marlin_max_block as usize,
+                options.moe_expert_cache_slots,
+            )?;
+            let pinned = state.pinned_layer_count();
+            let pageable = state.offloaded_layer_count() - pinned;
+            let cache_info = match state.expert_cache_slots() {
+                Some(slots) => format!(
+                    ", expert_cache={slots} slots/layer ({:.1} MiB)",
+                    state.expert_cache_total_bytes() as f64 / (1024.0 * 1024.0),
+                ),
+                None => String::new(),
+            };
+            eprintln!(
+                "moe_offload: {gpu_moe_layer_count} GPU layer(s), {} host-offloaded layer(s) \
+                 ({pinned} pinned, {pageable} pageable, {:.1} MiB host), staging {:.1} MiB{cache_info}",
+                state.offloaded_layer_count(),
+                state.host_total_bytes() as f64 / (1024.0 * 1024.0),
+                state.staging.total_bytes() as f64 / (1024.0 * 1024.0),
+            );
+            Some(state)
         } else {
             None
         };

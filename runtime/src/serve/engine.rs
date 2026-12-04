@@ -78,6 +78,13 @@ pub struct EngineConfig {
     /// Number of DFlash2 draft steps verified per round (`--dflash2-draft-steps 1..=7`,
     /// default `7`).
     pub dflash2_draft_steps: Option<usize>,
+    /// Quantize the 5-layer DFlash2 drafter backbone (`fc`, `qkv`, `o`, `gate_up`, `down`)
+    /// to Marlin W8A16 on GPU at load time (`--dflash2-w8a16`, 100% lossless for target
+    /// outputs, halves drafter backbone bytes and saves VRAM). Default off.
+    pub dflash2_w8a16: bool,
+    /// Keep `embed_tokens` in host RAM instead of uploading 0.95 GiB to GPU 0 for DFlash2
+    /// (`--dflash2-host-embed`, stages 4 KiB anchor rows per round). Default off.
+    pub dflash2_host_embed: bool,
     /// Optional single-request (`c1`) Qwen 3.8 MTP draft width (`--mtp-c1-drafts N`, `1..=7`,
     /// Wave Q27). When set, solo requests draft `N` tokens while batched (`c2+`) requests draft
     /// `--mtp` tokens. Default `None` keeps fixed `--mtp` at all concurrencies.
@@ -205,6 +212,8 @@ impl Default for EngineConfig {
             dflash2_checkpoint_dir: None,
             dflash2_kernels: None,
             dflash2_draft_steps: None,
+            dflash2_w8a16: false,
+            dflash2_host_embed: false,
             mtp_c1_drafts: None,
             mtp_c1_adaptive_ema: false,
             mtp_c1_deep_drafts: None,
@@ -556,6 +565,8 @@ impl EngineConfig {
             "--qwen-slim-scratch" => self.options.qwen_slim_scratch = true,
             "--int4-projections-replace" => self.options.int4_projections_replace = true,
             "--int8-projections-replace" => self.options.int8_projections_replace = true,
+            "--dflash2-w8a16" => self.dflash2_w8a16 = true,
+            "--dflash2-host-embed" => self.dflash2_host_embed = true,
             "--adaptive-mtp" => self.adaptive_mtp = true,
             "--mtp-c1-adaptive-ema" => self.mtp_c1_adaptive_ema = true,
             "--mtp-tree" => self.mtp_tree = true,
@@ -1867,6 +1878,13 @@ impl EngineConfig {
         {
             return Err("--moe-align warp requires a Marlin MoE backend".to_owned());
         }
+        if self.dflash2_package.is_none()
+            && (self.dflash2_w8a16 || self.dflash2_host_embed)
+        {
+            return Err(
+                "--dflash2-w8a16 and --dflash2-host-embed require --dflash2-package".to_owned(),
+            );
+        }
         if self.mtp == 0 && self.dflash2_package.is_none() && self.options.draft_head != DraftHead::Bf16 {
             return Err(format!(
                 "--draft-head {} requires --mtp or --dflash2-package",
@@ -2768,18 +2786,11 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     let kernel_pack = DFlash2KernelPack::load(context, &dflash2_kernels_dir)?;
     let drafter_stream = context.stream()?;
 
-    let dflash2_lm_head = match config.options.draft_head {
-        DraftHead::Bf16 => {
-            let shared_lm_head = executor
-                .shared_lm_head()
-                .ok_or("single-GPU executor has no BF16 lm_head to share with DFlash2 drafter")?;
-            if defer_lm_head_drop {
-                executor.drop_replaced_bf16_lm_head();
-            }
-            crate::qwen_dflash2::DFlash2LmHead::Bf16(shared_lm_head)
-        }
-        DraftHead::W8a16 => {
-            let dense = crate::executor::marlin_dense::MarlinDenseBackend::load_with_p1_options(
+    let need_drafter_marlin_dense =
+        config.dflash2_w8a16 || config.options.draft_head != DraftHead::Bf16;
+    let drafter_marlin_dense = if need_drafter_marlin_dense {
+        Some(
+            crate::executor::marlin_dense::MarlinDenseBackend::load_with_p1_options(
                 context,
                 &drafter_stream,
                 &marlin_dense_kernels_dir,
@@ -2793,11 +2804,27 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                 false,
                 0,
                 None,
-                false,
-            )?;
+                config.options.draft_head == DraftHead::W4a16,
+            )?,
+        )
+    } else {
+        None
+    };
+
+    let dflash2_lm_head = match config.options.draft_head {
+        DraftHead::Bf16 => {
+            let shared_lm_head = executor
+                .shared_lm_head()
+                .ok_or("single-GPU executor has no BF16 lm_head to share with DFlash2 drafter")?;
+            if defer_lm_head_drop {
+                executor.drop_replaced_bf16_lm_head();
+            }
+            crate::qwen_dflash2::DFlash2LmHead::Bf16(shared_lm_head)
+        }
+        DraftHead::W8a16 => {
+            let dense = drafter_marlin_dense.as_ref().expect("loaded above");
             if let Some((weight, scales, vocab_size)) = executor.shared_w8a16_lm_head() {
                 crate::qwen_dflash2::DFlash2LmHead::Marlin {
-                    backend: dense,
                     weight,
                     scales,
                     format: crate::executor::DenseFormat::W8a16,
@@ -2833,7 +2860,6 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                 };
                 let owned_weight_bytes = weight.byte_len() + scales.byte_len();
                 crate::qwen_dflash2::DFlash2LmHead::Marlin {
-                    backend: dense,
                     weight,
                     scales,
                     format: crate::executor::DenseFormat::W8a16,
@@ -2843,25 +2869,9 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
             }
         }
         DraftHead::W4a16 => {
-            let dense = crate::executor::marlin_dense::MarlinDenseBackend::load_with_p1_options(
-                context,
-                &drafter_stream,
-                &marlin_dense_kernels_dir,
-                config.options.marlin_dense_tiles,
-                config.options.marlin_dense_fast_decode,
-                config.options.marlin_dense_decode_config.as_deref(),
-                config.options.marlin_dense_n32_decode,
-                config.options.marlin_dense_sk4_decode,
-                false,
-                config.options.marlin_dense_batch_decode,
-                false,
-                0,
-                None,
-                true,
-            )?;
+            let dense = drafter_marlin_dense.as_ref().expect("loaded above");
             if let Some((weight, scales, vocab_size)) = executor.shared_w4a16_lm_head() {
                 crate::qwen_dflash2::DFlash2LmHead::Marlin {
-                    backend: dense,
                     weight,
                     scales,
                     format: crate::executor::DenseFormat::W4a16,
@@ -2886,7 +2896,6 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                 }
                 let owned_weight_bytes = weight.byte_len() + scales.byte_len();
                 crate::qwen_dflash2::DFlash2LmHead::Marlin {
-                    backend: dense,
                     weight,
                     scales,
                     format: crate::executor::DenseFormat::W4a16,
@@ -2897,12 +2906,13 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         }
     };
 
-    let weights = DFlash2Weights::load_verified(
+    let weights = DFlash2Weights::load_verified_opts(
         context,
         &drafter_stream,
         &dflash2_manifest,
         &dflash2_mapped,
         &host_embed,
+        !config.dflash2_host_embed,
     )?;
     let mut blas = Blas::new(context, config.cublaslt.as_deref())?;
     if let Some(table) = &shared_cublaslt_tuning {
@@ -2933,21 +2943,30 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         kernel_pack,
         weights,
         dflash2_lm_head,
+        drafter_marlin_dense,
         topk,
         small_gemm,
+        if config.dflash2_host_embed {
+            Some(host_embed)
+        } else {
+            None
+        },
         slots,
         slots,
         max_project_rows,
         config.options.cuda_graph,
         config.options.small_gemm_prepack_b,
+        config.dflash2_w8a16,
     )?;
     eprintln!(
-        "loaded single-GPU {} + native SM80 Qwen4 DFlash2 drafter on device {} (draft_steps={}, draft_head={}, prepack_b={}, {:.3} GiB drafter VRAM)",
+        "loaded single-GPU {} + native SM80 Qwen4 DFlash2 drafter on device {} (draft_steps={}, draft_head={}, w8a16_backbone={}, host_embed={}, prepack_b={}, {:.3} GiB drafter VRAM)",
         model.name,
         device_ordinal,
         config.dflash2_draft_steps(),
         config.options.draft_head.as_str(),
-        config.options.small_gemm_prepack_b,
+        config.dflash2_w8a16,
+        config.dflash2_host_embed,
+        config.options.small_gemm_prepack_b && !config.dflash2_w8a16,
         drafter.device_bytes() as f64 / (1u64 << 30) as f64,
     );
     let generator = SingleRankGenerator::new(executor)?;

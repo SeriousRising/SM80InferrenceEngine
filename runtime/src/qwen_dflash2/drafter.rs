@@ -11,6 +11,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::cuda::{
     Blas, CaptureMode, Context, DeviceBuffer, GraphExec, LaunchConfig, PinnedBuffer, Stream,
@@ -21,7 +22,8 @@ use crate::executor::small_gemm_cuda::{
     SmallGemmCudaBackend, TC_M8_MAX_M, TC_M8_SMALL_N_MAX_N_TILES, TC_M8_SMALL_N_PARTIALS_FLOATS,
 };
 use crate::executor::topk_cuda::{self, TopkCudaBackend};
-use crate::executor::{DenseFormat, ExecutorError, SharedLmHead};
+use crate::executor::{DenseFormat, ExecutorError, SharedLmHead, TensorBuffer};
+use crate::host_tensors::HostTensors;
 
 use super::kernels::{
     DFLASH2_MAX_SPLITS, DFlash2KernelPack, GreedyMaskAbi, K_ATTN_CAUSAL_SWA_MERGE,
@@ -90,16 +92,210 @@ enum UniformsStaging<'ctx> {
 pub(crate) enum DFlash2LmHead<'ctx> {
     /// Shared BF16 target `lm_head.weight` executed via cuBLASLt.
     Bf16(SharedLmHead<'ctx>),
-    /// Marlin-repacked W8A16 or W4A16 `lm_head` (100% lossless for target outputs
-    /// because the target model still verifies every drafted token at target precision).
+    /// Marlin-repacked W8A16 or W4A16 `lm_head` (uses `Qwen4DFlash2Drafter::marlin_dense`).
     Marlin {
-        backend: MarlinDenseBackend<'ctx>,
         weight: DeviceBuffer<'ctx, u8>,
         scales: DeviceBuffer<'ctx, u16>,
         format: DenseFormat,
         vocab_size: usize,
         owned_weight_bytes: usize,
     },
+}
+
+struct DFlash2W8a16Matrix<'ctx> {
+    weight: DeviceBuffer<'ctx, u8>,
+    scales: DeviceBuffer<'ctx, u16>,
+}
+
+struct DFlash2W8a16Layer<'ctx> {
+    qkv_proj: DFlash2W8a16Matrix<'ctx>,
+    o_proj: DFlash2W8a16Matrix<'ctx>,
+    gate_up_proj: DFlash2W8a16Matrix<'ctx>,
+    down_proj: DFlash2W8a16Matrix<'ctx>,
+}
+
+struct DFlash2W8a16Backbone<'ctx> {
+    fc: DFlash2W8a16Matrix<'ctx>,
+    layers: Vec<DFlash2W8a16Layer<'ctx>>,
+    device_bytes: usize,
+}
+
+impl<'ctx> DFlash2W8a16Backbone<'ctx> {
+    fn quantize_one(
+        dense: &MarlinDenseBackend<'ctx>,
+        stream: &Stream<'ctx>,
+        src: &DeviceBuffer<'ctx, u16>,
+        tag: &str,
+        n: usize,
+        k: usize,
+        total_bytes: &mut usize,
+    ) -> Result<DFlash2W8a16Matrix<'ctx>, ExecutorError> {
+        let mut staging = HashMap::new();
+        let q_name = format!("{tag}.q");
+        let s_name = format!("{tag}.s");
+        dense.quantize_and_repack_bf16_tensor(stream, &mut staging, src, &q_name, &s_name, n, k)?;
+        let weight = match staging.remove(&format!("{q_name}{}", marlin_dense::REPACKED_SUFFIX)) {
+            Some(TensorBuffer::U8(buf)) => buf,
+            _ => {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "failed to quantize DFlash2 W8A16 weight {tag}"
+                )));
+            }
+        };
+        let scales = match staging.remove(&format!("{s_name}{}", marlin_dense::REPACKED_SUFFIX)) {
+            Some(TensorBuffer::Bf16(buf)) => buf,
+            _ => {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "failed to quantize DFlash2 W8A16 scales {tag}"
+                )));
+            }
+        };
+        *total_bytes += weight.byte_len() + scales.byte_len();
+        Ok(DFlash2W8a16Matrix { weight, scales })
+    }
+
+    fn build(
+        dense: &MarlinDenseBackend<'ctx>,
+        stream: &Stream<'ctx>,
+        weights: &DFlash2Weights<'ctx>,
+    ) -> Result<Self, ExecutorError> {
+        let mut device_bytes = 0usize;
+        let h = DFLASH2_HIDDEN_SIZE;
+        let inter = DFLASH2_INTERMEDIATE_SIZE;
+        let fc = Self::quantize_one(
+            dense,
+            stream,
+            &weights.fc,
+            "dflash2.fc",
+            h,
+            TAPS_WIDTH,
+            &mut device_bytes,
+        )?;
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        for (l, layer) in weights.layers.iter().enumerate() {
+            layers.push(DFlash2W8a16Layer {
+                qkv_proj: Self::quantize_one(
+                    dense,
+                    stream,
+                    &layer.qkv_proj,
+                    &format!("dflash2.l{l}.qkv"),
+                    QKV_DIM,
+                    h,
+                    &mut device_bytes,
+                )?,
+                o_proj: Self::quantize_one(
+                    dense,
+                    stream,
+                    &layer.o_proj,
+                    &format!("dflash2.l{l}.o"),
+                    h,
+                    h,
+                    &mut device_bytes,
+                )?,
+                gate_up_proj: Self::quantize_one(
+                    dense,
+                    stream,
+                    &layer.gate_up_proj,
+                    &format!("dflash2.l{l}.gate_up"),
+                    2 * inter,
+                    h,
+                    &mut device_bytes,
+                )?,
+                down_proj: Self::quantize_one(
+                    dense,
+                    stream,
+                    &layer.down_proj,
+                    &format!("dflash2.l{l}.down"),
+                    h,
+                    inter,
+                    &mut device_bytes,
+                )?,
+            });
+        }
+        stream.synchronize()?;
+        Ok(Self {
+            fc,
+            layers,
+            device_bytes,
+        })
+    }
+}
+
+struct DFlash2HostEmbed<'ctx> {
+    host_tensors: Arc<HostTensors>,
+    mask_embed_dev: DeviceBuffer<'ctx, u16>,
+    anchor_embed_host: PinnedBuffer<'ctx, u16>,
+    anchor_embed_dev: DeviceBuffer<'ctx, u16>,
+    device_bytes: usize,
+}
+
+impl<'ctx> DFlash2HostEmbed<'ctx> {
+    fn new(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        host_tensors: Arc<HostTensors>,
+        mask_token_id: u32,
+        max_batch: usize,
+    ) -> Result<Self, ExecutorError> {
+        let (_, embed_bytes) = host_tensors
+            .get(crate::executor::EMBEDDING)
+            .ok_or_else(|| ExecutorError::MissingTensor(crate::executor::EMBEDDING.to_owned()))?;
+        let row_bytes = DFLASH2_HIDDEN_SIZE * 2;
+        let mask_start = (mask_token_id as usize)
+            .checked_mul(row_bytes)
+            .ok_or_else(|| ExecutorError::InvalidPackage("mask_token_id offset overflow".into()))?;
+        let mask_slice = embed_bytes
+            .get(mask_start..mask_start + row_bytes)
+            .ok_or_else(|| {
+                ExecutorError::InvalidPackage(format!(
+                    "mask_token_id {mask_token_id} out of range for host embed_tokens"
+                ))
+            })?;
+        let mut mask_host = ctx.allocate_pinned::<u16>(DFLASH2_HIDDEN_SIZE)?;
+        mask_host.as_mut_bytes()?[..row_bytes].copy_from_slice(mask_slice);
+        let mask_embed_dev = ctx.allocate::<u16>(DFLASH2_HIDDEN_SIZE)?;
+        stream.copy_from_host(&mask_host, &mask_embed_dev)?;
+        let anchor_embed_host = ctx.allocate_pinned::<u16>(max_batch * DFLASH2_HIDDEN_SIZE)?;
+        let anchor_embed_dev = ctx.allocate::<u16>(max_batch * DFLASH2_HIDDEN_SIZE)?;
+        let device_bytes = mask_embed_dev.byte_len() + anchor_embed_dev.byte_len();
+        Ok(Self {
+            host_tensors,
+            mask_embed_dev,
+            anchor_embed_host,
+            anchor_embed_dev,
+            device_bytes,
+        })
+    }
+
+    fn stage_anchors(
+        &mut self,
+        stream: &Stream<'ctx>,
+        anchors: &[u32],
+    ) -> Result<(), ExecutorError> {
+        let (_, embed_bytes) = self
+            .host_tensors
+            .get(crate::executor::EMBEDDING)
+            .ok_or_else(|| ExecutorError::MissingTensor(crate::executor::EMBEDDING.to_owned()))?;
+        let row_bytes = DFLASH2_HIDDEN_SIZE * 2;
+        let dst_bytes = self.anchor_embed_host.as_mut_bytes()?;
+        for (b, &tok) in anchors.iter().enumerate() {
+            let start = (tok as usize) * row_bytes;
+            let src = embed_bytes
+                .get(start..start + row_bytes)
+                .ok_or_else(|| {
+                    ExecutorError::InvalidBatch(format!(
+                        "DFlash2 host embed anchor {tok} out of bounds"
+                    ))
+                })?;
+            dst_bytes[b * row_bytes..(b + 1) * row_bytes].copy_from_slice(src);
+        }
+        stream.copy_from_host_prefix_async(
+            &self.anchor_embed_host,
+            &self.anchor_embed_dev,
+            anchors.len() * DFLASH2_HIDDEN_SIZE,
+        )?;
+        Ok(())
+    }
 }
 
 impl<'ctx> DFlash2LmHead<'ctx> {
@@ -210,6 +406,9 @@ pub struct Qwen4DFlash2Drafter<'ctx> {
     small_n_partials: Option<DeviceBuffer<'ctx, f32>>,
     small_n_locks: Option<DeviceBuffer<'ctx, u32>>,
     prepacked: Option<DFlash2PrepackedWeights<'ctx>>,
+    marlin_dense: Option<MarlinDenseBackend<'ctx>>,
+    w8a16_backbone: Option<DFlash2W8a16Backbone<'ctx>>,
+    host_embed: Option<DFlash2HostEmbed<'ctx>>,
     topk: TopkCudaBackend<'ctx>,
     kernels: DFlash2KernelPack<'ctx>,
     weights: DFlash2Weights<'ctx>,
@@ -311,12 +510,15 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             kernels,
             weights,
             DFlash2LmHead::Bf16(lm_head),
+            None,
             topk,
             small_gemm,
+            None,
             slots,
             max_batch,
             max_project_rows,
             cuda_graph,
+            false,
             false,
         )
     }
@@ -327,15 +529,18 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         stream: Stream<'ctx>,
         blas: Blas<'ctx>,
         kernels: DFlash2KernelPack<'ctx>,
-        weights: DFlash2Weights<'ctx>,
+        mut weights: DFlash2Weights<'ctx>,
         lm_head: DFlash2LmHead<'ctx>,
+        marlin_dense: Option<MarlinDenseBackend<'ctx>>,
         topk: TopkCudaBackend<'ctx>,
         small_gemm: Option<SmallGemmCudaBackend<'ctx>>,
+        host_embed_tensors: Option<Arc<HostTensors>>,
         slots: usize,
         max_batch: usize,
         max_project_rows: usize,
         cuda_graph: bool,
         prepack_b: bool,
+        w8a16_backbone_enabled: bool,
     ) -> Result<Self, ExecutorError> {
         if slots == 0 {
             return Err(ExecutorError::InvalidPackage(
@@ -345,8 +550,48 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         let max_batch = max_batch.clamp(1, slots);
         let max_project_rows = max_project_rows.max(DFLASH2_BLOCK_SIZE);
         let vocab_size = lm_head.vocab_size()?;
+        if matches!(lm_head, DFlash2LmHead::Marlin { .. }) && marlin_dense.is_none() {
+            return Err(ExecutorError::InvalidPackage(
+                "DFlash2 Marlin lm_head requires a MarlinDenseBackend".to_owned(),
+            ));
+        }
+        if w8a16_backbone_enabled && marlin_dense.is_none() {
+            return Err(ExecutorError::InvalidPackage(
+                "--dflash2-w8a16 requires a MarlinDenseBackend".to_owned(),
+            ));
+        }
 
-        let mut device_bytes = weights.device_bytes + lm_head.extra_device_bytes();
+        let w8a16_backbone = if w8a16_backbone_enabled {
+            let dense = marlin_dense.as_ref().expect("validated above");
+            let built = DFlash2W8a16Backbone::build(dense, &stream, &weights)?;
+            let _ = weights.drop_quantized_bf16(ctx, &stream)?;
+            Some(built)
+        } else {
+            None
+        };
+
+        let host_embed = match host_embed_tensors {
+            Some(ht) => Some(DFlash2HostEmbed::new(
+                ctx,
+                &stream,
+                ht,
+                weights.config.mask_token_id,
+                max_batch,
+            )?),
+            None => {
+                if weights.embed_tokens.is_none() {
+                    return Err(ExecutorError::InvalidPackage(
+                        "DFlash2 requires GPU embed_tokens or host_embed_tensors".to_owned(),
+                    ));
+                }
+                None
+            }
+        };
+
+        let mut device_bytes = weights.device_bytes
+            + lm_head.extra_device_bytes()
+            + w8a16_backbone.as_ref().map_or(0, |b| b.device_bytes)
+            + host_embed.as_ref().map_or(0, |e| e.device_bytes);
         let blas_workspace = ctx.allocate::<u8>(DFLASH2_BLAS_WORKSPACE_BYTES)?;
         device_bytes += blas_workspace.byte_len();
 
@@ -366,6 +611,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         };
 
         let prepacked = if prepack_b
+            && w8a16_backbone.is_none()
             && let Some(sg) = small_gemm.as_ref()
             && sg.has_prepack_b()
         {
@@ -510,6 +756,9 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             small_n_partials,
             small_n_locks,
             prepacked,
+            marlin_dense,
+            w8a16_backbone,
+            host_embed,
             topk,
             kernels,
             weights,
@@ -791,8 +1040,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
     ) -> Result<(), ExecutorError> {
         self.run_dense_gemm_opt(
             taps_buf,
+            0,
             &self.weights.fc,
             self.prepacked.as_ref().map(|p| &p.fc),
+            self.w8a16_backbone.as_ref().map(|w| &w.fc),
             &self.proj_hidden,
             chunk_u32,
             DFLASH2_HIDDEN_SIZE as u32,
@@ -811,7 +1062,9 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         for layer_idx in 0..DFLASH2_NUM_LAYERS {
             self.run_dense_gemm_opt(
                 &self.proj_normed,
+                0,
                 &self.weights.layers[layer_idx].kv_proj,
+                None,
                 None,
                 &self.proj_kv,
                 chunk_u32,
@@ -970,31 +1223,17 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 if single_contiguous {
                     let src_row_start = single_first_row + offset;
                     let src_elem_offset = src_row_start * TAPS_WIDTH;
-                    if src_elem_offset == 0 {
-                        self.run_dense_gemm_opt(
-                            taps_buf,
-                            &self.weights.fc,
-                            self.prepacked.as_ref().map(|p| &p.fc),
-                            &self.proj_hidden,
-                            chunk_u32,
-                            DFLASH2_HIDDEN_SIZE as u32,
-                            TAPS_WIDTH as u32,
-                        )?;
-                    } else {
-                        self.blas.gemm_bf16_with_offsets(
-                            &self.stream,
-                            &self.blas_workspace,
-                            taps_buf,
-                            &self.weights.fc,
-                            &self.proj_hidden,
-                            [src_elem_offset, 0],
-                            chunk_u32,
-                            DFLASH2_HIDDEN_SIZE as u32,
-                            TAPS_WIDTH as u32,
-                        )?;
-                        self.blas_gemm_launches
-                            .set(self.blas_gemm_launches.get() + 1);
-                    }
+                    self.run_dense_gemm_opt(
+                        taps_buf,
+                        src_elem_offset,
+                        &self.weights.fc,
+                        self.prepacked.as_ref().map(|p| &p.fc),
+                        self.w8a16_backbone.as_ref().map(|w| &w.fc),
+                        &self.proj_hidden,
+                        chunk_u32,
+                        DFLASH2_HIDDEN_SIZE as u32,
+                        TAPS_WIDTH as u32,
+                    )?;
                 } else {
                     // Coalesce contiguous runs from `flat_src_rows[offset..offset+chunk]` via D2D copy.
                     let slice = &flat_src_rows[offset..offset + chunk];
@@ -1018,8 +1257,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     }
                     self.run_dense_gemm_opt(
                         &self.proj_features_scratch,
+                        0,
                         &self.weights.fc,
                         self.prepacked.as_ref().map(|p| &p.fc),
+                        self.w8a16_backbone.as_ref().map(|w| &w.fc),
                         &self.proj_hidden,
                         chunk_u32,
                         DFLASH2_HIDDEN_SIZE as u32,
@@ -1043,7 +1284,9 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 for layer_idx in 0..DFLASH2_NUM_LAYERS {
                     self.run_dense_gemm_opt(
                         &self.proj_normed,
+                        0,
                         &self.weights.layers[layer_idx].kv_proj,
+                        None,
                         None,
                         &self.proj_kv,
                         chunk_u32,
@@ -1267,6 +1510,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             }
         }
 
+        if let Some(host_embed) = &mut self.host_embed {
+            host_embed.stage_anchors(&self.stream, anchors)?;
+        }
+
         let splits = Self::select_attn_splits(batch, max_ctx_len);
         let key = (batch, splits);
         if self.cuda_graph && !self.draft_eager_only.contains(&key) {
@@ -1376,10 +1623,12 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         };
 
         maybe_preplan(m_blk, CONV_COEF_DIM as u32, h)?;
-        maybe_preplan(m_blk, QKV_DIM as u32, h)?;
-        maybe_preplan(m_blk, h, h)?;
-        maybe_preplan(m_blk, 2 * inter, h)?;
-        maybe_preplan(m_blk, h, inter)?;
+        if self.w8a16_backbone.is_none() {
+            maybe_preplan(m_blk, QKV_DIM as u32, h)?;
+            maybe_preplan(m_blk, h, h)?;
+            maybe_preplan(m_blk, 2 * inter, h)?;
+            maybe_preplan(m_blk, h, inter)?;
+        }
         maybe_preplan(m_steps, DFLASH2_SELECTOR_RANK as u32, h)?;
 
         // Preplan BF16 lm_head on cuBLASLt only when running in BF16 mode.
@@ -1409,17 +1658,90 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn launch_marlin_dense_gemm(
+        &self,
+        input: &DeviceBuffer<'ctx, u16>,
+        input_offset: usize,
+        weight: &DeviceBuffer<'ctx, u8>,
+        scales: &DeviceBuffer<'ctx, u16>,
+        format: DenseFormat,
+        output: &DeviceBuffer<'ctx, u16>,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+    ) -> Result<(), ExecutorError> {
+        let backend = self.marlin_dense.as_ref().ok_or_else(|| {
+            ExecutorError::InvalidPackage("DFlash2 Marlin dense GEMM missing backend".to_owned())
+        })?;
+        let (c_tmp_buf, locks_buf) = backend.workspace_buffers(false)?;
+        let blocks = match format {
+            DenseFormat::W8a16 => backend.split(prob_m, prob_n),
+            DenseFormat::W4a16 => backend.split_u4(prob_m, prob_n),
+        };
+        for (row_offset, rows) in blocks {
+            let row_offset = row_offset as usize;
+            let selected = match format {
+                DenseFormat::W8a16 => backend.select_for_workspace(rows, prob_n, prob_k, false)?,
+                DenseFormat::W4a16 => backend.select_u4(rows, prob_n, prob_k)?,
+            };
+            let arguments = [
+                input.as_arg_at(input_offset + row_offset * prob_k as usize)?,
+                weight.as_arg(),
+                output.as_arg_at(row_offset * prob_n as usize)?,
+                c_tmp_buf.as_arg(),
+                weight.as_arg(),
+                c_tmp_buf.as_arg(),
+                scales.as_arg(),
+                c_tmp_buf.as_arg(),
+                weight.as_arg(),
+                (rows as i32).into(),
+                (prob_n as i32).into(),
+                (prob_k as i32).into(),
+                (prob_k as i32).into(),
+                locks_buf.as_arg(),
+                0i32.into(),
+                0i32.into(),
+                1i32.into(),
+                (selected.shared_memory as i32).into(),
+            ];
+            let config = LaunchConfig::new(
+                [selected.grid, 1, 1],
+                [selected.spec.num_warps * 32, 1, 1],
+                selected.shared_memory,
+            );
+            self.stream.launch(selected.function, config, &arguments)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_dense_gemm_opt(
         &self,
         input: &DeviceBuffer<'ctx, u16>,
+        input_offset: usize,
         weight: &DeviceBuffer<'ctx, u16>,
         prepacked: Option<&DeviceBuffer<'ctx, u16>>,
+        w8a16: Option<&DFlash2W8a16Matrix<'ctx>>,
         output: &DeviceBuffer<'ctx, u16>,
         m: u32,
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        if m <= TC_M8_MAX_M
+        if let Some(w8) = w8a16 {
+            return self.launch_marlin_dense_gemm(
+                input,
+                input_offset,
+                &w8.weight,
+                &w8.scales,
+                DenseFormat::W8a16,
+                output,
+                m,
+                n,
+                k,
+            );
+        }
+        if input_offset == 0
+            && m <= TC_M8_MAX_M
             && n <= SMALL_GEMM_MAX_N
             && let Some(sg) = &self.small_gemm
         {
@@ -1456,8 +1778,22 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 return Ok(());
             }
         }
-        self.blas
-            .gemm_bf16(&self.stream, &self.blas_workspace, input, weight, output, m, n, k)?;
+        if input_offset == 0 {
+            self.blas
+                .gemm_bf16(&self.stream, &self.blas_workspace, input, weight, output, m, n, k)?;
+        } else {
+            self.blas.gemm_bf16_with_offsets(
+                &self.stream,
+                &self.blas_workspace,
+                input,
+                weight,
+                output,
+                [input_offset, 0],
+                m,
+                n,
+                k,
+            )?;
+        }
         self.blas_gemm_launches
             .set(self.blas_gemm_launches.get() + 1);
         Ok(())
@@ -1486,56 +1822,23 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     .set(self.blas_gemm_launches.get() + 1);
             }
             DFlash2LmHead::Marlin {
-                backend,
                 weight,
                 scales,
                 format,
                 vocab_size,
                 ..
             } => {
-                let prob_n = *vocab_size as u32;
-                let (c_tmp_buf, locks_buf) = backend.workspace_buffers(false)?;
-                let blocks = match format {
-                    DenseFormat::W8a16 => backend.split(chunk_u32, prob_n),
-                    DenseFormat::W4a16 => backend.split_u4(chunk_u32, prob_n),
-                };
-                let base_input_offset = row_start * DFLASH2_HIDDEN_SIZE;
-                for (row_offset, rows) in blocks {
-                    let row_offset = row_offset as usize;
-                    let selected = match format {
-                        DenseFormat::W8a16 => {
-                            backend.select_for_workspace(rows, prob_n, h, false)?
-                        }
-                        DenseFormat::W4a16 => backend.select_u4(rows, prob_n, h)?,
-                    };
-                    let arguments = [
-                        self.hid_steps_buf
-                            .as_arg_at(base_input_offset + row_offset * h as usize)?,
-                        weight.as_arg(),
-                        self.logits_buf.as_arg_at(row_offset * prob_n as usize)?,
-                        c_tmp_buf.as_arg(),
-                        weight.as_arg(),
-                        c_tmp_buf.as_arg(),
-                        scales.as_arg(),
-                        c_tmp_buf.as_arg(),
-                        weight.as_arg(),
-                        (rows as i32).into(),
-                        (prob_n as i32).into(),
-                        (h as i32).into(),
-                        (h as i32).into(),
-                        locks_buf.as_arg(),
-                        0i32.into(),
-                        0i32.into(),
-                        1i32.into(),
-                        (selected.shared_memory as i32).into(),
-                    ];
-                    let config = LaunchConfig::new(
-                        [selected.grid, 1, 1],
-                        [selected.spec.num_warps * 32, 1, 1],
-                        selected.shared_memory,
-                    );
-                    self.stream.launch(selected.function, config, &arguments)?;
-                }
+                self.launch_marlin_dense_gemm(
+                    &self.hid_steps_buf,
+                    row_start * DFLASH2_HIDDEN_SIZE,
+                    weight,
+                    scales,
+                    *format,
+                    &self.logits_buf,
+                    chunk_u32,
+                    *vocab_size as u32,
+                    h,
+                )?;
             }
         }
         Ok(())
@@ -1548,18 +1851,45 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         let h = DFLASH2_HIDDEN_SIZE as u32;
         let inter = DFLASH2_INTERMEDIATE_SIZE as u32;
 
-        // 1. Embed [anchor, MASK x 7] on GPU 0.
-        self.stream.launch(
-            self.kernels.function(K_EMBED_BLOCK),
-            self.kernels.launch_config(K_EMBED_BLOCK, [b, 8, 1]),
-            &[
-                self.weights.embed_tokens.as_arg(),
-                self.anchors_dev.as_arg(),
-                self.res_buf.as_arg(),
-                self.weights.config.mask_token_id.into(),
-                b.into(),
-            ],
-        )?;
+        // 1. Embed [anchor, MASK x 7] on GPU 0 (or copy staged host rows for --dflash2-host-embed).
+        if let Some(host_embed) = &self.host_embed {
+            for bi in 0..batch {
+                let dst_base = bi * DFLASH2_BLOCK_SIZE * DFLASH2_HIDDEN_SIZE;
+                self.stream.copy_device_range(
+                    &host_embed.anchor_embed_dev,
+                    bi * DFLASH2_HIDDEN_SIZE,
+                    &self.res_buf,
+                    dst_base,
+                    DFLASH2_HIDDEN_SIZE,
+                )?;
+                for s in 1..DFLASH2_BLOCK_SIZE {
+                    self.stream.copy_device_range(
+                        &host_embed.mask_embed_dev,
+                        0,
+                        &self.res_buf,
+                        dst_base + s * DFLASH2_HIDDEN_SIZE,
+                        DFLASH2_HIDDEN_SIZE,
+                    )?;
+                }
+            }
+        } else {
+            let embed_dev = self
+                .weights
+                .embed_tokens
+                .as_ref()
+                .expect("validated GPU embed_tokens");
+            self.stream.launch(
+                self.kernels.function(K_EMBED_BLOCK),
+                self.kernels.launch_config(K_EMBED_BLOCK, [b, 8, 1]),
+                &[
+                    embed_dev.as_arg(),
+                    self.anchors_dev.as_arg(),
+                    self.res_buf.as_arg(),
+                    self.weights.config.mask_token_id.into(),
+                    b.into(),
+                ],
+            )?;
+        }
 
         // 2. Layer 0 input_layernorm (initial h = 0).
         self.stream.launch(
@@ -1576,10 +1906,13 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         // 3. Five causal sliding-window GQA + grouped-conv + SwiGLU MLP layers.
         for l in 0..DFLASH2_NUM_LAYERS {
             let pre_l = self.prepacked.as_ref().map(|p| &p.layers[l]);
+            let w8_l = self.w8a16_backbone.as_ref().map(|w| &w.layers[l]);
             // Attention grouped-conv coefficient projection + prepare.
             self.run_dense_gemm_opt(
                 &self.x_buf,
+                0,
                 &self.weights.layers[l].attn_conv_proj,
+                None,
                 None,
                 &self.conv_coef_buf,
                 m_blk,
@@ -1601,8 +1934,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             // Fused QKV projection + in-place QK RMSNorm & NeoX RoPE.
             self.run_dense_gemm_opt(
                 &self.x_conv_buf,
+                0,
                 &self.weights.layers[l].qkv_proj,
                 pre_l.map(|p| &p.qkv_proj),
+                w8_l.map(|w| &w.qkv_proj),
                 &self.qkv_buf,
                 m_blk,
                 QKV_DIM as u32,
@@ -1657,8 +1992,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             // O projection + fused attention gconv finish + residual add + post_attention_layernorm.
             self.run_dense_gemm_opt(
                 &self.attn_out_buf,
+                0,
                 &self.weights.layers[l].o_proj,
                 pre_l.map(|p| &p.o_proj),
+                w8_l.map(|w| &w.o_proj),
                 &self.proj_out_buf,
                 m_blk,
                 h,
@@ -1682,7 +2019,9 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             // MLP grouped-conv coefficient projection + prepare.
             self.run_dense_gemm_opt(
                 &self.x_buf,
+                0,
                 &self.weights.layers[l].mlp_conv_proj,
+                None,
                 None,
                 &self.conv_coef_buf,
                 m_blk,
@@ -1704,8 +2043,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             // Fused Gate+Up projection + SiLU*mul + Down projection.
             self.run_dense_gemm_opt(
                 &self.x_conv_buf,
+                0,
                 &self.weights.layers[l].gate_up_proj,
                 pre_l.map(|p| &p.gate_up_proj),
+                w8_l.map(|w| &w.gate_up_proj),
                 &self.gate_up_buf,
                 m_blk,
                 2 * inter,
@@ -1722,8 +2063,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             )?;
             self.run_dense_gemm_opt(
                 &self.mlp_act_buf,
+                0,
                 &self.weights.layers[l].down_proj,
                 pre_l.map(|p| &p.down_proj),
+                w8_l.map(|w| &w.down_proj),
                 &self.proj_out_buf,
                 m_blk,
                 h,
@@ -1767,7 +2110,9 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         // 5. Selector hidden projection: [B*7, 2048] @ sel_proj [256, 2048]^T -> hp_buf [B*7, 256].
         self.run_dense_gemm_opt(
             &self.hid_steps_buf,
+            0,
             &self.weights.sel_proj,
+            None,
             None,
             &self.hp_buf,
             m_steps,

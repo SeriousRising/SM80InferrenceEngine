@@ -526,7 +526,7 @@ pub struct DFlash2Weights<'ctx> {
     pub sel_proj: DeviceBuffer<'ctx, u16>,
     pub pred_cb: DeviceBuffer<'ctx, u16>,
     pub succ_cb: DeviceBuffer<'ctx, u16>,
-    pub embed_tokens: DeviceBuffer<'ctx, u16>,
+    pub embed_tokens: Option<DeviceBuffer<'ctx, u16>>,
     pub layers: Vec<DFlash2LayerWeights<'ctx>>,
     pub device_bytes: usize,
 }
@@ -621,7 +621,41 @@ impl<'ctx> DFlash2Weights<'ctx> {
     }
 
     /// Uploads a previously verified [`MappedFile`] (from [`Self::verify_file`]) and
+    /// optionally uploads target `embed_tokens` to GPU 0 (`upload_embed = false` saves
+    /// 0.95 GiB VRAM for `--dflash2-host-embed`).
+    pub fn load_verified_opts(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        manifest: &DFlash2Manifest,
+        mapped: &MappedFile,
+        host_tensors: &HostTensors,
+        upload_embed: bool,
+    ) -> Result<Self, ExecutorError> {
+        let embed_bytes = if upload_embed {
+            let (embed_desc, embed_bytes) = host_tensors
+                .get(crate::executor::EMBEDDING)
+                .ok_or_else(|| {
+                    ExecutorError::MissingTensor(crate::executor::EMBEDDING.to_owned())
+                })?;
+            let expected_embed_bytes = DFLASH2_VOCAB_SIZE * DFLASH2_HIDDEN_SIZE * 2;
+            if embed_bytes.len() != expected_embed_bytes {
+                return Err(ExecutorError::InvalidPackage(format!(
+                    "target {} expected {expected_embed_bytes} bytes ({DFLASH2_VOCAB_SIZE}x{DFLASH2_HIDDEN_SIZE} BF16), got {} (shape {:?})",
+                    crate::executor::EMBEDDING,
+                    embed_bytes.len(),
+                    embed_desc.shape
+                )));
+            }
+            Some(embed_bytes)
+        } else {
+            None
+        };
+        Self::load_from_slices_opt(ctx, stream, manifest, mapped.bytes(), embed_bytes)
+    }
+
+    /// Uploads a previously verified [`MappedFile`] (from [`Self::verify_file`]) and
     /// target `embed_tokens` to GPU 0.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_verified(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
@@ -629,26 +663,13 @@ impl<'ctx> DFlash2Weights<'ctx> {
         mapped: &MappedFile,
         host_tensors: &HostTensors,
     ) -> Result<Self, ExecutorError> {
-        let (embed_desc, embed_bytes) = host_tensors
-            .get(crate::executor::EMBEDDING)
-            .ok_or_else(|| {
-                ExecutorError::MissingTensor(crate::executor::EMBEDDING.to_owned())
-            })?;
-        let expected_embed_bytes = DFLASH2_VOCAB_SIZE * DFLASH2_HIDDEN_SIZE * 2;
-        if embed_bytes.len() != expected_embed_bytes {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "target {} expected {expected_embed_bytes} bytes ({DFLASH2_VOCAB_SIZE}x{DFLASH2_HIDDEN_SIZE} BF16), got {} (shape {:?})",
-                crate::executor::EMBEDDING,
-                embed_bytes.len(),
-                embed_desc.shape
-            )));
-        }
-        Self::load_from_slices(ctx, stream, manifest, mapped.bytes(), embed_bytes)
+        Self::load_verified_opts(ctx, stream, manifest, mapped, host_tensors, true)
     }
 
     /// Verifies `weights_sha256` (full file SHA-256) and per-tensor bounds, uploads
     /// all 81 BF16 weights to GPU 0 with on-device QKV and Gate+Up fusion, and
     /// uploads `embed_tokens [248320, 2048]` BF16 from `host_tensors`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
@@ -669,6 +690,16 @@ impl<'ctx> DFlash2Weights<'ctx> {
         weights_bytes: &[u8],
         embed_bytes: &[u8],
     ) -> Result<Self, ExecutorError> {
+        Self::load_from_slices_opt(ctx, stream, manifest, weights_bytes, Some(embed_bytes))
+    }
+
+    pub fn load_from_slices_opt(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        manifest: &DFlash2Manifest,
+        weights_bytes: &[u8],
+        embed_bytes: Option<&[u8]>,
+    ) -> Result<Self, ExecutorError> {
         manifest.validate()?;
         if weights_bytes.len() as u64 != manifest.weights_bytes {
             return Err(ExecutorError::InvalidPackage(format!(
@@ -687,7 +718,10 @@ impl<'ctx> DFlash2Weights<'ctx> {
             })
         };
 
-        let max_elems = (weights_bytes.len().max(embed_bytes.len()) / 2)
+        let max_elems = (weights_bytes
+            .len()
+            .max(embed_bytes.map_or(0, <[u8]>::len))
+            / 2)
             .clamp(1, UPLOAD_CHUNK_BF16);
         let mut staging = ctx.allocate_pinned::<u16>(max_elems)?;
         let mut total_bytes = 0usize;
@@ -718,8 +752,14 @@ impl<'ctx> DFlash2Weights<'ctx> {
             &mut staging,
             &mut total_bytes,
         )?;
-        let embed_tokens = alloc_and_upload_bf16(ctx, stream, &mut staging, embed_bytes)?;
-        total_bytes += embed_tokens.byte_len();
+        let embed_tokens = match embed_bytes {
+            Some(bytes) => {
+                let buf = alloc_and_upload_bf16(ctx, stream, &mut staging, bytes)?;
+                total_bytes += buf.byte_len();
+                Some(buf)
+            }
+            None => None,
+        };
 
         let h = DFLASH2_HIDDEN_SIZE;
         let q_dim = DFLASH2_NUM_Q_HEADS * DFLASH2_HEAD_DIM;
@@ -867,6 +907,38 @@ impl<'ctx> DFlash2Weights<'ctx> {
         })
     }
 
+    /// Replaces the 5-layer dense BF16 matrices (`fc`, `qkv_proj`, `o_proj`,
+    /// `gate_up_proj`, `down_proj`) with 1-element placeholders after `--dflash2-w8a16`
+    /// has quantized them to Marlin W8A16, preserving each layer's 2 MiB `kv_proj`
+    /// in a standalone buffer so the 10 MiB `qkv_proj` storage is truly freed.
+    pub(crate) fn drop_quantized_bf16(
+        &mut self,
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+    ) -> Result<usize, ExecutorError> {
+        let mut freed = 0usize;
+        let dummy = || ctx.allocate::<u16>(1);
+        freed += self.fc.byte_len();
+        self.fc = dummy()?;
+        for layer in &mut self.layers {
+            let standalone_kv = ctx.allocate::<u16>(layer.kv_proj.len())?;
+            stream.copy_device_range(&layer.kv_proj, 0, &standalone_kv, 0, layer.kv_proj.len())?;
+            freed = freed.saturating_sub(standalone_kv.byte_len());
+            layer.kv_proj = standalone_kv;
+            freed += layer.qkv_proj.byte_len();
+            layer.qkv_proj = dummy()?;
+            freed += layer.o_proj.byte_len();
+            layer.o_proj = dummy()?;
+            freed += layer.gate_up_proj.byte_len();
+            layer.gate_up_proj = dummy()?;
+            freed += layer.down_proj.byte_len();
+            layer.down_proj = dummy()?;
+        }
+        stream.synchronize()?;
+        self.device_bytes = self.device_bytes.saturating_sub(freed);
+        Ok(freed)
+    }
+
     /// Allocates exact-shape virtual GPU buffers on a mock CUDA driver without
     /// staging ~1.7 GiB of host RAM (for fast CPU unit & E2E tests).
     #[cfg(test)]
@@ -939,7 +1011,7 @@ impl<'ctx> DFlash2Weights<'ctx> {
             sel_proj,
             pred_cb,
             succ_cb,
-            embed_tokens,
+            embed_tokens: Some(embed_tokens),
             layers,
             device_bytes: total_bytes,
         })
