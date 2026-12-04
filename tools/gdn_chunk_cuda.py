@@ -22,6 +22,13 @@ SOURCE_FILE = SOURCE_DIR / "gdn_chunk_prefill.cu"
 CUBIN_NAME = "gdn_chunk_prefill.cubin"
 
 ARCH_CHOICES = ("qwen38", "qwen4_35b")
+SM_CHOICES = (80, 86)
+
+
+def _validate_sm(sm: int) -> int:
+    if isinstance(sm, bool) or sm not in SM_CHOICES:
+        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
+    return sm
 ARCH_HV: dict[str, int] = {"qwen38": 48, "qwen4_35b": 32}
 
 GDN_H = 16
@@ -402,13 +409,15 @@ def compile_cubin(
     output: Path,
     *,
     arch: str = "qwen38",
+    sm: int = 80,
 ) -> tuple[str, dict[str, dict[str, int]]]:
+    _validate_sm(sm)
     proc = subprocess.run(
         [
             nvcc,
             "-std=c++17",
             "-O3",
-            "-arch=sm_80",
+            f"-arch=sm_{sm}",
             "--cubin",
             "--ptxas-options=-v",
             *arch_defines(arch),
@@ -431,7 +440,9 @@ def manifest_for_digest(
     ptxas_stats: dict[str, dict[str, int]] | None = None,
     *,
     arch: str = "qwen38",
+    sm: int = 80,
 ) -> dict[str, Any]:
+    _validate_sm(sm)
     kernels = []
     for name, args, warps, shared, grid, constexprs in kernel_configs_for_arch(arch):
         entry: dict[str, Any] = {
@@ -452,7 +463,7 @@ def manifest_for_digest(
         kernels.append(entry)
     manifest: dict[str, Any] = {
         "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
         "kernels": kernels,
     }
     if ptxas_stats:
@@ -466,8 +477,10 @@ def build_gdn_chunk_cuda(
     *,
     check_spills: bool = True,
     arch: str = "qwen38",
+    sm: int = 80,
 ) -> dict[str, Any]:
     _arch_hv(arch)
+    _validate_sm(sm)
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -475,11 +488,11 @@ def build_gdn_chunk_cuda(
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, arch=arch)
+    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, arch=arch, sm=sm)
     if check_spills:
         verify_ptxas_stats(ptxas_stats, require_all_kernels=True)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats or None, arch=arch)
+    manifest = manifest_for_digest(digest, ptxas_stats or None, arch=arch, sm=sm)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -504,6 +517,13 @@ def main(argv: list[str] | None = None) -> int:
         help="target model geometry (default: qwen38)",
     )
     parser.add_argument(
+        "--sm",
+        type=int,
+        choices=SM_CHOICES,
+        default=80,
+        help="target CUDA SM architecture (default: 80)",
+    )
+    parser.add_argument(
         "--no-check-spills",
         action="store_true",
         help="skip ptxas spill/smem verification",
@@ -515,12 +535,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if not args.execute:
-        manifest = manifest_for_digest("0" * 64, arch=args.arch)
+        manifest = manifest_for_digest("0" * 64, arch=args.arch, sm=args.sm)
         print(
             json.dumps(
                 {
                     "dry_run": True,
                     "arch": args.arch,
+                    "sm": args.sm,
+                    "target": manifest["target"],
                     "defines": list(arch_defines(args.arch)),
                     "kernels": len(manifest["kernels"]),
                 }
@@ -532,6 +554,7 @@ def main(argv: list[str] | None = None) -> int:
         nvcc=args.nvcc,
         check_spills=not args.no_check_spills,
         arch=args.arch,
+        sm=args.sm,
     )
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
     return 0

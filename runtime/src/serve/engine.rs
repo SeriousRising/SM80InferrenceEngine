@@ -283,6 +283,8 @@ pub const ENGINE_USAGE: &str = "\
  --slots S                    request slots per executor, 1..=16 (default 16); the per-slot device pools scale with S and with --max-context, so fewer slots fit a larger context (docs/slots.md)\n\
  --moe-align legacy|warp  stable Marlin alignment (default legacy)\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
+ --moe-gpu-layers N           keep routed MoE experts for layers 0..N on GPU and offload layers N..num_layers to host RAM (requires --moe-backend marlin; 100% bit-exact)\n\
+ --moe-expert-cache-slots C   dynamic per-layer GPU LRU cache holding C hot offloaded MoE experts per offloaded layer (requires --moe-gpu-layers; top_k <= C < experts; 100% bit-exact)\n\
  --marlin-moe-fast            Unit P11 opt-in SM80 Marlin NVFP4 MoE fast kernel set (zero extra VRAM; default off)\n\
  --marlin-moe-fast-kernels DIR  build_kernels.py --set marlin_moe_fast output (defaults to sibling marlin_moe_fast)\n\
  --marlin-moe-fast-config NAME  optional variant override for --marlin-moe-fast (auto or fast kernel symbol name)\n\
@@ -607,6 +609,8 @@ impl EngineConfig {
             | "--w8a16-tuning"
             | "--moe-tuning"
             | "--moe-backend"
+            | "--moe-gpu-layers"
+            | "--moe-expert-cache-slots"
             | "--moe-align"
             | "--marlin-kernels"
             | "--marlin-moe-fast-kernels"
@@ -883,6 +887,21 @@ impl EngineConfig {
                         );
                     }
                 }
+            }
+            "--moe-gpu-layers" => {
+                self.options.moe_gpu_layers = Some(value.parse::<usize>().map_err(|_| {
+                    "--moe-gpu-layers must be a nonnegative integer".to_owned()
+                })?);
+            }
+            "--moe-expert-cache-slots" => {
+                let slots = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&c| c > 0)
+                    .ok_or_else(|| {
+                        "--moe-expert-cache-slots must be a positive integer".to_owned()
+                    })?;
+                self.options.moe_expert_cache_slots = Some(slots);
             }
             "--moe-align" => self.options.moe_align = MoeAlign::parse(&value)?,
             "--marlin-kernels" => self.options.marlin_kernels = Some(PathBuf::from(value)),
@@ -1172,6 +1191,17 @@ impl EngineConfig {
                 "--cublaslt-tuning requires --gemm cublas (cannot combine with --gemm triton)"
                     .to_owned(),
             );
+        }
+        if self.options.moe_gpu_layers.is_some()
+            && !matches!(self.options.moe_backend, MoeBackend::Marlin)
+        {
+            return Err(
+                "--moe-gpu-layers requires --moe-backend marlin (incompatible with triton and marlin-hybrid)"
+                    .to_owned(),
+            );
+        }
+        if self.options.moe_expert_cache_slots.is_some() && self.options.moe_gpu_layers.is_none() {
+            return Err("--moe-expert-cache-slots requires --moe-gpu-layers".to_owned());
         }
         if matches!(self.options.moe_backend, MoeBackend::Triton)
             && self.options.marlin_kernels.is_some()
@@ -2212,6 +2242,20 @@ fn require_sm80(context: &Context) -> Result<(), String> {
     Ok(())
 }
 
+fn require_supported_ampere_sm(context: &Context) -> Result<(), String> {
+    let info = context.device_info();
+    if !matches!(
+        (info.compute_capability_major, info.compute_capability_minor),
+        (8, 0) | (8, 6)
+    ) {
+        return Err(format!(
+            "device {} is not SM80 or SM86 (found SM{}{})",
+            info.ordinal, info.compute_capability_major, info.compute_capability_minor
+        ));
+    }
+    Ok(())
+}
+
 /// Gentle worker cap for background CPU pre-validation of `rank1` and `mtp`
 /// inline tensors so Rank 0's PLE verification and H2D upload keep the bulk of
 /// host cores while still finishing both packages well before Rank 0 completes.
@@ -2395,6 +2439,8 @@ fn mtp_drafter_options(
     ExecutorOptions {
         mtp_head: true,
         external_lm_head: true,
+        moe_gpu_layers: None,
+        moe_expert_cache_slots: None,
         int4_projections: Vec::new(),
         int4_projections_replace: false,
         draft_vocab,
@@ -2608,7 +2654,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
 
     *contexts = EngineContexts::default();
     let context = contexts.rank0.insert(Context::new(device_ordinal)?);
-    require_sm80(context)?;
+    require_supported_ampere_sm(context)?;
     let cubins = crate::executor::StartupCubins::default();
     let (mut executor, shared_cublaslt_tuning) = cubins.during(
         || -> Result<(Layer0Executor<'ctx>, Option<CublasLtTuning>), Box<dyn Error>> {
@@ -2844,7 +2890,7 @@ fn load_single_gpu_engine_with<'ctx>(
 
     *contexts = EngineContexts::default();
     let context = contexts.rank0.insert(Context::new(device_ordinal)?);
-    require_sm80(context)?;
+    require_supported_ampere_sm(context)?;
     let cubins = crate::executor::StartupCubins::default();
     let (executor, drafter, shared_cublaslt_tuning) = cubins.during(
         || -> Result<
@@ -3167,7 +3213,7 @@ fn load_rank_pair<'ctx, T>(
     *contexts = EngineContexts::default();
     let load_device1 = |seed, used| {
         let ctx = contexts.rank1.insert(create_context(config.device1)?);
-        require_sm80(ctx)?;
+        require_supported_ampere_sm(ctx)?;
         load1(ctx, seed, used)
     };
     let cubins = crate::executor::StartupCubins::default();
@@ -3177,7 +3223,7 @@ fn load_rank_pair<'ctx, T>(
             || config.options.cublaslt_autotune_startup
         {
             let ctx = contexts.rank0.insert(create_context(config.device0)?);
-            require_sm80(ctx)?;
+            require_supported_ampere_sm(ctx)?;
             let rank = load0(ctx).map_err(|error| -> Box<dyn Error> { error })?;
             let seed = rank
                 .export_cublaslt_tuning()
@@ -3195,7 +3241,7 @@ fn load_rank_pair<'ctx, T>(
                 cubins.during(
                     || -> Result<StartupRank0<'ctx>, Box<dyn Error + Send + Sync>> {
                         let ctx = slot.init(create_context(config.device0)?);
-                        require_sm80(ctx)?;
+                        require_supported_ampere_sm(ctx)?;
                         assert!(ctx.exclusively_owned());
                         let rank = load0(ctx)?;
                         rank.drain_for_startup_transfer()?;

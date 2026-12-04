@@ -258,6 +258,7 @@ impl<'ctx> TopkCudaBackend<'ctx> {
             source,
         })?;
         let manifest = KernelManifest::parse_any(&text)?;
+        manifest.validate_device(&ctx.device_info())?;
         if !manifest.is_native_cuda() {
             return Err(ExecutorError::Manifest(
                 "topk_cuda kernel set must use format sm80-cuda-kernels/v1".to_owned(),

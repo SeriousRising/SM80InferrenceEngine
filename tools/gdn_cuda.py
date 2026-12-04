@@ -15,6 +15,13 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "gdn_cuda"
 
 ARCH_CHOICES = ("qwen38", "qwen4_35b")
+SM_CHOICES = (80, 86)
+
+
+def _validate_sm(sm: int) -> int:
+    if isinstance(sm, bool) or sm not in SM_CHOICES:
+        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
+    return sm
 ARCH_GEOMETRY: dict[str, dict[str, int]] = {
     "qwen38": {"HV": 48, "PLE_CHANNELS": 10240},
     "qwen4_35b": {"HV": 32, "PLE_CHANNELS": 8192},
@@ -230,13 +237,15 @@ def compile_cubin(
     decode_warps: int = GDN_DECODE_WARPS_PER_BLOCK,
     streaming_store: int = GDN_STREAMING_STORE,
     extra_flags: tuple[str, ...] = (),
+    sm: int = 80,
 ) -> None:
+    _validate_sm(sm)
     subprocess.run(
         [
             nvcc,
             "-std=c++17",
             "-O3",
-            "-arch=sm_80",
+            f"-arch=sm_{sm}",
             "-cubin",
             f"-DGDN_PREFILL_LANES_PER_ROW={prefill_lanes}",
             f"-DGDN_PREFILL_R_V={prefill_r_v}",
@@ -296,7 +305,9 @@ def manifest_for_digest(
     decode_warps: int = GDN_DECODE_WARPS_PER_BLOCK,
     streaming_store: int = GDN_STREAMING_STORE,
     arch: str = "qwen38",
+    sm: int = 80,
 ) -> dict[str, Any]:
+    _validate_sm(sm)
     p = _arch_params(arch)
     hv = p["HV"]
     conv_dim = p["CONV_DIM"]
@@ -690,7 +701,7 @@ def manifest_for_digest(
 
     return {
         "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
         "kernels": kernels,
     }
 
@@ -704,8 +715,10 @@ def build_gdn_cuda(
     warps_per_block: int | None = None,
     streaming_store: int = GDN_STREAMING_STORE,
     arch: str = "qwen38",
+    sm: int = 80,
 ) -> dict[str, Any]:
     _arch_params(arch)
+    _validate_sm(sm)
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -734,6 +747,7 @@ def build_gdn_cuda(
         decode_warps=decode_warps,
         streaming_store=streaming_store,
         extra_flags=arch_defines(arch),
+        sm=sm,
     )
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
     manifest = manifest_for_digest(
@@ -746,6 +760,7 @@ def build_gdn_cuda(
         decode_warps=decode_warps,
         streaming_store=streaming_store,
         arch=arch,
+        sm=sm,
     )
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -760,13 +775,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "gdn_cuda")
     parser.add_argument("--nvcc", type=str, default=None)
     parser.add_argument("--arch", choices=ARCH_CHOICES, default="qwen38")
+    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
     parser.add_argument("--execute", action="store_true", help="compile cubin and write manifest (default: dry-run)")
     args = parser.parse_args(argv)
     if not args.execute:
-        manifest = manifest_for_digest("0" * 64, arch=args.arch)
-        print(json.dumps({"dry_run": True, "arch": args.arch, "defines": list(arch_defines(args.arch)), "kernels": len(manifest["kernels"])}))
+        manifest = manifest_for_digest("0" * 64, arch=args.arch, sm=args.sm)
+        print(json.dumps({
+            "dry_run": True,
+            "arch": args.arch,
+            "sm": args.sm,
+            "target": manifest["target"],
+            "defines": list(arch_defines(args.arch)),
+            "kernels": len(manifest["kernels"]),
+        }))
         return 0
-    manifest = build_gdn_cuda(args.out, nvcc=args.nvcc, arch=args.arch)
+    manifest = build_gdn_cuda(args.out, nvcc=args.nvcc, arch=args.arch, sm=args.sm)
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
     return 0
 

@@ -286,22 +286,26 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_hc_combine_mean_2048_c
   const uint4* streams4 = reinterpret_cast<const uint4*>(streams_b);
   const int64_t stream_base = static_cast<int64_t>(r) * DFLASH2_HC * VEC_PER_ROW + tid;
 
+  const bool has_pending = (pending_block != nullptr && pending_injection != nullptr);
+  __shared__ float s_w[DFLASH2_HC];
+  if (has_pending && tid < DFLASH2_HC) {
+    const int64_t inj_base = static_cast<int64_t>(r) * DFLASH2_HC;
+    s_w[tid] = __fmul_rn(
+        2.0f, sigmoid_f32(bf16_bits_to_f32(pending_injection[inj_base + tid]) * 0.25f));
+  }
+  __syncthreads();
+
   uint4 s0 = streams4[stream_base + 0 * VEC_PER_ROW];
   uint4 s1 = streams4[stream_base + 1 * VEC_PER_ROW];
   uint4 s2 = streams4[stream_base + 2 * VEC_PER_ROW];
   uint4 s3 = streams4[stream_base + 3 * VEC_PER_ROW];
 
-  if (pending_block != nullptr && pending_injection != nullptr) {
-    const int64_t inj_base = static_cast<int64_t>(r) * DFLASH2_HC;
-    const float w0 = __fmul_rn(2.0f, sigmoid_f32(bf16_bits_to_f32(pending_injection[inj_base + 0]) * 0.25f));
-    const float w1 = __fmul_rn(2.0f, sigmoid_f32(bf16_bits_to_f32(pending_injection[inj_base + 1]) * 0.25f));
-    const float w2 = __fmul_rn(2.0f, sigmoid_f32(bf16_bits_to_f32(pending_injection[inj_base + 2]) * 0.25f));
-    const float w3 = __fmul_rn(2.0f, sigmoid_f32(bf16_bits_to_f32(pending_injection[inj_base + 3]) * 0.25f));
+  if (has_pending) {
     const uint4 b_vec = reinterpret_cast<const uint4*>(pending_block)[static_cast<int64_t>(r) * VEC_PER_ROW + tid];
-    s0 = combine_vec_bf16(s0, b_vec, w0);
-    s1 = combine_vec_bf16(s1, b_vec, w1);
-    s2 = combine_vec_bf16(s2, b_vec, w2);
-    s3 = combine_vec_bf16(s3, b_vec, w3);
+    s0 = combine_vec_bf16(s0, b_vec, s_w[0]);
+    s1 = combine_vec_bf16(s1, b_vec, s_w[1]);
+    s2 = combine_vec_bf16(s2, b_vec, s_w[2]);
+    s3 = combine_vec_bf16(s3, b_vec, s_w[3]);
   }
 
   const uint4 out_vec = make_uint4(

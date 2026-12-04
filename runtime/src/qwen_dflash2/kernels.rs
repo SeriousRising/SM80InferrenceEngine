@@ -327,6 +327,7 @@ pub struct ValidatedKernelMeta {
 
 #[derive(Clone, Debug)]
 pub struct DFlash2KernelManifest {
+    pub architecture: u32,
     pub kernels: HashMap<String, ValidatedKernelMeta>,
     pub greedy_mask_abi: GreedyMaskAbi,
     pub uniforms_abi: UniformsAbi,
@@ -392,11 +393,11 @@ impl DFlash2KernelManifest {
             )));
         }
         if raw.target.backend != "cuda"
-            || raw.target.architecture != 80
+            || !matches!(raw.target.architecture, 80 | 86)
             || raw.target.warp_size != 32
         {
             return Err(ExecutorError::Manifest(
-                "dflash2 kernel target must be CUDA sm_80 with 32-thread warps".to_owned(),
+                "dflash2 kernel target must be CUDA sm_80 or sm_86 with 32-thread warps".to_owned(),
             ));
         }
 
@@ -509,10 +510,23 @@ impl DFlash2KernelManifest {
         }
 
         Ok(Self {
+            architecture: raw.target.architecture,
             kernels,
             greedy_mask_abi,
             uniforms_abi,
         })
+    }
+
+    pub fn validate_device(&self, info: &crate::cuda::DeviceInfo) -> Result<(), ExecutorError> {
+        let cc = (info.compute_capability_major, info.compute_capability_minor);
+        let ok = matches!((cc, self.architecture), ((8, 0), 80) | ((8, 6), 80 | 86));
+        if !ok {
+            return Err(ExecutorError::Manifest(format!(
+                "dflash2 sm_{} kernel pack is incompatible with device {} (SM{}{})",
+                self.architecture, info.ordinal, cc.0, cc.1
+            )));
+        }
+        Ok(())
     }
 
     pub fn load_file(directory: &Path) -> Result<Self, ExecutorError> {
@@ -534,6 +548,7 @@ pub struct DFlash2KernelPack<'ctx> {
 impl<'ctx> DFlash2KernelPack<'ctx> {
     pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
         let manifest = DFlash2KernelManifest::load_file(directory)?;
+        manifest.validate_device(&ctx.device_info())?;
         let cubin_path = directory.join(DFLASH2_CUBIN_NAME);
         let bytes = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
             path: cubin_path,
@@ -564,6 +579,7 @@ impl<'ctx> DFlash2KernelPack<'ctx> {
         directory: &Path,
     ) -> Result<(Function<'ctx>, u32, u32), ExecutorError> {
         let manifest = DFlash2KernelManifest::load_file(directory)?;
+        manifest.validate_device(&ctx.device_info())?;
         let meta = &manifest.kernels[K_HC_COMBINE_MEAN];
         let cubin_path = directory.join(&meta.cubin);
         let bytes = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {

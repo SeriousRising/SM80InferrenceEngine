@@ -134,6 +134,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
         let manifest = KernelManifest::read_native(directory, "marlin_moe_fast")?;
+        manifest.validate_device(&ctx.device_info())?;
         let sms = ctx.multi_processor_count()?;
         let max_shared = ctx.max_shared_memory_per_block_optin()?;
         if sms <= 0 || max_shared <= 0 {
@@ -743,7 +744,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             let register_limit = 65_536 / (registers_per_thread * threads);
             let smem_limit = self.max_shared as u32 / (cache + 1536);
             let mut allow = register_limit.min(smem_limit).clamp(1, dp_max_ctas);
-            while allow > 1 && cache > self.max_shared as u32 / allow - 1024 {
+            while allow > 1 && cache > (self.max_shared as u32 / allow).saturating_sub(1024) {
                 allow -= 1;
             }
             if cache > self.max_shared as u32 {
@@ -797,7 +798,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             allow = (work / self.sms as u32).max(1);
         }
         let max_per_cta = if allow > 1 {
-            self.max_shared as u32 / allow - 1024
+            (self.max_shared as u32 / allow).saturating_sub(1024)
         } else {
             self.max_shared as u32
         };
@@ -2027,5 +2028,66 @@ mod tests {
             .select_for_experts_with_swiglu(256, 1280, 2560, 10, 512, 32, true)
             .unwrap();
         assert_eq!(on.grid, sms * 3);
+    }
+
+    #[test]
+    fn sm86_max_shared_memory_validates_and_selects_all_fast_marlin_tiles() {
+        const SM86_MAX_SHARED: i32 = 101_376;
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let pack = TempDir::new("sm86-marlin-fast");
+        let all_names: Vec<_> = KERNEL_NAMES
+            .into_iter()
+            .chain(SWIGLU_KERNEL_NAMES)
+            .chain(M32_KERNEL_NAMES)
+            .chain(M32_N256_KERNEL_NAMES)
+            .chain(M64_KERNEL_NAMES)
+            .chain(M8_DP_KERNEL_NAMES)
+            .chain([M8_DP_V2_KERNEL_NAME])
+            .collect();
+        write_mock_pack_with_names(&pack.0, &all_names);
+
+        let manifest = KernelManifest::read_native(&pack.0, "marlin_moe_fast").unwrap();
+        let prepared = MarlinFastBackend::prepare(&pack.0, None, manifest, SM86_MAX_SHARED)
+            .expect("all marlin_moe_fast tiles must fit SM86 99 KiB opt-in smem");
+        assert_eq!(prepared.max_shared, SM86_MAX_SHARED);
+
+        let mut backend = MarlinFastBackend::load_prepared_with_spec(
+            &ctx,
+            prepared,
+            84,
+            QwenModelSpec::QWEN4_35B_A3B,
+        )
+        .unwrap();
+        for (block_size, m, n, k, fused) in [
+            (8, 1, 1024, 2048, true),
+            (8, 8, 2048, 512, false),
+            (16, 64, 1024, 2048, true),
+            (32, 256, 1024, 2048, true),
+            (64, 1024, 1024, 2048, true),
+        ] {
+            let launch = backend
+                .select_for_experts_with_swiglu(m, n, k, 8, 64, block_size, fused)
+                .unwrap();
+            assert!(launch.grid > 0);
+            assert!(launch.shared_memory <= (SM86_MAX_SHARED - 512) as u32);
+        }
+        // Also exercise zero-lock DP selection path at SM86 max_shared (no integer underflow).
+        backend.m8_dp = true;
+        backend.w2_dp = true;
+        let dp_w13 = backend
+            .select_for_experts_with_swiglu(1, 1024, 2048, 8, 8, 8, true)
+            .unwrap();
+        assert!(dp_w13.grid > 0 && dp_w13.shared_memory <= (SM86_MAX_SHARED - 512) as u32);
+
+        // Verify loading an sm_86 manifest on the mock SM80 device is rejected by validate_device.
+        let sm86_text = std::fs::read_to_string(pack.0.join("manifest.json"))
+            .unwrap()
+            .replace("\"architecture\": 80", "\"architecture\": 86");
+        std::fs::write(pack.0.join("manifest.json"), sm86_text).unwrap();
+        let err = MarlinFastBackend::load(&ctx, &pack.0, None)
+            .err()
+            .expect("sm_86 pack must be rejected on SM80 device");
+        assert!(err.to_string().contains("sm_86"), "{err}");
     }
 }

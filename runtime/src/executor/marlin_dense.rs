@@ -588,6 +588,7 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             source,
         })?;
         let manifest = KernelManifest::parse_any(&text)?;
+        manifest.validate_device(&ctx.device_info())?;
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
             if matches!(spec.name.as_str(), UNPACK_S8 | RESCALE_S32_TO_BF16) {
@@ -3399,5 +3400,46 @@ mod tests {
                 on_m128.shared_memory
             )
         );
+    }
+
+    #[test]
+    fn sm86_max_shared_memory_validates_all_dense_marlin_tiles_including_100352b() {
+        const SM86_MAX_SHARED: i32 = 101_376;
+        // Every stock U8 tile (including m64_k64_n256_t256 at 100,352 B <= 100,864 B) validates.
+        for gemm in GEMMS.iter() {
+            validate_gemm_config(gemm, SM86_MAX_SHARED - 512).unwrap();
+        }
+        let m64_wide = GEMMS
+            .iter()
+            .find(|g| g.name == "marlin_dense_u8_m64_k64_n256_t256")
+            .unwrap();
+        assert_eq!(m64_wide.shared_memory_bytes, 100_352);
+
+        // Selection and occupancy calculations work cleanly under SM86's 101,376 B opt-in limit.
+        for (m, n, k) in [
+            (1, 2_048, 2_048),
+            (8, 12_288, 2_048),
+            (16, 9_856, 2_048),
+            (32, 12_288, 2_048),
+            (64, 12_288, 2_048),
+        ] {
+            let chosen = select_config(&GEMMS, 84, SM86_MAX_SHARED, m, n, k).unwrap();
+            assert!(chosen.shared_memory_bytes as i32 <= SM86_MAX_SHARED - 512);
+        }
+        // All grouped W4A16 tiles also fit cleanly within SM86's opt-in smem limit.
+        for (name, m_tile, tk, tn, _threads, stages) in U4_GEMMS {
+            let mb = m_tile.div_ceil(16);
+            let cache = cache_bytes(tk, tn, mb, stages, 4);
+            assert!(
+                cache as i32 <= SM86_MAX_SHARED - 512,
+                "{name} cache {cache} exceeds SM86 limit"
+            );
+        }
+        let fast_m8 = GEMMS
+            .iter()
+            .find(|g| g.name == "marlin_dense_u8_m8_k64_n128_t128")
+            .unwrap();
+        let ctas = fast_decode_ctas_per_sm(fast_m8, 128, 84, SM86_MAX_SHARED, 12_288, 2_048);
+        assert!(ctas.is_some_and(|allow| (1..=4).contains(&allow)));
     }
 }

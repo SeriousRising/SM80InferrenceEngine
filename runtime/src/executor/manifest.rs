@@ -10,6 +10,7 @@ use super::grid::Grid;
 
 #[derive(Clone, Debug)]
 pub(crate) struct KernelManifest {
+    pub architecture: u32,
     pub kernels: Vec<KernelSpec>,
     native_cuda: bool,
 }
@@ -166,6 +167,29 @@ impl KernelManifest {
         self.native_cuda
     }
 
+    /// Validates that this kernel pack's compiled SM architecture can execute on `info`.
+    /// SM80 cubins run on SM80 and SM86 (Ampere forward compatibility); SM86 cubins run only on SM86.
+    pub(crate) fn validate_device(
+        &self,
+        info: &crate::cuda::DeviceInfo,
+    ) -> Result<(), ExecutorError> {
+        let cc = (info.compute_capability_major, info.compute_capability_minor);
+        match (cc, self.architecture) {
+            ((8, 0), 80) | ((8, 6), 80 | 86) => Ok(()),
+            ((8, 0), 86) => Err(ExecutorError::Manifest(format!(
+                "kernel pack targets sm_86, which cannot run on SM80 device {}",
+                info.ordinal
+            ))),
+            _ => Err(ExecutorError::Manifest(format!(
+                "kernel pack targets sm_{}, incompatible with device {} (SM{}{})",
+                self.architecture,
+                info.ordinal,
+                info.compute_capability_major,
+                info.compute_capability_minor
+            ))),
+        }
+    }
+
     /// Whether every `nvfp4_gate_up*` kernel build (default and all variants) in a layer-0 Triton
     /// manifest declares `dual_w13_global_scale == 1`. Returns `Ok(false)` on legacy packs where
     /// all `nvfp4_gate_up*` builds omit the flag (or set `0`), and rejects invalid values (`> 1`)
@@ -238,12 +262,13 @@ impl KernelManifest {
             }
         };
         let target = object(required(root, "target")?, "target")?;
+        let architecture = number(required(target, "architecture")?, "target.architecture")?;
         if string(required(target, "backend")?, "target.backend")? != "cuda"
-            || number(required(target, "architecture")?, "target.architecture")? != 80
+            || !matches!(architecture, 80 | 86)
             || number(required(target, "warp_size")?, "target.warp_size")? != 32
         {
             return Err(ExecutorError::Manifest(
-                "kernel target must be CUDA sm_80 with 32-thread warps".to_owned(),
+                "kernel target must be CUDA sm_80 or sm_86 with 32-thread warps".to_owned(),
             ));
         }
         let entries = array(required(root, "kernels")?, "kernels")?;
@@ -295,6 +320,7 @@ impl KernelManifest {
             kernels.push(spec);
         }
         Ok(Self {
+            architecture,
             kernels,
             native_cuda,
         })
@@ -739,5 +765,85 @@ impl<'a> JsonParser<'a> {
 
     fn make_error(&self, message: &str) -> ExecutorError {
         ExecutorError::Manifest(format!("{message} at byte {}", self.position))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuda::DeviceInfo;
+
+    fn minimal_manifest(format: &str, architecture: u32) -> String {
+        let hidden = if format == "sm80-cuda-kernels/v1" {
+            "[]"
+        } else {
+            r#"[{"name":"global_scratch","type":"*i8","bytes":0},{"name":"profile_scratch","type":"*i8","bytes":0}]"#
+        };
+        format!(
+            r#"{{
+  "format": "{format}",
+  "target": {{"backend": "cuda", "architecture": {architecture}, "warp_size": 32}},
+  "kernels": [{{
+    "name": "dummy_kernel",
+    "entry_symbol": "dummy_kernel",
+    "arguments": [{{"name": "x", "type": "*bf16"}}],
+    "hidden_arguments": {hidden},
+    "constexprs": {{}},
+    "num_warps": 4,
+    "num_stages": 2,
+    "shared_memory_bytes": 0,
+    "grid": "(1, 1, 1)",
+    "cubin": "dummy.cubin",
+    "sha256": "{sha}"
+  }}]
+}}"#,
+            sha = "0".repeat(64)
+        )
+    }
+
+    #[test]
+    fn parse_accepts_sm80_and_sm86_and_rejects_other_architectures() {
+        for format in ["sm80-cuda-kernels/v1", "sm80-triton-kernels/v1"] {
+            let m80 = KernelManifest::parse_any(&minimal_manifest(format, 80)).unwrap();
+            assert_eq!(m80.architecture, 80);
+            let m86 = KernelManifest::parse_any(&minimal_manifest(format, 86)).unwrap();
+            assert_eq!(m86.architecture, 86);
+            for unsupported in [70, 75, 87, 89, 90] {
+                let err = KernelManifest::parse_any(&minimal_manifest(format, unsupported))
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("sm_80 or sm_86"),
+                    "unexpected error for arch {unsupported}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_device_ampere_compatibility_matrix() {
+        let m80 = KernelManifest::parse_any(&minimal_manifest("sm80-cuda-kernels/v1", 80)).unwrap();
+        let m86 = KernelManifest::parse_any(&minimal_manifest("sm80-cuda-kernels/v1", 86)).unwrap();
+
+        let dev = |major, minor| DeviceInfo {
+            ordinal: 0,
+            compute_capability_major: major,
+            compute_capability_minor: minor,
+        };
+
+        // SM80 cubins run on SM80 and SM86.
+        m80.validate_device(&dev(8, 0)).unwrap();
+        m80.validate_device(&dev(8, 6)).unwrap();
+
+        // SM86 cubins run on SM86 and are rejected on SM80.
+        m86.validate_device(&dev(8, 6)).unwrap();
+        let sm86_on_sm80 = m86.validate_device(&dev(8, 0)).unwrap_err().to_string();
+        assert!(sm86_on_sm80.contains("sm_86"), "{sm86_on_sm80}");
+        assert!(sm86_on_sm80.contains("SM80"), "{sm86_on_sm80}");
+
+        // Non-Ampere or unsupported compute capabilities are rejected for both.
+        for (major, minor) in [(7, 5), (8, 7), (8, 9), (9, 0)] {
+            assert!(m80.validate_device(&dev(major, minor)).is_err());
+            assert!(m86.validate_device(&dev(major, minor)).is_err());
+        }
     }
 }

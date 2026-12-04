@@ -26,6 +26,13 @@ SEL_STRIDE = 2052
 QKV_STRIDE = 13952
 MAX_SPLITS = 32
 ARCH_CHOICES = ("qwen38", "qwen4_35b")
+SM_CHOICES = (80, 86)
+
+
+def _validate_sm(sm: int) -> int:
+    if isinstance(sm, bool) or sm not in SM_CHOICES:
+        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
+    return sm
 ARCH_GEOMETRY: dict[str, dict[str, int]] = {
     "qwen38": {"HEADS": 24, "GROUP": 12, "QKV_STRIDE": 13952},
     "qwen4_35b": {"HEADS": 16, "GROUP": 8, "QKV_STRIDE": 9856},
@@ -179,11 +186,13 @@ def compile_cubin(
     *,
     fast_exp2: bool = False,
     arch: str = "qwen38",
+    sm: int = 80,
 ) -> dict:
+    _validate_sm(sm)
     flags = list(arch_defines(arch))
     if fast_exp2:
         flags.append("-DQSA_PREFILL_FAST_EXP2")
-    _, stats = compile_sm80_cubin(nvcc, source, output.resolve(), *flags)
+    _, stats = compile_sm80_cubin(nvcc, source, output.resolve(), *flags, sm=sm)
     if fast_exp2:
         missing = {entry[0] for entry in KERNEL_CONFIGS} - stats.keys()
         if missing:
@@ -192,7 +201,8 @@ def compile_cubin(
     return stats
 
 
-def manifest_for_digest(sha256_hex: str, *, arch: str = "qwen38") -> dict[str, Any]:
+def manifest_for_digest(sha256_hex: str, *, arch: str = "qwen38", sm: int = 80) -> dict[str, Any]:
+    _validate_sm(sm)
     kernels = [
         {
             "name": name,
@@ -211,7 +221,7 @@ def manifest_for_digest(sha256_hex: str, *, arch: str = "qwen38") -> dict[str, A
     ]
     return {
         "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
         "kernels": kernels,
     }
 
@@ -222,8 +232,10 @@ def build_qsa_prefill_cuda(
     *,
     fast_exp2: bool = False,
     arch: str = "qwen38",
+    sm: int = 80,
 ) -> dict[str, Any]:
     _arch_geometry(arch)
+    _validate_sm(sm)
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -231,9 +243,9 @@ def build_qsa_prefill_cuda(
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    stats = compile_cubin(nvcc, SOURCE_FILE, cubin, fast_exp2=fast_exp2, arch=arch)
+    stats = compile_cubin(nvcc, SOURCE_FILE, cubin, fast_exp2=fast_exp2, arch=arch, sm=sm)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, arch=arch)
+    manifest = manifest_for_digest(digest, arch=arch, sm=sm)
     if fast_exp2:
         manifest["qsa_prefill_fast_exp2"] = True
         manifest["ptxas"] = stats
@@ -250,14 +262,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "qsa_prefill_cuda")
     parser.add_argument("--nvcc", type=str, default=None)
     parser.add_argument("--arch", choices=ARCH_CHOICES, default="qwen38")
+    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
     parser.add_argument("--fast-exp2", action="store_true")
     parser.add_argument("--execute", action="store_true", help="compile cubin and write manifest (default: dry-run)")
     args = parser.parse_args(argv)
     if not args.execute:
-        manifest = manifest_for_digest("0" * 64, arch=args.arch)
-        print(json.dumps({"dry_run": True, "arch": args.arch, "defines": list(arch_defines(args.arch)), "kernels": len(manifest["kernels"])}))
+        manifest = manifest_for_digest("0" * 64, arch=args.arch, sm=args.sm)
+        print(json.dumps({
+            "dry_run": True,
+            "arch": args.arch,
+            "sm": args.sm,
+            "target": manifest["target"],
+            "defines": list(arch_defines(args.arch)),
+            "kernels": len(manifest["kernels"]),
+        }))
         return 0
-    manifest = build_qsa_prefill_cuda(args.out, nvcc=args.nvcc, fast_exp2=args.fast_exp2, arch=args.arch)
+    manifest = build_qsa_prefill_cuda(
+        args.out, nvcc=args.nvcc, fast_exp2=args.fast_exp2, arch=args.arch, sm=args.sm
+    )
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
     return 0
 

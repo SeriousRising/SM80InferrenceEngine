@@ -109,8 +109,9 @@ class Qwen435bTritonSpecsTest(unittest.TestCase):
         self.assertEqual(by_name["hc_combine_norm_partial"].constants, {"H": 2048, "HC": 4, "NSPLIT_H": 8, "BLOCK_H": 256})
         self.assertEqual(by_name["hc_combine_norm_partial"].grid, "(M, 32, 1)")
         self.assertEqual(by_name["hc_combine_norm_finish"].grid, "(M, 32, 1)")
-        self.assertEqual(by_name["hc_lowrank_silu"].constants, {"R": 256, "HC": 4, "BLOCK_R": 256})
-        self.assertEqual(by_name["hc_down_epilogue"].constants, {"R": 256, "HC": 4, "BLOCK_R": 256})
+        self.assertEqual(by_name["hc_lowrank_silu"].constants, {"R": 256, "HC": 4, "BLOCK_R": 512})
+        # hc_down_epilogue indexes [0, R + HC) = [0, 260), requiring BLOCK_R == 512.
+        self.assertEqual(by_name["hc_down_epilogue"].constants, {"R": 256, "HC": 4, "BLOCK_R": 512})
         self.assertEqual(by_name["hc_gated_mix_chunks"].constants, {"H": 2048, "HC": 4, "NSPLIT_H": 8, "BLOCK_H": 256})
         self.assertEqual(by_name["hc_gated_mix_chunks"].grid, "(M, 8, 1)")
         self.assertEqual(by_name["mtp_hidden_norm"].constants, {"W": 8192, "LANES": 1024})

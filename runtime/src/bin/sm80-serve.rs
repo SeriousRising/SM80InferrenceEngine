@@ -422,6 +422,16 @@ fn format_dry_run_summary(arguments: &Arguments) -> String {
         .as_deref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "-".to_owned());
+    let moe_gpu_layers = arguments
+        .engine
+        .options
+        .moe_gpu_layers
+        .map_or_else(|| "all".to_owned(), |n| n.to_string());
+    let moe_expert_cache = arguments
+        .engine
+        .options
+        .moe_expert_cache_slots
+        .map_or_else(String::new, |c| format!(" moe_expert_cache_slots={c}"));
     let dflash2 = if arguments.engine.dflash2_enabled() {
         format!(
             " dflash2_steps={} dflash2_package={}",
@@ -439,7 +449,7 @@ fn format_dry_run_summary(arguments: &Arguments) -> String {
     format!(
         "sm80-serve dry-run: mode={mode} single_gpu={single_gpu} dp={} devices={devices} \
          listen={} model={} max_batch={} slots={} max_context={} prefill_chunk={} mtp={} \
-         prefix_cache={} package={package}{dflash2}",
+         prefix_cache={} moe_gpu_layers={moe_gpu_layers}{moe_expert_cache} package={package}{dflash2}",
         arguments.dp,
         arguments.listen,
         arguments.serve.model,
@@ -1474,6 +1484,96 @@ mod tests {
             "2",
         ];
         assert!(parse(&pp_dp2).is_err());
+
+        // 6. --moe-gpu-layers CLI parse, dry-run summary, and backend validation.
+        let mut offload_ok = base.to_vec();
+        offload_ok.extend_from_slice(&[
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-fused-swiglu",
+            "--cuda-graph",
+            "--moe-gpu-layers",
+            "8",
+        ]);
+        let args = parse(&offload_ok).unwrap().unwrap();
+        assert_eq!(args.engine.options.moe_gpu_layers, Some(8));
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("moe_gpu_layers=8"), "{summary}");
+
+        let mut offload_zero = base.to_vec();
+        offload_zero.extend_from_slice(&["--moe-backend", "marlin", "--moe-gpu-layers", "0"]);
+        let args = parse(&offload_zero).unwrap().unwrap();
+        assert_eq!(args.engine.options.moe_gpu_layers, Some(0));
+        assert_eq!(args.engine.options.moe_expert_cache_slots, None);
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("moe_gpu_layers=0"), "{summary}");
+        assert!(!summary.contains("moe_expert_cache_slots="), "{summary}");
+
+        // 7. --moe-expert-cache-slots CLI parse, dry-run summary, and validation.
+        let mut offload_cached = base.to_vec();
+        offload_cached.extend_from_slice(&[
+            "--moe-backend",
+            "marlin",
+            "--moe-gpu-layers",
+            "0",
+            "--moe-expert-cache-slots",
+            "32",
+        ]);
+        let args = parse(&offload_cached).unwrap().unwrap();
+        assert_eq!(args.engine.options.moe_gpu_layers, Some(0));
+        assert_eq!(args.engine.options.moe_expert_cache_slots, Some(32));
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("moe_gpu_layers=0"), "{summary}");
+        assert!(summary.contains("moe_expert_cache_slots=32"), "{summary}");
+
+        for bad_offload in [
+            vec!["--moe-gpu-layers", "8"],
+            vec!["--moe-backend", "triton", "--moe-gpu-layers", "8"],
+            vec!["--moe-backend", "marlin-hybrid", "--moe-gpu-layers", "8"],
+            vec!["--moe-backend", "marlin", "--moe-gpu-layers", "-1"],
+            vec!["--moe-backend", "marlin", "--moe-gpu-layers", "abc"],
+            vec!["--moe-backend", "marlin", "--moe-expert-cache-slots", "32"],
+            vec![
+                "--moe-backend",
+                "marlin",
+                "--moe-gpu-layers",
+                "0",
+                "--moe-expert-cache-slots",
+                "0",
+            ],
+            vec![
+                "--moe-backend",
+                "marlin",
+                "--moe-gpu-layers",
+                "0",
+                "--moe-expert-cache-slots",
+                "-4",
+            ],
+            vec![
+                "--moe-backend",
+                "marlin",
+                "--moe-gpu-layers",
+                "0",
+                "--moe-expert-cache-slots",
+                "abc",
+            ],
+            vec![
+                "--moe-backend",
+                "triton",
+                "--moe-gpu-layers",
+                "0",
+                "--moe-expert-cache-slots",
+                "32",
+            ],
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend(bad_offload.iter().copied());
+            assert!(
+                parse(&argv).is_err(),
+                "expected --moe-gpu-layers / --moe-expert-cache-slots error for {bad_offload:?}"
+            );
+        }
     }
 
     #[test]

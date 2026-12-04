@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -36,6 +37,13 @@ GEMM_ARGUMENTS = [
 
 STAGES = 4
 FAST_DECODE_STAGES = 3
+SM_CHOICES = (80, 86)
+
+
+def _validate_sm(sm: int) -> int:
+    if isinstance(sm, bool) or sm not in SM_CHOICES:
+        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
+    return sm
 
 
 def kernel_cache_size(
@@ -220,13 +228,14 @@ def kernel_entry(
     }
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path, *flags: str) -> None:
+def compile_cubin(nvcc: str, source: Path, output: Path, *flags: str, sm: int = 80) -> None:
+    _validate_sm(sm)
     subprocess.run(
         [
             nvcc,
             "-std=c++17", "--expt-relaxed-constexpr",
             "-O3",
-            "-arch=sm_80",
+            f"-arch=sm_{sm}",
             "-cubin",
             f"-I{SOURCE_DIR}", f"-I{SOURCE_DIR.parent / 'marlin_common'}", *flags,
             "-o",
@@ -238,24 +247,8 @@ def compile_cubin(nvcc: str, source: Path, output: Path, *flags: str) -> None:
     )
 
 
-def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
-    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
-    if nvcc is None:
-        raise RuntimeError(
-            "nvcc is required for --set marlin_dense (serving image: /usr/local/cuda/bin/nvcc)"
-        )
-    out.mkdir(parents=True, exist_ok=True)
-    digests = {}
-    for stem, source, flags in (
-        ("marlin_dense", "marlin_dense", ()), ("repack", "repack", ()),
-        ("marlin_dense_m64", "marlin_dense", ("-DMARLIN_BUILD_M64",)),
-        ("marlin_dense_w4", "marlin_dense", ("-DMARLIN_BUILD_W4",)),
-        ("repack_w4", "repack", ("-DMARLIN_BUILD_W4",)),
-    ):
-        cubin = out / f"{stem}.cubin"
-        compile_cubin(nvcc, SOURCE_DIR / f"{source}.cu", cubin, *flags)
-        digests[cubin.name] = hashlib.sha256(cubin.read_bytes()).hexdigest()
-
+def manifest_for_digests(digests: dict[str, str], *, sm: int = 80) -> dict[str, Any]:
+    _validate_sm(sm)
     kernels = []
     all_gemm_configs = (
         [
@@ -303,14 +296,74 @@ def build_marlin_dense(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         entry["sha256"] = digests[cubin]
         kernels.append(entry)
 
-    manifest = {
+    return {
         "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
         "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472",
         "kernels": kernels,
     }
+
+
+def build_marlin_dense(out: Path, nvcc: str | None = None, *, sm: int = 80) -> dict[str, Any]:
+    _validate_sm(sm)
+    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError(
+            "nvcc is required for --set marlin_dense (serving image: /usr/local/cuda/bin/nvcc)"
+        )
+    out.mkdir(parents=True, exist_ok=True)
+    digests = {}
+    for stem, source, flags in (
+        ("marlin_dense", "marlin_dense", ()), ("repack", "repack", ()),
+        ("marlin_dense_m64", "marlin_dense", ("-DMARLIN_BUILD_M64",)),
+        ("marlin_dense_w4", "marlin_dense", ("-DMARLIN_BUILD_W4",)),
+        ("repack_w4", "repack", ("-DMARLIN_BUILD_W4",)),
+    ):
+        cubin = out / f"{stem}.cubin"
+        if sm == 80:
+            compile_cubin(nvcc, SOURCE_DIR / f"{source}.cu", cubin, *flags)
+        else:
+            compile_cubin(nvcc, SOURCE_DIR / f"{source}.cu", cubin, *flags, sm=sm)
+        digests[cubin.name] = hashlib.sha256(cubin.read_bytes()).hexdigest()
+
+    manifest = manifest_for_digests(digests, sm=sm)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "marlin_dense")
+    parser.add_argument("--nvcc", type=str, default=None)
+    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
+    parser.add_argument("--execute", action="store_true", help="compile cubins and write manifest (default: dry-run)")
+    args = parser.parse_args(argv)
+    if not args.execute:
+        zero = "0" * 64
+        manifest = manifest_for_digests(
+            {
+                "marlin_dense.cubin": zero,
+                "repack.cubin": zero,
+                "marlin_dense_m64.cubin": zero,
+                "marlin_dense_w4.cubin": zero,
+                "repack_w4.cubin": zero,
+            },
+            sm=args.sm,
+        )
+        print(json.dumps({
+            "dry_run": True,
+            "sm": args.sm,
+            "target": manifest["target"],
+            "kernels": len(manifest["kernels"]),
+        }))
+        return 0
+    manifest = build_marlin_dense(args.out, nvcc=args.nvcc, sm=args.sm)
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

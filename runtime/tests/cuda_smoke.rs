@@ -51,10 +51,14 @@ fn cuda_smoke_vector_add() -> Result<(), Box<dyn Error>> {
 
     let context = Context::new(0)?;
     let info = context.device_info();
-    assert_eq!(
-        (info.compute_capability_major, info.compute_capability_minor),
-        (8, 0),
-        "cuda-smoke must run on SM80"
+    assert!(
+        matches!(
+            (info.compute_capability_major, info.compute_capability_minor),
+            (8, 0) | (8, 6)
+        ),
+        "cuda-smoke must run on SM80 or SM86, got SM{}{}",
+        info.compute_capability_major,
+        info.compute_capability_minor
     );
     let stream = context.stream()?;
     let module = context.load_module(VECTOR_ADD_PTX.as_bytes())?;

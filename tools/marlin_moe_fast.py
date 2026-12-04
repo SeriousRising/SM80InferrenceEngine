@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -17,6 +18,13 @@ SOURCE_DIR = ROOT / "kernels" / "marlin_moe_fast"
 SOURCE_FILE = SOURCE_DIR / "marlin_moe_fast.cu"
 CUBIN_NAME = "marlin_moe_fast.cubin"
 GROUP_SIZE = 16
+SM_CHOICES = (80, 86)
+
+
+def _validate_sm(sm: int) -> int:
+    if isinstance(sm, bool) or sm not in SM_CHOICES:
+        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
+    return sm
 
 GEMM_ARGUMENTS = [
     ("A", "*bf16"),
@@ -162,8 +170,12 @@ def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
 
 
 def manifest_for_digest(
-    digest: str, ptxas_stats: dict[str, dict[str, int]] | None = None
+    digest: str,
+    ptxas_stats: dict[str, dict[str, int]] | None = None,
+    *,
+    sm: int = 80,
 ) -> dict[str, Any]:
+    _validate_sm(sm)
     stats = ptxas_stats or {}
     kernels = []
     dp_names = {name for name, *_ in M8_DP_GEMM_CONFIGS}
@@ -220,7 +232,7 @@ def manifest_for_digest(
         )
     return {
         "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
         "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-q13",
         "kernels": kernels,
     }
@@ -255,14 +267,17 @@ def parse_ptxas_v(stderr_text: str) -> dict[str, dict[str, int]]:
     return stats
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path) -> dict[str, dict[str, int]]:
+def compile_cubin(
+    nvcc: str, source: Path, output: Path, *, sm: int = 80
+) -> dict[str, dict[str, int]]:
+    _validate_sm(sm)
     proc = subprocess.run(
         [
             nvcc,
             "-std=c++17",
             "--expt-relaxed-constexpr",
             "-O3",
-            "-arch=sm_80",
+            f"-arch=sm_{sm}",
             "-cubin",
             "--ptxas-options=-v",
             f"-I{SOURCE_DIR}",
@@ -281,7 +296,8 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> dict[str, dict[str, 
     return parse_ptxas_v(proc.stdout + "\n" + proc.stderr)
 
 
-def build_marlin_fast(out: Path, nvcc: str | None = None) -> dict[str, Any]:
+def build_marlin_fast(out: Path, nvcc: str | None = None, *, sm: int = 80) -> dict[str, Any]:
+    _validate_sm(sm)
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -289,11 +305,36 @@ def build_marlin_fast(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
+    ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, sm=sm)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats)
+    manifest = manifest_for_digest(digest, ptxas_stats, sm=sm)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "marlin_moe_fast")
+    parser.add_argument("--nvcc", type=str, default=None)
+    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
+    parser.add_argument("--execute", action="store_true", help="compile cubin and write manifest (default: dry-run)")
+    args = parser.parse_args(argv)
+    if not args.execute:
+        manifest = manifest_for_digest("0" * 64, sm=args.sm)
+        print(json.dumps({
+            "dry_run": True,
+            "sm": args.sm,
+            "target": manifest["target"],
+            "kernels": len(manifest["kernels"]),
+        }))
+        return 0
+    manifest = build_marlin_fast(args.out, nvcc=args.nvcc, sm=args.sm)
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
