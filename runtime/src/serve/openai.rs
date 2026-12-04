@@ -384,12 +384,16 @@ fn decide_thinking(
     }
     match obj.get("reasoning_effort") {
         None | Some(Value::Null) => {
-            if chat_template_kwargs
+            if let Some(effort) = chat_template_kwargs
                 .and_then(|kwargs| kwargs.get("reasoning_effort"))
                 .and_then(Value::as_str)
-                == Some("off")
             {
-                return Ok(false);
+                if effort == "off" {
+                    return Ok(false);
+                }
+                if TEMPLATE_EFFORTS.contains(&effort) {
+                    return Ok(true);
+                }
             }
             Ok(default_thinking)
         }

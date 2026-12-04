@@ -20713,7 +20713,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     prob_n,
                     prob_k,
                     top_k,
-                    marlin::EXPERTS as u32,
+                    self.model.experts as u32,
                     moe_block_size,
                     fuse_swiglu,
                 )?
@@ -23576,12 +23576,20 @@ fn load_tuning(path: &Path, spec: &KernelSpec) -> Result<W8a16Tuning, ExecutorEr
             )));
         }
         if entry.variant == W8A16_GEMV_SILU_VARIANT
-            && (entry.n, entry.k) != (HIDDEN_SIZE as u32, SHARED_DOWN_K as u32)
+            && !matches!(
+                (entry.n, entry.k),
+                (n, k) if (n == HIDDEN_SIZE as u32 && k == SHARED_DOWN_K as u32)
+                    || (n == QwenModelSpec::QWEN4_35B_A3B.hidden_size as u32
+                        && k == QwenModelSpec::QWEN4_35B_A3B.moe_intermediate as u32)
+            )
         {
             return Err(ExecutorError::Tuning(format!(
                 "w8a16_gemm variant {W8A16_GEMV_SILU_VARIANT} applies silu_and_mul to its \
-                 input; only the shared-expert down shape ({}, {}) may select it",
-                HIDDEN_SIZE, SHARED_DOWN_K
+                 input; only the shared-expert down shape ({}, {}) or ({}, {}) may select it",
+                HIDDEN_SIZE,
+                SHARED_DOWN_K,
+                QwenModelSpec::QWEN4_35B_A3B.hidden_size,
+                QwenModelSpec::QWEN4_35B_A3B.moe_intermediate
             )));
         }
         if entry.variant != DEFAULT_VARIANT
@@ -26619,17 +26627,19 @@ pub(crate) fn ple_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
 }
 
 pub(crate) fn qsa_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
+    let max_pos = model.max_position_embeddings;
+    let compressed_blocks = max_pos.div_ceil(qsa::COMPRESS_RATIO as u64);
     vec![
         OwnedStateSpec {
             name: "qsa_key",
             dtype: DType::Bf16,
-            shape: vec![262144, model.qsa_kv_heads as u64, model.qsa_head_dim as u64],
+            shape: vec![max_pos, model.qsa_kv_heads as u64, model.qsa_head_dim as u64],
             layout: Layout::QsaPagedV1,
         },
         OwnedStateSpec {
             name: "qsa_value",
             dtype: DType::Bf16,
-            shape: vec![262144, model.qsa_kv_heads as u64, model.qsa_head_dim as u64],
+            shape: vec![max_pos, model.qsa_kv_heads as u64, model.qsa_head_dim as u64],
             layout: Layout::QsaPagedV1,
         },
         OwnedStateSpec {
@@ -26641,7 +26651,7 @@ pub(crate) fn qsa_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
         OwnedStateSpec {
             name: "qsa_index_compressed",
             dtype: DType::Bf16,
-            shape: vec![65536, model.qsa_index_dim as u64],
+            shape: vec![compressed_blocks, model.qsa_index_dim as u64],
             layout: Layout::QsaPagedV1,
         },
     ]

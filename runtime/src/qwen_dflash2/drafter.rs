@@ -865,6 +865,12 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                         self.slots
                     )));
                 }
+                if (anchors[b] as usize) >= self.vocab_size {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "DFlash2 draft_block anchor {} out of range 0..{}",
+                        anchors[b], self.vocab_size
+                    )));
+                }
                 let ctx_len = self.slot_ctx_lens[slot];
                 max_ctx_len = max_ctx_len.max(ctx_len);
                 slots_h[b] = slots[b];
@@ -958,23 +964,29 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         let splits = Self::select_attn_splits(batch, max_ctx_len);
         let key = (batch, splits);
         if self.cuda_graph && !self.draft_eager_only.contains(&key) {
-            if !self.draft_graphs.contains_key(&key) {
-                self.preplan_draft_block(batch)?;
-                match self.capture_draft_block(batch, splits) {
-                    Ok(exec) => {
-                        self.draft_graphs.insert(key, exec);
-                    }
-                    Err(_) => {
-                        self.draft_eager_only.insert(key);
-                    }
-                }
-            }
             if let Some(exec) = self.draft_graphs.get(&key) {
                 self.stream.launch_graph(exec)?;
                 self.graph_replays += 1;
             } else {
+                // Warm up cuBLASLt kernels and driver state eagerly before stream
+                // capture (cuBLASLt lazily loads cubins on first execution, which
+                // fails under cuStreamBeginCapture). This eager run also produces
+                // the current step's exact outputs so we do not execute twice.
+                self.preplan_draft_block(batch)?;
                 self.launch_draft_block_body(batch, splits)?;
+                self.stream.synchronize()?;
                 self.eager_drafts += 1;
+                match self.capture_draft_block(batch, splits) {
+                    Ok(exec) => {
+                        self.draft_graphs.insert(key, exec);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "warning: DFlash2 CUDA graph capture failed for batch={batch} splits={splits}: {err}; using eager execution"
+                        );
+                        self.draft_eager_only.insert(key);
+                    }
+                }
             }
         } else {
             self.launch_draft_block_body(batch, splits)?;

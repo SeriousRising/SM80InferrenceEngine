@@ -6,6 +6,7 @@ use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stre
 use super::manifest::{KernelManifest, KernelSpec};
 use super::{ExecutorError, MoeAlign, QwenModelSpec, TensorBuffer};
 
+#[cfg(test)]
 pub(crate) const EXPERTS: usize = 512;
 pub(crate) const MAX_PAIRS: usize = 800;
 #[cfg(test)]

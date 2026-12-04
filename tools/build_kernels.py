@@ -84,7 +84,7 @@ ARCH_CONFIGS: dict[str, dict[str, Any]] = {
         "HC_BLOCK_H": 2048,
         "HC_NSPLIT_H": 8,
         "HC_R": 256,
-        "HC_BLOCK_R": 256,
+        "HC_BLOCK_R": 512,
         "HC_WIDTH": 8192,
         "GDN_CONV_DIM": 8192,
         "GDN_CONV_STATE_SEQ_STRIDE": 57344,

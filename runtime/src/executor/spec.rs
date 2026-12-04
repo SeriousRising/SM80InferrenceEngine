@@ -61,6 +61,8 @@ pub struct QwenModelSpec {
     pub qsa_index_dim: usize,
     /// PLE per-token embedding dimension (`2560` vs `2048`).
     pub ple_embed: usize,
+    /// Native checkpoint `max_position_embeddings` (`262_144` vs `1_048_576`).
+    pub max_position_embeddings: u64,
 }
 
 impl QwenModelSpec {
@@ -90,6 +92,7 @@ impl QwenModelSpec {
         qsa_index_heads: 4,
         qsa_index_dim: 128,
         ple_embed: 2560,
+        max_position_embeddings: 262_144,
     };
 
     /// Qwen4-35B-A3B (40L, H=2048, HC=4, R=256, down_n=272, E=256, top_k=8,
@@ -118,6 +121,7 @@ impl QwenModelSpec {
         qsa_index_heads: 4,
         qsa_index_dim: 128,
         ple_embed: 2048,
+        max_position_embeddings: 1_048_576,
     };
 
     /// Auto-detects the model specification from a package manifest's `model` ID

@@ -1029,7 +1029,7 @@ fn drafter_project_draft_graph_small_gemm_fork_and_rewind() {
     assert_eq!(drafter.slot_ctx_len(0).unwrap(), 9);
     assert_eq!(drafter.slot_ctx_len(1).unwrap(), 4);
 
-    // 3. B=1 draft_block captures CUDA graph on first call and replays on second call.
+    // 3. B=1 draft_block runs eager warmup + captures CUDA graph on first call and replays on second call.
     let small_before = drafter.small_gemm_launches();
     let blas_before = drafter.blas_gemm_launches();
     let (toks1, qs1) = drafter
@@ -1038,7 +1038,7 @@ fn drafter_project_draft_graph_small_gemm_fork_and_rewind() {
     assert_eq!(toks1.len(), 1);
     assert_eq!(qs1.len(), 1);
     assert_eq!(drafter.graph_bucket_count(), 1);
-    assert_eq!(drafter.graph_replays(), 1);
+    assert_eq!(drafter.graph_replays(), 0);
     assert!(
         drafter.small_gemm_launches() > small_before,
         "B=1 (M=8/M=7) dense projections should use SmallGemmCudaBackend"
@@ -1053,9 +1053,9 @@ fn drafter_project_draft_graph_small_gemm_fork_and_rewind() {
         .draft_block(&[0], &[43], &[10], &[true], &[0.0], &[[0.0; DFLASH2_STEPS]])
         .unwrap();
     assert_eq!(drafter.graph_bucket_count(), 1);
-    assert_eq!(drafter.graph_replays(), 2);
+    assert_eq!(drafter.graph_replays(), 1);
 
-    // 4. B=2 draft_block captures a second graph bucket and uses cuBLASLt for M=16 > 8.
+    // 4. B=2 draft_block warms up + captures a second graph bucket and uses cuBLASLt for M=16 > 8.
     let small_b2_before = drafter.small_gemm_launches();
     let blas_b2_before = drafter.blas_gemm_launches();
     let out_b2 = drafter
@@ -1072,7 +1072,7 @@ fn drafter_project_draft_graph_small_gemm_fork_and_rewind() {
     assert_eq!(out_b2.q_rows.len(), 2);
     assert_eq!(out_b2.cand_ids.len(), 2);
     assert_eq!(drafter.graph_bucket_count(), 2);
-    assert_eq!(drafter.graph_replays(), 3);
+    assert_eq!(drafter.graph_replays(), 1);
     assert_eq!(
         drafter.small_gemm_launches(),
         small_b2_before,
@@ -1291,5 +1291,6 @@ fn single_rank_dflash2_backend_and_batched_scheduler_e2e_greedy_and_sampled() {
     assert!(done_3);
     assert_eq!(emitted_2, vec![10, 12, 14]);
     assert_eq!(emitted_3.len(), 3);
-    assert!(scheduler.backend().drafter().graph_replays() >= 2);
+    assert!(scheduler.backend().drafter().graph_bucket_count() >= 1);
+    assert!(scheduler.backend().drafter().graph_replays() >= 1);
 }
