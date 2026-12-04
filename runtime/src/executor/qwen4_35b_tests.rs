@@ -1897,3 +1897,151 @@ fn moe_offload_gpu_layers_0_and_1_skip_bulk_upload_and_run_sparse_and_full_strea
         "expected HashMismatch, got {corrupt_err:?}"
     );
 }
+
+#[test]
+fn moe_expert_cache_hits_reduce_h2d_copies_and_rejects_invalid_slot_counts() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let kernels = mock_layer_kernel_pack_q4();
+    let marlin_dir = mock_marlin_pack_q4(true);
+    let pkg = synthetic_qwen4_two_layer_marlin_package();
+
+    // 1. Invalid `--moe-expert-cache-slots` configurations must be cleanly rejected.
+    let invalid_cases: &[(Option<usize>, Option<usize>, &str)] = &[
+        (None, Some(16), "--moe-expert-cache-slots requires --moe-gpu-layers"),
+        (Some(0), Some(0), "model.top_k"),
+        (Some(0), Some(7), "model.top_k"),
+        (Some(0), Some(256), "model.experts"),
+        (Some(0), Some(300), "model.experts"),
+    ];
+    for &(gpu_layers, cache_slots, expected_msg) in invalid_cases {
+        let bad_opts = ExecutorOptions {
+            pipeline_payload: true,
+            moe_backend: MoeBackend::Marlin,
+            moe_gpu_layers: gpu_layers,
+            moe_expert_cache_slots: cache_slots,
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            gdn_kernels: GdnKernels::ChunkPrefill,
+            slots: Some(2),
+            ..ExecutorOptions::default()
+        };
+        let err = Layer0Executor::load_timed_impl(
+            &ctx,
+            ExecutionPackage::parse(&pkg).unwrap(),
+            &kernels.0,
+            false,
+            &bad_opts,
+        )
+        .err()
+        .unwrap_or_else(|| {
+            panic!("expected error for gpu_layers={gpu_layers:?}, cache_slots={cache_slots:?}")
+        });
+        assert!(
+            err.to_string().contains(expected_msg),
+            "unexpected error for ({gpu_layers:?}, {cache_slots:?}): {err}"
+        );
+    }
+
+    // 2. Compare VRAM footprint between uncached (`None`) and cached (`Some(16)`).
+    let opts_uncached = ExecutorOptions {
+        pipeline_payload: true,
+        moe_backend: MoeBackend::Marlin,
+        moe_gpu_layers: Some(0),
+        moe_expert_cache_slots: None,
+        marlin_kernels: Some(marlin_dir.0.clone()),
+        gdn_kernels: GdnKernels::ChunkPrefill,
+        slots: Some(2),
+        ..ExecutorOptions::default()
+    };
+    let (exec_uncached, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&pkg).unwrap(),
+        &kernels.0,
+        false,
+        &opts_uncached,
+    )
+    .unwrap();
+    assert_eq!(exec_uncached.moe_expert_cache_stats(), (0, 0));
+
+    let opts_cached = ExecutorOptions {
+        moe_expert_cache_slots: Some(16),
+        ..opts_uncached
+    };
+    let (mut exec_cached, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&pkg).unwrap(),
+        &kernels.0,
+        false,
+        &opts_cached,
+    )
+    .unwrap();
+    assert_eq!(exec_cached.moe_offloaded_layers(), 2);
+    let expected_cache_bytes = 2
+        * moe_offload::MarlinOffloadStaging::bytes_for_slots(
+            QwenModelSpec::QWEN4_35B_A3B,
+            true,
+            16,
+        );
+    assert_eq!(
+        exec_cached.footprint().weights - exec_uncached.footprint().weights,
+        expected_cache_bytes,
+        "VRAM footprint must include exact offloaded_layers * per_layer_cache_bytes"
+    );
+    drop(exec_uncached);
+
+    // 3. Repeat decode steps: step 1 incurs cold misses, step 2 hits cache and issues strictly
+    //    fewer H2D weight copies (exact delta = 2 layers * 6 expert tensors = 12 fewer H2Ds).
+    let req = exec_cached.acquire().unwrap();
+    let hidden_dim = QwenModelSpec::QWEN4_35B_A3B.hc_width();
+    let make_req = |batch: usize| DecodeRequest {
+        request: req,
+        tokens_bf16: vec![0u16; batch * hidden_dim],
+        token_ids: (0..batch as i64).collect(),
+        entry_pending: None,
+        layer_inputs: Vec::new(),
+        mtp_glue: None,
+        device_inputs: false,
+    };
+
+    mock::clear_uploads();
+    exec_cached.step(&[make_req(1)]).unwrap();
+    exec_cached.commit(req, 0).unwrap();
+    let step1_uploads = mock::uploads().len();
+    let (hits1, misses1) = exec_cached.moe_expert_cache_stats();
+    assert_eq!(hits1, 0);
+    assert_eq!(misses1, 2);
+
+    mock::clear_uploads();
+    exec_cached.step(&[make_req(1)]).unwrap();
+    exec_cached.commit(req, 0).unwrap();
+    let step2_uploads = mock::uploads().len();
+    let (hits2, misses2) = exec_cached.moe_expert_cache_stats();
+    assert!(hits2 > 0, "repeat decode step must record cache hits");
+    assert_eq!(hits2, 2);
+    assert_eq!(misses2, misses1);
+    assert!(
+        step2_uploads < step1_uploads,
+        "repeat decode step must issue strictly fewer H2D copies: step2={step2_uploads} vs step1={step1_uploads}"
+    );
+    assert_eq!(
+        step1_uploads - step2_uploads,
+        2 * 6,
+        "expected 2 cached layers * 6 expert tensors = 12 fewer H2D uploads on 100% hit step"
+    );
+
+    // 4. Prefill (`batch > SPARSE_BATCH_THRESHOLD`) must stream to staging without disturbing
+    //    the LRU cache, so the subsequent decode step still hits 100%.
+    exec_cached
+        .step_generation_prefill_timed(&[make_req(64)])
+        .unwrap();
+    exec_cached.commit(req, 63).unwrap();
+    assert_eq!(exec_cached.moe_expert_cache_stats(), (2, 2));
+
+    mock::clear_uploads();
+    exec_cached.step(&[make_req(1)]).unwrap();
+    exec_cached.commit(req, 0).unwrap();
+    assert_eq!(exec_cached.moe_expert_cache_stats(), (4, 2));
+    assert_eq!(mock::uploads().len(), step2_uploads);
+
+    exec_cached.release(req).unwrap();
+}
