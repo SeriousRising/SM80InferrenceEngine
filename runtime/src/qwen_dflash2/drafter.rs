@@ -1,0 +1,1466 @@
+//! Pure native Rust + SM80 CUDA `Qwen4-35B-A3B-Dflash2` drafter.
+//!
+//! Runs 100% on GPU 0 alongside the target `Layer0Executor`:
+//! - Consumes target hidden taps `[max_flat_rows, 5, 2048]` directly on GPU 0.
+//! - Maintains per-slot sliding-window ring KV caches `[slots, 5, 2048, 2, 128]`.
+//! - Uses `SmallGemmCudaBackend` (`bf16_gemm_tc_m8`) for `M <= 8` (`B = 1`) dense
+//!   projections when available, falling back to `Blas` (cuBLASLt) for larger `M`
+//!   and `lm_head`.
+//! - Captures `draft_block` into a per-`(batch, splits)` CUDA Graph cache so both
+//!   `B = 1` and batched decode replay in a single graph launch.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+
+use crate::cuda::{
+    Blas, CaptureMode, Context, DeviceBuffer, GraphExec, PinnedBuffer, Stream,
+};
+use crate::executor::sample::TOP_K_MAX;
+use crate::executor::small_gemm_cuda::{SmallGemmCudaBackend, TC_M8_MAX_M};
+use crate::executor::topk_cuda::{self, TopkCudaBackend};
+use crate::executor::{ExecutorError, SharedLmHead};
+
+use super::kernels::{
+    DFLASH2_MAX_SPLITS, DFlash2KernelPack, GreedyMaskAbi, K_ATTN_CAUSAL_SWA_MERGE,
+    K_ATTN_CAUSAL_SWA_SPLIT, K_EMBED_BLOCK, K_GCONV_FINISH_ADD_RMSNORM, K_GCONV_PREPARE,
+    K_K_NORM_ROPE_RING_WRITE, K_QK_NORM_ROPE_BLOCK, K_RMSNORM, K_SELECTOR_WALK, K_SILU_MUL,
+    UniformsAbi,
+};
+use super::package::{
+    DFLASH2_BLOCK_SIZE, DFLASH2_HEAD_DIM, DFLASH2_HIDDEN_SIZE, DFLASH2_INTERMEDIATE_SIZE,
+    DFLASH2_NUM_KV_HEADS, DFLASH2_NUM_LAYERS, DFLASH2_NUM_Q_HEADS, DFLASH2_SELECTOR_RANK,
+    DFLASH2_SELECTOR_TOP_K, DFLASH2_SLIDING_WINDOW, DFLASH2_STEPS, DFLASH2_VOCAB_SIZE,
+    DFlash2Weights,
+};
+
+/// cuBLASLt workspace size on GPU 0 for DFlash2 GEMMs (32 MiB).
+pub const DFLASH2_BLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum `lm_head` + `topk_cuda` rows processed per chunk (<= `MAX_FLAT_ROWS = 80`).
+/// `56 = 8 * 7`, so batches up to `B = 8` run in a single chunk while capping logits
+/// scratch to `56 * 248320 * 2 B = 26.5 MiB`.
+const MAX_TOPK_CHUNK_ROWS: usize = 8 * DFLASH2_STEPS;
+/// Upper bound on `N` for routing `M <= 8` BF16 GEMMs to `SmallGemmCudaBackend`
+/// (keeps giant `lm_head` N=248320 on cuBLASLt).
+const SMALL_GEMM_MAX_N: u32 = 16_384;
+
+const QKV_DIM: usize = (DFLASH2_NUM_Q_HEADS + 2 * DFLASH2_NUM_KV_HEADS) * DFLASH2_HEAD_DIM;
+const KV_DIM: usize = 2 * DFLASH2_NUM_KV_HEADS * DFLASH2_HEAD_DIM;
+const CONV_COEF_DIM: usize = 2 * 2 * (DFLASH2_HIDDEN_SIZE / 16);
+const TAPS_WIDTH: usize = DFLASH2_NUM_LAYERS * DFLASH2_HIDDEN_SIZE;
+const RING_LAYER_ELEMS: usize = DFLASH2_SLIDING_WINDOW * DFLASH2_NUM_KV_HEADS * DFLASH2_HEAD_DIM;
+const RING_SLOT_ELEMS: usize = DFLASH2_NUM_LAYERS * RING_LAYER_ELEMS;
+
+/// Complete host-returned output of one `draft_block_with_candidates` call.
+#[derive(Clone, Debug)]
+pub struct DFlash2DraftOutput {
+    /// Drafted token IDs per batch item: `[batch][7]`.
+    pub draft_tokens: Vec<[u32; DFLASH2_STEPS]>,
+    /// Selector proposal distributions over the top-16 candidates per step: `[batch][7][16]`.
+    pub q_rows: Vec<[[f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]>,
+    /// Top-16 candidate vocabulary IDs matching `q_rows`: `[batch][7][16]`.
+    pub cand_ids: Vec<[[u32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]>,
+}
+
+enum GreedyMaskStaging<'ctx> {
+    U8 {
+        dev: DeviceBuffer<'ctx, u8>,
+        host: PinnedBuffer<'ctx, u8>,
+    },
+    U32 {
+        dev: DeviceBuffer<'ctx, u32>,
+        host: PinnedBuffer<'ctx, u32>,
+    },
+}
+
+enum UniformsStaging<'ctx> {
+    F32 {
+        dev: DeviceBuffer<'ctx, f32>,
+        host: PinnedBuffer<'ctx, f32>,
+    },
+    F64 {
+        dev: DeviceBuffer<'ctx, f64>,
+        host: PinnedBuffer<'ctx, f64>,
+    },
+}
+
+/// Pure native Rust + SM80 CUDA `Qwen4-35B-A3B-Dflash2` drafter residing on GPU 0.
+pub struct Qwen4DFlash2Drafter<'ctx> {
+    // Field declaration order enforces CUDA drop safety:
+    // stream -> graph execs -> blas/workspaces -> kernels/weights/buffers.
+    stream: Stream<'ctx>,
+    draft_graphs: HashMap<(usize, u32), GraphExec<'ctx>>,
+    draft_eager_only: HashSet<(usize, u32)>,
+    blas: Blas<'ctx>,
+    blas_workspace: DeviceBuffer<'ctx, u8>,
+    small_gemm: Option<SmallGemmCudaBackend<'ctx>>,
+    topk: TopkCudaBackend<'ctx>,
+    kernels: DFlash2KernelPack<'ctx>,
+    weights: DFlash2Weights<'ctx>,
+    lm_head: SharedLmHead<'ctx>,
+
+    // Per-slot sliding-window ring KV cache: [slots, 5, 2048, 2, 128] BF16.
+    k_ring: DeviceBuffer<'ctx, u16>,
+    v_ring: DeviceBuffer<'ctx, u16>,
+    slot_ctx_lens: Vec<usize>,
+    slots: usize,
+    max_batch: usize,
+    max_project_rows: usize,
+    vocab_size: usize,
+    cuda_graph: bool,
+
+    // Context-projection scratch buffers (sized to `max_project_rows`).
+    proj_features_scratch: DeviceBuffer<'ctx, u16>,
+    proj_hidden: DeviceBuffer<'ctx, u16>,
+    proj_normed: DeviceBuffer<'ctx, u16>,
+    proj_kv: DeviceBuffer<'ctx, u16>,
+    proj_slots_dev: DeviceBuffer<'ctx, u32>,
+    proj_positions_dev: DeviceBuffer<'ctx, u32>,
+    proj_slots_host: PinnedBuffer<'ctx, u32>,
+    proj_positions_host: PinnedBuffer<'ctx, u32>,
+
+    // Fixed-address draft-block scratch buffers (graph-capturable).
+    res_buf: DeviceBuffer<'ctx, u16>,
+    x_buf: DeviceBuffer<'ctx, u16>,
+    x_conv_buf: DeviceBuffer<'ctx, u16>,
+    conv_coef_buf: DeviceBuffer<'ctx, u16>,
+    qkv_buf: DeviceBuffer<'ctx, u16>,
+    partial_out_buf: DeviceBuffer<'ctx, f32>,
+    partial_lse_buf: DeviceBuffer<'ctx, f32>,
+    attn_out_buf: DeviceBuffer<'ctx, u16>,
+    proj_out_buf: DeviceBuffer<'ctx, u16>,
+    gate_up_buf: DeviceBuffer<'ctx, u16>,
+    mlp_act_buf: DeviceBuffer<'ctx, u16>,
+    hid_steps_buf: DeviceBuffer<'ctx, u16>,
+    hp_buf: DeviceBuffer<'ctx, u16>,
+    logits_buf: DeviceBuffer<'ctx, u16>,
+    raw_topk_vals: DeviceBuffer<'ctx, f32>,
+    raw_topk_ids: DeviceBuffer<'ctx, i32>,
+    raw_topk_argmax: DeviceBuffer<'ctx, i32>,
+    cand_ids_dev: DeviceBuffer<'ctx, i32>,
+    unary_vals_dev: DeviceBuffer<'ctx, f32>,
+
+    // Fixed-address per-round draft-block metadata & outputs (graph inputs/outputs).
+    slots_dev: DeviceBuffer<'ctx, u32>,
+    anchors_dev: DeviceBuffer<'ctx, u32>,
+    anchor_positions_dev: DeviceBuffer<'ctx, u32>,
+    ctx_lens_dev: DeviceBuffer<'ctx, u32>,
+    block_positions_dev: DeviceBuffer<'ctx, u32>,
+    temperatures_dev: DeviceBuffer<'ctx, f32>,
+    greedy_mask_staging: GreedyMaskStaging<'ctx>,
+    uniforms_staging: UniformsStaging<'ctx>,
+    draft_tokens_out_dev: DeviceBuffer<'ctx, u32>,
+    q_rows_out_dev: DeviceBuffer<'ctx, f32>,
+
+    // Pinned host staging for graph inputs & <1 KiB D2H outputs.
+    slots_host: PinnedBuffer<'ctx, u32>,
+    anchors_host: PinnedBuffer<'ctx, u32>,
+    anchor_positions_host: PinnedBuffer<'ctx, u32>,
+    ctx_lens_host: PinnedBuffer<'ctx, u32>,
+    block_positions_host: PinnedBuffer<'ctx, u32>,
+    temperatures_host: PinnedBuffer<'ctx, f32>,
+    draft_tokens_host: PinnedBuffer<'ctx, u32>,
+    q_rows_host: PinnedBuffer<'ctx, f32>,
+    cand_ids_host: PinnedBuffer<'ctx, i32>,
+
+    // Counters for diagnostics and tests.
+    graph_replays: u64,
+    eager_drafts: u64,
+    small_gemm_launches: Cell<u64>,
+    blas_gemm_launches: Cell<u64>,
+    device_bytes: usize,
+}
+
+impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        ctx: &'ctx Context,
+        stream: Stream<'ctx>,
+        blas: Blas<'ctx>,
+        kernels: DFlash2KernelPack<'ctx>,
+        weights: DFlash2Weights<'ctx>,
+        lm_head: SharedLmHead<'ctx>,
+        topk: TopkCudaBackend<'ctx>,
+        small_gemm: Option<SmallGemmCudaBackend<'ctx>>,
+        slots: usize,
+        max_batch: usize,
+        max_project_rows: usize,
+        cuda_graph: bool,
+    ) -> Result<Self, ExecutorError> {
+        if slots == 0 {
+            return Err(ExecutorError::InvalidPackage(
+                "DFlash2 drafter requires slots >= 1".to_owned(),
+            ));
+        }
+        let max_batch = max_batch.clamp(1, slots);
+        let max_project_rows = max_project_rows.max(DFLASH2_BLOCK_SIZE);
+        let lm_head_buf = lm_head.buffer();
+        if !lm_head_buf.len().is_multiple_of(DFLASH2_HIDDEN_SIZE) {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "shared lm_head length {} is not divisible by hidden_size {DFLASH2_HIDDEN_SIZE}",
+                lm_head_buf.len()
+            )));
+        }
+        let vocab_size = lm_head_buf.len() / DFLASH2_HIDDEN_SIZE;
+        if vocab_size == 0 || vocab_size > DFLASH2_VOCAB_SIZE {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "invalid shared lm_head vocab_size {vocab_size}"
+            )));
+        }
+
+        let mut device_bytes = weights.device_bytes;
+        let blas_workspace = ctx.allocate::<u8>(DFLASH2_BLAS_WORKSPACE_BYTES)?;
+        device_bytes += blas_workspace.byte_len();
+
+        let ring_total_elems = slots.checked_mul(RING_SLOT_ELEMS).ok_or_else(|| {
+            ExecutorError::InvalidPackage("DFlash2 ring KV cache size overflow".to_owned())
+        })?;
+        let k_ring = ctx.allocate::<u16>(ring_total_elems)?;
+        let v_ring = ctx.allocate::<u16>(ring_total_elems)?;
+        device_bytes += k_ring.byte_len() + v_ring.byte_len();
+
+        // Projection scratch buffers.
+        let proj_features_scratch = ctx.allocate::<u16>(max_project_rows * TAPS_WIDTH)?;
+        let proj_hidden = ctx.allocate::<u16>(max_project_rows * DFLASH2_HIDDEN_SIZE)?;
+        let proj_normed = ctx.allocate::<u16>(max_project_rows * DFLASH2_HIDDEN_SIZE)?;
+        let proj_kv = ctx.allocate::<u16>(max_project_rows * KV_DIM)?;
+        let proj_slots_dev = ctx.allocate::<u32>(max_project_rows)?;
+        let proj_positions_dev = ctx.allocate::<u32>(max_project_rows)?;
+        let proj_slots_host = ctx.allocate_pinned::<u32>(max_project_rows)?;
+        let proj_positions_host = ctx.allocate_pinned::<u32>(max_project_rows)?;
+        device_bytes += proj_features_scratch.byte_len()
+            + proj_hidden.byte_len()
+            + proj_normed.byte_len()
+            + proj_kv.byte_len()
+            + proj_slots_dev.byte_len()
+            + proj_positions_dev.byte_len();
+
+        // Draft-block scratch buffers.
+        let max_blk_rows = max_batch * DFLASH2_BLOCK_SIZE;
+        let max_step_rows = max_batch * DFLASH2_STEPS;
+        let topk_chunk_rows = max_step_rows.min(MAX_TOPK_CHUNK_ROWS);
+
+        let res_buf = ctx.allocate::<u16>(max_blk_rows * DFLASH2_HIDDEN_SIZE)?;
+        let x_buf = ctx.allocate::<u16>(max_blk_rows * DFLASH2_HIDDEN_SIZE)?;
+        let x_conv_buf = ctx.allocate::<u16>(max_blk_rows * DFLASH2_HIDDEN_SIZE)?;
+        let conv_coef_buf = ctx.allocate::<u16>(max_blk_rows * CONV_COEF_DIM)?;
+        let qkv_buf = ctx.allocate::<u16>(max_blk_rows * QKV_DIM)?;
+        let partial_elems = max_blk_rows
+            * DFLASH2_NUM_Q_HEADS
+            * (DFLASH2_MAX_SPLITS as usize)
+            * DFLASH2_HEAD_DIM;
+        let partial_lse_elems = max_blk_rows * DFLASH2_NUM_Q_HEADS * (DFLASH2_MAX_SPLITS as usize);
+        let partial_out_buf = ctx.allocate::<f32>(partial_elems)?;
+        let partial_lse_buf = ctx.allocate::<f32>(partial_lse_elems)?;
+        let attn_out_buf = ctx.allocate::<u16>(max_blk_rows * DFLASH2_HIDDEN_SIZE)?;
+        let proj_out_buf = ctx.allocate::<u16>(max_blk_rows * DFLASH2_HIDDEN_SIZE)?;
+        let gate_up_buf = ctx.allocate::<u16>(max_blk_rows * (2 * DFLASH2_INTERMEDIATE_SIZE))?;
+        let mlp_act_buf = ctx.allocate::<u16>(max_blk_rows * DFLASH2_INTERMEDIATE_SIZE)?;
+        let hid_steps_buf = ctx.allocate::<u16>(max_step_rows * DFLASH2_HIDDEN_SIZE)?;
+        let hp_buf = ctx.allocate::<u16>(max_step_rows * DFLASH2_SELECTOR_RANK)?;
+        let logits_buf = ctx.allocate::<u16>(topk_chunk_rows * vocab_size)?;
+        let raw_topk_vals = ctx.allocate::<f32>(topk_chunk_rows * TOP_K_MAX)?;
+        let raw_topk_ids = ctx.allocate::<i32>(topk_chunk_rows * TOP_K_MAX)?;
+        let raw_topk_argmax = ctx.allocate::<i32>(topk_chunk_rows)?;
+        let cand_ids_dev = ctx.allocate::<i32>(max_step_rows * DFLASH2_SELECTOR_TOP_K)?;
+        let unary_vals_dev = ctx.allocate::<f32>(max_step_rows * DFLASH2_SELECTOR_TOP_K)?;
+
+        device_bytes += res_buf.byte_len()
+            + x_buf.byte_len()
+            + x_conv_buf.byte_len()
+            + conv_coef_buf.byte_len()
+            + qkv_buf.byte_len()
+            + partial_out_buf.byte_len()
+            + partial_lse_buf.byte_len()
+            + attn_out_buf.byte_len()
+            + proj_out_buf.byte_len()
+            + gate_up_buf.byte_len()
+            + mlp_act_buf.byte_len()
+            + hid_steps_buf.byte_len()
+            + hp_buf.byte_len()
+            + logits_buf.byte_len()
+            + raw_topk_vals.byte_len()
+            + raw_topk_ids.byte_len()
+            + raw_topk_argmax.byte_len()
+            + cand_ids_dev.byte_len()
+            + unary_vals_dev.byte_len();
+
+        let slots_dev = ctx.allocate::<u32>(max_batch)?;
+        let anchors_dev = ctx.allocate::<u32>(max_batch)?;
+        let anchor_positions_dev = ctx.allocate::<u32>(max_batch)?;
+        let ctx_lens_dev = ctx.allocate::<u32>(max_batch)?;
+        let block_positions_dev = ctx.allocate::<u32>(max_blk_rows)?;
+        let temperatures_dev = ctx.allocate::<f32>(max_batch)?;
+        let greedy_mask_staging = match kernels.greedy_mask_abi() {
+            GreedyMaskAbi::U8 => GreedyMaskStaging::U8 {
+                dev: ctx.allocate::<u8>(max_batch)?,
+                host: ctx.allocate_pinned::<u8>(max_batch)?,
+            },
+            GreedyMaskAbi::U32 => GreedyMaskStaging::U32 {
+                dev: ctx.allocate::<u32>(max_batch)?,
+                host: ctx.allocate_pinned::<u32>(max_batch)?,
+            },
+        };
+        let uniforms_staging = match kernels.uniforms_abi() {
+            UniformsAbi::F32 => UniformsStaging::F32 {
+                dev: ctx.allocate::<f32>(max_step_rows)?,
+                host: ctx.allocate_pinned::<f32>(max_step_rows)?,
+            },
+            UniformsAbi::F64 => UniformsStaging::F64 {
+                dev: ctx.allocate::<f64>(max_step_rows)?,
+                host: ctx.allocate_pinned::<f64>(max_step_rows)?,
+            },
+        };
+        let draft_tokens_out_dev = ctx.allocate::<u32>(max_step_rows)?;
+        let q_rows_out_dev = ctx.allocate::<f32>(max_step_rows * DFLASH2_SELECTOR_TOP_K)?;
+
+        device_bytes += slots_dev.byte_len()
+            + anchors_dev.byte_len()
+            + anchor_positions_dev.byte_len()
+            + ctx_lens_dev.byte_len()
+            + block_positions_dev.byte_len()
+            + temperatures_dev.byte_len()
+            + draft_tokens_out_dev.byte_len()
+            + q_rows_out_dev.byte_len();
+
+        let slots_host = ctx.allocate_pinned::<u32>(max_batch)?;
+        let anchors_host = ctx.allocate_pinned::<u32>(max_batch)?;
+        let anchor_positions_host = ctx.allocate_pinned::<u32>(max_batch)?;
+        let ctx_lens_host = ctx.allocate_pinned::<u32>(max_batch)?;
+        let block_positions_host = ctx.allocate_pinned::<u32>(max_blk_rows)?;
+        let temperatures_host = ctx.allocate_pinned::<f32>(max_batch)?;
+        let draft_tokens_host = ctx.allocate_pinned::<u32>(max_step_rows)?;
+        let q_rows_host = ctx.allocate_pinned::<f32>(max_step_rows * DFLASH2_SELECTOR_TOP_K)?;
+        let cand_ids_host = ctx.allocate_pinned::<i32>(max_step_rows * DFLASH2_SELECTOR_TOP_K)?;
+
+        Ok(Self {
+            stream,
+            draft_graphs: HashMap::new(),
+            draft_eager_only: HashSet::new(),
+            blas,
+            blas_workspace,
+            small_gemm,
+            topk,
+            kernels,
+            weights,
+            lm_head,
+            k_ring,
+            v_ring,
+            slot_ctx_lens: vec![0; slots],
+            slots,
+            max_batch,
+            max_project_rows,
+            vocab_size,
+            cuda_graph,
+            proj_features_scratch,
+            proj_hidden,
+            proj_normed,
+            proj_kv,
+            proj_slots_dev,
+            proj_positions_dev,
+            proj_slots_host,
+            proj_positions_host,
+            res_buf,
+            x_buf,
+            x_conv_buf,
+            conv_coef_buf,
+            qkv_buf,
+            partial_out_buf,
+            partial_lse_buf,
+            attn_out_buf,
+            proj_out_buf,
+            gate_up_buf,
+            mlp_act_buf,
+            hid_steps_buf,
+            hp_buf,
+            logits_buf,
+            raw_topk_vals,
+            raw_topk_ids,
+            raw_topk_argmax,
+            cand_ids_dev,
+            unary_vals_dev,
+            slots_dev,
+            anchors_dev,
+            anchor_positions_dev,
+            ctx_lens_dev,
+            block_positions_dev,
+            temperatures_dev,
+            greedy_mask_staging,
+            uniforms_staging,
+            draft_tokens_out_dev,
+            q_rows_out_dev,
+            slots_host,
+            anchors_host,
+            anchor_positions_host,
+            ctx_lens_host,
+            block_positions_host,
+            temperatures_host,
+            draft_tokens_host,
+            q_rows_host,
+            cand_ids_host,
+            graph_replays: 0,
+            eager_drafts: 0,
+            small_gemm_launches: Cell::new(0),
+            blas_gemm_launches: Cell::new(0),
+            device_bytes,
+        })
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.slots
+    }
+
+    pub fn slot_ctx_len(&self, slot: usize) -> Result<usize, ExecutorError> {
+        self.slot_ctx_lens
+            .get(slot)
+            .copied()
+            .ok_or_else(|| ExecutorError::InvalidBatch(format!("DFlash2 slot {slot} out of range")))
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.device_bytes
+    }
+
+    pub fn graph_bucket_count(&self) -> usize {
+        self.draft_graphs.len()
+    }
+
+    pub fn graph_replays(&self) -> u64 {
+        self.graph_replays
+    }
+
+    pub fn eager_drafts(&self) -> u64 {
+        self.eager_drafts
+    }
+
+    pub fn small_gemm_launches(&self) -> u64 {
+        self.small_gemm_launches.get()
+    }
+
+    pub fn blas_gemm_launches(&self) -> u64 {
+        self.blas_gemm_launches.get()
+    }
+
+    pub fn cuda_graph_enabled(&self) -> bool {
+        self.cuda_graph
+    }
+
+    pub fn mask_token_id(&self) -> u32 {
+        self.weights.config.mask_token_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_output_addresses(&self) -> (u64, u64, u64) {
+        (
+            self.draft_tokens_out_dev.address(),
+            self.q_rows_out_dev.address(),
+            self.cand_ids_dev.address(),
+        )
+    }
+
+    /// Selects the split-K count in `1..=16` for `dflash2_attn_causal_swa_split_cuda`.
+    pub fn select_attn_splits(batch: usize, max_ctx_len: usize) -> u32 {
+        let eff_ctx = max_ctx_len.min(DFLASH2_SLIDING_WINDOW);
+        if eff_ctx <= 128 {
+            1
+        } else if eff_ctx <= 512 {
+            if batch <= 1 { 4 } else { 2 }
+        } else if eff_ctx <= 1024 {
+            if batch <= 1 {
+                8
+            } else if batch <= 4 {
+                4
+            } else {
+                2
+            }
+        } else if batch <= 1 {
+            DFLASH2_MAX_SPLITS
+        } else if batch <= 4 {
+            8
+        } else if batch <= 8 {
+            4
+        } else {
+            2
+        }
+    }
+
+    /// Copies the sliding-window ring KV prefix from `src` to `dst` on GPU 0 (D2D, zero PCIe).
+    pub fn fork_slot(
+        &mut self,
+        src: usize,
+        dst: usize,
+        prefix_len: usize,
+    ) -> Result<(), ExecutorError> {
+        if src >= self.slots || dst >= self.slots {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "DFlash2 fork_slot({src} -> {dst}) out of range 0..{}",
+                self.slots
+            )));
+        }
+        if prefix_len > self.slot_ctx_lens[src] {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "DFlash2 fork_slot prefix_len {prefix_len} exceeds src ctx_len {}",
+                self.slot_ctx_lens[src]
+            )));
+        }
+        if src != dst && prefix_len > 0 {
+            let src_base = src * RING_SLOT_ELEMS;
+            let dst_base = dst * RING_SLOT_ELEMS;
+            if prefix_len >= DFLASH2_SLIDING_WINDOW {
+                self.stream.copy_device_range(
+                    &self.k_ring,
+                    src_base,
+                    &self.k_ring,
+                    dst_base,
+                    RING_SLOT_ELEMS,
+                )?;
+                self.stream.copy_device_range(
+                    &self.v_ring,
+                    src_base,
+                    &self.v_ring,
+                    dst_base,
+                    RING_SLOT_ELEMS,
+                )?;
+            } else {
+                let row_elems = prefix_len * DFLASH2_NUM_KV_HEADS * DFLASH2_HEAD_DIM;
+                self.stream.copy_device_strided(
+                    &self.k_ring,
+                    src_base,
+                    RING_LAYER_ELEMS,
+                    &self.k_ring,
+                    dst_base,
+                    RING_LAYER_ELEMS,
+                    row_elems,
+                    DFLASH2_NUM_LAYERS,
+                )?;
+                self.stream.copy_device_strided(
+                    &self.v_ring,
+                    src_base,
+                    RING_LAYER_ELEMS,
+                    &self.v_ring,
+                    dst_base,
+                    RING_LAYER_ELEMS,
+                    row_elems,
+                    DFLASH2_NUM_LAYERS,
+                )?;
+            }
+            self.stream.synchronize()?;
+        }
+        self.slot_ctx_lens[dst] = prefix_len;
+        Ok(())
+    }
+
+    /// Releases a slot and resets its ring context length to 0.
+    pub fn release_slot(&mut self, slot: usize) -> Result<(), ExecutorError> {
+        if slot >= self.slots {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "DFlash2 release_slot({slot}) out of range 0..{}",
+                self.slots
+            )));
+        }
+        self.slot_ctx_lens[slot] = 0;
+        Ok(())
+    }
+
+    /// Rewinds a slot's logical ring context length to `new_len <= current_len`.
+    pub fn rewind_slot(&mut self, slot: usize, new_len: usize) -> Result<(), ExecutorError> {
+        if slot >= self.slots {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "DFlash2 rewind_slot({slot}) out of range 0..{}",
+                self.slots
+            )));
+        }
+        if new_len > self.slot_ctx_lens[slot] {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "DFlash2 rewind_slot new_len {new_len} exceeds current ctx_len {}",
+                self.slot_ctx_lens[slot]
+            )));
+        }
+        self.slot_ctx_lens[slot] = new_len;
+        Ok(())
+    }
+
+    /// Projects `N` committed target hidden tap rows (`[N, 5*2048]`) on GPU 0 into
+    /// DFlash2's per-slot sliding-window ring KV caches, updating `slot_ctx_lens`.
+    ///
+    /// `row_ranges` lists `(first_tap_row, count)` segments inside `taps_buf` whose
+    /// total row count equals `slots.len() == positions.len()`. When `row_ranges`
+    /// is a single contiguous segment (all `B = 1` steps and all batched prefill steps),
+    /// projection reads `taps_buf` zero-copy with no intermediate D2D gather.
+    pub fn project_committed_rows(
+        &mut self,
+        taps_buf: &DeviceBuffer<'ctx, u16>,
+        row_ranges: &[(usize, usize)],
+        slots: &[u32],
+        positions: &[u32],
+    ) -> Result<(), ExecutorError> {
+        let total_rows = slots.len();
+        if total_rows != positions.len() {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "project_committed_rows slots len {} != positions len {}",
+                slots.len(),
+                positions.len()
+            )));
+        }
+        let range_total: usize = row_ranges.iter().map(|&(_, count)| count).sum();
+        if range_total != total_rows {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "project_committed_rows row_ranges sum {range_total} != slots len {total_rows}"
+            )));
+        }
+        if total_rows == 0 {
+            return Ok(());
+        }
+        for &slot in slots {
+            if (slot as usize) >= self.slots {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "project_committed_rows slot {slot} out of range 0..{}",
+                    self.slots
+                )));
+            }
+        }
+        let taps_max_rows = taps_buf.len() / TAPS_WIDTH;
+        for &(first, count) in row_ranges {
+            if first.checked_add(count).is_none_or(|end| end > taps_max_rows) {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "project_committed_rows tap range {first}..{} exceeds taps_buf rows {taps_max_rows}",
+                    first.saturating_add(count)
+                )));
+            }
+        }
+
+        // Flatten ranges into per-row source indices only if we have multiple non-contiguous ranges.
+        let single_contiguous = row_ranges.len() == 1;
+        let single_first_row = if single_contiguous {
+            row_ranges[0].0
+        } else {
+            0
+        };
+        let mut flat_src_rows = Vec::new();
+        if !single_contiguous {
+            flat_src_rows.reserve(total_rows);
+            for &(first, count) in row_ranges {
+                for r in 0..count {
+                    flat_src_rows.push(first + r);
+                }
+            }
+        }
+
+        let mut offset = 0usize;
+        while offset < total_rows {
+            let chunk = (total_rows - offset).min(self.max_project_rows);
+            let chunk_u32 = chunk as u32;
+
+            // Stage slot & position arrays for this chunk.
+            self.proj_slots_host.as_mut_slice()?[..chunk]
+                .copy_from_slice(&slots[offset..offset + chunk]);
+            self.proj_positions_host.as_mut_slice()?[..chunk]
+                .copy_from_slice(&positions[offset..offset + chunk]);
+            self.stream.copy_from_host_prefix_async(
+                &self.proj_slots_host,
+                &self.proj_slots_dev,
+                chunk,
+            )?;
+            self.stream.copy_from_host_prefix_async(
+                &self.proj_positions_host,
+                &self.proj_positions_dev,
+                chunk,
+            )?;
+
+            // Run fc: [chunk, 10240] @ fc [2048, 10240]^T -> proj_hidden [chunk, 2048].
+            if single_contiguous {
+                let src_row_start = single_first_row + offset;
+                let src_elem_offset = src_row_start * TAPS_WIDTH;
+                if src_elem_offset == 0 {
+                    self.run_dense_gemm(
+                        taps_buf,
+                        &self.weights.fc,
+                        &self.proj_hidden,
+                        chunk_u32,
+                        DFLASH2_HIDDEN_SIZE as u32,
+                        TAPS_WIDTH as u32,
+                    )?;
+                } else {
+                    self.blas.gemm_bf16_with_offsets(
+                        &self.stream,
+                        &self.blas_workspace,
+                        taps_buf,
+                        &self.weights.fc,
+                        &self.proj_hidden,
+                        [src_elem_offset, 0],
+                        chunk_u32,
+                        DFLASH2_HIDDEN_SIZE as u32,
+                        TAPS_WIDTH as u32,
+                    )?;
+                    self.blas_gemm_launches
+                        .set(self.blas_gemm_launches.get() + 1);
+                }
+            } else {
+                // Coalesce contiguous runs from `flat_src_rows[offset..offset+chunk]` via D2D copy.
+                let slice = &flat_src_rows[offset..offset + chunk];
+                let mut i = 0usize;
+                while i < slice.len() {
+                    let run_start_src = slice[i];
+                    let mut run_len = 1usize;
+                    while i + run_len < slice.len()
+                        && slice[i + run_len] == run_start_src + run_len
+                    {
+                        run_len += 1;
+                    }
+                    self.stream.copy_device_range(
+                        taps_buf,
+                        run_start_src * TAPS_WIDTH,
+                        &self.proj_features_scratch,
+                        i * TAPS_WIDTH,
+                        run_len * TAPS_WIDTH,
+                    )?;
+                    i += run_len;
+                }
+                self.run_dense_gemm(
+                    &self.proj_features_scratch,
+                    &self.weights.fc,
+                    &self.proj_hidden,
+                    chunk_u32,
+                    DFLASH2_HIDDEN_SIZE as u32,
+                    TAPS_WIDTH as u32,
+                )?;
+            }
+
+            // RMSNorm after fc.
+            self.stream.launch(
+                self.kernels.function(K_RMSNORM),
+                self.kernels.launch_config(K_RMSNORM, [chunk_u32, 1, 1]),
+                &[
+                    self.proj_hidden.as_arg(),
+                    self.weights.hidden_norm.as_arg(),
+                    self.proj_normed.as_arg(),
+                    chunk_u32.into(),
+                ],
+            )?;
+
+            // 5 layers × (kv_proj GEMM + k_norm_rope_ring_write).
+            for layer_idx in 0..DFLASH2_NUM_LAYERS {
+                self.run_dense_gemm(
+                    &self.proj_normed,
+                    &self.weights.layers[layer_idx].kv_proj,
+                    &self.proj_kv,
+                    chunk_u32,
+                    KV_DIM as u32,
+                    DFLASH2_HIDDEN_SIZE as u32,
+                )?;
+                self.stream.launch(
+                    self.kernels.function(K_K_NORM_ROPE_RING_WRITE),
+                    self.kernels
+                        .launch_config(K_K_NORM_ROPE_RING_WRITE, [chunk_u32, 1, 1]),
+                    &[
+                        self.proj_kv.as_arg(),
+                        self.weights.layers[layer_idx].k_norm.as_arg(),
+                        self.proj_slots_dev.as_arg(),
+                        self.proj_positions_dev.as_arg(),
+                        self.k_ring.as_arg(),
+                        self.v_ring.as_arg(),
+                        (layer_idx as u32).into(),
+                        (DFLASH2_NUM_LAYERS as u32).into(),
+                        chunk_u32.into(),
+                    ],
+                )?;
+            }
+
+            self.stream.synchronize()?;
+            offset += chunk;
+        }
+
+        for (&slot, &pos) in slots.iter().zip(positions.iter()) {
+            let s = slot as usize;
+            let next_len = (pos as usize).saturating_add(1);
+            if next_len > self.slot_ctx_lens[s] {
+                self.slot_ctx_lens[s] = next_len;
+            }
+        }
+        Ok(())
+    }
+
+    /// Convenience wrapper for projecting a single contiguous slice of committed tap rows.
+    pub fn project_contiguous_rows(
+        &mut self,
+        taps_buf: &DeviceBuffer<'ctx, u16>,
+        first_tap_row: usize,
+        slots: &[u32],
+        positions: &[u32],
+    ) -> Result<(), ExecutorError> {
+        self.project_committed_rows(taps_buf, &[(first_tap_row, slots.len())], slots, positions)
+    }
+
+    /// Runs the 5-layer causal sliding-window DFlash2 draft block + shared `lm_head`
+    /// top-16 + `dflash2_selector_walk_cuda` on GPU 0 (with per-`(batch, splits)` CUDA
+    /// Graph replay), returning `(draft_tokens, q_rows)`.
+    #[allow(clippy::type_complexity)]
+    pub fn draft_block(
+        &mut self,
+        slots: &[u32],
+        anchors: &[u32],
+        anchor_positions: &[u32],
+        greedy_mask: &[bool],
+        temperatures: &[f32],
+        uniforms: &[[f64; DFLASH2_STEPS]],
+    ) -> Result<
+        (
+            Vec<[u32; DFLASH2_STEPS]>,
+            Vec<[[f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]>,
+        ),
+        ExecutorError,
+    > {
+        let out = self.draft_block_with_candidates(
+            slots,
+            anchors,
+            anchor_positions,
+            greedy_mask,
+            temperatures,
+            uniforms,
+        )?;
+        Ok((out.draft_tokens, out.q_rows))
+    }
+
+    /// Same as [`Self::draft_block`], additionally returning the top-16 `cand_ids` per
+    /// step so callers can build exact lossless `sample::Proposal` distributions.
+    pub fn draft_block_with_candidates(
+        &mut self,
+        slots: &[u32],
+        anchors: &[u32],
+        anchor_positions: &[u32],
+        greedy_mask: &[bool],
+        temperatures: &[f32],
+        uniforms: &[[f64; DFLASH2_STEPS]],
+    ) -> Result<DFlash2DraftOutput, ExecutorError> {
+        let batch = slots.len();
+        if batch == 0 || batch > self.max_batch {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "DFlash2 draft_block batch {batch} outside 1..={}",
+                self.max_batch
+            )));
+        }
+        if anchors.len() != batch
+            || anchor_positions.len() != batch
+            || greedy_mask.len() != batch
+            || temperatures.len() != batch
+            || uniforms.len() != batch
+        {
+            return Err(ExecutorError::InvalidBatch(
+                "DFlash2 draft_block input slice lengths must all equal batch".to_owned(),
+            ));
+        }
+
+        let mut max_ctx_len = 0usize;
+        {
+            let slots_h = self.slots_host.as_mut_slice()?;
+            let anchors_h = self.anchors_host.as_mut_slice()?;
+            let anchor_pos_h = self.anchor_positions_host.as_mut_slice()?;
+            let ctx_lens_h = self.ctx_lens_host.as_mut_slice()?;
+            let blk_pos_h = self.block_positions_host.as_mut_slice()?;
+            let temps_h = self.temperatures_host.as_mut_slice()?;
+            for b in 0..batch {
+                let slot = slots[b] as usize;
+                if slot >= self.slots {
+                    return Err(ExecutorError::InvalidBatch(format!(
+                        "DFlash2 draft_block slot {slot} out of range 0..{}",
+                        self.slots
+                    )));
+                }
+                let ctx_len = self.slot_ctx_lens[slot];
+                max_ctx_len = max_ctx_len.max(ctx_len);
+                slots_h[b] = slots[b];
+                anchors_h[b] = anchors[b];
+                anchor_pos_h[b] = anchor_positions[b];
+                ctx_lens_h[b] = ctx_len as u32;
+                temps_h[b] = temperatures[b];
+                for s in 0..DFLASH2_BLOCK_SIZE {
+                    blk_pos_h[b * DFLASH2_BLOCK_SIZE + s] =
+                        anchor_positions[b].saturating_add(s as u32);
+                }
+            }
+        }
+        match &mut self.greedy_mask_staging {
+            GreedyMaskStaging::U8 { host, .. } => {
+                let h = host.as_mut_slice()?;
+                for b in 0..batch {
+                    h[b] = u8::from(greedy_mask[b]);
+                }
+            }
+            GreedyMaskStaging::U32 { host, .. } => {
+                let h = host.as_mut_slice()?;
+                for b in 0..batch {
+                    h[b] = u32::from(greedy_mask[b]);
+                }
+            }
+        }
+        match &mut self.uniforms_staging {
+            UniformsStaging::F32 { host, .. } => {
+                let h = host.as_mut_slice()?;
+                for b in 0..batch {
+                    for s in 0..DFLASH2_STEPS {
+                        h[b * DFLASH2_STEPS + s] = uniforms[b][s] as f32;
+                    }
+                }
+            }
+            UniformsStaging::F64 { host, .. } => {
+                let h = host.as_mut_slice()?;
+                for b in 0..batch {
+                    for s in 0..DFLASH2_STEPS {
+                        h[b * DFLASH2_STEPS + s] = uniforms[b][s];
+                    }
+                }
+            }
+        }
+
+        let blk_rows = batch * DFLASH2_BLOCK_SIZE;
+        let step_rows = batch * DFLASH2_STEPS;
+
+        // Async H2D into fixed-address device buffers (safe before graph replay).
+        self.stream
+            .copy_from_host_prefix_async(&self.slots_host, &self.slots_dev, batch)?;
+        self.stream
+            .copy_from_host_prefix_async(&self.anchors_host, &self.anchors_dev, batch)?;
+        self.stream.copy_from_host_prefix_async(
+            &self.anchor_positions_host,
+            &self.anchor_positions_dev,
+            batch,
+        )?;
+        self.stream
+            .copy_from_host_prefix_async(&self.ctx_lens_host, &self.ctx_lens_dev, batch)?;
+        self.stream.copy_from_host_prefix_async(
+            &self.block_positions_host,
+            &self.block_positions_dev,
+            blk_rows,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.temperatures_host,
+            &self.temperatures_dev,
+            batch,
+        )?;
+        match &self.greedy_mask_staging {
+            GreedyMaskStaging::U8 { dev, host } => {
+                self.stream.copy_from_host_prefix_async(host, dev, batch)?;
+            }
+            GreedyMaskStaging::U32 { dev, host } => {
+                self.stream.copy_from_host_prefix_async(host, dev, batch)?;
+            }
+        }
+        match &self.uniforms_staging {
+            UniformsStaging::F32 { dev, host } => {
+                self.stream
+                    .copy_from_host_prefix_async(host, dev, step_rows)?;
+            }
+            UniformsStaging::F64 { dev, host } => {
+                self.stream
+                    .copy_from_host_prefix_async(host, dev, step_rows)?;
+            }
+        }
+
+        let splits = Self::select_attn_splits(batch, max_ctx_len);
+        let key = (batch, splits);
+        if self.cuda_graph && !self.draft_eager_only.contains(&key) {
+            if !self.draft_graphs.contains_key(&key) {
+                self.preplan_draft_block(batch)?;
+                match self.capture_draft_block(batch, splits) {
+                    Ok(exec) => {
+                        self.draft_graphs.insert(key, exec);
+                    }
+                    Err(_) => {
+                        self.draft_eager_only.insert(key);
+                    }
+                }
+            }
+            if let Some(exec) = self.draft_graphs.get(&key) {
+                self.stream.launch_graph(exec)?;
+                self.graph_replays += 1;
+            } else {
+                self.launch_draft_block_body(batch, splits)?;
+                self.eager_drafts += 1;
+            }
+        } else {
+            self.launch_draft_block_body(batch, splits)?;
+            self.eager_drafts += 1;
+        }
+
+        // Single coalesced D2H readback of draft tokens, proposal q_rows, and top-16 cand_ids.
+        self.stream.copy_to_host_range_len_async(
+            &self.draft_tokens_out_dev,
+            0,
+            &self.draft_tokens_host,
+            step_rows,
+        )?;
+        self.stream.copy_to_host_range_len_async(
+            &self.q_rows_out_dev,
+            0,
+            &self.q_rows_host,
+            step_rows * DFLASH2_SELECTOR_TOP_K,
+        )?;
+        self.stream.copy_to_host_range_len_async(
+            &self.cand_ids_dev,
+            0,
+            &self.cand_ids_host,
+            step_rows * DFLASH2_SELECTOR_TOP_K,
+        )?;
+        self.stream.synchronize()?;
+
+        let tokens_slice = self.draft_tokens_host.as_slice()?;
+        let q_slice = self.q_rows_host.as_slice()?;
+        let cand_slice = self.cand_ids_host.as_slice()?;
+
+        let mut draft_tokens = Vec::with_capacity(batch);
+        let mut q_rows = Vec::with_capacity(batch);
+        let mut cand_ids = Vec::with_capacity(batch);
+        for b in 0..batch {
+            let mut toks = [0u32; DFLASH2_STEPS];
+            let mut qs = [[0.0f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS];
+            let mut cands = [[0u32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS];
+            for s in 0..DFLASH2_STEPS {
+                let step_idx = b * DFLASH2_STEPS + s;
+                toks[s] = tokens_slice[step_idx];
+                let base = step_idx * DFLASH2_SELECTOR_TOP_K;
+                qs[s].copy_from_slice(&q_slice[base..base + DFLASH2_SELECTOR_TOP_K]);
+                for k in 0..DFLASH2_SELECTOR_TOP_K {
+                    cands[s][k] = cand_slice[base + k] as u32;
+                }
+            }
+            draft_tokens.push(toks);
+            q_rows.push(qs);
+            cand_ids.push(cands);
+        }
+
+        Ok(DFlash2DraftOutput {
+            draft_tokens,
+            q_rows,
+            cand_ids,
+        })
+    }
+
+    fn preplan_draft_block(&self, batch: usize) -> Result<(), ExecutorError> {
+        let ws = self.blas_workspace.byte_len();
+        let m_blk = (batch * DFLASH2_BLOCK_SIZE) as u32;
+        let m_steps = (batch * DFLASH2_STEPS) as u32;
+        let h = DFLASH2_HIDDEN_SIZE as u32;
+        let inter = DFLASH2_INTERMEDIATE_SIZE as u32;
+
+        // Preplan every BF16 cuBLASLt shape that may execute during capture.
+        let use_small = self.small_gemm.is_some();
+        let maybe_preplan = |m: u32, n: u32, k: u32| -> Result<(), ExecutorError> {
+            let handled_by_small = use_small
+                && m <= TC_M8_MAX_M
+                && n <= SMALL_GEMM_MAX_N
+                && self
+                    .small_gemm
+                    .as_ref()
+                    .is_some_and(|sg| sg.select(m, n, k).is_some());
+            if !handled_by_small {
+                self.blas.preplan_bf16(ws, m, n, k)?;
+            }
+            Ok(())
+        };
+
+        maybe_preplan(m_blk, CONV_COEF_DIM as u32, h)?;
+        maybe_preplan(m_blk, QKV_DIM as u32, h)?;
+        maybe_preplan(m_blk, h, h)?;
+        maybe_preplan(m_blk, 2 * inter, h)?;
+        maybe_preplan(m_blk, h, inter)?;
+        maybe_preplan(m_steps, DFLASH2_SELECTOR_RANK as u32, h)?;
+
+        // lm_head always runs on cuBLASLt in chunks <= MAX_TOPK_CHUNK_ROWS.
+        let mut remaining = m_steps as usize;
+        while remaining > 0 {
+            let chunk = remaining.min(MAX_TOPK_CHUNK_ROWS);
+            self.blas
+                .preplan_bf16(ws, chunk as u32, self.vocab_size as u32, h)?;
+            remaining -= chunk;
+        }
+        Ok(())
+    }
+
+    fn capture_draft_block(
+        &self,
+        batch: usize,
+        splits: u32,
+    ) -> Result<GraphExec<'ctx>, ExecutorError> {
+        self.stream.begin_capture(CaptureMode::ThreadLocal)?;
+        let body_res = self.launch_draft_block_body(batch, splits);
+        let graph_res = self.stream.end_capture();
+        body_res?;
+        let graph = graph_res?;
+        Ok(graph.instantiate()?)
+    }
+
+    fn run_dense_gemm(
+        &self,
+        input: &DeviceBuffer<'ctx, u16>,
+        weight: &DeviceBuffer<'ctx, u16>,
+        output: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<(), ExecutorError> {
+        if m <= TC_M8_MAX_M
+            && n <= SMALL_GEMM_MAX_N
+            && let Some(sg) = &self.small_gemm
+            && let Some(tile) = sg.select(m, n, k)
+        {
+            sg.launch(&self.stream, tile, input, weight, output, m, n, k, n)?;
+            self.small_gemm_launches
+                .set(self.small_gemm_launches.get() + 1);
+            return Ok(());
+        }
+        self.blas
+            .gemm_bf16(&self.stream, &self.blas_workspace, input, weight, output, m, n, k)?;
+        self.blas_gemm_launches
+            .set(self.blas_gemm_launches.get() + 1);
+        Ok(())
+    }
+
+    fn launch_draft_block_body(&self, batch: usize, splits: u32) -> Result<(), ExecutorError> {
+        let b = batch as u32;
+        let m_blk = (batch * DFLASH2_BLOCK_SIZE) as u32;
+        let m_steps = (batch * DFLASH2_STEPS) as u32;
+        let h = DFLASH2_HIDDEN_SIZE as u32;
+        let inter = DFLASH2_INTERMEDIATE_SIZE as u32;
+
+        // 1. Embed [anchor, MASK x 7] on GPU 0.
+        self.stream.launch(
+            self.kernels.function(K_EMBED_BLOCK),
+            self.kernels.launch_config(K_EMBED_BLOCK, [b, 8, 1]),
+            &[
+                self.weights.embed_tokens.as_arg(),
+                self.anchors_dev.as_arg(),
+                self.res_buf.as_arg(),
+                self.weights.config.mask_token_id.into(),
+                b.into(),
+            ],
+        )?;
+
+        // 2. Layer 0 input_layernorm (initial h = 0).
+        self.stream.launch(
+            self.kernels.function(K_RMSNORM),
+            self.kernels.launch_config(K_RMSNORM, [m_blk, 1, 1]),
+            &[
+                self.res_buf.as_arg(),
+                self.weights.layers[0].input_layernorm.as_arg(),
+                self.x_buf.as_arg(),
+                m_blk.into(),
+            ],
+        )?;
+
+        // 3. Five causal sliding-window GQA + grouped-conv + SwiGLU MLP layers.
+        for l in 0..DFLASH2_NUM_LAYERS {
+            // Attention grouped-conv coefficient projection + prepare.
+            self.run_dense_gemm(
+                &self.x_buf,
+                &self.weights.layers[l].attn_conv_proj,
+                &self.conv_coef_buf,
+                m_blk,
+                CONV_COEF_DIM as u32,
+                h,
+            )?;
+            self.stream.launch(
+                self.kernels.function(K_GCONV_PREPARE),
+                self.kernels.launch_config(K_GCONV_PREPARE, [b, 8, 1]),
+                &[
+                    self.x_buf.as_arg(),
+                    self.conv_coef_buf.as_arg(),
+                    self.weights.layers[l].attn_conv_base_side0.as_arg(),
+                    self.x_conv_buf.as_arg(),
+                    b.into(),
+                ],
+            )?;
+
+            // Fused QKV projection + in-place QK RMSNorm & NeoX RoPE.
+            self.run_dense_gemm(
+                &self.x_conv_buf,
+                &self.weights.layers[l].qkv_proj,
+                &self.qkv_buf,
+                m_blk,
+                QKV_DIM as u32,
+                h,
+            )?;
+            self.stream.launch(
+                self.kernels.function(K_QK_NORM_ROPE_BLOCK),
+                self.kernels
+                    .launch_config(K_QK_NORM_ROPE_BLOCK, [m_blk, 18, 1]),
+                &[
+                    self.qkv_buf.as_arg(),
+                    self.weights.layers[l].q_norm.as_arg(),
+                    self.weights.layers[l].k_norm.as_arg(),
+                    self.block_positions_dev.as_arg(),
+                    m_blk.into(),
+                ],
+            )?;
+
+            // Causal sliding-window GQA split-K + merge.
+            self.stream.launch(
+                self.kernels.function(K_ATTN_CAUSAL_SWA_SPLIT),
+                self.kernels
+                    .launch_config(K_ATTN_CAUSAL_SWA_SPLIT, [b * 2 * splits, 8, 1]),
+                &[
+                    self.qkv_buf.as_arg(),
+                    self.k_ring.as_arg(),
+                    self.v_ring.as_arg(),
+                    self.slots_dev.as_arg(),
+                    self.anchor_positions_dev.as_arg(),
+                    self.ctx_lens_dev.as_arg(),
+                    (l as u32).into(),
+                    (DFLASH2_NUM_LAYERS as u32).into(),
+                    splits.into(),
+                    self.partial_out_buf.as_arg(),
+                    self.partial_lse_buf.as_arg(),
+                    b.into(),
+                ],
+            )?;
+            self.stream.launch(
+                self.kernels.function(K_ATTN_CAUSAL_SWA_MERGE),
+                self.kernels
+                    .launch_config(K_ATTN_CAUSAL_SWA_MERGE, [b * 8, 16, 1]),
+                &[
+                    self.partial_out_buf.as_arg(),
+                    self.partial_lse_buf.as_arg(),
+                    self.attn_out_buf.as_arg(),
+                    splits.into(),
+                    b.into(),
+                ],
+            )?;
+
+            // O projection + fused attention gconv finish + residual add + post_attention_layernorm.
+            self.run_dense_gemm(
+                &self.attn_out_buf,
+                &self.weights.layers[l].o_proj,
+                &self.proj_out_buf,
+                m_blk,
+                h,
+                h,
+            )?;
+            self.stream.launch(
+                self.kernels.function(K_GCONV_FINISH_ADD_RMSNORM),
+                self.kernels
+                    .launch_config(K_GCONV_FINISH_ADD_RMSNORM, [b, 8, 1]),
+                &[
+                    self.proj_out_buf.as_arg(),
+                    self.conv_coef_buf.as_arg(),
+                    self.weights.layers[l].attn_conv_base_side1.as_arg(),
+                    self.res_buf.as_arg(),
+                    self.weights.layers[l].post_attention_layernorm.as_arg(),
+                    self.x_buf.as_arg(),
+                    b.into(),
+                ],
+            )?;
+
+            // MLP grouped-conv coefficient projection + prepare.
+            self.run_dense_gemm(
+                &self.x_buf,
+                &self.weights.layers[l].mlp_conv_proj,
+                &self.conv_coef_buf,
+                m_blk,
+                CONV_COEF_DIM as u32,
+                h,
+            )?;
+            self.stream.launch(
+                self.kernels.function(K_GCONV_PREPARE),
+                self.kernels.launch_config(K_GCONV_PREPARE, [b, 8, 1]),
+                &[
+                    self.x_buf.as_arg(),
+                    self.conv_coef_buf.as_arg(),
+                    self.weights.layers[l].mlp_conv_base_side0.as_arg(),
+                    self.x_conv_buf.as_arg(),
+                    b.into(),
+                ],
+            )?;
+
+            // Fused Gate+Up projection + SiLU*mul + Down projection.
+            self.run_dense_gemm(
+                &self.x_conv_buf,
+                &self.weights.layers[l].gate_up_proj,
+                &self.gate_up_buf,
+                m_blk,
+                2 * inter,
+                h,
+            )?;
+            self.stream.launch(
+                self.kernels.function(K_SILU_MUL),
+                self.kernels.launch_config(K_SILU_MUL, [m_blk, 3, 1]),
+                &[
+                    self.gate_up_buf.as_arg(),
+                    self.mlp_act_buf.as_arg(),
+                    m_blk.into(),
+                ],
+            )?;
+            self.run_dense_gemm(
+                &self.mlp_act_buf,
+                &self.weights.layers[l].down_proj,
+                &self.proj_out_buf,
+                m_blk,
+                h,
+                inter,
+            )?;
+
+            // Fused MLP gconv finish + residual add + next layer's input_layernorm (or final norm).
+            let next_norm_arg = if l + 1 < DFLASH2_NUM_LAYERS {
+                self.weights.layers[l + 1].input_layernorm.as_arg()
+            } else {
+                self.weights.norm.as_arg()
+            };
+            self.stream.launch(
+                self.kernels.function(K_GCONV_FINISH_ADD_RMSNORM),
+                self.kernels
+                    .launch_config(K_GCONV_FINISH_ADD_RMSNORM, [b, 8, 1]),
+                &[
+                    self.proj_out_buf.as_arg(),
+                    self.conv_coef_buf.as_arg(),
+                    self.weights.layers[l].mlp_conv_base_side1.as_arg(),
+                    self.res_buf.as_arg(),
+                    next_norm_arg,
+                    self.x_buf.as_arg(),
+                    b.into(),
+                ],
+            )?;
+        }
+
+        // 4. Compact mask-token hidden rows `x_buf[:, 1..8, :]` -> `hid_steps_buf [B*7, 2048]`.
+        self.stream.copy_device_strided(
+            &self.x_buf,
+            DFLASH2_HIDDEN_SIZE,
+            DFLASH2_BLOCK_SIZE * DFLASH2_HIDDEN_SIZE,
+            &self.hid_steps_buf,
+            0,
+            DFLASH2_STEPS * DFLASH2_HIDDEN_SIZE,
+            DFLASH2_STEPS * DFLASH2_HIDDEN_SIZE,
+            batch,
+        )?;
+
+        // 5. Selector hidden projection: [B*7, 2048] @ sel_proj [256, 2048]^T -> hp_buf [B*7, 256].
+        self.run_dense_gemm(
+            &self.hid_steps_buf,
+            &self.weights.sel_proj,
+            &self.hp_buf,
+            m_steps,
+            DFLASH2_SELECTOR_RANK as u32,
+            h,
+        )?;
+
+        // 6. Shared lm_head + Split-V TopkCudaBackend -> top-16 cand_ids & unary_vals.
+        let topk_splits = (self.vocab_size.div_ceil(4096) as u32)
+            .clamp(1, topk_cuda::MAX_SPLITS as u32);
+        let use_topk20 = self.topk.has_topk20();
+        let mut row_start = 0usize;
+        while row_start < m_steps as usize {
+            let chunk = (m_steps as usize - row_start).min(MAX_TOPK_CHUNK_ROWS);
+            let chunk_u32 = chunk as u32;
+            self.blas.gemm_bf16_with_offsets(
+                &self.stream,
+                &self.blas_workspace,
+                &self.hid_steps_buf,
+                self.lm_head.buffer(),
+                &self.logits_buf,
+                [row_start * DFLASH2_HIDDEN_SIZE, 0],
+                chunk_u32,
+                self.vocab_size as u32,
+                h,
+            )?;
+            self.blas_gemm_launches
+                .set(self.blas_gemm_launches.get() + 1);
+
+            let (split_fn, split_cfg, merge_fn, merge_cfg) = if use_topk20 {
+                (
+                    self.topk.split20_function().expect("topk20 split"),
+                    self.topk
+                        .split20_config(chunk_u32, topk_splits)
+                        .expect("topk20 split config"),
+                    self.topk.merge20_function().expect("topk20 merge"),
+                    self.topk
+                        .merge20_config(chunk_u32)
+                        .expect("topk20 merge config"),
+                )
+            } else {
+                (
+                    self.topk.split_function(),
+                    self.topk.split_config(chunk_u32, topk_splits),
+                    self.topk.merge_function(),
+                    self.topk.merge_config(chunk_u32),
+                )
+            };
+
+            self.stream.launch(
+                split_fn,
+                split_cfg,
+                &[
+                    self.logits_buf.as_arg(),
+                    self.topk.part_keys_buffer().as_arg(),
+                    self.topk.part_nan_buffer().as_arg(),
+                    (self.vocab_size as i32).into(),
+                ],
+            )?;
+            self.stream.launch(
+                merge_fn,
+                merge_cfg,
+                &[
+                    self.topk.part_keys_buffer().as_arg(),
+                    self.topk.part_nan_buffer().as_arg(),
+                    self.raw_topk_vals.as_arg(),
+                    self.raw_topk_ids.as_arg(),
+                    self.raw_topk_argmax.as_arg(),
+                    self.raw_topk_argmax.as_arg(), // unused dummy map when mapped == 0
+                    (topk_splits as i32).into(),
+                    (self.vocab_size as i32).into(),
+                    0_i32.into(),
+                ],
+            )?;
+
+            // Compact top-16 from TopkCudaBackend's stride-64 output rows into contiguous [B*7, 16].
+            self.stream.copy_device_strided(
+                &self.raw_topk_ids,
+                0,
+                TOP_K_MAX,
+                &self.cand_ids_dev,
+                row_start * DFLASH2_SELECTOR_TOP_K,
+                DFLASH2_SELECTOR_TOP_K,
+                DFLASH2_SELECTOR_TOP_K,
+                chunk,
+            )?;
+            self.stream.copy_device_strided(
+                &self.raw_topk_vals,
+                0,
+                TOP_K_MAX,
+                &self.unary_vals_dev,
+                row_start * DFLASH2_SELECTOR_TOP_K,
+                DFLASH2_SELECTOR_TOP_K,
+                DFLASH2_SELECTOR_TOP_K,
+                chunk,
+            )?;
+
+            row_start += chunk;
+        }
+
+        // 7. On-GPU transition-selector walk (greedy argmax or sampled walk + exact q_rows).
+        let uniforms_arg = match &self.uniforms_staging {
+            UniformsStaging::F32 { dev, .. } => dev.as_arg(),
+            UniformsStaging::F64 { dev, .. } => dev.as_arg(),
+        };
+        let greedy_arg = match &self.greedy_mask_staging {
+            GreedyMaskStaging::U8 { dev, .. } => dev.as_arg(),
+            GreedyMaskStaging::U32 { dev, .. } => dev.as_arg(),
+        };
+        self.stream.launch(
+            self.kernels.function(K_SELECTOR_WALK),
+            self.kernels.launch_config(K_SELECTOR_WALK, [b, 1, 1]),
+            &[
+                self.weights.pred_cb.as_arg(),
+                self.weights.succ_cb.as_arg(),
+                self.hp_buf.as_arg(),
+                self.anchors_dev.as_arg(),
+                self.cand_ids_dev.as_arg(),
+                self.unary_vals_dev.as_arg(),
+                uniforms_arg,
+                self.temperatures_dev.as_arg(),
+                greedy_arg,
+                self.draft_tokens_out_dev.as_arg(),
+                self.q_rows_out_dev.as_arg(),
+                b.into(),
+            ],
+        )?;
+
+        Ok(())
+    }
+}

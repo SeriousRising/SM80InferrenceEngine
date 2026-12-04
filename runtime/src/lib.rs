@@ -11,6 +11,7 @@ pub mod hy4_engram;
 mod hy4_startup;
 pub mod ple;
 pub mod policy;
+pub mod qwen_dflash2;
 pub mod reference;
 pub mod runtime;
 pub mod serve;

@@ -18,8 +18,9 @@ use std::sync::Arc;
 use sm80_runtime::executor::sample::{Sampling, TOP_K_MAX};
 use sm80_runtime::serve::engine::{
     ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, SingleRankNativeEngine, ThinkingBudget,
-    eos_ids, load_engine, load_engine_batched, load_single_gpu_engine,
-    load_single_gpu_engine_batched, native_batched_engine, native_single_gpu_batched_engine,
+    eos_ids, load_engine, load_engine_batched, load_single_gpu_dflash2_engine,
+    load_single_gpu_engine, load_single_gpu_engine_batched, native_batched_engine,
+    native_single_gpu_batched_engine, native_single_gpu_dflash2_engine,
 };
 use sm80_runtime::serve::http::{spawn_worker_batched_with_contexts, spawn_worker_with_contexts};
 use sm80_runtime::serve::thinking::close_id;
@@ -421,10 +422,24 @@ fn format_dry_run_summary(arguments: &Arguments) -> String {
         .as_deref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "-".to_owned());
+    let dflash2 = if arguments.engine.dflash2_enabled() {
+        format!(
+            " dflash2_steps={} dflash2_package={}",
+            arguments.engine.dflash2_draft_steps(),
+            arguments
+                .engine
+                .dflash2_package
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+        )
+    } else {
+        String::new()
+    };
     format!(
         "sm80-serve dry-run: mode={mode} single_gpu={single_gpu} dp={} devices={devices} \
          listen={} model={} max_batch={} slots={} max_context={} prefill_chunk={} mtp={} \
-         prefix_cache={} package={package}",
+         prefix_cache={} package={package}{dflash2}",
         arguments.dp,
         arguments.listen,
         arguments.serve.model,
@@ -745,6 +760,69 @@ async fn run() -> Result<(), Box<dyn Error>> {
             };
             (handles, mode)
         }
+    } else if arguments.engine.is_single_gpu() && arguments.engine.dflash2_enabled() {
+        let eos = eos_ids(&arguments.engine)?;
+        eprintln!("eos token ids: {eos:?}");
+        let config = arguments.engine.clone();
+        let max_batch = arguments.max_batch;
+        let device_ordinals: Vec<i32> = if dp == 2 {
+            vec![config.device0, config.device1]
+        } else {
+            vec![config.device0]
+        };
+        eprintln!(
+            "single-GPU Qwen4 DFlash2 serving: dp {dp}, devices {device_ordinals:?}, up to {max_batch} concurrent requests/replica, prefill chunk {}, batched prefill {batched_prefill}, dflash2_steps {}, prefix cache {prefix_cache}",
+            config.prefill_chunk,
+            config.dflash2_draft_steps(),
+        );
+        let mut handles = Vec::with_capacity(dp);
+        for device_ordinal in device_ordinals {
+            let config = config.clone();
+            let eos = eos.clone();
+            let handle = spawn_worker_batched_with_contexts(
+                arguments.serve.fast_tokenizer_ipc,
+                move |contexts| {
+                    let (start_tokenizer, start_detok) =
+                        PersistentTokenizer::worker_startup(config.tokenizer_command()?);
+                    let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
+                        || {
+                            load_single_gpu_dflash2_engine(contexts, &config, device_ordinal, false)
+                                .map_err(|error| describe(&*error))
+                        },
+                        start_tokenizer,
+                        start_detok,
+                    )?;
+                    let header = config
+                        .tool_call_header_newline
+                        .then(|| header_ids(&mut tokenizer))
+                        .flatten();
+                    let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
+                    let engine = native_single_gpu_dflash2_engine(
+                        loaded,
+                        &config,
+                        max_batch,
+                        batched_prefill,
+                        prefix_cache,
+                        eos,
+                        header,
+                        budget,
+                    )?;
+                    Ok((
+                        engine,
+                        Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                        Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                    ))
+                },
+            )
+            .map_err(Box::<dyn Error>::from)?;
+            handles.push(handle);
+        }
+        let mode = if dp > 1 {
+            format!("native-single-gpu-dflash2-dp{dp}")
+        } else {
+            "native-single-gpu-dflash2".to_owned()
+        };
+        (handles, mode)
     } else if arguments.engine.is_single_gpu() && batched {
         let eos = eos_ids(&arguments.engine)?;
         eprintln!("eos token ids: {eos:?}");
@@ -1396,5 +1474,99 @@ mod tests {
             "2",
         ];
         assert!(parse(&pp_dp2).is_err());
+    }
+
+    #[test]
+    fn dflash2_cli_dry_run_and_flag_validation() {
+        let base = [
+            "--package",
+            "qwen4-35b.qep",
+            "--kernels",
+            "kernels",
+            "--qsa-kernels",
+            "qsa",
+            "--checkpoint-dir",
+            "checkpoint",
+            "--dflash2-package",
+            "dflash2/manifest.json",
+            "--dflash2-checkpoint-dir",
+            "dflash2",
+            "--dflash2-kernels",
+            "kernels_dflash2",
+            "--dry-run",
+        ];
+        // 1. Default --dflash2-draft-steps is 7 and enables max_decode_tokens=8.
+        let args = parse(&base).unwrap().unwrap();
+        assert!(args.dry_run);
+        assert!(args.engine.is_single_gpu());
+        assert!(args.engine.dflash2_enabled());
+        assert_eq!(args.engine.dflash2_draft_steps(), 7);
+        assert_eq!(args.engine.options.max_decode_tokens, Some(8));
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("dflash2_steps=7"), "{summary}");
+        assert!(
+            summary.contains("dflash2_package=dflash2/manifest.json"),
+            "{summary}"
+        );
+
+        // 2. Explicit --dflash2-draft-steps 4 keeps max_decode_tokens=None (<= 4 drafts).
+        let mut steps4 = base.to_vec();
+        steps4.extend_from_slice(&["--dflash2-draft-steps", "4", "--max-batch", "4"]);
+        let args = parse(&steps4).unwrap().unwrap();
+        assert_eq!(args.engine.dflash2_draft_steps(), 4);
+        assert_eq!(args.engine.options.max_decode_tokens, None);
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("dflash2_steps=4"), "{summary}");
+
+        // 3. Invalid --dflash2-draft-steps (0 or 8) rejected.
+        for bad in ["0", "8"] {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(&["--dflash2-draft-steps", bad]);
+            assert!(parse(&argv).is_err(), "expected error for steps={bad}");
+        }
+
+        // 4. Mutually exclusive with --mtp / --mtp-package.
+        let mut mtp_conflict = base.to_vec();
+        mtp_conflict.extend_from_slice(&["--mtp", "4", "--mtp-package", "mtp.qep"]);
+        assert!(parse(&mtp_conflict).is_err());
+
+        // 5. Requires --package single-GPU mode (rejected in 2-rank PP).
+        let pp_dflash2 = [
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels",
+            "--qsa-kernels",
+            "qsa",
+            "--checkpoint-dir",
+            "checkpoint",
+            "--dflash2-package",
+            "dflash2/manifest.json",
+            "--dry-run",
+        ];
+        assert!(parse(&pp_dflash2).is_err());
+
+        // 6. Sub-flags without --dflash2-package are rejected.
+        for orphan in [
+            vec!["--dflash2-checkpoint-dir", "dflash2"],
+            vec!["--dflash2-kernels", "kernels_dflash2"],
+            vec!["--dflash2-draft-steps", "5"],
+        ] {
+            let mut argv = vec![
+                "--package",
+                "qwen4-35b.qep",
+                "--kernels",
+                "kernels",
+                "--qsa-kernels",
+                "qsa",
+                "--checkpoint-dir",
+                "checkpoint",
+                "--dry-run",
+            ];
+            argv.extend(orphan.iter().copied());
+            assert!(parse(&argv).is_err(), "expected error for {orphan:?}");
+        }
     }
 }

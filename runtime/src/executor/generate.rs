@@ -5553,6 +5553,18 @@ impl Drop for BatchedGenerator<'_, '_> {
     }
 }
 
+/// Outcome of one request inside [`SingleRankGenerator::verify_step_dflash2_timed`].
+#[derive(Clone, Debug)]
+pub struct DFlash2VerifyOutcome {
+    pub accepted: Accepted,
+    pub replaced: Vec<(usize, i32)>,
+    /// Starting flat row of this request's verified tokens inside `dflash2_taps_buffer`.
+    /// Committed tap rows are `first_tap_row .. first_tap_row + accepted.count + 1`.
+    pub first_tap_row: usize,
+    /// Absolute sequence position of `first_tap_row` (the anchor token's position).
+    pub committed_start_pos: usize,
+}
+
 /// Single-GPU full-model generator wrapping one [`Layer0Executor`] that owns
 /// every layer `0..=model.last_layer`, the embedding table, PLE, and final head
 /// on a single CUDA device — zero PP=2 transfer and zero peer staging.
@@ -5622,6 +5634,22 @@ impl<'ctx> SingleRankGenerator<'ctx> {
 
     pub fn mtp_tree_enabled(&self) -> bool {
         self.executor.mtp_tree_config().enabled
+    }
+
+    pub fn dflash2_taps_enabled(&self) -> bool {
+        self.executor.dflash2_taps_enabled()
+    }
+
+    pub fn dflash2_taps_buffer(&self) -> Option<&crate::cuda::DeviceBuffer<'ctx, u16>> {
+        self.executor.dflash2_taps_buffer()
+    }
+
+    pub fn dflash2_taps_device_ptr(&self) -> Option<u64> {
+        self.executor.dflash2_taps_device_ptr()
+    }
+
+    pub fn dflash2_taps_ready_rows(&self) -> Option<usize> {
+        self.executor.dflash2_taps_ready_rows()
     }
 
     pub fn set_skip_prefill_lm_head(&self, skip: bool) {
@@ -5988,6 +6016,123 @@ impl<'ctx> SingleRankGenerator<'ctx> {
                     accepted,
                     multi,
                     replaced,
+                });
+            }
+            let accept_seconds = accept_started.elapsed().as_secs_f64();
+            let commit_started = Instant::now();
+            self.executor.commit_many(&commits)?;
+            let commit_seconds = commit_started.elapsed().as_secs_f64();
+            Ok((
+                outcomes,
+                BatchedVerifyTiming {
+                    rank0: StepTiming::default(),
+                    rank1: timing,
+                    peer_copy_seconds: 0.0,
+                    accept_seconds,
+                    commit_rank0_seconds: 0.0,
+                    commit_rank1_seconds: commit_seconds,
+                },
+            ))
+        })();
+        match stepped {
+            Ok(res) => Ok(res),
+            Err(error) => {
+                let requests: Vec<_> = inputs.iter().map(|(request, _, _)| *request).collect();
+                self.resolve_pending(&requests);
+                Err(error)
+            }
+        }
+    }
+
+    /// Batched speculative verification for `Qwen4-35B-A3B-Dflash2`: runs the
+    /// target forward pass with GPU-0 hidden taps enabled (no `head_multi`
+    /// required), accepts the longest matching prefix (greedy or exact sampled
+    /// via `SlotSampler` + `draft_proposals`), commits `accepted.count`, and
+    /// returns the flat tap row offsets for zero-copy on-GPU projection.
+    pub fn verify_step_dflash2_timed(
+        &mut self,
+        inputs: &[(Request, i64, &[i32])],
+        forced: &[ForcedRows],
+    ) -> Result<(Vec<DFlash2VerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
+        self.decode_steps += 1;
+        if self.decode_steps.is_multiple_of(GRAPH_LOG_INTERVAL) {
+            log_graph_steps(0, &self.executor);
+        }
+        let max_drafts = self.max_decode_tokens().saturating_sub(1);
+        let max_step_tokens = self.max_step_tokens();
+        if inputs.is_empty() || inputs.len() > super::MAX_REQUESTS {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "a batched DFlash2 verify step needs 1..={} requests",
+                super::MAX_REQUESTS
+            )));
+        }
+        if !forced.is_empty() && forced.len() != inputs.len() {
+            return Err(ExecutorError::InvalidBatch(
+                "forced rows must cover every verify input or be empty".to_owned(),
+            ));
+        }
+        let drafts_len = inputs[0].2.len();
+        if drafts_len == 0 || drafts_len > max_drafts {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "DFlash2 verify draft count must be in 1..={max_drafts}"
+            )));
+        }
+        if inputs.iter().any(|(_, _, drafts)| drafts.len() != drafts_len) {
+            return Err(ExecutorError::InvalidBatch(
+                "batched DFlash2 verify needs uniform draft counts".to_owned(),
+            ));
+        }
+        let rows = 1 + drafts_len;
+        if inputs.len() * rows > max_step_tokens {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "batched DFlash2 verify flattened rows {} exceeds limit {max_step_tokens}",
+                inputs.len() * rows
+            )));
+        }
+        let mut start_positions = Vec::with_capacity(inputs.len());
+        for &(request, _, _) in inputs {
+            let pos = self.executor.committed_position(request)?;
+            let next_pos = usize::try_from(pos + 1).map_err(|_| {
+                ExecutorError::InvalidBatch(format!("invalid committed position {pos}"))
+            })?;
+            start_positions.push(next_pos);
+        }
+        let stepped = (|| -> Result<(Vec<DFlash2VerifyOutcome>, BatchedVerifyTiming), ExecutorError> {
+            let batch: Vec<DecodeRequest> = inputs
+                .iter()
+                .map(|(request, current, drafts)| {
+                    let mut token_ids = Vec::with_capacity(rows);
+                    token_ids.push(*current);
+                    token_ids.extend(drafts.iter().map(|&id| i64::from(id)));
+                    DecodeRequest {
+                        request: *request,
+                        tokens_bf16: Vec::new(),
+                        token_ids,
+                        entry_pending: None,
+                        layer_inputs: Vec::new(),
+                        mtp_glue: None,
+                        device_inputs: false,
+                    }
+                })
+                .collect();
+            let (output, timing) = self.executor.step_generation_keep_multi(&batch, false)?;
+            let accept_started = Instant::now();
+            let mut outcomes = Vec::with_capacity(inputs.len());
+            let mut commits = Vec::with_capacity(inputs.len());
+            for (index, (((request, _, drafts), out), committed_start_pos)) in inputs
+                .iter()
+                .zip(output.requests)
+                .zip(start_positions)
+                .enumerate()
+            {
+                let (accepted, replaced) =
+                    forced_accept(drafts, &out.argmax, forced_rows_of(forced, index))?;
+                commits.push((*request, accepted.count));
+                outcomes.push(DFlash2VerifyOutcome {
+                    accepted,
+                    replaced,
+                    first_tap_row: index * rows,
+                    committed_start_pos,
                 });
             }
             let accept_seconds = accept_started.elapsed().as_secs_f64();

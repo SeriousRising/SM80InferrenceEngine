@@ -808,7 +808,7 @@ KERNEL_SETS = {"layer0": kernel_specs, "qsa": qsa_kernel_specs,
                "qsa_prefill_cuda": None, "qsa_scores_cuda": None,
                "marlin_moe": None, "marlin_moe_fast": None, "marlin_dense": None,
                "gdn_cuda": None, "gdn_chunk_cuda": None, "hc_cuda": None, "router_cuda": None, "topk_cuda": None,
-               "small_gemm_cuda": None}
+               "small_gemm_cuda": None, "qwen4_dflash2": None}
 
 
 def gdn_batch_variant(spec: KernelSpec) -> KernelSpec:
@@ -1242,6 +1242,10 @@ def build(out: Path, kernel_set: str = "layer0", arch: str = "qwen38") -> dict[s
         from tools.small_gemm_cuda import build_small_gemm_cuda
 
         return build_small_gemm_cuda(out)
+    if kernel_set == "qwen4_dflash2":
+        from tools.qwen4_dflash2_cuda import build_qwen4_dflash2_cuda
+
+        return build_qwen4_dflash2_cuda(out)
     triton, _, _ = triton_compiler()
     out.mkdir(parents=True, exist_ok=True)
     kernels = []
