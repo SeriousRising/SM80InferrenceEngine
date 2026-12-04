@@ -928,24 +928,17 @@ fn target_hidden_taps_opt_in_launches_five_hooks_and_captures_in_graph() {
     let mut generator = SingleRankGenerator::new(exec).unwrap();
     let req = generator.admit().unwrap();
 
-    // Step 1: 4-token prefill with cuda_graph=true captures (5 taps) + replays (5 taps) = 10.
+    // Step 1: 4-token prefill with cuda_graph=true captures and replays the 5 attn_mix taps.
     mock::clear_launches();
     let _tok = generator.prefill_chunk(req, &[1, 2, 3, 4]).unwrap();
     assert_eq!(generator.dflash2_taps_ready_rows(), Some(4));
     assert_eq!(generator.executor().graph_bucket_count(), 1);
-    let tap_launches: Vec<_> = mock::launches()
-        .into_iter()
-        .filter(|l| l.name == K_HC_COMBINE_MEAN)
-        .collect();
-    assert_eq!(
-        tap_launches.len(),
-        10,
-        "expected 5 capture + 5 replay tap launches for graphed 4-token step"
+    assert!(
+        mock::launches()
+            .into_iter()
+            .all(|l| l.name != K_HC_COMBINE_MEAN),
+        "default attn_mix tap mode captures attn_input via strided D2D without hc_combine_mean"
     );
-    for l in &tap_launches {
-        assert_eq!(l.grid, [4, 1, 1]);
-        assert_eq!(l.block, [256, 1, 1]);
-    }
 
     // Step 2: first 1-token decode captures the 1-token graph bucket.
     let _ = generator.decode_step(&[(req, 5)]).unwrap();
@@ -982,15 +975,7 @@ fn target_hidden_taps_opt_in_launches_five_hooks_and_captures_in_graph() {
     let req2 = eager_gen.admit().unwrap();
     mock::clear_launches();
     let _ = eager_gen.prefill_chunk(req2, &[1, 2, 3]).unwrap();
-    let eager_taps: Vec<_> = mock::launches()
-        .into_iter()
-        .filter(|l| l.name == K_HC_COMBINE_MEAN)
-        .collect();
-    assert_eq!(eager_taps.len(), 5);
-    for l in &eager_taps {
-        assert_eq!(l.grid, [3, 1, 1]);
-        assert_eq!(l.block, [256, 1, 1]);
-    }
+    assert_eq!(eager_gen.dflash2_taps_ready_rows(), Some(3));
     eager_gen.release(req2).unwrap();
 }
 

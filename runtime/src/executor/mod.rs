@@ -16125,6 +16125,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &self.scratch.attn_input,
                 )?;
             }
+            if !isolated {
+                self.capture_dflash2_attn_input(layer, tokens)?;
+            }
             let mtp_cache_only = self.mtp_head
                 && self.mtp_prefill_cache_only
                 && self.skip_prefill_lm_head.get()

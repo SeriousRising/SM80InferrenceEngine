@@ -6085,6 +6085,12 @@ pub struct SingleRankDFlash2Backend<'ctx> {
     pending_proposals: [Vec<Proposal>; MAX_REQUESTS],
     stats: MtpAcceptanceStats,
     logged_stats: MtpAcceptanceStats,
+    timing_rounds: u64,
+    timing_verify_s: f64,
+    timing_accept_s: f64,
+    timing_commit_s: f64,
+    timing_project_s: f64,
+    timing_draft_s: f64,
 }
 
 impl<'ctx> SingleRankDFlash2Backend<'ctx> {
@@ -6119,6 +6125,12 @@ impl<'ctx> SingleRankDFlash2Backend<'ctx> {
             pending_proposals: std::array::from_fn(|_| Vec::new()),
             stats: MtpAcceptanceStats::default(),
             logged_stats: MtpAcceptanceStats::default(),
+            timing_rounds: 0,
+            timing_verify_s: 0.0,
+            timing_accept_s: 0.0,
+            timing_commit_s: 0.0,
+            timing_project_s: 0.0,
+            timing_draft_s: 0.0,
         })
     }
 
@@ -6229,13 +6241,28 @@ impl<'ctx> SingleRankDFlash2Backend<'ctx> {
             emitted_tokens: self.stats.emitted_tokens - self.logged_stats.emitted_tokens,
         };
         self.logged_stats = self.stats;
+        let denom = self.timing_rounds.max(1) as f64;
+        let v_ms = (self.timing_verify_s / denom) * 1e3;
+        let a_ms = (self.timing_accept_s / denom) * 1e3;
+        let c_ms = (self.timing_commit_s / denom) * 1e3;
+        let p_ms = (self.timing_project_s / denom) * 1e3;
+        let d_ms = (self.timing_draft_s / denom) * 1e3;
         eprintln!(
-            "single-GPU DFlash2 acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds)",
+            "single-GPU DFlash2 acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds) | ms/round: verify={v_ms:.2} accept={a_ms:.2} commit={c_ms:.2} project={p_ms:.2} draft={d_ms:.2} total={:.2} | graphs={} eager={}",
             delta.mean_drafted_per_round(),
             delta.mean_accepted_per_round(),
             delta.mean_emitted_per_round(),
             delta.rounds,
+            v_ms + a_ms + c_ms + p_ms + d_ms,
+            self.drafter.graph_replays(),
+            self.drafter.eager_drafts(),
         );
+        self.timing_rounds = 0;
+        self.timing_verify_s = 0.0;
+        self.timing_accept_s = 0.0;
+        self.timing_commit_s = 0.0;
+        self.timing_project_s = 0.0;
+        self.timing_draft_s = 0.0;
     }
 }
 
@@ -6484,13 +6511,16 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
                 .set_draft_proposals(*slot, proposals)
                 .map_err(internal)?;
         }
-        let (verified, _verify_timing): (Vec<DFlash2VerifyOutcome>, _) = self
+        let verify_started = std::time::Instant::now();
+        let (verified, verify_timing): (Vec<DFlash2VerifyOutcome>, _) = self
             .generator
             .verify_step_dflash2_timed(&verify_inputs, forced)
             .map_err(internal)?;
+        let verify_wall_s = verify_started.elapsed().as_secs_f64();
 
         // Project every committed tap row (`0..=accepted.count` per request) into
         // DFlash2's ring KV cache on GPU 0 (zero PCIe).
+        let proj_started = std::time::Instant::now();
         let mut row_ranges = Vec::with_capacity(verified.len());
         let mut proj_slots = Vec::new();
         let mut proj_positions = Vec::new();
@@ -6510,8 +6540,10 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
         self.drafter
             .project_committed_rows(taps_buf, &row_ranges, &proj_slots, &proj_positions)
             .map_err(internal)?;
+        let project_s = proj_started.elapsed().as_secs_f64();
 
         // Batched GPU-0 draft for all requests that did not finish on this round.
+        let draft_started = std::time::Instant::now();
         let mut active_indices = Vec::with_capacity(inputs.len());
         let mut active_slots = Vec::with_capacity(inputs.len());
         let mut active_anchors = Vec::with_capacity(inputs.len());
@@ -6535,6 +6567,16 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
                 next_drafts[req_idx] = drafts;
             }
         }
+        let draft_s = draft_started.elapsed().as_secs_f64();
+        self.timing_rounds += 1;
+        self.timing_verify_s += (verify_wall_s
+            - verify_timing.accept_seconds
+            - verify_timing.commit_rank1_seconds)
+            .max(0.0);
+        self.timing_accept_s += verify_timing.accept_seconds;
+        self.timing_commit_s += verify_timing.commit_rank1_seconds;
+        self.timing_project_s += project_s;
+        self.timing_draft_s += draft_s;
 
         let acceptance_counts: Vec<_> = inputs
             .iter()

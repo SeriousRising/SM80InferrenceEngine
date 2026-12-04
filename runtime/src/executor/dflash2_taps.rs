@@ -17,9 +17,13 @@ pub const QWEN4_DFLASH2_HIDDEN_SIZE: usize = 2048;
 pub(super) struct DFlash2Taps<'ctx> {
     target_layers: [u32; QWEN4_DFLASH2_NUM_TAPS],
     taps_buf: DeviceBuffer<'ctx, u16>,
+    #[allow(dead_code)]
     combine_mean: Function<'ctx>,
+    #[allow(dead_code)]
     combine_mean_num_warps: u32,
+    #[allow(dead_code)]
     combine_mean_smem: u32,
+    use_stream_mean: bool,
     ready_rows: Option<usize>,
 }
 
@@ -55,9 +59,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             )));
         }
         for (idx, &layer) in target_layers.iter().enumerate() {
-            if !self.layers.contains(&layer) {
+            if !self.layers.contains(&layer) || !self.layers.contains(&(layer + 1)) {
                 return Err(ExecutorError::InvalidPackage(format!(
-                    "DFlash2 tap layer {layer} is not in this executor's layers {:?}",
+                    "DFlash2 tap layer {layer} (and next layer {}) must be in this executor's layers {:?}",
+                    layer + 1,
                     self.layers
                 )));
             }
@@ -87,6 +92,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             combine_mean,
             combine_mean_num_warps: num_warps,
             combine_mean_smem: shared_memory_bytes,
+            use_stream_mean: false,
             ready_rows: None,
         });
         Ok(())
@@ -112,10 +118,46 @@ impl<'ctx> Layer0Executor<'ctx> {
             .map(|taps| taps.taps_buf.raw_address())
     }
 
+    /// Captures the learned `attn_hyper_connection.mix` (`attn_input`) at layer
+    /// `target_layer_id + 1` (`[20, 24, 28, 32, 36]`), matching the tap contract
+    /// used by `RadixArk/Qwen4-35B-A3B-Dflash2` (SGLang PR #38642).
+    pub(super) fn capture_dflash2_attn_input(
+        &self,
+        layer: u32,
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        let Some(taps) = self.dflash2_taps.as_ref() else {
+            return Ok(());
+        };
+        if taps.use_stream_mean {
+            return Ok(());
+        }
+        let Some(prev_layer) = layer.checked_sub(1) else {
+            return Ok(());
+        };
+        let Some(tap_idx) = taps.target_layers.iter().position(|&target| target == prev_layer) else {
+            return Ok(());
+        };
+        self.stream.copy_device_strided(
+            &self.scratch.attn_input,
+            0,
+            QWEN4_DFLASH2_HIDDEN_SIZE,
+            &taps.taps_buf,
+            tap_idx * QWEN4_DFLASH2_HIDDEN_SIZE,
+            QWEN4_DFLASH2_NUM_TAPS * QWEN4_DFLASH2_HIDDEN_SIZE,
+            QWEN4_DFLASH2_HIDDEN_SIZE,
+            tokens as usize,
+        )?;
+        Ok(())
+    }
+
     pub(super) fn capture_dflash2_layer(&self, layer: u32, tokens: u32) -> Result<(), ExecutorError> {
         let Some(taps) = self.dflash2_taps.as_ref() else {
             return Ok(());
         };
+        if !taps.use_stream_mean {
+            return Ok(());
+        }
         let Some(tap_idx) = taps.target_layers.iter().position(|&target| target == layer) else {
             return Ok(());
         };
