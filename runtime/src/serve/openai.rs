@@ -383,7 +383,16 @@ fn decide_thinking(
         }
     }
     match obj.get("reasoning_effort") {
-        None | Some(Value::Null) => Ok(default_thinking),
+        None | Some(Value::Null) => {
+            if chat_template_kwargs
+                .and_then(|kwargs| kwargs.get("reasoning_effort"))
+                .and_then(Value::as_str)
+                == Some("off")
+            {
+                return Ok(false);
+            }
+            Ok(default_thinking)
+        }
         Some(Value::String(effort)) if EFFORT_OFF.contains(&effort.as_str()) => Ok(false),
         Some(Value::String(effort)) if EFFORT_ON.contains(&effort.as_str()) => Ok(true),
         Some(effort) => Err(ApiError::bad_request(format!(
@@ -393,8 +402,9 @@ fn decide_thinking(
     }
 }
 
-/// The levels the Qwen chat template renders; it raises on any other.
-const TEMPLATE_EFFORTS: [&str; 3] = ["low", "medium", "xhigh"];
+/// The levels the Qwen chat templates render; they raise on any other.
+/// Qwen3.8 uses `low`, `medium`, `xhigh`; Qwen4 uses `low`, `high`, `xhigh`, `off`.
+const TEMPLATE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "off"];
 
 /// The Qwen template level for the request's `reasoning_effort`, when that
 /// is a thinking level.
@@ -611,9 +621,10 @@ pub fn parse_chat_request_with_format(
             role: role.to_owned(),
             content,
             native_fallback: !item.get("content").is_some_and(Value::is_string)
-                || item
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "role" | "content")),
+                || item.keys().any(|key| {
+                    !matches!(key.as_str(), "role" | "content")
+                        && !(role == "assistant" && key == "reasoning_content")
+                }),
             extra,
         });
     }
@@ -1117,5 +1128,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn qwen4_and_qwen38_reasoning_effort_kwargs_and_assistant_reasoning_validate_cleanly() {
+        // Explicit chat_template_kwargs.reasoning_effort accepts both Qwen3.8 (low/medium/xhigh)
+        // and Qwen4 (low/high/xhigh/off) levels while rejecting unknown levels.
+        for level in ["low", "medium", "high", "xhigh"] {
+            let body = format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"chat_template_kwargs":{{"enable_thinking":true,"reasoning_effort":"{level}"}}}}"#
+            );
+            let req = parse(&body).unwrap();
+            assert!(req.thinking);
+            assert_eq!(
+                req.chat_template_kwargs.as_ref().unwrap()["reasoning_effort"],
+                level
+            );
+        }
+        // Qwen4 effort="off" in chat_template_kwargs disables thinking even when server default is on.
+        let body = r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"reasoning_effort":"off"}}"#;
+        let req = parse_chat_request(
+            body.as_bytes(),
+            "qwen4-35b-a3b",
+            128,
+            4096,
+            SamplingPolicy::GreedyOnly,
+            true,
+        )
+        .unwrap();
+        assert!(!req.thinking);
+        assert_eq!(
+            req.chat_template_kwargs.as_ref().unwrap()["enable_thinking"],
+            false
+        );
+        assert_eq!(
+            req.chat_template_kwargs.as_ref().unwrap()["reasoning_effort"],
+            "off"
+        );
+        // Unknown level in chat_template_kwargs.reasoning_effort is still rejected with 400.
+        let bad = r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"turbo"}}"#;
+        assert_eq!(parse(bad).unwrap_err().status, 400);
+
+        // Multi-turn assistant message with reasoning_content stays native-eligible (native_fallback == false),
+        // while assistant tool_calls still sets native_fallback == true.
+        let multi = r#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a","reasoning_content":"r"},{"role":"user","content":"q2"}]}"#;
+        let req = parse(multi).unwrap();
+        assert!(!req.messages[1].native_fallback);
+        assert_eq!(req.messages[1].extra["reasoning_content"], "r");
+
+        let with_tool = r#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}"#;
+        let req = parse(with_tool).unwrap();
+        assert!(req.messages[1].native_fallback);
     }
 }
