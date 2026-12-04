@@ -1,5 +1,11 @@
 # Next steps
 
+## December 4 Qwen4-35B-A3B-NVFP4 + DFlash2 (SM80 CMP 170HX + SM86 RTX 3080 Ti)
+
+| Unit | Current evidence and next gate | Implementation and independent review |
+|---|---|---|
+| **Qwen4-35B-A3B SM80 + SM86 Unified Branch (`t3/qwen4-35b-sm80`, `886d2e8e`)** | **Completed, Qualified & Benchmarked (`baselines/qwen4-35b-a3b-champion-cmp170hx.json`, `baselines/qwen4-35b-a3b-champion-rtx3080ti.json`).** CMP 170HX single card (`262K×5`, `56.9 GiB`, `8.68 GiB` free): `8.97 ms/round` (`verify 7.93`, `draft 1.01`, `96.5%` serving floor / `98.6%` `lm_head`), `c1` greedy `476/456/454/261 tok/s`, `c16` (`k=3`) `1,374.9 tok/s`, `--dp 2` `c6` `2,083.8 tok/s`, `21.27 s` startup, 100% dual-needle recall through `88.9K` (native `262K` RoPE window). RTX 3080 Ti 12 GB (`250d`, SM86, 100% MoE in RAM + Hybrid D2D/H2D LRU `48–52` slots + `k=2` + `--dflash2-host-embed`): `c1` greedy `103.3/102.7/94.3/85.0` (`96.3` mean), sampled `102.2/94.7/83.5/81.0` (`90.3` mean), `126.4` deep decode, `15.1K` dual needles PASS, `74.8%` cache hit, `99.8%` calibrated PCIe+GPU ceiling, `0` swap. **Benchmark v6:** official `jev-1.13.0` composite **`60.8`** (`tool 67.5`, `next_v5 64.1`, `review 79.2`, `rules 93.4`, `L/S 1.03`, `0` errors). **KAE (unlimited time/tokens):** Track A **`91.7`** (`5/6` = `83.3%` solved: `a-gdn-restore-conv` 49.5m, `a-hc-combine-norm` 69.3m, `a-near-tie-gate`, `a-nvfp4-quantizer`, `a-wy-inverse`), Track D **`68.2`** (`d-moe-roofline 94.0`). **Next gate:** merge `t3/qwen4-35b-sm80` to `main`; optionally re-run KAE Track C with a per-turn `--thinking-budget 24576` + mild `presence_penalty` so reviews write `review.json` before hitting `262K` context. | Strictly `gemini-4-neon (high)` orchestrator + delegates across Waves 1–H5A; 1 independent read-only `gemini-4-neon (high)` pre-merge audit (`e259f575`: 0 blockers, 1 major VRAM peak accounting + 5 minors fixed in `886d2e8e`; 530 Rust + 640 Python + Bend proofs PASS). |
+
 ## December 3 Hy4 Flash Ceiling Qualification (Waves N8–N17)
 
 | Unit | Current evidence and next gate | Implementation and independent review |

@@ -1,5 +1,29 @@
 # Project status
 
+## December 4 Qwen4-35B-A3B-NVFP4 + DFlash2 Single-Card SM80 & SM86 Qualification + Benchmark v6 + KAE
+
+Unified branch `t3/qwen4-35b-sm80` (`886d2e8e`, strictly `gemini-4-neon (high)` orchestrator and subagents, merging SM86 offload support from `[RTX 3060 SM80 Compatibility]`) built and qualified native `sm80-serve` support for **`RadixArk/Qwen4-35B-A3B-NVFP4@7d83fac3c8f0`** + **`RadixArk/Qwen4-35B-A3B-Dflash2@cb9d9b218715`** on **both** a single CMP 170HX (`vm131`, SM80) and an RTX 3080 Ti 12 GB (`250d`, SM86), then ran **Benchmark v6** (all 508 frozen cases, pinned TypeSafe `jev-1.13.0` judge) and **KAE** (19 Track A/C/D tasks) with time limits and token budgets removed. Independent read-only Gemini 4 Neon (High) pre-merge audit (`e259f575`) found 0 blockers, 1 major (sequential load-phase peak VRAM accounting), and 5 minors — all fixed and re-verified across **530/530 Rust tests (0 warnings)**, **640/640 Python tests**, and **all Bend formal proofs (`bash experiments/bend/check.sh`)**. [CMP 170HX recipe](baselines/qwen4-35b-a3b-champion-cmp170hx.json) · [RTX 3080 Ti recipe](baselines/qwen4-35b-a3b-champion-rtx3080ti.json)
+
+| Platform & Workload | Baseline | **Qualified Champion (`886d2e8e`)** | Calibrated Ceiling | **% of Ceiling** |
+|---|---:|---:|---:|---:|
+| **CMP 170HX (1 card, 64 GiB HBM2e, 175 W)** | | | | |
+| Verified startup (`262K × 5`, `56.9 / 64 GiB`) | `23.30 s` | **`21.27 s`** (`8.68 GiB` free, GPU 1 `6 MiB`) | — | Parallel SHA-256 |
+| `M=8` verify / draft / total round (`k=7`) | `9.08 / 1.59 / 10.81 ms` | **`7.93 / 1.01 / 8.97 ms`** | `~7.65 ms` verify | **`96.5%`** (`lm_head 98.6%`, `w13 96.3%`) |
+| `c1` greedy 4-rep med (`math / json / code / prose`) | `411 / 404 / 267 / 222` | **`476.1 / 456.1 / 454.0 / 261.3 tok/s`** | — | `19–22 ms` TTFT, 100% det. |
+| `c1` sampled 4-rep med (`json / math / code / prose`) | `396 / 400 / 245 / 219` | **`459.8 / 420.8 / 279.1 / 250.5 tok/s`** | — | Seeded 100% det. |
+| Long-context cold prefill / deep decode (`24.9K / 88.9K`) | `9,465 / 513` · `9,286 / 395` | **`9,442 / 484.3`** · **`9,291 / 537.6 tok/s`** | — | Dual needles 100% exact |
+| Single-card concurrency (`16K × 16`, `k=3`: `c4 / c8 / c16`) | — | **`721.4 / 1,064.6 / 1,374.9 tok/s`** | — | `85.9 tok/s/user` @ `c16` |
+| Bonus `--dp 2` (`2× CMP 170HX`, `c2 / c4 / c6`) | — | **`1,112.4 / 1,704.7 / 2,083.8 tok/s`** | — | `347.3 tok/s/user` @ `c6` |
+| **RTX 3080 Ti (12 GB GDDR6X, SM86, 100% MoE in RAM)** | | | | |
+| `c1` greedy 4-rep med (`json / math / code / prose`, `8K×2`) | `~30 tok/s` (`34.0` H2) | **`103.3 / 102.7 / 94.3 / 85.0 tok/s`** (`96.3` mean) | `21.50 ms` floor | **`99.8%`** (`21.54 ms`, `74.8%` LRU) |
+| `c1` lossless sampled (`math / json / code / prose`) | — | **`102.2 / 94.7 / 83.5 / 81.0 tok/s`** (`90.3` mean) | — | `11.1 GiB`, `61 °C`, `0` swap |
+| Long-context (`6.2K` deep decode / `15.1K` `lru52` needles) | — | **`126.4 tok/s`** · **`15,140` tok dual needles PASS** | — | 100% exact, `0` swap |
+| **Quality Benchmarks (VM131 CMP 170HX, unlimited time/tokens)** | | | | |
+| **Benchmark v6 (508 cases, pinned `jev-1.13.0`)** | Qwen3.8 local `57.2` | **Composite `60.8`** (`tool 67.5`, `next_v5 64.1`, `review 79.2`, `write 63.5`, `answer 55.7`, `rules 93.4`, `L/S 1.03`) | — | `0` errors, `0` refusals |
+| **KAE (19 tasks, `budget=1440m`, `maxTokens=262K`)** | Hy4-Flash `A 89.2 / D 61.2` | **Track A `91.7` (`5/6` = `83.3%` solved!) · Track D `68.2` (`d-moe-roofline 94.0`)** · Track C `10.0` (unlimited thinking hit 262K ctx on 8/10 reviews before writing `review.json`) | — | `0` engine crashes across `262K` turns |
+
+Key engineering wins (Waves H2, H3D, H5A): `--draft-head {w8a16,w4a16}` (`0 B` shared target `lm_head` or `254 MB` Marlin W4A16, `-0.16 ms`), `--dflash2-w8a16` (`5L` Marlin W8A16 drafter backbone, `-722 MiB` VRAM, `draft 1.59 → 1.01 ms`, 100% greedy bit-exact), `--dflash2-host-embed` (`1.74 → 0.567 GiB` drafter VRAM on 12 GB GPUs), zero-bubble graphed `project_graphs` (`0.12 → 0.01 ms`), parallel DFlash2 SHA-256 startup (`-3.05 s`), dropping `755 MiB` duplicate Triton-layout `in_proj_qkvz` copies under Marlin, deferred `MarlinOffloadState::new` after projection replace, **Hybrid D2D-hit + H2D-miss + D2D-promote overflow LRU** in `moe_offload.rs` (`0 B` extra VRAM, `72–74.8%` cache hit rate), and PCIe Pareto draft-step optimization (`k=2` on SM86 vs `k=7` on SM80).
+
 ## December 3 Hy4 Flash Ceiling Hill-Climb (Waves N8–N17) Qualified on VM131
 
 Overnight native SM80 hill-climbing (Waves N8–N17, strictly `gemini-4-neon (high)` orchestrator and delegates) pushed **`tencent/Hy4-flash`** (`Avifenesh/Hy4-flash-NVFP4@f9eac06c`, `100%` mathematically lossless, `100%` FIPS 180-4 SHA-256 verified) to **`≥ 95%` of calibrated hardware ceilings across every serving facet** on VM131 (`2× CMP 170HX`, 175 W sustained cap, `--pp-split 22`, `--prefill-dequant-cache-mib 4096`, `--pp-overlap-prefill`, `--cublaslt-tuning`, `native-packs-w17`). Independent read-only Gemini 4 Neon (High) review and `cuobjdump` SASS audit verified **all 177 kernels across 18 `.cubin` images with `0 B` stack frames, `0 B` local memory, `0` `LDL`/`STL` spills**, zero crypto bypasses, dry-run default intact across CLI & all 7 kernel builders, **541/541 Rust tests (0 warnings)**, and **604/604 Python tests** PASS. Overnight thermal guard (`temp_logger.py`, 1,000+ samples including 4.5-min sustained 988K prefill) peaked at GPU 0 `61 °C` Core / `70 °C` HBM2e and GPU 1 `58 °C` Core / `66 °C` HBM2e (`tripped=false`). [Champion recipe](baselines/hy4-flash-champion-cmp170hx.json)
