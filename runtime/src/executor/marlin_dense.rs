@@ -245,7 +245,7 @@ pub(super) const U4_GEMMS: [(&str, u32, u32, u32, u32, u32); 6] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DenseFormat {
+pub(crate) enum DenseFormat {
     W8a16,
     W4a16,
 }

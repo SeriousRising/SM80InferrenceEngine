@@ -1867,9 +1867,9 @@ impl EngineConfig {
         {
             return Err("--moe-align warp requires a Marlin MoE backend".to_owned());
         }
-        if self.mtp == 0 && self.options.draft_head != DraftHead::Bf16 {
+        if self.mtp == 0 && self.dflash2_package.is_none() && self.options.draft_head != DraftHead::Bf16 {
             return Err(format!(
-                "--draft-head {} requires --mtp",
+                "--draft-head {} requires --mtp or --dflash2-package",
                 self.options.draft_head.as_str()
             ));
         }
@@ -2599,6 +2599,17 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                 .join("small_gemm_cuda")
         });
 
+    let marlin_dense_kernels_dir = config
+        .options
+        .marlin_dense_kernels
+        .clone()
+        .unwrap_or_else(|| {
+            kernels
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("marlin_dense")
+        });
+
     let dflash2_manifest = DFlash2Manifest::load_file(dflash2_pkg_path)?;
     let mapped = MappedFile::open(package_path)?;
     let pkg = ExecutionPackage::parse(mapped.bytes())?;
@@ -2614,7 +2625,18 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
 
     let fast_startup_parallel = config.fast_startup_parallel;
     let host_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
-    let defer_lm_head_drop = config.options.replaces_target_head();
+    let can_reuse_target_w8_head = config.options.draft_head == DraftHead::W8a16
+        && config
+            .options
+            .int8_projections
+            .contains(&crate::executor::Int8ProjectionFamily::LmHead);
+    let can_reuse_target_w4_head = config.options.draft_head == DraftHead::W4a16
+        && config
+            .options
+            .int4_projections
+            .contains(&crate::executor::Int8ProjectionFamily::LmHead);
+    let defer_lm_head_drop =
+        config.options.replaces_target_head() && !can_reuse_target_w8_head && !can_reuse_target_w4_head;
     let base_options = ExecutorOptions {
         pipeline_payload: false,
         final_head: true,
@@ -2656,39 +2678,45 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     let context = contexts.rank0.insert(Context::new(device_ordinal)?);
     require_supported_ampere_sm(context)?;
     let cubins = crate::executor::StartupCubins::default();
-    let (mut executor, shared_cublaslt_tuning) = cubins.during(
-        || -> Result<(Layer0Executor<'ctx>, Option<CublasLtTuning>), Box<dyn Error>> {
-            let mut executor = if fast_startup_parallel {
+    let (mut executor, shared_cublaslt_tuning, dflash2_mapped) = cubins.during(
+        || -> Result<(Layer0Executor<'ctx>, Option<CublasLtTuning>, MappedFile), Box<dyn Error>> {
+            let (mut executor, dflash2_mapped) = if fast_startup_parallel {
                 let (options, deferred_ple, _) = open_host_tensors_deferred_ple_shared_cache(
                     pkg.manifest(),
                     &base_options,
                     Some(Arc::clone(&host_cache)),
                 )?;
-                if let Some(deferred) = deferred_ple {
-                    let (load_res, ple_res) = std::thread::scope(|scope| {
-                        let ple_handle = scope.spawn(move || deferred.verify(4));
-                        let load_res =
-                            Layer0Executor::load_with_options(context, pkg, kernels, &options);
-                        let ple_res = ple_handle.join().unwrap_or_else(|_| {
+                let (load_res, ple_res, df_res) = std::thread::scope(|scope| {
+                    let ple_handle = deferred_ple.map(|d| scope.spawn(move || d.verify(4)));
+                    let df_handle = scope.spawn(|| {
+                        DFlash2Weights::verify_file(&dflash2_manifest, &dflash2_checkpoint_dir)
+                    });
+                    let load_res =
+                        Layer0Executor::load_with_options(context, pkg, kernels, &options);
+                    let ple_res = match ple_handle {
+                        Some(handle) => handle.join().unwrap_or_else(|_| {
                             Err(crate::host_tensors::HostTensorError::Package(
                                 PackageError::HashMismatch(
                                     "PLE shard verification worker panicked".to_owned(),
                                 ),
                             ))
-                        });
-                        (load_res, ple_res)
+                        }),
+                        None => Ok(()),
+                    };
+                    let df_res = df_handle.join().unwrap_or_else(|_| {
+                        Err(ExecutorError::InvalidPackage(
+                            "DFlash2 weights verification worker panicked".to_owned(),
+                        ))
                     });
-                    let (executor, _) = load_res?;
-                    if let Err(err) = ple_res {
-                        drop(executor);
-                        return Err(ExecutorError::Ple(err.to_string()).into());
-                    }
-                    executor
-                } else {
-                    let (executor, _) =
-                        Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
-                    executor
+                    (load_res, ple_res, df_res)
+                });
+                let (executor, _) = load_res?;
+                if let Err(err) = ple_res {
+                    drop(executor);
+                    return Err(ExecutorError::Ple(err.to_string()).into());
                 }
+                let dflash2_mapped = df_res?;
+                (executor, dflash2_mapped)
             } else {
                 let (options, _) = {
                     let mut guard = host_cache
@@ -2702,7 +2730,9 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                 };
                 let (executor, _) =
                     Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
-                executor
+                let dflash2_mapped =
+                    DFlash2Weights::verify_file(&dflash2_manifest, &dflash2_checkpoint_dir)?;
+                (executor, dflash2_mapped)
             };
             if !executor.has_embedding() {
                 return Err("single-GPU package has no embed_tokens.weight".into());
@@ -2718,27 +2748,160 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
             let shared_cublaslt_tuning = executor
                 .export_cublaslt_tuning()
                 .filter(|table| !table.entries.is_empty());
-            Ok((executor, shared_cublaslt_tuning))
+            Ok((executor, shared_cublaslt_tuning, dflash2_mapped))
         },
     )?;
 
-    let shared_lm_head = executor
-        .shared_lm_head()
-        .ok_or("single-GPU executor has no BF16 lm_head to share with DFlash2 drafter")?;
+    if let Some(save_path) = config.options.save_cublaslt_tuning.as_deref() {
+        let merged = shared_cublaslt_tuning.clone().unwrap_or_default();
+        merged.write_atomic(save_path)?;
+        eprintln!(
+            "cublaslt tuning saved to {} ({} entries)",
+            save_path.display(),
+            merged.entries.len()
+        );
+    }
+
     let host_embed = executor
         .host_embedding()
         .ok_or("single-GPU executor has no host embed_tokens.weight for DFlash2 drafter")?;
-    if defer_lm_head_drop {
-        executor.drop_replaced_bf16_lm_head();
-    }
-
     let kernel_pack = DFlash2KernelPack::load(context, &dflash2_kernels_dir)?;
     let drafter_stream = context.stream()?;
-    let weights = DFlash2Weights::load(
+
+    let dflash2_lm_head = match config.options.draft_head {
+        DraftHead::Bf16 => {
+            let shared_lm_head = executor
+                .shared_lm_head()
+                .ok_or("single-GPU executor has no BF16 lm_head to share with DFlash2 drafter")?;
+            if defer_lm_head_drop {
+                executor.drop_replaced_bf16_lm_head();
+            }
+            crate::qwen_dflash2::DFlash2LmHead::Bf16(shared_lm_head)
+        }
+        DraftHead::W8a16 => {
+            let dense = crate::executor::marlin_dense::MarlinDenseBackend::load_with_p1_options(
+                context,
+                &drafter_stream,
+                &marlin_dense_kernels_dir,
+                config.options.marlin_dense_tiles,
+                config.options.marlin_dense_fast_decode,
+                config.options.marlin_dense_decode_config.as_deref(),
+                config.options.marlin_dense_n32_decode,
+                config.options.marlin_dense_sk4_decode,
+                false,
+                config.options.marlin_dense_batch_decode,
+                false,
+                0,
+                None,
+                false,
+            )?;
+            if let Some((weight, scales, vocab_size)) = executor.shared_w8a16_lm_head() {
+                crate::qwen_dflash2::DFlash2LmHead::Marlin {
+                    backend: dense,
+                    weight,
+                    scales,
+                    format: crate::executor::DenseFormat::W8a16,
+                    vocab_size,
+                    owned_weight_bytes: 0,
+                }
+            } else {
+                let shared_lm_head = executor.shared_lm_head().ok_or(
+                    "single-GPU executor has no BF16 or W8A16 lm_head for DFlash2 W8A16 draft head",
+                )?;
+                let vocab_size = shared_lm_head.buffer().len() / model.hidden_size;
+                let mut staging = std::collections::HashMap::new();
+                dense.quantize_and_repack_bf16_tensor(
+                    &drafter_stream,
+                    &mut staging,
+                    shared_lm_head.buffer(),
+                    "lm_head.sm80_w8a16_q",
+                    "lm_head.sm80_w8a16_scale",
+                    vocab_size,
+                    model.hidden_size,
+                )?;
+                drop(shared_lm_head);
+                if defer_lm_head_drop {
+                    executor.drop_replaced_bf16_lm_head();
+                }
+                let weight = match staging.remove("lm_head.sm80_w8a16_q.marlin") {
+                    Some(crate::executor::TensorBuffer::U8(buf)) => buf,
+                    _ => return Err("failed to pack DFlash2 W8A16 lm_head weights".into()),
+                };
+                let scales = match staging.remove("lm_head.sm80_w8a16_scale.marlin") {
+                    Some(crate::executor::TensorBuffer::Bf16(buf)) => buf,
+                    _ => return Err("failed to pack DFlash2 W8A16 lm_head scales".into()),
+                };
+                let owned_weight_bytes = weight.byte_len() + scales.byte_len();
+                crate::qwen_dflash2::DFlash2LmHead::Marlin {
+                    backend: dense,
+                    weight,
+                    scales,
+                    format: crate::executor::DenseFormat::W8a16,
+                    vocab_size,
+                    owned_weight_bytes,
+                }
+            }
+        }
+        DraftHead::W4a16 => {
+            let dense = crate::executor::marlin_dense::MarlinDenseBackend::load_with_p1_options(
+                context,
+                &drafter_stream,
+                &marlin_dense_kernels_dir,
+                config.options.marlin_dense_tiles,
+                config.options.marlin_dense_fast_decode,
+                config.options.marlin_dense_decode_config.as_deref(),
+                config.options.marlin_dense_n32_decode,
+                config.options.marlin_dense_sk4_decode,
+                false,
+                config.options.marlin_dense_batch_decode,
+                false,
+                0,
+                None,
+                true,
+            )?;
+            if let Some((weight, scales, vocab_size)) = executor.shared_w4a16_lm_head() {
+                crate::qwen_dflash2::DFlash2LmHead::Marlin {
+                    backend: dense,
+                    weight,
+                    scales,
+                    format: crate::executor::DenseFormat::W4a16,
+                    vocab_size,
+                    owned_weight_bytes: 0,
+                }
+            } else {
+                let shared_lm_head = executor.shared_lm_head().ok_or(
+                    "single-GPU executor has no BF16 or W4A16 lm_head for DFlash2 W4A16 draft head",
+                )?;
+                let vocab_size = shared_lm_head.buffer().len() / model.hidden_size;
+                let (weight, scales) = dense.quantize_u4(
+                    &drafter_stream,
+                    shared_lm_head.buffer(),
+                    None,
+                    vocab_size,
+                    model.hidden_size,
+                )?;
+                drop(shared_lm_head);
+                if defer_lm_head_drop {
+                    executor.drop_replaced_bf16_lm_head();
+                }
+                let owned_weight_bytes = weight.byte_len() + scales.byte_len();
+                crate::qwen_dflash2::DFlash2LmHead::Marlin {
+                    backend: dense,
+                    weight,
+                    scales,
+                    format: crate::executor::DenseFormat::W4a16,
+                    vocab_size,
+                    owned_weight_bytes,
+                }
+            }
+        }
+    };
+
+    let weights = DFlash2Weights::load_verified(
         context,
         &drafter_stream,
         &dflash2_manifest,
-        &dflash2_checkpoint_dir,
+        &dflash2_mapped,
         &host_embed,
     )?;
     let mut blas = Blas::new(context, config.cublaslt.as_deref())?;
@@ -2763,25 +2926,28 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     };
     let slots = executor.slot_count();
     let max_project_rows = executor.max_step_tokens();
-    let drafter = Qwen4DFlash2Drafter::new(
+    let drafter = Qwen4DFlash2Drafter::new_with_options(
         context,
         drafter_stream,
         blas,
         kernel_pack,
         weights,
-        shared_lm_head,
+        dflash2_lm_head,
         topk,
         small_gemm,
         slots,
         slots,
         max_project_rows,
         config.options.cuda_graph,
+        config.options.small_gemm_prepack_b,
     )?;
     eprintln!(
-        "loaded single-GPU {} + native SM80 Qwen4 DFlash2 drafter on device {} (draft_steps={}, {:.3} GiB drafter VRAM)",
+        "loaded single-GPU {} + native SM80 Qwen4 DFlash2 drafter on device {} (draft_steps={}, draft_head={}, prepack_b={}, {:.3} GiB drafter VRAM)",
         model.name,
         device_ordinal,
         config.dflash2_draft_steps(),
+        config.options.draft_head.as_str(),
+        config.options.small_gemm_prepack_b,
         drafter.device_bytes() as f64 / (1u64 << 30) as f64,
     );
     let generator = SingleRankGenerator::new(executor)?;
@@ -6564,6 +6730,24 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
             .map_err(internal)?;
         let verify_wall_s = verify_started.elapsed().as_secs_f64();
 
+        // Determine active slots upfront so project + draft run back-to-back on the
+        // drafter stream without a pipeline-stalling mid-round synchronize.
+        let mut active_indices = Vec::with_capacity(inputs.len());
+        let mut active_slots = Vec::with_capacity(inputs.len());
+        let mut active_anchors = Vec::with_capacity(inputs.len());
+        let mut active_anchor_positions = Vec::with_capacity(inputs.len());
+        for (idx, ((slot, _, _), outcome)) in inputs.iter().zip(&verified).enumerate() {
+            if !draft_stop.finishes(idx, &outcome.accepted.emitted) {
+                active_indices.push(idx);
+                active_slots.push(*slot);
+                active_anchors.push(outcome.accepted.bonus as u32);
+                active_anchor_positions
+                    .push((outcome.committed_start_pos + outcome.accepted.count + 1) as u32);
+            } else {
+                self.pending_proposals[slot.slot_index()].clear();
+            }
+        }
+
         // Project every committed tap row (`0..=accepted.count` per request) into
         // DFlash2's ring KV cache on GPU 0 (zero PCIe).
         let proj_started = std::time::Instant::now();
@@ -6583,28 +6767,19 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
             .generator
             .dflash2_taps_buffer()
             .ok_or_else(|| ApiError::internal("missing DFlash2 target taps buffer"))?;
-        self.drafter
-            .project_committed_rows(taps_buf, &row_ranges, &proj_slots, &proj_positions)
-            .map_err(internal)?;
+        if active_slots.is_empty() {
+            self.drafter
+                .project_committed_rows(taps_buf, &row_ranges, &proj_slots, &proj_positions)
+                .map_err(internal)?;
+        } else {
+            self.drafter
+                .project_committed_rows_async(taps_buf, &row_ranges, &proj_slots, &proj_positions)
+                .map_err(internal)?;
+        }
         let project_s = proj_started.elapsed().as_secs_f64();
 
         // Batched GPU-0 draft for all requests that did not finish on this round.
         let draft_started = std::time::Instant::now();
-        let mut active_indices = Vec::with_capacity(inputs.len());
-        let mut active_slots = Vec::with_capacity(inputs.len());
-        let mut active_anchors = Vec::with_capacity(inputs.len());
-        let mut active_anchor_positions = Vec::with_capacity(inputs.len());
-        for (idx, ((slot, _, _), outcome)) in inputs.iter().zip(&verified).enumerate() {
-            if !draft_stop.finishes(idx, &outcome.accepted.emitted) {
-                active_indices.push(idx);
-                active_slots.push(*slot);
-                active_anchors.push(outcome.accepted.bonus as u32);
-                active_anchor_positions
-                    .push((outcome.committed_start_pos + outcome.accepted.count + 1) as u32);
-            } else {
-                self.pending_proposals[slot.slot_index()].clear();
-            }
-        }
         let mut next_drafts = vec![Vec::new(); inputs.len()];
         if !active_slots.is_empty() {
             let drafted =
@@ -6615,6 +6790,58 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
         }
         let draft_s = draft_started.elapsed().as_secs_f64();
         self.timing_rounds += 1;
+        if !verify_timing.rank1.kernels.is_empty()
+            && (self.timing_rounds == 8 || self.timing_rounds.is_multiple_of(64))
+        {
+            let step = &verify_timing.rank1;
+            let mut by_name: std::collections::HashMap<String, (usize, f64)> =
+                std::collections::HashMap::new();
+            let mut by_family: std::collections::HashMap<String, (usize, f64)> =
+                std::collections::HashMap::new();
+            let mut sum_k = 0.0f64;
+            for k in &step.kernels {
+                let e = by_name.entry(k.name.clone()).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += k.gpu_seconds;
+                let fam = format!("{:?}", k.family);
+                let f = by_family.entry(fam).or_insert((0, 0.0));
+                f.0 += 1;
+                f.1 += k.gpu_seconds;
+                sum_k += k.gpu_seconds;
+            }
+            let mut fams: Vec<_> = by_family.into_iter().collect();
+            fams.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+            let mut names: Vec<_> = by_name.into_iter().collect();
+            names.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+            eprintln!(
+                "=== DFlash2 verify kernel-timing (round={}, batch={}, stage_ms={:.3}, enqueue_ms={:.3}, gpu_ms={:.3}, sum_k_ms={:.3}, wait_ms={:.3}) ===",
+                self.timing_rounds,
+                inputs.len(),
+                step.stage_inputs_seconds * 1e3,
+                step.host_enqueue_seconds * 1e3,
+                step.gpu_seconds * 1e3,
+                sum_k * 1e3,
+                step.wait_seconds * 1e3,
+            );
+            for (fam, (cnt, sec)) in fams {
+                eprintln!(
+                    "  FAMILY {:20} calls={:4} gpu_ms={:6.3} ({:5.1}%)",
+                    fam,
+                    cnt,
+                    sec * 1e3,
+                    if sum_k > 0.0 { 100.0 * sec / sum_k } else { 0.0 }
+                );
+            }
+            for (name, (cnt, sec)) in names.into_iter().take(25) {
+                eprintln!(
+                    "  KERNEL {:44} calls={:4} gpu_ms={:6.3} ({:5.1}%)",
+                    name,
+                    cnt,
+                    sec * 1e3,
+                    if sum_k > 0.0 { 100.0 * sec / sum_k } else { 0.0 }
+                );
+            }
+        }
         self.timing_verify_s += (verify_wall_s
             - verify_timing.accept_seconds
             - verify_timing.commit_rank1_seconds)

@@ -13,8 +13,8 @@ pub mod hy4_resident;
 mod manifest;
 pub(crate) use manifest::StartupCubins;
 mod marlin;
-mod marlin_dense;
-use marlin_dense::DenseFormat;
+pub(crate) mod marlin_dense;
+pub(crate) use marlin_dense::DenseFormat;
 mod marlin_fast;
 pub use marlin_dense::{
     MarlinDenseTiles, validate_decode_config as validate_marlin_dense_decode_config,
@@ -9172,6 +9172,38 @@ impl<'ctx> Layer0Executor<'ctx> {
             Some(TensorBuffer::Bf16(buffer)) => Some(SharedLmHead {
                 buffer: buffer.share(),
             }),
+            _ => None,
+        }
+    }
+
+    /// Shareable handle to the target's Marlin-repacked W8A16 `lm_head` when
+    /// `--int8-projections lm_head` was applied (zero extra VRAM for DFlash2).
+    pub fn shared_w8a16_lm_head(
+        &self,
+    ) -> Option<(DeviceBuffer<'ctx, u8>, DeviceBuffer<'ctx, u16>, usize)> {
+        match (
+            self.tensors.get("lm_head.sm80_w8a16_q.marlin"),
+            self.tensors.get("lm_head.sm80_w8a16_scale.marlin"),
+        ) {
+            (Some(TensorBuffer::U8(q)), Some(TensorBuffer::Bf16(s))) => {
+                Some((q.share(), s.share(), self.model.vocab_size))
+            }
+            _ => None,
+        }
+    }
+
+    /// Shareable handle to the target's Marlin-repacked W4A16 `lm_head` when
+    /// `--int4-projections lm_head` was applied.
+    pub fn shared_w4a16_lm_head(
+        &self,
+    ) -> Option<(DeviceBuffer<'ctx, u8>, DeviceBuffer<'ctx, u16>, usize)> {
+        match (
+            self.tensors.get("lm_head.sm80_w4a16_q.marlin"),
+            self.tensors.get("lm_head.sm80_w4a16_scale.marlin"),
+        ) {
+            (Some(TensorBuffer::U8(q)), Some(TensorBuffer::Bf16(s))) => {
+                Some((q.share(), s.share(), self.model.vocab_size))
+            }
             _ => None,
         }
     }
@@ -24203,7 +24235,7 @@ fn concat_fused_mlp_weight<'ctx>(
     Ok(())
 }
 
-enum TensorBuffer<'ctx> {
+pub(crate) enum TensorBuffer<'ctx> {
     U8(DeviceBuffer<'ctx, u8>),
     I8(DeviceBuffer<'ctx, i8>),
     I32(DeviceBuffer<'ctx, i32>),

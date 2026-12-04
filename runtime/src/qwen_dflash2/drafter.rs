@@ -13,12 +13,15 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, DeviceBuffer, GraphExec, PinnedBuffer, Stream,
+    Blas, CaptureMode, Context, DeviceBuffer, GraphExec, LaunchConfig, PinnedBuffer, Stream,
 };
+use crate::executor::marlin_dense::{self, MarlinDenseBackend};
 use crate::executor::sample::TOP_K_MAX;
-use crate::executor::small_gemm_cuda::{SmallGemmCudaBackend, TC_M8_MAX_M};
+use crate::executor::small_gemm_cuda::{
+    SmallGemmCudaBackend, TC_M8_MAX_M, TC_M8_SMALL_N_MAX_N_TILES, TC_M8_SMALL_N_PARTIALS_FLOATS,
+};
 use crate::executor::topk_cuda::{self, TopkCudaBackend};
-use crate::executor::{ExecutorError, SharedLmHead};
+use crate::executor::{DenseFormat, ExecutorError, SharedLmHead};
 
 use super::kernels::{
     DFLASH2_MAX_SPLITS, DFlash2KernelPack, GreedyMaskAbi, K_ATTN_CAUSAL_SWA_MERGE,
@@ -83,6 +86,114 @@ enum UniformsStaging<'ctx> {
     },
 }
 
+/// Vocabulary head executed by `Qwen4DFlash2Drafter` inside each draft block.
+pub(crate) enum DFlash2LmHead<'ctx> {
+    /// Shared BF16 target `lm_head.weight` executed via cuBLASLt.
+    Bf16(SharedLmHead<'ctx>),
+    /// Marlin-repacked W8A16 or W4A16 `lm_head` (100% lossless for target outputs
+    /// because the target model still verifies every drafted token at target precision).
+    Marlin {
+        backend: MarlinDenseBackend<'ctx>,
+        weight: DeviceBuffer<'ctx, u8>,
+        scales: DeviceBuffer<'ctx, u16>,
+        format: DenseFormat,
+        vocab_size: usize,
+        owned_weight_bytes: usize,
+    },
+}
+
+impl<'ctx> DFlash2LmHead<'ctx> {
+    fn vocab_size(&self) -> Result<usize, ExecutorError> {
+        match self {
+            Self::Bf16(head) => {
+                let buf = head.buffer();
+                if !buf.len().is_multiple_of(DFLASH2_HIDDEN_SIZE) {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "shared lm_head length {} is not divisible by hidden_size {DFLASH2_HIDDEN_SIZE}",
+                        buf.len()
+                    )));
+                }
+                let vocab_size = buf.len() / DFLASH2_HIDDEN_SIZE;
+                if vocab_size == 0 || vocab_size > DFLASH2_VOCAB_SIZE {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "invalid shared lm_head vocab_size {vocab_size}"
+                    )));
+                }
+                Ok(vocab_size)
+            }
+            Self::Marlin { vocab_size, .. } => {
+                let v = *vocab_size;
+                if v == 0 || v > DFLASH2_VOCAB_SIZE || v != marlin_dense::padded_n(v) {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "invalid Marlin DFlash2 lm_head vocab_size {v} (must be nonzero multiple of 128 <= {DFLASH2_VOCAB_SIZE})"
+                    )));
+                }
+                Ok(v)
+            }
+        }
+    }
+
+    fn extra_device_bytes(&self) -> usize {
+        match self {
+            Self::Bf16(_) => 0,
+            Self::Marlin {
+                owned_weight_bytes, ..
+            } => *owned_weight_bytes,
+        }
+    }
+}
+
+struct DFlash2PrepackedLayerWeights<'ctx> {
+    qkv_proj: DeviceBuffer<'ctx, u16>,
+    o_proj: DeviceBuffer<'ctx, u16>,
+    gate_up_proj: DeviceBuffer<'ctx, u16>,
+    down_proj: DeviceBuffer<'ctx, u16>,
+}
+
+struct DFlash2PrepackedWeights<'ctx> {
+    fc: DeviceBuffer<'ctx, u16>,
+    layers: Vec<DFlash2PrepackedLayerWeights<'ctx>>,
+    device_bytes: usize,
+}
+
+impl<'ctx> DFlash2PrepackedWeights<'ctx> {
+    fn build(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        sg: &SmallGemmCudaBackend<'ctx>,
+        weights: &DFlash2Weights<'ctx>,
+    ) -> Result<Self, ExecutorError> {
+        let mut device_bytes = 0usize;
+        let mut repack = |src: &DeviceBuffer<'ctx, u16>,
+                          n: u32,
+                          k: u32|
+         -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
+            let dst = ctx.allocate::<u16>(src.len())?;
+            sg.launch_repack_b(stream, src, &dst, n, k)?;
+            device_bytes += dst.byte_len();
+            Ok(dst)
+        };
+        let h = DFLASH2_HIDDEN_SIZE as u32;
+        let inter = DFLASH2_INTERMEDIATE_SIZE as u32;
+        let fc = repack(&weights.fc, h, TAPS_WIDTH as u32)?;
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        for layer in &weights.layers {
+            layers.push(DFlash2PrepackedLayerWeights {
+                qkv_proj: repack(&layer.qkv_proj, QKV_DIM as u32, h)?,
+                o_proj: repack(&layer.o_proj, h, h)?,
+                gate_up_proj: repack(&layer.gate_up_proj, 2 * inter, h)?,
+                down_proj: repack(&layer.down_proj, h, inter)?,
+            });
+        }
+        stream.synchronize()?;
+        Ok(Self {
+            fc,
+            layers,
+            device_bytes,
+        })
+    }
+}
+
 /// Pure native Rust + SM80 CUDA `Qwen4-35B-A3B-Dflash2` drafter residing on GPU 0.
 pub struct Qwen4DFlash2Drafter<'ctx> {
     // Field declaration order enforces CUDA drop safety:
@@ -90,13 +201,19 @@ pub struct Qwen4DFlash2Drafter<'ctx> {
     stream: Stream<'ctx>,
     draft_graphs: HashMap<(usize, u32), GraphExec<'ctx>>,
     draft_eager_only: HashSet<(usize, u32)>,
+    project_graphs: HashMap<usize, GraphExec<'ctx>>,
+    project_eager_only: HashSet<usize>,
+    project_taps_addr: Option<u64>,
     blas: Blas<'ctx>,
     blas_workspace: DeviceBuffer<'ctx, u8>,
     small_gemm: Option<SmallGemmCudaBackend<'ctx>>,
+    small_n_partials: Option<DeviceBuffer<'ctx, f32>>,
+    small_n_locks: Option<DeviceBuffer<'ctx, u32>>,
+    prepacked: Option<DFlash2PrepackedWeights<'ctx>>,
     topk: TopkCudaBackend<'ctx>,
     kernels: DFlash2KernelPack<'ctx>,
     weights: DFlash2Weights<'ctx>,
-    lm_head: SharedLmHead<'ctx>,
+    lm_head: DFlash2LmHead<'ctx>,
 
     // Per-slot sliding-window ring KV cache: [slots, 5, 2048, 2, 128] BF16.
     k_ring: DeviceBuffer<'ctx, u16>,
@@ -171,6 +288,7 @@ pub struct Qwen4DFlash2Drafter<'ctx> {
 }
 
 impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ctx: &'ctx Context,
@@ -186,6 +304,39 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         max_project_rows: usize,
         cuda_graph: bool,
     ) -> Result<Self, ExecutorError> {
+        Self::new_with_options(
+            ctx,
+            stream,
+            blas,
+            kernels,
+            weights,
+            DFlash2LmHead::Bf16(lm_head),
+            topk,
+            small_gemm,
+            slots,
+            max_batch,
+            max_project_rows,
+            cuda_graph,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_options(
+        ctx: &'ctx Context,
+        stream: Stream<'ctx>,
+        blas: Blas<'ctx>,
+        kernels: DFlash2KernelPack<'ctx>,
+        weights: DFlash2Weights<'ctx>,
+        lm_head: DFlash2LmHead<'ctx>,
+        topk: TopkCudaBackend<'ctx>,
+        small_gemm: Option<SmallGemmCudaBackend<'ctx>>,
+        slots: usize,
+        max_batch: usize,
+        max_project_rows: usize,
+        cuda_graph: bool,
+        prepack_b: bool,
+    ) -> Result<Self, ExecutorError> {
         if slots == 0 {
             return Err(ExecutorError::InvalidPackage(
                 "DFlash2 drafter requires slots >= 1".to_owned(),
@@ -193,23 +344,37 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         }
         let max_batch = max_batch.clamp(1, slots);
         let max_project_rows = max_project_rows.max(DFLASH2_BLOCK_SIZE);
-        let lm_head_buf = lm_head.buffer();
-        if !lm_head_buf.len().is_multiple_of(DFLASH2_HIDDEN_SIZE) {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "shared lm_head length {} is not divisible by hidden_size {DFLASH2_HIDDEN_SIZE}",
-                lm_head_buf.len()
-            )));
-        }
-        let vocab_size = lm_head_buf.len() / DFLASH2_HIDDEN_SIZE;
-        if vocab_size == 0 || vocab_size > DFLASH2_VOCAB_SIZE {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "invalid shared lm_head vocab_size {vocab_size}"
-            )));
-        }
+        let vocab_size = lm_head.vocab_size()?;
 
-        let mut device_bytes = weights.device_bytes;
+        let mut device_bytes = weights.device_bytes + lm_head.extra_device_bytes();
         let blas_workspace = ctx.allocate::<u8>(DFLASH2_BLAS_WORKSPACE_BYTES)?;
         device_bytes += blas_workspace.byte_len();
+
+        let (small_n_partials, small_n_locks) = if small_gemm
+            .as_ref()
+            .is_some_and(SmallGemmCudaBackend::has_small_n_sk)
+        {
+            let partials = ctx.allocate::<f32>(TC_M8_SMALL_N_PARTIALS_FLOATS)?;
+            let locks = ctx.allocate::<u32>(TC_M8_SMALL_N_MAX_N_TILES)?;
+            let mut zero_locks = ctx.allocate_pinned::<u32>(TC_M8_SMALL_N_MAX_N_TILES)?;
+            zero_locks.as_mut_slice()?.fill(0);
+            stream.copy_from_host(&zero_locks, &locks)?;
+            device_bytes += partials.byte_len() + locks.byte_len();
+            (Some(partials), Some(locks))
+        } else {
+            (None, None)
+        };
+
+        let prepacked = if prepack_b
+            && let Some(sg) = small_gemm.as_ref()
+            && sg.has_prepack_b()
+        {
+            let p = DFlash2PrepackedWeights::build(ctx, &stream, sg, &weights)?;
+            device_bytes += p.device_bytes;
+            Some(p)
+        } else {
+            None
+        };
 
         let ring_total_elems = slots.checked_mul(RING_SLOT_ELEMS).ok_or_else(|| {
             ExecutorError::InvalidPackage("DFlash2 ring KV cache size overflow".to_owned())
@@ -336,9 +501,15 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             stream,
             draft_graphs: HashMap::new(),
             draft_eager_only: HashSet::new(),
+            project_graphs: HashMap::new(),
+            project_eager_only: HashSet::new(),
+            project_taps_addr: None,
             blas,
             blas_workspace,
             small_gemm,
+            small_n_partials,
+            small_n_locks,
+            prepacked,
             topk,
             kernels,
             weights,
@@ -593,6 +764,101 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         slots: &[u32],
         positions: &[u32],
     ) -> Result<(), ExecutorError> {
+        self.project_committed_rows_inner(taps_buf, row_ranges, slots, positions, true)
+    }
+
+    /// Same as [`Self::project_committed_rows`], omitting the trailing stream
+    /// synchronize so an immediately following [`Self::draft_block_with_candidates`]
+    /// on the same drafter stream runs back-to-back with zero host-GPU bubble.
+    ///
+    /// Callers MUST invoke `draft_block_with_candidates` (which synchronizes the
+    /// drafter stream) before the target executor reuses `taps_buf` or before
+    /// calling `project_committed_rows*` again.
+    pub fn project_committed_rows_async(
+        &mut self,
+        taps_buf: &DeviceBuffer<'ctx, u16>,
+        row_ranges: &[(usize, usize)],
+        slots: &[u32],
+        positions: &[u32],
+    ) -> Result<(), ExecutorError> {
+        self.project_committed_rows_inner(taps_buf, row_ranges, slots, positions, false)
+    }
+
+    fn launch_project_contiguous_zero_body(
+        &self,
+        taps_buf: &DeviceBuffer<'ctx, u16>,
+        chunk_u32: u32,
+    ) -> Result<(), ExecutorError> {
+        self.run_dense_gemm_opt(
+            taps_buf,
+            &self.weights.fc,
+            self.prepacked.as_ref().map(|p| &p.fc),
+            &self.proj_hidden,
+            chunk_u32,
+            DFLASH2_HIDDEN_SIZE as u32,
+            TAPS_WIDTH as u32,
+        )?;
+        self.stream.launch(
+            self.kernels.function(K_RMSNORM),
+            self.kernels.launch_config(K_RMSNORM, [chunk_u32, 1, 1]),
+            &[
+                self.proj_hidden.as_arg(),
+                self.weights.hidden_norm.as_arg(),
+                self.proj_normed.as_arg(),
+                chunk_u32.into(),
+            ],
+        )?;
+        for layer_idx in 0..DFLASH2_NUM_LAYERS {
+            self.run_dense_gemm_opt(
+                &self.proj_normed,
+                &self.weights.layers[layer_idx].kv_proj,
+                None,
+                &self.proj_kv,
+                chunk_u32,
+                KV_DIM as u32,
+                DFLASH2_HIDDEN_SIZE as u32,
+            )?;
+            self.stream.launch(
+                self.kernels.function(K_K_NORM_ROPE_RING_WRITE),
+                self.kernels
+                    .launch_config(K_K_NORM_ROPE_RING_WRITE, [chunk_u32, 1, 1]),
+                &[
+                    self.proj_kv.as_arg(),
+                    self.weights.layers[layer_idx].k_norm.as_arg(),
+                    self.proj_slots_dev.as_arg(),
+                    self.proj_positions_dev.as_arg(),
+                    self.k_ring.as_arg(),
+                    self.v_ring.as_arg(),
+                    (layer_idx as u32).into(),
+                    (DFLASH2_NUM_LAYERS as u32).into(),
+                    chunk_u32.into(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn capture_project_contiguous_zero(
+        &self,
+        taps_buf: &DeviceBuffer<'ctx, u16>,
+        chunk_u32: u32,
+    ) -> Result<GraphExec<'ctx>, ExecutorError> {
+        self.stream.begin_capture(CaptureMode::ThreadLocal)?;
+        let body_res = self.launch_project_contiguous_zero_body(taps_buf, chunk_u32);
+        let graph_res = self.stream.end_capture();
+        body_res?;
+        let graph = graph_res?;
+        Ok(graph.instantiate()?)
+    }
+
+    fn project_committed_rows_inner(
+        &mut self,
+        taps_buf: &DeviceBuffer<'ctx, u16>,
+        row_ranges: &[(usize, usize)],
+        slots: &[u32],
+        positions: &[u32],
+        sync_after: bool,
+    ) -> Result<(), ExecutorError> {
         let total_rows = slots.len();
         if total_rows != positions.len() {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -666,106 +932,146 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 chunk,
             )?;
 
-            // Run fc: [chunk, 10240] @ fc [2048, 10240]^T -> proj_hidden [chunk, 2048].
-            if single_contiguous {
-                let src_row_start = single_first_row + offset;
-                let src_elem_offset = src_row_start * TAPS_WIDTH;
-                if src_elem_offset == 0 {
-                    self.run_dense_gemm(
-                        taps_buf,
-                        &self.weights.fc,
-                        &self.proj_hidden,
-                        chunk_u32,
-                        DFLASH2_HIDDEN_SIZE as u32,
-                        TAPS_WIDTH as u32,
-                    )?;
+            // Fast graphed path for B=1 decode/verify (contiguous from tap row 0, 1..=8 rows).
+            let can_graph_project = single_contiguous
+                && single_first_row == 0
+                && offset == 0
+                && chunk == total_rows
+                && self.cuda_graph
+                && (1..=DFLASH2_BLOCK_SIZE).contains(&chunk);
+            if can_graph_project {
+                let taps_addr = taps_buf.raw_address();
+                if self.project_taps_addr != Some(taps_addr) {
+                    self.project_graphs.clear();
+                    self.project_eager_only.clear();
+                    self.project_taps_addr = Some(taps_addr);
+                }
+                if let Some(exec) = self.project_graphs.get(&chunk) {
+                    self.stream.launch_graph(exec)?;
+                } else if !self.project_eager_only.contains(&chunk) {
+                    self.launch_project_contiguous_zero_body(taps_buf, chunk_u32)?;
+                    self.stream.synchronize()?;
+                    match self.capture_project_contiguous_zero(taps_buf, chunk_u32) {
+                        Ok(exec) => {
+                            self.project_graphs.insert(chunk, exec);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "warning: DFlash2 project CUDA graph capture failed for rows={chunk}: {err}; using eager execution"
+                            );
+                            self.project_eager_only.insert(chunk);
+                        }
+                    }
                 } else {
-                    self.blas.gemm_bf16_with_offsets(
-                        &self.stream,
-                        &self.blas_workspace,
-                        taps_buf,
-                        &self.weights.fc,
-                        &self.proj_hidden,
-                        [src_elem_offset, 0],
-                        chunk_u32,
-                        DFLASH2_HIDDEN_SIZE as u32,
-                        TAPS_WIDTH as u32,
-                    )?;
-                    self.blas_gemm_launches
-                        .set(self.blas_gemm_launches.get() + 1);
+                    self.launch_project_contiguous_zero_body(taps_buf, chunk_u32)?;
                 }
             } else {
-                // Coalesce contiguous runs from `flat_src_rows[offset..offset+chunk]` via D2D copy.
-                let slice = &flat_src_rows[offset..offset + chunk];
-                let mut i = 0usize;
-                while i < slice.len() {
-                    let run_start_src = slice[i];
-                    let mut run_len = 1usize;
-                    while i + run_len < slice.len()
-                        && slice[i + run_len] == run_start_src + run_len
-                    {
-                        run_len += 1;
+                // Run fc: [chunk, 10240] @ fc [2048, 10240]^T -> proj_hidden [chunk, 2048].
+                if single_contiguous {
+                    let src_row_start = single_first_row + offset;
+                    let src_elem_offset = src_row_start * TAPS_WIDTH;
+                    if src_elem_offset == 0 {
+                        self.run_dense_gemm_opt(
+                            taps_buf,
+                            &self.weights.fc,
+                            self.prepacked.as_ref().map(|p| &p.fc),
+                            &self.proj_hidden,
+                            chunk_u32,
+                            DFLASH2_HIDDEN_SIZE as u32,
+                            TAPS_WIDTH as u32,
+                        )?;
+                    } else {
+                        self.blas.gemm_bf16_with_offsets(
+                            &self.stream,
+                            &self.blas_workspace,
+                            taps_buf,
+                            &self.weights.fc,
+                            &self.proj_hidden,
+                            [src_elem_offset, 0],
+                            chunk_u32,
+                            DFLASH2_HIDDEN_SIZE as u32,
+                            TAPS_WIDTH as u32,
+                        )?;
+                        self.blas_gemm_launches
+                            .set(self.blas_gemm_launches.get() + 1);
                     }
-                    self.stream.copy_device_range(
-                        taps_buf,
-                        run_start_src * TAPS_WIDTH,
+                } else {
+                    // Coalesce contiguous runs from `flat_src_rows[offset..offset+chunk]` via D2D copy.
+                    let slice = &flat_src_rows[offset..offset + chunk];
+                    let mut i = 0usize;
+                    while i < slice.len() {
+                        let run_start_src = slice[i];
+                        let mut run_len = 1usize;
+                        while i + run_len < slice.len()
+                            && slice[i + run_len] == run_start_src + run_len
+                        {
+                            run_len += 1;
+                        }
+                        self.stream.copy_device_range(
+                            taps_buf,
+                            run_start_src * TAPS_WIDTH,
+                            &self.proj_features_scratch,
+                            i * TAPS_WIDTH,
+                            run_len * TAPS_WIDTH,
+                        )?;
+                        i += run_len;
+                    }
+                    self.run_dense_gemm_opt(
                         &self.proj_features_scratch,
-                        i * TAPS_WIDTH,
-                        run_len * TAPS_WIDTH,
+                        &self.weights.fc,
+                        self.prepacked.as_ref().map(|p| &p.fc),
+                        &self.proj_hidden,
+                        chunk_u32,
+                        DFLASH2_HIDDEN_SIZE as u32,
+                        TAPS_WIDTH as u32,
                     )?;
-                    i += run_len;
                 }
-                self.run_dense_gemm(
-                    &self.proj_features_scratch,
-                    &self.weights.fc,
-                    &self.proj_hidden,
-                    chunk_u32,
-                    DFLASH2_HIDDEN_SIZE as u32,
-                    TAPS_WIDTH as u32,
-                )?;
-            }
 
-            // RMSNorm after fc.
-            self.stream.launch(
-                self.kernels.function(K_RMSNORM),
-                self.kernels.launch_config(K_RMSNORM, [chunk_u32, 1, 1]),
-                &[
-                    self.proj_hidden.as_arg(),
-                    self.weights.hidden_norm.as_arg(),
-                    self.proj_normed.as_arg(),
-                    chunk_u32.into(),
-                ],
-            )?;
-
-            // 5 layers × (kv_proj GEMM + k_norm_rope_ring_write).
-            for layer_idx in 0..DFLASH2_NUM_LAYERS {
-                self.run_dense_gemm(
-                    &self.proj_normed,
-                    &self.weights.layers[layer_idx].kv_proj,
-                    &self.proj_kv,
-                    chunk_u32,
-                    KV_DIM as u32,
-                    DFLASH2_HIDDEN_SIZE as u32,
-                )?;
+                // RMSNorm after fc.
                 self.stream.launch(
-                    self.kernels.function(K_K_NORM_ROPE_RING_WRITE),
-                    self.kernels
-                        .launch_config(K_K_NORM_ROPE_RING_WRITE, [chunk_u32, 1, 1]),
+                    self.kernels.function(K_RMSNORM),
+                    self.kernels.launch_config(K_RMSNORM, [chunk_u32, 1, 1]),
                     &[
-                        self.proj_kv.as_arg(),
-                        self.weights.layers[layer_idx].k_norm.as_arg(),
-                        self.proj_slots_dev.as_arg(),
-                        self.proj_positions_dev.as_arg(),
-                        self.k_ring.as_arg(),
-                        self.v_ring.as_arg(),
-                        (layer_idx as u32).into(),
-                        (DFLASH2_NUM_LAYERS as u32).into(),
+                        self.proj_hidden.as_arg(),
+                        self.weights.hidden_norm.as_arg(),
+                        self.proj_normed.as_arg(),
                         chunk_u32.into(),
                     ],
                 )?;
+
+                // 5 layers × (kv_proj GEMM + k_norm_rope_ring_write).
+                for layer_idx in 0..DFLASH2_NUM_LAYERS {
+                    self.run_dense_gemm_opt(
+                        &self.proj_normed,
+                        &self.weights.layers[layer_idx].kv_proj,
+                        None,
+                        &self.proj_kv,
+                        chunk_u32,
+                        KV_DIM as u32,
+                        DFLASH2_HIDDEN_SIZE as u32,
+                    )?;
+                    self.stream.launch(
+                        self.kernels.function(K_K_NORM_ROPE_RING_WRITE),
+                        self.kernels
+                            .launch_config(K_K_NORM_ROPE_RING_WRITE, [chunk_u32, 1, 1]),
+                        &[
+                            self.proj_kv.as_arg(),
+                            self.weights.layers[layer_idx].k_norm.as_arg(),
+                            self.proj_slots_dev.as_arg(),
+                            self.proj_positions_dev.as_arg(),
+                            self.k_ring.as_arg(),
+                            self.v_ring.as_arg(),
+                            (layer_idx as u32).into(),
+                            (DFLASH2_NUM_LAYERS as u32).into(),
+                            chunk_u32.into(),
+                        ],
+                    )?;
+                }
             }
 
-            self.stream.synchronize()?;
+            if sync_after || offset + chunk < total_rows {
+                self.stream.synchronize()?;
+            }
             offset += chunk;
         }
 
@@ -1076,13 +1382,15 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         maybe_preplan(m_blk, h, inter)?;
         maybe_preplan(m_steps, DFLASH2_SELECTOR_RANK as u32, h)?;
 
-        // lm_head always runs on cuBLASLt in chunks <= MAX_TOPK_CHUNK_ROWS.
-        let mut remaining = m_steps as usize;
-        while remaining > 0 {
-            let chunk = remaining.min(MAX_TOPK_CHUNK_ROWS);
-            self.blas
-                .preplan_bf16(ws, chunk as u32, self.vocab_size as u32, h)?;
-            remaining -= chunk;
+        // Preplan BF16 lm_head on cuBLASLt only when running in BF16 mode.
+        if matches!(self.lm_head, DFlash2LmHead::Bf16(_)) {
+            let mut remaining = m_steps as usize;
+            while remaining > 0 {
+                let chunk = remaining.min(MAX_TOPK_CHUNK_ROWS);
+                self.blas
+                    .preplan_bf16(ws, chunk as u32, self.vocab_size as u32, h)?;
+                remaining -= chunk;
+            }
         }
         Ok(())
     }
@@ -1100,10 +1408,12 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         Ok(graph.instantiate()?)
     }
 
-    fn run_dense_gemm(
+    #[allow(clippy::too_many_arguments)]
+    fn run_dense_gemm_opt(
         &self,
         input: &DeviceBuffer<'ctx, u16>,
         weight: &DeviceBuffer<'ctx, u16>,
+        prepacked: Option<&DeviceBuffer<'ctx, u16>>,
         output: &DeviceBuffer<'ctx, u16>,
         m: u32,
         n: u32,
@@ -1112,17 +1422,122 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         if m <= TC_M8_MAX_M
             && n <= SMALL_GEMM_MAX_N
             && let Some(sg) = &self.small_gemm
-            && let Some(tile) = sg.select(m, n, k)
         {
-            sg.launch(&self.stream, tile, input, weight, output, m, n, k, n)?;
-            self.small_gemm_launches
-                .set(self.small_gemm_launches.get() + 1);
-            return Ok(());
+            if let (Some(sk), Some(partials), Some(locks)) = (
+                sg.select_small_n_split_k(m, n, k),
+                self.small_n_partials.as_ref(),
+                self.small_n_locks.as_ref(),
+            ) {
+                sg.launch_small_n_sk(
+                    &self.stream,
+                    input,
+                    weight,
+                    output,
+                    partials,
+                    locks,
+                    m,
+                    n,
+                    k,
+                    n,
+                    sk,
+                )?;
+                self.small_gemm_launches
+                    .set(self.small_gemm_launches.get() + 1);
+                return Ok(());
+            }
+            if let Some(tile) = sg.select(m, n, k) {
+                if let Some(pre) = prepacked {
+                    sg.launch_prepacked(&self.stream, input, pre, output, m, n, k, n)?;
+                } else {
+                    sg.launch(&self.stream, tile, input, weight, output, m, n, k, n)?;
+                }
+                self.small_gemm_launches
+                    .set(self.small_gemm_launches.get() + 1);
+                return Ok(());
+            }
         }
         self.blas
             .gemm_bf16(&self.stream, &self.blas_workspace, input, weight, output, m, n, k)?;
         self.blas_gemm_launches
             .set(self.blas_gemm_launches.get() + 1);
+        Ok(())
+    }
+
+    fn launch_lm_head_chunk(
+        &self,
+        row_start: usize,
+        chunk_u32: u32,
+        h: u32,
+    ) -> Result<(), ExecutorError> {
+        match &self.lm_head {
+            DFlash2LmHead::Bf16(head) => {
+                self.blas.gemm_bf16_with_offsets(
+                    &self.stream,
+                    &self.blas_workspace,
+                    &self.hid_steps_buf,
+                    head.buffer(),
+                    &self.logits_buf,
+                    [row_start * DFLASH2_HIDDEN_SIZE, 0],
+                    chunk_u32,
+                    self.vocab_size as u32,
+                    h,
+                )?;
+                self.blas_gemm_launches
+                    .set(self.blas_gemm_launches.get() + 1);
+            }
+            DFlash2LmHead::Marlin {
+                backend,
+                weight,
+                scales,
+                format,
+                vocab_size,
+                ..
+            } => {
+                let prob_n = *vocab_size as u32;
+                let (c_tmp_buf, locks_buf) = backend.workspace_buffers(false)?;
+                let blocks = match format {
+                    DenseFormat::W8a16 => backend.split(chunk_u32, prob_n),
+                    DenseFormat::W4a16 => backend.split_u4(chunk_u32, prob_n),
+                };
+                let base_input_offset = row_start * DFLASH2_HIDDEN_SIZE;
+                for (row_offset, rows) in blocks {
+                    let row_offset = row_offset as usize;
+                    let selected = match format {
+                        DenseFormat::W8a16 => {
+                            backend.select_for_workspace(rows, prob_n, h, false)?
+                        }
+                        DenseFormat::W4a16 => backend.select_u4(rows, prob_n, h)?,
+                    };
+                    let arguments = [
+                        self.hid_steps_buf
+                            .as_arg_at(base_input_offset + row_offset * h as usize)?,
+                        weight.as_arg(),
+                        self.logits_buf.as_arg_at(row_offset * prob_n as usize)?,
+                        c_tmp_buf.as_arg(),
+                        weight.as_arg(),
+                        c_tmp_buf.as_arg(),
+                        scales.as_arg(),
+                        c_tmp_buf.as_arg(),
+                        weight.as_arg(),
+                        (rows as i32).into(),
+                        (prob_n as i32).into(),
+                        (h as i32).into(),
+                        (h as i32).into(),
+                        locks_buf.as_arg(),
+                        0i32.into(),
+                        0i32.into(),
+                        1i32.into(),
+                        (selected.shared_memory as i32).into(),
+                    ];
+                    let config = LaunchConfig::new(
+                        [selected.grid, 1, 1],
+                        [selected.spec.num_warps * 32, 1, 1],
+                        selected.shared_memory,
+                    );
+                    self.stream.launch(selected.function, config, &arguments)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1160,10 +1575,12 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
 
         // 3. Five causal sliding-window GQA + grouped-conv + SwiGLU MLP layers.
         for l in 0..DFLASH2_NUM_LAYERS {
+            let pre_l = self.prepacked.as_ref().map(|p| &p.layers[l]);
             // Attention grouped-conv coefficient projection + prepare.
-            self.run_dense_gemm(
+            self.run_dense_gemm_opt(
                 &self.x_buf,
                 &self.weights.layers[l].attn_conv_proj,
+                None,
                 &self.conv_coef_buf,
                 m_blk,
                 CONV_COEF_DIM as u32,
@@ -1182,9 +1599,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             )?;
 
             // Fused QKV projection + in-place QK RMSNorm & NeoX RoPE.
-            self.run_dense_gemm(
+            self.run_dense_gemm_opt(
                 &self.x_conv_buf,
                 &self.weights.layers[l].qkv_proj,
+                pre_l.map(|p| &p.qkv_proj),
                 &self.qkv_buf,
                 m_blk,
                 QKV_DIM as u32,
@@ -1237,9 +1655,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             )?;
 
             // O projection + fused attention gconv finish + residual add + post_attention_layernorm.
-            self.run_dense_gemm(
+            self.run_dense_gemm_opt(
                 &self.attn_out_buf,
                 &self.weights.layers[l].o_proj,
+                pre_l.map(|p| &p.o_proj),
                 &self.proj_out_buf,
                 m_blk,
                 h,
@@ -1261,9 +1680,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             )?;
 
             // MLP grouped-conv coefficient projection + prepare.
-            self.run_dense_gemm(
+            self.run_dense_gemm_opt(
                 &self.x_buf,
                 &self.weights.layers[l].mlp_conv_proj,
+                None,
                 &self.conv_coef_buf,
                 m_blk,
                 CONV_COEF_DIM as u32,
@@ -1282,9 +1702,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             )?;
 
             // Fused Gate+Up projection + SiLU*mul + Down projection.
-            self.run_dense_gemm(
+            self.run_dense_gemm_opt(
                 &self.x_conv_buf,
                 &self.weights.layers[l].gate_up_proj,
+                pre_l.map(|p| &p.gate_up_proj),
                 &self.gate_up_buf,
                 m_blk,
                 2 * inter,
@@ -1299,9 +1720,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     m_blk.into(),
                 ],
             )?;
-            self.run_dense_gemm(
+            self.run_dense_gemm_opt(
                 &self.mlp_act_buf,
                 &self.weights.layers[l].down_proj,
+                pre_l.map(|p| &p.down_proj),
                 &self.proj_out_buf,
                 m_blk,
                 h,
@@ -1343,9 +1765,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         )?;
 
         // 5. Selector hidden projection: [B*7, 2048] @ sel_proj [256, 2048]^T -> hp_buf [B*7, 256].
-        self.run_dense_gemm(
+        self.run_dense_gemm_opt(
             &self.hid_steps_buf,
             &self.weights.sel_proj,
+            None,
             &self.hp_buf,
             m_steps,
             DFLASH2_SELECTOR_RANK as u32,
@@ -1360,19 +1783,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         while row_start < m_steps as usize {
             let chunk = (m_steps as usize - row_start).min(MAX_TOPK_CHUNK_ROWS);
             let chunk_u32 = chunk as u32;
-            self.blas.gemm_bf16_with_offsets(
-                &self.stream,
-                &self.blas_workspace,
-                &self.hid_steps_buf,
-                self.lm_head.buffer(),
-                &self.logits_buf,
-                [row_start * DFLASH2_HIDDEN_SIZE, 0],
-                chunk_u32,
-                self.vocab_size as u32,
-                h,
-            )?;
-            self.blas_gemm_launches
-                .set(self.blas_gemm_launches.get() + 1);
+            self.launch_lm_head_chunk(row_start, chunk_u32, h)?;
 
             let (split_fn, split_cfg, merge_fn, merge_cfg) = if use_topk20 {
                 (

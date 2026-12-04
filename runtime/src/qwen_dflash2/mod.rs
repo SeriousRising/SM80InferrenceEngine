@@ -15,6 +15,7 @@ pub mod package;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use drafter::DFlash2LmHead;
 pub use drafter::{DFLASH2_BLAS_WORKSPACE_BYTES, DFlash2DraftOutput, Qwen4DFlash2Drafter};
 pub use kernels::{
     DFLASH2_CUBIN_NAME, DFLASH2_KERNEL_NAMES, DFLASH2_MAX_SPLITS, DFlash2KernelManifest,

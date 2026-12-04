@@ -531,9 +531,9 @@ pub struct DFlash2Weights<'ctx> {
     pub device_bytes: usize,
 }
 
-fn upload_bf16_bytes<'ctx>(
-    ctx: &'ctx Context,
+fn upload_bf16_bytes_with_staging<'ctx>(
     stream: &Stream<'ctx>,
+    staging: &mut crate::cuda::PinnedBuffer<'ctx, u16>,
     raw: &[u8],
     dest: &DeviceBuffer<'ctx, u16>,
     dest_offset_elems: usize,
@@ -556,8 +556,7 @@ fn upload_bf16_bytes<'ctx>(
     if total_elems == 0 {
         return Ok(());
     }
-    let chunk_elems = total_elems.min(UPLOAD_CHUNK_BF16);
-    let mut staging = ctx.allocate_pinned::<u16>(chunk_elems)?;
+    let chunk_elems = staging.len().min(total_elems);
     let mut copied = 0usize;
     while copied < total_elems {
         let take = (total_elems - copied).min(chunk_elems);
@@ -565,7 +564,7 @@ fn upload_bf16_bytes<'ctx>(
         let byte_len = take * 2;
         staging.as_mut_bytes()?[..byte_len]
             .copy_from_slice(&raw[byte_start..byte_start + byte_len]);
-        stream.copy_from_host_subrange_async(&staging, 0, dest, dest_offset_elems + copied, take)?;
+        stream.copy_from_host_subrange_async(staging, 0, dest, dest_offset_elems + copied, take)?;
         stream.synchronize()?;
         copied += take;
     }
@@ -575,6 +574,7 @@ fn upload_bf16_bytes<'ctx>(
 fn alloc_and_upload_bf16<'ctx>(
     ctx: &'ctx Context,
     stream: &Stream<'ctx>,
+    staging: &mut crate::cuda::PinnedBuffer<'ctx, u16>,
     raw: &[u8],
 ) -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
     if !raw.len().is_multiple_of(2) || raw.is_empty() {
@@ -583,21 +583,17 @@ fn alloc_and_upload_bf16<'ctx>(
         ));
     }
     let buf = ctx.allocate::<u16>(raw.len() / 2)?;
-    upload_bf16_bytes(ctx, stream, raw, &buf, 0)?;
+    upload_bf16_bytes_with_staging(stream, staging, raw, &buf, 0)?;
     Ok(buf)
 }
 
 impl<'ctx> DFlash2Weights<'ctx> {
-    /// Verifies `weights_sha256` (full file SHA-256) and per-tensor bounds, uploads
-    /// all 81 BF16 weights to GPU 0 with on-device QKV and Gate+Up fusion, and
-    /// uploads `embed_tokens [248320, 2048]` BF16 from `host_tensors`.
-    pub fn load(
-        ctx: &'ctx Context,
-        stream: &Stream<'ctx>,
+    /// Opens and SHA-256 verifies the DFlash2 weights file on CPU so callers can
+    /// overlap verification with target model loading on a background thread.
+    pub fn verify_file(
         manifest: &DFlash2Manifest,
         checkpoint_dir: &Path,
-        host_tensors: &HostTensors,
-    ) -> Result<Self, ExecutorError> {
+    ) -> Result<MappedFile, ExecutorError> {
         manifest.validate()?;
         let weights_path = manifest.weights_path(checkpoint_dir)?;
         let mapped = MappedFile::open(&weights_path).map_err(|source| ExecutorError::Io {
@@ -621,7 +617,18 @@ impl<'ctx> DFlash2Weights<'ctx> {
                 weights_path.display()
             )));
         }
+        Ok(mapped)
+    }
 
+    /// Uploads a previously verified [`MappedFile`] (from [`Self::verify_file`]) and
+    /// target `embed_tokens` to GPU 0.
+    pub fn load_verified(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        manifest: &DFlash2Manifest,
+        mapped: &MappedFile,
+        host_tensors: &HostTensors,
+    ) -> Result<Self, ExecutorError> {
         let (embed_desc, embed_bytes) = host_tensors
             .get(crate::executor::EMBEDDING)
             .ok_or_else(|| {
@@ -636,8 +643,21 @@ impl<'ctx> DFlash2Weights<'ctx> {
                 embed_desc.shape
             )));
         }
+        Self::load_from_slices(ctx, stream, manifest, mapped.bytes(), embed_bytes)
+    }
 
-        Self::load_from_slices(ctx, stream, manifest, file_bytes, embed_bytes)
+    /// Verifies `weights_sha256` (full file SHA-256) and per-tensor bounds, uploads
+    /// all 81 BF16 weights to GPU 0 with on-device QKV and Gate+Up fusion, and
+    /// uploads `embed_tokens [248320, 2048]` BF16 from `host_tensors`.
+    pub fn load(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        manifest: &DFlash2Manifest,
+        checkpoint_dir: &Path,
+        host_tensors: &HostTensors,
+    ) -> Result<Self, ExecutorError> {
+        let mapped = Self::verify_file(manifest, checkpoint_dir)?;
+        Self::load_verified(ctx, stream, manifest, &mapped, host_tensors)
     }
 
     /// Uploads verified raw weight bytes and target `embed_tokens` bytes to GPU 0.
@@ -667,20 +687,38 @@ impl<'ctx> DFlash2Weights<'ctx> {
             })
         };
 
+        let max_elems = (weights_bytes.len().max(embed_bytes.len()) / 2)
+            .clamp(1, UPLOAD_CHUNK_BF16);
+        let mut staging = ctx.allocate_pinned::<u16>(max_elems)?;
         let mut total_bytes = 0usize;
-        let load_one = |name: &str, total: &mut usize| -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
-            let buf = alloc_and_upload_bf16(ctx, stream, slice_of(name)?)?;
+        let load_one = |name: &str,
+                        staging: &mut crate::cuda::PinnedBuffer<'ctx, u16>,
+                        total: &mut usize|
+         -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
+            let buf = alloc_and_upload_bf16(ctx, stream, staging, slice_of(name)?)?;
             *total += buf.byte_len();
             Ok(buf)
         };
 
-        let fc = load_one("fc.weight", &mut total_bytes)?;
-        let hidden_norm = load_one("hidden_norm.weight", &mut total_bytes)?;
-        let norm = load_one("norm.weight", &mut total_bytes)?;
-        let sel_proj = load_one("candidate_selector.hidden_projection.weight", &mut total_bytes)?;
-        let pred_cb = load_one("candidate_selector.predecessor_codebook", &mut total_bytes)?;
-        let succ_cb = load_one("candidate_selector.successor_codebook", &mut total_bytes)?;
-        let embed_tokens = alloc_and_upload_bf16(ctx, stream, embed_bytes)?;
+        let fc = load_one("fc.weight", &mut staging, &mut total_bytes)?;
+        let hidden_norm = load_one("hidden_norm.weight", &mut staging, &mut total_bytes)?;
+        let norm = load_one("norm.weight", &mut staging, &mut total_bytes)?;
+        let sel_proj = load_one(
+            "candidate_selector.hidden_projection.weight",
+            &mut staging,
+            &mut total_bytes,
+        )?;
+        let pred_cb = load_one(
+            "candidate_selector.predecessor_codebook",
+            &mut staging,
+            &mut total_bytes,
+        )?;
+        let succ_cb = load_one(
+            "candidate_selector.successor_codebook",
+            &mut staging,
+            &mut total_bytes,
+        )?;
+        let embed_tokens = alloc_and_upload_bf16(ctx, stream, &mut staging, embed_bytes)?;
         total_bytes += embed_tokens.byte_len();
 
         let h = DFLASH2_HIDDEN_SIZE;
@@ -691,18 +729,24 @@ impl<'ctx> DFlash2Weights<'ctx> {
 
         let mut layers = Vec::with_capacity(DFLASH2_NUM_LAYERS);
         for l in 0..DFLASH2_NUM_LAYERS {
-            let input_layernorm =
-                load_one(&format!("layers.{l}.input_layernorm.weight"), &mut total_bytes)?;
+            let input_layernorm = load_one(
+                &format!("layers.{l}.input_layernorm.weight"),
+                &mut staging,
+                &mut total_bytes,
+            )?;
             let post_attention_layernorm = load_one(
                 &format!("layers.{l}.post_attention_layernorm.weight"),
+                &mut staging,
                 &mut total_bytes,
             )?;
             let attn_conv_proj = load_one(
                 &format!("layers.{l}.attention_conv.kernel_projection.weight"),
+                &mut staging,
                 &mut total_bytes,
             )?;
             let attn_conv_base = load_one(
                 &format!("layers.{l}.attention_conv.base_kernel"),
+                &mut staging,
                 &mut total_bytes,
             )?;
             let attn_conv_base_side0 = attn_conv_base.view(0, side_elems)?;
@@ -710,39 +754,47 @@ impl<'ctx> DFlash2Weights<'ctx> {
 
             let mlp_conv_proj = load_one(
                 &format!("layers.{l}.mlp_conv.kernel_projection.weight"),
+                &mut staging,
                 &mut total_bytes,
             )?;
             let mlp_conv_base = load_one(
                 &format!("layers.{l}.mlp_conv.base_kernel"),
+                &mut staging,
                 &mut total_bytes,
             )?;
             let mlp_conv_base_side0 = mlp_conv_base.view(0, side_elems)?;
             let mlp_conv_base_side1 = mlp_conv_base.view(side_elems, side_elems)?;
 
-            let q_norm =
-                load_one(&format!("layers.{l}.self_attn.q_norm.weight"), &mut total_bytes)?;
-            let k_norm =
-                load_one(&format!("layers.{l}.self_attn.k_norm.weight"), &mut total_bytes)?;
+            let q_norm = load_one(
+                &format!("layers.{l}.self_attn.q_norm.weight"),
+                &mut staging,
+                &mut total_bytes,
+            )?;
+            let k_norm = load_one(
+                &format!("layers.{l}.self_attn.k_norm.weight"),
+                &mut staging,
+                &mut total_bytes,
+            )?;
 
             // Fuse q_proj [2048, 2048] + k_proj [256, 2048] + v_proj [256, 2048] -> qkv_proj [2560, 2048].
             let qkv_proj = ctx.allocate::<u16>((q_dim + 2 * kv_dim) * h)?;
-            upload_bf16_bytes(
-                ctx,
+            upload_bf16_bytes_with_staging(
                 stream,
+                &mut staging,
                 slice_of(&format!("layers.{l}.self_attn.q_proj.weight"))?,
                 &qkv_proj,
                 0,
             )?;
-            upload_bf16_bytes(
-                ctx,
+            upload_bf16_bytes_with_staging(
                 stream,
+                &mut staging,
                 slice_of(&format!("layers.{l}.self_attn.k_proj.weight"))?,
                 &qkv_proj,
                 q_dim * h,
             )?;
-            upload_bf16_bytes(
-                ctx,
+            upload_bf16_bytes_with_staging(
                 stream,
+                &mut staging,
                 slice_of(&format!("layers.{l}.self_attn.v_proj.weight"))?,
                 &qkv_proj,
                 (q_dim + kv_dim) * h,
@@ -750,29 +802,35 @@ impl<'ctx> DFlash2Weights<'ctx> {
             let kv_proj = qkv_proj.view(q_dim * h, 2 * kv_dim * h)?;
             total_bytes += qkv_proj.byte_len();
 
-            let o_proj =
-                load_one(&format!("layers.{l}.self_attn.o_proj.weight"), &mut total_bytes)?;
+            let o_proj = load_one(
+                &format!("layers.{l}.self_attn.o_proj.weight"),
+                &mut staging,
+                &mut total_bytes,
+            )?;
 
             // Fuse gate_proj [6144, 2048] + up_proj [6144, 2048] -> gate_up_proj [12288, 2048].
             let gate_up_proj = ctx.allocate::<u16>((2 * inter) * h)?;
-            upload_bf16_bytes(
-                ctx,
+            upload_bf16_bytes_with_staging(
                 stream,
+                &mut staging,
                 slice_of(&format!("layers.{l}.mlp.gate_proj.weight"))?,
                 &gate_up_proj,
                 0,
             )?;
-            upload_bf16_bytes(
-                ctx,
+            upload_bf16_bytes_with_staging(
                 stream,
+                &mut staging,
                 slice_of(&format!("layers.{l}.mlp.up_proj.weight"))?,
                 &gate_up_proj,
                 inter * h,
             )?;
             total_bytes += gate_up_proj.byte_len();
 
-            let down_proj =
-                load_one(&format!("layers.{l}.mlp.down_proj.weight"), &mut total_bytes)?;
+            let down_proj = load_one(
+                &format!("layers.{l}.mlp.down_proj.weight"),
+                &mut staging,
+                &mut total_bytes,
+            )?;
 
             layers.push(DFlash2LayerWeights {
                 input_layernorm,
