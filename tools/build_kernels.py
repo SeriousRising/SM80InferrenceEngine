@@ -229,7 +229,9 @@ def kernel_specs(arch: str = "qwen38") -> tuple[KernelSpec, ...]:
         KernelSpec(
             "hc_down_epilogue", hc.hc_down_epilogue_kernel,
             {"x_ptr": "*bf16", "lowrank_out_ptr": "*bf16", "injection_out_ptr": "*bf16", "down_n": "i32"},
-            {"R": hc_r, "HC": hc_streams, "BLOCK_R": hc_block_r}, 4, 2, "(M, 1, 1)",
+            # hc_down_epilogue writes injection gates at [R, R + HC), so BLOCK_R must cover R + HC.
+            {"R": hc_r, "HC": hc_streams, "BLOCK_R": max(hc_block_r, 1 << (hc_r + hc_streams - 1).bit_length())},
+            4, 2, "(M, 1, 1)",
         ),
         KernelSpec(
             "hc_gated_mix", hc.hc_gated_mix_kernel,
