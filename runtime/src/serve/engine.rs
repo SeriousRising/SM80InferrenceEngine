@@ -15,7 +15,8 @@ use crate::execution_package::{ExecutionPackage, PackageError, ValidatedPackage}
 use crate::executor::generate::{
     BatchedGenerator, BatchedRequest, BatchedVerifyTiming, MtpDraftStop, MtpPipelineFinish,
     PeerAccess, PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb, PrefillStepInput,
-    TwoRankGenerator, absorb_prefill, draft_with_async_prefetch_and_post_launch,
+    SingleRankGenerator, TwoRankGenerator, absorb_prefill,
+    draft_with_async_prefetch_and_post_launch,
 };
 use crate::executor::mtp::{
     Accepted, AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_BATCH,
@@ -29,13 +30,13 @@ use crate::executor::tree_spec::{
 };
 use crate::executor::{
     DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions,
-    GdnKernels, GemmBackend, GemmFamily, HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, HIDDEN_SIZE,
-    HcKernels, Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_DRAFTS, MAX_LARGE_STEP_TOKENS,
+    GdnKernels, GemmBackend, GemmFamily, HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, HcKernels,
+    Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_DRAFTS, MAX_LARGE_STEP_TOKENS,
     MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits,
-    QwenHcCudaMode, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm, VOCAB_SIZE, W8a16Backend,
-    open_host_tensors_deferred_ple_shared_cache, open_host_tensors_from_manifest_cached,
-    open_host_tensors_from_manifest_shared_cache, pp_layer_ranges,
-    validate_marlin_dense_decode_config,
+    QwenHcCudaMode, QwenModelSpec, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm,
+    W8a16Backend, open_host_tensors_deferred_ple_shared_cache,
+    open_host_tensors_from_manifest_cached, open_host_tensors_from_manifest_shared_cache,
+    pp_layer_ranges, validate_marlin_dense_decode_config,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -54,6 +55,9 @@ pub const DEFAULT_MTP_C1_DEEP_CONTEXT: usize = 32_768;
 /// Every engine flag shared by `sm80-generate` and `sm80-serve`.
 #[derive(Clone)]
 pub struct EngineConfig {
+    /// Single-GPU full-model package (`--package FILE.qep`, mutually exclusive with
+    /// `--rank0-package` / `--rank1-package`).
+    pub package: Option<PathBuf>,
     pub rank0_package: Option<PathBuf>,
     pub rank1_package: Option<PathBuf>,
     pub mtp_package: Option<PathBuf>,
@@ -166,6 +170,9 @@ pub struct EngineConfig {
     /// on rank 0 (default off).
     pub fast_ple_stage: bool,
     qwen_hc_cuda_max_m_cli: bool,
+    pp_peer_cli: bool,
+    pp_split_cli: bool,
+    parallel_rank_load_cli: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -173,6 +180,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            package: None,
             rank0_package: None,
             rank1_package: None,
             mtp_package: None,
@@ -227,6 +235,9 @@ impl Default for EngineConfig {
             mtp_tree_proposal_presence: false,
             fast_ple_stage: false,
             qwen_hc_cuda_max_m_cli: false,
+            pp_peer_cli: false,
+            pp_split_cli: false,
+            parallel_rank_load_cli: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -234,7 +245,8 @@ impl Default for EngineConfig {
 }
 
 pub const ENGINE_USAGE: &str = "\
- --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
+ --package FILE.qep | --rank0-package FILE.qep --rank1-package FILE.qep  single-GPU full-model package OR two-rank PP packages\n\
+ --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
  --device0 N --device1 N       CUDA ordinals (defaults 0 and 1)\n\
  --eos-id N                   the only end token (default: the checkpoint's eos ids and <|im_start|>)\n\
  --python PATH --tokenizer-helper PATH | --tokenizer-command PATH\n\
@@ -524,7 +536,8 @@ impl EngineConfig {
             "--mtp-tree-single-graph" => self.mtp_tree_single_graph = true,
             "--mtp-tree-proposal-presence" => self.mtp_tree_proposal_presence = true,
             "--mtp-tree-deep-sampled" => self.mtp_tree_deep_sampled = true,
-            "--rank0-package"
+            "--package"
+            | "--rank0-package"
             | "--rank1-package"
             | "--mtp-package"
             | "--pp-peer"
@@ -606,10 +619,12 @@ impl EngineConfig {
 
     fn apply_value(&mut self, argument: &str, value: String) -> Result<(), String> {
         match argument {
+            "--package" => self.package = Some(PathBuf::from(value)),
             "--rank0-package" => self.rank0_package = Some(PathBuf::from(value)),
             "--rank1-package" => self.rank1_package = Some(PathBuf::from(value)),
             "--mtp-package" => self.mtp_package = Some(PathBuf::from(value)),
             "--pp-peer" => {
+                self.pp_peer_cli = true;
                 self.pp_peer = match value.as_str() {
                     "auto" => PpPeerRequest::Auto,
                     "on" => PpPeerRequest::On,
@@ -618,6 +633,7 @@ impl EngineConfig {
                 }
             }
             "--pp-split" => {
+                self.pp_split_cli = true;
                 let split = value
                     .parse::<u32>()
                     .map_err(|_| "--pp-split must be an integer".to_owned())?;
@@ -919,8 +935,66 @@ impl EngineConfig {
         Ok(())
     }
 
+    /// Marks that `--parallel-rank-load` was passed explicitly on the CLI
+    /// (distinct from `--fast-startup-parallel`, which is valid in single-GPU mode).
+    pub fn mark_parallel_rank_load_cli(&mut self) {
+        self.parallel_rank_load = true;
+        self.parallel_rank_load_cli = true;
+    }
+
+    pub fn is_single_gpu(&self) -> bool {
+        self.package.is_some()
+    }
+
+    pub fn require_single_gpu_package(&self) -> Result<(&Path, &Path), String> {
+        Ok((
+            self.package
+                .as_deref()
+                .ok_or_else(|| "--package is required".to_owned())?,
+            self.kernels
+                .as_deref()
+                .ok_or_else(|| "--kernels is required".to_owned())?,
+        ))
+    }
+
     /// Cross-flag checks both binaries share; resolves `--gemm`.
     pub fn finish(&mut self) -> Result<(), String> {
+        if self.package.is_some()
+            && (self.rank0_package.is_some() || self.rank1_package.is_some())
+        {
+            return Err(
+                "--package (single-GPU mode) cannot be combined with --rank0-package or --rank1-package"
+                    .to_owned(),
+            );
+        }
+        if self.package.is_some() {
+            for (flag, enabled) in [
+                ("--pp-split", self.pp_split_cli),
+                ("--pp-peer", self.pp_peer_cli),
+                ("--pp-overlap-prefill", self.pp_overlap_prefill),
+                (
+                    "--pp-peer-double-buffer",
+                    self.pp_peer_double_buffer || self.options.pp_peer_double_buffer,
+                ),
+                (
+                    "--pp-prefill-async-dma",
+                    self.pp_prefill_async_dma || self.options.pp_prefill_async_dma,
+                ),
+                (
+                    "--pp-prefill-lossless-pack",
+                    self.pp_prefill_lossless_pack || self.options.pp_prefill_lossless_pack,
+                ),
+                ("--overlap-mixed-turns", self.overlap_mixed_turns),
+                ("--rebalance-groups", self.rebalance_groups),
+                ("--parallel-rank-load", self.parallel_rank_load_cli),
+            ] {
+                if enabled {
+                    return Err(format!(
+                        "{flag} cannot be used with --package (single-GPU mode)"
+                    ));
+                }
+            }
+        }
         self.options.validate_int4_projections()?;
         let prefill_limit = MAX_LARGE_STEP_TOKENS;
         if !(1..=prefill_limit).contains(&self.prefill_chunk) {
@@ -2018,12 +2092,22 @@ pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
     let tok_cfg = std::fs::read(checkpoint.join("tokenizer_config.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let compat_tok_cfg = std::fs::read(
+        checkpoint
+            .join("tokenizer-compat")
+            .join("tokenizer_config.json"),
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     if ids.is_empty() {
         return Err("checkpoint configs have no eos_token_id; use --eos-id".into());
     }
     // A generated `<|im_start|>` opens a made-up next turn, so it ends the
     // reply too. Without the file or the token the set stays as it was.
-    let im_start = tok_cfg.as_ref().and_then(im_start_id);
+    let im_start = tok_cfg
+        .as_ref()
+        .and_then(im_start_id)
+        .or_else(|| compat_tok_cfg.as_ref().and_then(im_start_id));
     match im_start {
         Some(id) if !ids.contains(&id) => ids.push(id),
         Some(_) => {}
@@ -2308,6 +2392,7 @@ pub struct LoadedEngine<'ctx> {
 }
 
 fn draft_head_additional_device_bytes(
+    model: QwenModelSpec,
     config: &EngineConfig,
     draft_vocab: Option<&DraftVocab>,
 ) -> usize {
@@ -2315,9 +2400,370 @@ fn draft_head_additional_device_bytes(
         return 0;
     }
     if config.options.draft_head == DraftHead::Bf16 && config.options.replaces_target_head() {
-        return VOCAB_SIZE * HIDDEN_SIZE * 2;
+        return model.vocab_size * model.hidden_size * 2;
     }
-    config.options.draft_head.device_bytes(draft_vocab)
+    config
+        .options
+        .draft_head
+        .device_bytes_for(model, draft_vocab)
+}
+
+/// A fully loaded single-GPU full-model engine plus its optional same-GPU MTP drafter.
+pub struct LoadedSingleRankEngine<'ctx> {
+    pub generator: SingleRankGenerator<'ctx>,
+    pub drafter: Option<MtpDrafter<'ctx>>,
+    pub draft_vocab: Option<Arc<DraftVocab>>,
+    pub draft_head_additional_device_bytes: usize,
+}
+
+/// Loads one full-model package (`layers 0..=last_layer` + embedding + PLE + final_head)
+/// and optional same-GPU MTP drafter on `device_ordinal` for non-batched single-GPU serving.
+pub fn load_single_gpu_engine<'ctx>(
+    contexts: &'ctx mut EngineContexts,
+    config: &EngineConfig,
+    device_ordinal: i32,
+    record_margins: bool,
+) -> Result<LoadedSingleRankEngine<'ctx>, Box<dyn Error>> {
+    load_single_gpu_engine_with(contexts, config, device_ordinal, record_margins, false)
+}
+
+/// Loads one full-model package and optional same-GPU MTP drafter on `device_ordinal` for
+/// batched single-GPU serving (`--max-batch >= 2` or `--dp 2` with `--package`).
+pub fn load_single_gpu_engine_batched<'ctx>(
+    contexts: &'ctx mut EngineContexts,
+    config: &EngineConfig,
+    device_ordinal: i32,
+    record_margins: bool,
+) -> Result<LoadedSingleRankEngine<'ctx>, Box<dyn Error>> {
+    load_single_gpu_engine_with(contexts, config, device_ordinal, record_margins, true)
+}
+
+fn load_single_gpu_engine_with<'ctx>(
+    contexts: &'ctx mut EngineContexts,
+    config: &EngineConfig,
+    device_ordinal: i32,
+    record_margins: bool,
+    batched_drafter: bool,
+) -> Result<LoadedSingleRankEngine<'ctx>, Box<dyn Error>> {
+    let (package_path, kernels) = config
+        .require_single_gpu_package()
+        .map_err(Box::<dyn Error>::from)?;
+    let mapped = MappedFile::open(package_path)?;
+    let pkg = ExecutionPackage::parse(mapped.bytes())?;
+    let model = QwenModelSpec::from_manifest(pkg.manifest())?;
+    let draft_vocab = match &config.draft_vocab_file {
+        Some(path) => {
+            let vocab = load_draft_vocab(path, config.draft_vocab_size)?;
+            eprintln!(
+                "draft vocabulary: {} ids from {}, {} filled to {} rows ({} device bytes)",
+                vocab.file_len(),
+                path.display(),
+                vocab.len() - vocab.file_len(),
+                vocab.len(),
+                config
+                    .options
+                    .draft_head
+                    .device_bytes_for(model, Some(&vocab))
+            );
+            Some(Arc::new(vocab))
+        }
+        None => None,
+    };
+    let draft_head_additional_device_bytes =
+        draft_head_additional_device_bytes(model, config, draft_vocab.as_deref());
+    let fast_startup_parallel = config.fast_startup_parallel;
+    let host_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
+    let defer_lm_head_drop = config.mtp > 0 && config.options.replaces_target_head();
+    let base_options = ExecutorOptions {
+        pipeline_payload: false,
+        final_head: true,
+        head_multi: config.mtp > 0,
+        head_margins: record_margins,
+        head_topk_check: config.check_topk,
+        layers: Some((0, model.last_layer)),
+        save_cublaslt_tuning: None,
+        fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
+        pp_peer_double_buffer: false,
+        pp_prefill_async_dma: false,
+        pp_prefill_lossless_pack: false,
+        mtp_fc_w8a16: false,
+        mtp_fc_overlap: false,
+        mtp_single_graph: false,
+        mtp_batch_fast: false,
+        mtp_reuse_qsa_selection: false,
+        mtp_prefill_cache_only: false,
+        mtp_tree: if batched_drafter {
+            config.options.mtp_tree
+        } else {
+            MtpTreeConfig::default()
+        },
+        mtp_tree_implicit_short_selection: batched_drafter
+            && config.options.mtp_tree_implicit_short_selection,
+        defer_replaced_lm_head_drop: defer_lm_head_drop,
+        fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
+        fast_packed_lookahead: false,
+        router_cuda_kernels: if config.options.moe_zero_copy_overlap
+            || ((config.prefill_chunk > MAX_STEP_TOKENS
+                || config.options.qwen_moe_block_size.max_block_size() > 8
+                || config.options.qwen_fast_moe_align
+                || config.options.qwen_fast_moe_align_decode)
+                && config.options.moe_backend.uses_marlin())
+        {
+            config.options.router_cuda_kernels.clone()
+        } else {
+            None
+        },
+        ..config.options.clone()
+    };
+
+    *contexts = EngineContexts::default();
+    let context = contexts.rank0.insert(Context::new(device_ordinal)?);
+    require_sm80(context)?;
+    let cubins = crate::executor::StartupCubins::default();
+    let (executor, drafter, shared_cublaslt_tuning) = cubins.during(
+        || -> Result<
+            (
+                Layer0Executor<'ctx>,
+                Option<MtpDrafter<'ctx>>,
+                Option<CublasLtTuning>,
+            ),
+            Box<dyn Error>,
+        > {
+            run_with_prevalidated_packages_opt(
+                None,
+                config.mtp_package.as_deref(),
+                PREVALIDATE_MAX_WORKERS,
+                |prevalidator| {
+                    let mut executor = if fast_startup_parallel {
+                        let (options, deferred_ple, _) =
+                            open_host_tensors_deferred_ple_shared_cache(
+                                pkg.manifest(),
+                                &base_options,
+                                Some(Arc::clone(&host_cache)),
+                            )?;
+                        if let Some(deferred) = deferred_ple {
+                            let (load_res, ple_res) = std::thread::scope(|scope| {
+                                let ple_handle = scope.spawn(move || deferred.verify(4));
+                                let load_res = Layer0Executor::load_with_options(
+                                    context, pkg, kernels, &options,
+                                );
+                                let ple_res = ple_handle.join().unwrap_or_else(|_| {
+                                    Err(crate::host_tensors::HostTensorError::Package(
+                                        PackageError::HashMismatch(
+                                            "PLE shard verification worker panicked".to_owned(),
+                                        ),
+                                    ))
+                                });
+                                (load_res, ple_res)
+                            });
+                            let (executor, _) = load_res?;
+                            if let Err(err) = ple_res {
+                                drop(executor);
+                                return Err(ExecutorError::Ple(err.to_string()).into());
+                            }
+                            executor
+                        } else {
+                            let (executor, _) = Layer0Executor::load_with_options(
+                                context, pkg, kernels, &options,
+                            )?;
+                            executor
+                        }
+                    } else {
+                        let (options, _) = {
+                            let mut guard = host_cache
+                                .lock()
+                                .expect("verified host cache mutex poisoned");
+                            open_host_tensors_from_manifest_cached(
+                                pkg.manifest(),
+                                &base_options,
+                                &mut guard,
+                            )?
+                        };
+                        let (executor, _) =
+                            Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
+                        executor
+                    };
+                    if !executor.has_embedding() {
+                        return Err("single-GPU package has no embed_tokens.weight".into());
+                    }
+                    eprintln!(
+                        "loaded single-GPU {} (layers 0-{}) on device {}",
+                        model.name, model.last_layer, device_ordinal
+                    );
+                    let mut shared_cublaslt_tuning = executor
+                        .export_cublaslt_tuning()
+                        .filter(|table| !table.entries.is_empty());
+                    let shared_lm_head =
+                        if config.mtp > 0 && config.options.draft_head != DraftHead::W8a16 {
+                            Some(
+                                executor
+                                    .shared_lm_head()
+                                    .ok_or("single-GPU executor has no lm_head to share with the drafter")?,
+                            )
+                        } else {
+                            None
+                        };
+                    let pre_quantized_lm_head =
+                        if defer_lm_head_drop && config.options.draft_head == DraftHead::W8a16 {
+                            let head = match &draft_vocab {
+                                Some(vocab) => executor.quantized_lm_head_pruned(vocab)?,
+                                None => executor.quantized_lm_head()?,
+                            };
+                            Some(head)
+                        } else {
+                            None
+                        };
+                    if defer_lm_head_drop && config.options.draft_head != DraftHead::W4a16 {
+                        executor.drop_replaced_bf16_lm_head();
+                    }
+                    let drafter = match prevalidator.take_mtp()? {
+                        Some(validated_mtp) => {
+                            let options = mtp_drafter_options(
+                                config,
+                                draft_vocab.clone(),
+                                shared_cublaslt_tuning.clone(),
+                                batched_drafter,
+                            );
+                            let (options, _) = if fast_startup_parallel {
+                                open_host_tensors_from_manifest_shared_cache(
+                                    validated_mtp.manifest(),
+                                    &options,
+                                    &host_cache,
+                                )?
+                            } else {
+                                let mut guard = host_cache
+                                    .lock()
+                                    .expect("verified host cache mutex poisoned");
+                                open_host_tensors_from_manifest_cached(
+                                    validated_mtp.manifest(),
+                                    &options,
+                                    &mut guard,
+                                )?
+                            };
+                            let host = options.host_tensors.clone().ok_or(
+                                "the MTP package needs its host tensors (--checkpoint-dir)",
+                            )?;
+                            let shared_qsa_step = if options.qwen_slim_scratch {
+                                executor.shared_qsa_step_scratch().filter(|shared| {
+                                    options
+                                        .effective_max_step_tokens()
+                                        .is_ok_and(|flat| shared.max_flat_rows() == flat)
+                                        && shared.max_context()
+                                            == options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT)
+                                })
+                            } else {
+                                None
+                            };
+                            let shared_qsa_bytes = shared_qsa_step.as_ref().map(|s| s.byte_len());
+                            let shared_marlin_dequant = if options.marlin_dense_dequant_cublas
+                                || options.prefill_w8a8_int8_tc
+                            {
+                                executor.shared_marlin_dense_dequant_scratch()
+                            } else {
+                                None
+                            };
+                            let (mut mtp_exec, _) =
+                                Layer0Executor::load_validated_with_shared_scratch(
+                                    context,
+                                    validated_mtp,
+                                    kernels,
+                                    &options,
+                                    shared_qsa_step,
+                                    shared_marlin_dequant,
+                                    executor.prefill_dequant_cache_bytes(),
+                                )?;
+                            if let Some(table) = mtp_exec.export_cublaslt_tuning()
+                                && !table.entries.is_empty()
+                            {
+                                shared_cublaslt_tuning
+                                    .get_or_insert_with(CublasLtTuning::default)
+                                    .merge(table);
+                            }
+                            match config.options.draft_head {
+                                DraftHead::Bf16 => mtp_exec.install_shared_lm_head(
+                                    shared_lm_head.ok_or(
+                                        "single-GPU executor has no lm_head to share with the drafter",
+                                    )?,
+                                )?,
+                                DraftHead::W4a16 => {
+                                    mtp_exec.install_w4_lm_head(
+                                        shared_lm_head.ok_or("missing BF16 draft donor")?,
+                                    )?;
+                                    if defer_lm_head_drop {
+                                        executor.drop_replaced_bf16_lm_head();
+                                    }
+                                }
+                                DraftHead::W8a16 => {
+                                    let head = match pre_quantized_lm_head {
+                                        Some(head) => head,
+                                        None => match &draft_vocab {
+                                            Some(vocab) => {
+                                                executor.quantized_lm_head_pruned(vocab)?
+                                            }
+                                            None => executor.quantized_lm_head()?,
+                                        },
+                                    };
+                                    mtp_exec.install_quantized_lm_head(head)?;
+                                }
+                            }
+                            eprintln!(
+                                "loaded single-GPU MTP drafter (layer {}) on device {} with {} lm_head{}{}",
+                                model.mtp_layer,
+                                device_ordinal,
+                                config.options.draft_head.as_str(),
+                                draft_vocab.as_ref().map_or_else(String::new, |vocab| {
+                                    format!(
+                                        " pruned to {} ids ({} rows)",
+                                        vocab.file_len(),
+                                        vocab.len()
+                                    )
+                                }),
+                                shared_qsa_bytes.map_or_else(String::new, |bytes| {
+                                    format!(
+                                        " (shared QSA step scratch: {:.3} GiB saved)",
+                                        bytes as f64 / (1u64 << 30) as f64
+                                    )
+                                })
+                            );
+                            let mut drafter = MtpDrafter::new(mtp_exec, host)?;
+                            if let Some(adaptive) = config.adaptive_mtp_config() {
+                                drafter.set_adaptive_mtp(Some(adaptive))?;
+                                eprintln!(
+                                    "adaptive MTP: on (threshold {:.3}, min drafts {}, min batch {}, max drafts {})",
+                                    adaptive.threshold,
+                                    adaptive.min_drafts,
+                                    adaptive.min_batch,
+                                    config.max_mtp_drafts()
+                                );
+                            }
+                            Some(drafter)
+                        }
+                        None => None,
+                    };
+                    Ok((executor, drafter, shared_cublaslt_tuning))
+                },
+            )
+        },
+    )?;
+    if let Some(save_path) = config.options.save_cublaslt_tuning.as_deref() {
+        let mut merged = executor.export_cublaslt_tuning().unwrap_or_default();
+        if let Some(peers) = shared_cublaslt_tuning {
+            merged.merge(peers);
+        }
+        merged.write_atomic(save_path)?;
+        eprintln!(
+            "cublaslt tuning saved to {} ({} entries)",
+            save_path.display(),
+            merged.entries.len()
+        );
+    }
+    let generator = SingleRankGenerator::new(executor)?;
+    Ok(LoadedSingleRankEngine {
+        generator,
+        drafter,
+        draft_vocab,
+        draft_head_additional_device_bytes,
+    })
 }
 
 /// The worker drops the borrowed engine before destroying these contexts, including on unwind.
@@ -2491,8 +2937,11 @@ fn load_engine_with<'ctx>(
         }
         None => None,
     };
-    let draft_head_additional_device_bytes =
-        draft_head_additional_device_bytes(config, draft_vocab.as_deref());
+    let draft_head_additional_device_bytes = draft_head_additional_device_bytes(
+        QwenModelSpec::QWEN38_FLASH_NEXT,
+        config,
+        draft_vocab.as_deref(),
+    );
 
     let fast_startup_parallel = config.fast_startup_parallel;
     let rank_hash_workers = if fast_startup_parallel
@@ -3287,6 +3736,234 @@ impl Engine for NativeEngine<'_> {
     }
 }
 
+/// Single-GPU serial native engine (`sm80-serve --package FILE.qep --max-batch 1`).
+/// Runs all layers `0..=last_layer` + optional same-GPU MTP on one CUDA device
+/// with zero PP=2 transfer.
+pub struct SingleRankNativeEngine<'ctx> {
+    generator: SingleRankGenerator<'ctx>,
+    drafter: Option<BatchedMtpDrafter<'ctx>>,
+    mtp: usize,
+    prefill_chunk: usize,
+    max_context: usize,
+}
+
+impl<'ctx> SingleRankNativeEngine<'ctx> {
+    pub fn new(loaded: LoadedSingleRankEngine<'ctx>, config: &EngineConfig) -> Result<Self, String> {
+        let drafter = match loaded.drafter {
+            Some(drafter) => Some(drafter.into_batched().map_err(|e| e.to_string())?),
+            None => None,
+        };
+        Ok(Self {
+            generator: loaded.generator,
+            drafter,
+            mtp: config.c1_effective_mtp(),
+            prefill_chunk: config.prefill_chunk,
+            max_context: config.max_context(),
+        })
+    }
+
+    fn run(
+        &mut self,
+        prompt_ids: &[i64],
+        max_tokens: usize,
+        eos_ids: &[i64],
+        emit: &mut dyn FnMut(&[i32]) -> bool,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<GenerateOutcome, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        self.validate(prompt_ids.len(), max_tokens)?;
+        if should_abort() {
+            return Ok(GenerateOutcome::Aborted);
+        }
+        let target_slot = self.generator.admit().map_err(internal)?;
+        let drafter_slot = match self.drafter.as_mut() {
+            Some(drafter) => match drafter.admit() {
+                Ok(slot) => Some(slot),
+                Err(error) => {
+                    let _ = self.generator.release(target_slot);
+                    return Err(internal(error));
+                }
+            },
+            None => None,
+        };
+        let outcome = self.run_admitted(
+            target_slot,
+            drafter_slot,
+            prompt_ids,
+            max_tokens,
+            eos_ids,
+            emit,
+            should_abort,
+        );
+        let release_target = self.generator.release(target_slot);
+        let release_drafter = match (self.drafter.as_mut(), drafter_slot) {
+            (Some(drafter), Some(slot)) => drafter.release(slot),
+            _ => Ok(()),
+        };
+        match outcome {
+            Ok(res) => {
+                release_target.and(release_drafter).map_err(internal)?;
+                Ok(res)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_admitted(
+        &mut self,
+        target_slot: Request,
+        drafter_slot: Option<Request>,
+        prompt_ids: &[i64],
+        max_tokens: usize,
+        eos_ids: &[i64],
+        emit: &mut dyn FnMut(&[i32]) -> bool,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<GenerateOutcome, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let mut generated = 0usize;
+        let mut drafts: Vec<i32> = Vec::new();
+        let chunks: Vec<&[i64]> = prompt_ids.chunks(self.prefill_chunk).collect();
+        let mut last_token = 0i32;
+        for (index, chunk) in chunks.iter().enumerate() {
+            if should_abort() {
+                return Ok(GenerateOutcome::Aborted);
+            }
+            let is_last = index + 1 == chunks.len();
+            self.generator.set_skip_prefill_lm_head(!is_last);
+            if let (Some(drafter), Some(d_slot)) = (self.drafter.as_mut(), drafter_slot) {
+                let prefill = self
+                    .generator
+                    .prefill_chunk_mtp(target_slot, chunk)
+                    .map_err(internal)?;
+                if should_abort() {
+                    return Ok(GenerateOutcome::Aborted);
+                }
+                let next_first = (!is_last).then(|| chunks[index + 1][0]);
+                let want_drafts = is_last && max_tokens > 1;
+                let absorb = PrefillAbsorb {
+                    drafter: d_slot,
+                    next_first,
+                    want_drafts,
+                };
+                let mut drafted = absorb_prefill(
+                    drafter,
+                    false,
+                    &[(absorb, *chunk)],
+                    std::slice::from_ref(&prefill),
+                    self.mtp,
+                )
+                .map_err(internal)?;
+                if want_drafts {
+                    drafts = drafted.pop().unwrap_or_default();
+                }
+                if is_last {
+                    last_token = prefill.next_token;
+                }
+            } else {
+                let tok = self
+                    .generator
+                    .prefill_chunk(target_slot, chunk)
+                    .map_err(internal)?;
+                if is_last {
+                    last_token = tok;
+                }
+            }
+        }
+        generated += 1;
+        if !emit(&[last_token]) {
+            return Ok(GenerateOutcome::Aborted);
+        }
+        let mut stopped = eos_ids.contains(&i64::from(last_token));
+        if let (Some(drafter), Some(d_slot)) = (self.drafter.as_mut(), drafter_slot) {
+            while generated < max_tokens && !stopped {
+                if should_abort() {
+                    return Ok(GenerateOutcome::Aborted);
+                }
+                let current = i64::from(last_token);
+                let mut outcomes = self
+                    .generator
+                    .verify_step(&[(target_slot, current, drafts.as_slice())])
+                    .map_err(internal)?;
+                let outcome = outcomes.pop().expect("one verify outcome");
+                let remaining = max_tokens - generated;
+                let mut batch: Vec<i32> = Vec::new();
+                for token in outcome.accepted.emitted.iter().take(remaining) {
+                    batch.push(*token);
+                    last_token = *token;
+                    generated += 1;
+                    if eos_ids.contains(&i64::from(last_token)) {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if !batch.is_empty() && !emit(&batch) {
+                    return Ok(GenerateOutcome::Aborted);
+                }
+                if !stopped && generated < max_tokens {
+                    let mut next = drafter
+                        .draft_next_round(
+                            &[DraftNextInput {
+                                request: d_slot,
+                                accepted: &outcome.accepted,
+                                drafts: &drafts,
+                                verify_multi: outcome.multi,
+                            }],
+                            self.mtp,
+                        )
+                        .map_err(internal)?;
+                    drafts = next.pop().unwrap_or_default();
+                }
+            }
+            return Ok(GenerateOutcome::Finished { stop: stopped });
+        }
+        while generated < max_tokens && !stopped {
+            if should_abort() {
+                return Ok(GenerateOutcome::Aborted);
+            }
+            let next = self
+                .generator
+                .decode_step(&[(target_slot, i64::from(last_token))])
+                .map_err(internal)?;
+            last_token = next[0];
+            generated += 1;
+            if !emit(&[last_token]) {
+                return Ok(GenerateOutcome::Aborted);
+            }
+            stopped = eos_ids.contains(&i64::from(last_token));
+        }
+        Ok(GenerateOutcome::Finished { stop: stopped })
+    }
+}
+
+impl Engine for SingleRankNativeEngine<'_> {
+    fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
+        let reserve = mtp_context_reserve(max_tokens, self.mtp);
+        check_context(prompt_tokens, max_tokens, reserve, self.max_context)
+    }
+
+    fn generate(
+        &mut self,
+        prompt_ids: &[i64],
+        max_tokens: usize,
+        eos_ids: &[i64],
+        emit: &mut dyn FnMut(&[i32]) -> bool,
+    ) -> Result<GenerateOutcome, ApiError> {
+        self.run(prompt_ids, max_tokens, eos_ids, emit, &mut || false)
+    }
+
+    fn generate_with_cancel(
+        &mut self,
+        prompt_ids: &[i64],
+        max_tokens: usize,
+        eos_ids: &[i64],
+        emit: &mut dyn FnMut(&[i32]) -> bool,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<GenerateOutcome, ApiError> {
+        self.run(prompt_ids, max_tokens, eos_ids, emit, should_abort)
+    }
+}
+
 /// Deterministic engine for CPU tests and `sm80-serve --mock-engine`.
 pub struct MockEngine {
     /// Reply used once the per-call queue is empty.
@@ -4000,6 +4677,1024 @@ impl BatchBackend for BatchedGenerator<'_, '_> {
 
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
         BatchedGenerator::release(self, slot).map_err(|e| ApiError::internal(e.to_string()))
+    }
+}
+
+impl BatchBackend for SingleRankGenerator<'_> {
+    type Slot = Request;
+
+    fn slots(&self) -> usize {
+        self.slot_count()
+    }
+
+    fn admit(&mut self) -> Result<Self::Slot, ApiError> {
+        SingleRankGenerator::admit(self).map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        SingleRankGenerator::fork(self, source).map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn set_sampling(
+        &mut self,
+        slot: Self::Slot,
+        sampling: Sampling,
+        reply_start: usize,
+    ) -> Result<(), ApiError> {
+        SingleRankGenerator::set_sampling(self, slot, sampling, reply_start)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
+        SingleRankGenerator::prefill_chunk(self, slot, token_ids)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn prefill_chunks(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        self.set_skip_prefill_lm_head(
+            !inputs.is_empty() && inputs.iter().all(|i| i.next_first.is_some()),
+        );
+        let chunks: Vec<_> = inputs
+            .iter()
+            .map(|input| (input.slot, input.token_ids))
+            .collect();
+        let next = SingleRankGenerator::prefill_chunks(self, &chunks)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        Ok(next
+            .into_iter()
+            .map(|next_token| BatchPrefillOutcome {
+                next_token,
+                drafts: Vec::new(),
+            })
+            .collect())
+    }
+
+    fn decode_step(
+        &mut self,
+        inputs: &[(Self::Slot, i64)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
+        SingleRankGenerator::decode_step(self, inputs)
+            .map_err(|e| ApiError::internal(e.to_string()))
+            .and_then(|next| settle_decoded(next, forced))
+    }
+
+    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
+        SingleRankGenerator::release(self, slot).map_err(|e| ApiError::internal(e.to_string()))
+    }
+}
+
+/// One served request's slots under single-GPU batched MTP: its single-GPU target
+/// slot plus its same-GPU drafter slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SingleRankMtpSlot {
+    pub target: Request,
+    pub drafter: Request,
+}
+
+/// Single-GPU batched MTP backend combining one [`SingleRankGenerator`] and one
+/// same-GPU [`BatchedMtpDrafter`]. Plugs directly into [`BatchedScheduler`],
+/// prefix caching, continuous batching, sampling, adaptive MTP, and optional
+/// solo tree speculation with zero PP=2 transfer.
+pub struct SingleRankMtpBackend<'ctx> {
+    generator: SingleRankGenerator<'ctx>,
+    drafter: BatchedMtpDrafter<'ctx>,
+    draft_count: usize,
+    c1_draft_count: Option<usize>,
+    c1_adaptive_ema: bool,
+    c1_deep_drafts: Option<usize>,
+    c1_deep_context: usize,
+    batch_draft_count: Option<usize>,
+    c1_ema: [Option<C1AdaptiveEma>; MAX_REQUESTS],
+    stats: MtpAcceptanceStats,
+    logged_stats: MtpAcceptanceStats,
+    timing: MtpRoundTiming,
+    live_slots: usize,
+    enlisted: [Option<Request>; MAX_REQUESTS],
+    draft_sampling: bool,
+    mtp_tree: MtpTreeConfig,
+    pending_slot_tree: [Option<(TreeSpec, TreeProposals)>; MAX_REQUESTS],
+    tree_ema: [Option<TreeAdaptiveEma>; MAX_REQUESTS],
+    tree_interval_rounds: u64,
+    tree_interval_branch_hits: u64,
+}
+
+impl<'ctx> SingleRankMtpBackend<'ctx> {
+    pub fn new(
+        generator: SingleRankGenerator<'ctx>,
+        drafter: BatchedMtpDrafter<'ctx>,
+        draft_count: usize,
+    ) -> Result<Self, String> {
+        if generator.model_spec() != drafter.model_spec() {
+            return Err(format!(
+                "single-GPU target model {} does not match drafter model {}",
+                generator.model_spec().name,
+                drafter.model_spec().name
+            ));
+        }
+        let max_supported = generator
+            .max_decode_tokens()
+            .min(drafter.max_decode_tokens())
+            .saturating_sub(1);
+        if draft_count == 0 || draft_count > max_supported {
+            return Err(format!(
+                "single-GPU batched MTP needs a draft count in 1..={max_supported}"
+            ));
+        }
+        Ok(Self {
+            generator,
+            drafter,
+            draft_count,
+            c1_draft_count: None,
+            c1_adaptive_ema: false,
+            c1_deep_drafts: None,
+            c1_deep_context: DEFAULT_MTP_C1_DEEP_CONTEXT,
+            batch_draft_count: None,
+            c1_ema: [None; MAX_REQUESTS],
+            stats: MtpAcceptanceStats::default(),
+            logged_stats: MtpAcceptanceStats::default(),
+            timing: MtpRoundTiming::default(),
+            live_slots: 0,
+            enlisted: [None; MAX_REQUESTS],
+            draft_sampling: false,
+            mtp_tree: MtpTreeConfig::default(),
+            pending_slot_tree: std::array::from_fn(|_| None),
+            tree_ema: [None; MAX_REQUESTS],
+            tree_interval_rounds: 0,
+            tree_interval_branch_hits: 0,
+        })
+    }
+
+    pub fn with_c1_draft_count(mut self, c1_draft_count: Option<usize>) -> Result<Self, String> {
+        if let Some(c1) = c1_draft_count {
+            let max_supported = self
+                .generator
+                .max_decode_tokens()
+                .min(self.drafter.max_decode_tokens())
+                .saturating_sub(1);
+            if c1 == 0 || c1 > max_supported {
+                return Err(format!(
+                    "single-GPU MTP c1 draft count must be in 1..={max_supported}, got {c1}"
+                ));
+            }
+            if let Some(adaptive) = self.drafter.adaptive_mtp()
+                && adaptive.applies_to_batch(1)
+            {
+                adaptive.validate(c1).map_err(|error| error.to_string())?;
+            }
+        }
+        self.c1_draft_count = c1_draft_count;
+        Ok(self)
+    }
+
+    pub fn with_c1_adaptive_ema(mut self, enabled: bool) -> Result<Self, String> {
+        if enabled && self.c1_draft_count.is_none_or(|c1| c1 < 6) {
+            return Err("--mtp-c1-adaptive-ema requires --mtp-c1-drafts 6 or more".to_owned());
+        }
+        if enabled && self.c1_deep_drafts.is_some() {
+            return Err(
+                "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
+            );
+        }
+        self.c1_adaptive_ema = enabled;
+        Ok(self)
+    }
+
+    pub fn with_c1_deep_drafts(
+        mut self,
+        c1_deep_drafts: Option<usize>,
+        c1_deep_context: usize,
+    ) -> Result<Self, String> {
+        if let Some(deep) = c1_deep_drafts {
+            let Some(c1) = self.c1_draft_count else {
+                return Err("--mtp-c1-deep-drafts requires --mtp-c1-drafts".to_owned());
+            };
+            if deep == 0 || deep > c1 {
+                return Err(format!(
+                    "--mtp-c1-deep-drafts must be in 1..={c1}, got {deep}"
+                ));
+            }
+            if c1_deep_context == 0 {
+                return Err("--mtp-c1-deep-context must be 1 or more".to_owned());
+            }
+            if self.c1_adaptive_ema {
+                return Err(
+                    "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
+                );
+            }
+        }
+        self.c1_deep_drafts = c1_deep_drafts;
+        self.c1_deep_context = c1_deep_context;
+        Ok(self)
+    }
+
+    pub fn with_batch_draft_count(
+        mut self,
+        batch_draft_count: Option<usize>,
+    ) -> Result<Self, String> {
+        if let Some(batch_d) = batch_draft_count {
+            if batch_d == 0 || batch_d > self.draft_count {
+                return Err(format!(
+                    "--mtp-batch-drafts must be in 1..={}, got {batch_d}",
+                    self.draft_count
+                ));
+            }
+            if let Some(adaptive) = self.drafter.adaptive_mtp()
+                && adaptive.applies_to_batch(MTP_BATCH_DRAFTS_MIN_BATCH)
+            {
+                adaptive
+                    .validate(batch_d)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        self.batch_draft_count = batch_draft_count;
+        Ok(self)
+    }
+
+    pub fn with_adaptive_mtp(mut self, config: Option<AdaptiveMtpConfig>) -> Result<Self, String> {
+        if let Some(cfg) = config {
+            if cfg.applies_to_batch(1) {
+                cfg.validate(self.c1_draft_count.unwrap_or(self.draft_count))
+                    .map_err(|error| error.to_string())?;
+            }
+            cfg.validate(self.draft_count)
+                .map_err(|error| error.to_string())?;
+            if let Some(batch_d) = self.batch_draft_count
+                && cfg.applies_to_batch(MTP_BATCH_DRAFTS_MIN_BATCH)
+            {
+                cfg.validate(batch_d).map_err(|error| error.to_string())?;
+            }
+        }
+        self.drafter
+            .set_adaptive_mtp(config)
+            .map_err(|error| error.to_string())?;
+        Ok(self)
+    }
+
+    pub fn with_draft_sampling(mut self, enabled: bool) -> Self {
+        self.draft_sampling = enabled;
+        self
+    }
+
+    pub fn with_mtp_tree(mut self, config: MtpTreeConfig) -> Self {
+        self.mtp_tree = config;
+        self
+    }
+
+    pub fn stats(&self) -> MtpAcceptanceStats {
+        self.stats
+    }
+
+    pub fn generator(&self) -> &SingleRankGenerator<'ctx> {
+        &self.generator
+    }
+
+    pub fn generator_mut(&mut self) -> &mut SingleRankGenerator<'ctx> {
+        &mut self.generator
+    }
+
+    pub fn drafter(&self) -> &BatchedMtpDrafter<'ctx> {
+        &self.drafter
+    }
+
+    pub fn drafter_mut(&mut self) -> &mut BatchedMtpDrafter<'ctx> {
+        &mut self.drafter
+    }
+
+    fn solo_slot_position(&self, solo_slot_index: Option<usize>) -> usize {
+        let Some(index) = solo_slot_index else {
+            return 0;
+        };
+        let Some(request) = self.enlisted.get(index).copied().flatten() else {
+            return 0;
+        };
+        let pos = self.generator.committed_position(request).unwrap_or(-1);
+        if pos < 0 { 0 } else { (pos + 1) as usize }
+    }
+
+    fn active_draft_count_for(&self, batch_len: usize, solo: Option<SingleRankMtpSlot>) -> usize {
+        if self.live_slots <= 1 && batch_len <= 1 {
+            if let Some(c1) = self.c1_draft_count {
+                let solo_index = solo.map(|slot| slot.target.slot_index());
+                if let Some(deep) = self.c1_deep_drafts
+                    && self.solo_slot_position(solo_index) >= self.c1_deep_context
+                {
+                    return deep;
+                }
+                if self.c1_adaptive_ema {
+                    let ema_bucket = solo_index
+                        .and_then(|idx| self.c1_ema[idx])
+                        .map(|ema| ema.draft_count(c1))
+                        .unwrap_or(c1);
+                    return ema_bucket;
+                }
+                return c1;
+            }
+        }
+        if batch_len >= MTP_BATCH_DRAFTS_MIN_BATCH
+            && let Some(batch_d) = self.batch_draft_count
+        {
+            return batch_d;
+        }
+        self.draft_count
+    }
+
+    fn observe_tree_ema(
+        &mut self,
+        slot_idx: usize,
+        accepted: usize,
+        tree_max_depth: Option<usize>,
+    ) {
+        if self.mtp_tree.enabled && self.mtp_tree.topology == MtpTreeTopology::Adaptive {
+            let thr = self.mtp_tree.branch_threshold;
+            let ema = self.tree_ema[slot_idx].get_or_insert_with(|| TreeAdaptiveEma::new(thr));
+            ema.observe(accepted, tree_max_depth);
+        }
+    }
+
+    fn should_draft_tree(&self, slot: SingleRankMtpSlot) -> bool {
+        if !self.mtp_tree.enabled {
+            return false;
+        }
+        let slot_idx = slot.target.slot_index();
+        match self.mtp_tree.topology {
+            MtpTreeTopology::Chain => false,
+            MtpTreeTopology::Adaptive => {
+                if self.solo_slot_position(Some(slot_idx))
+                    >= crate::executor::tree_spec::TREE_DEEP_CONTEXT_THRESHOLD
+                    && (!self.mtp_tree.deep_sampled
+                        || self.generator.slot_sampling(slot.target).is_none())
+                {
+                    return false;
+                }
+                self.tree_ema[slot_idx].is_some_and(|e| e.use_tree())
+            }
+            _ => true,
+        }
+    }
+
+    fn collapse_pending_trees_for_linear(
+        &mut self,
+        inputs: &[(SingleRankMtpSlot, i64, Vec<i32>)],
+    ) -> Vec<(SingleRankMtpSlot, i64, Vec<i32>)> {
+        let multi_active = inputs.len() > 1 || self.live_slots > 1;
+        let max_len = if multi_active {
+            self.draft_count
+        } else {
+            usize::MAX
+        };
+        let mut out = Vec::with_capacity(inputs.len());
+        for (slot, current, drafts) in inputs {
+            let idx = slot.target.slot_index();
+            if let Some((tree, tree_props)) = self.pending_slot_tree[idx].take() {
+                let primary = tree
+                    .primary_chain_draft_len()
+                    .min(drafts.len())
+                    .min(max_len);
+                let linear_props: Vec<Proposal> = tree_props
+                    .proposals
+                    .get(1..=primary)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(Clone::clone)
+                    .collect();
+                if !linear_props.is_empty() {
+                    self.drafter.set_proposals(slot.drafter, linear_props);
+                }
+                out.push((*slot, *current, drafts[..primary].to_vec()));
+            } else {
+                out.push((*slot, *current, drafts.clone()));
+            }
+        }
+        out
+    }
+
+    fn pair(
+        &mut self,
+        target: Request,
+        drafter: Result<Request, crate::executor::ExecutorError>,
+    ) -> Result<SingleRankMtpSlot, ApiError> {
+        match drafter {
+            Ok(drafter) => Ok(SingleRankMtpSlot { target, drafter }),
+            Err(error) => {
+                let _ = self.generator.release(target);
+                Err(ApiError::internal(error.to_string()))
+            }
+        }
+    }
+
+    fn enlist(&mut self, slot: SingleRankMtpSlot) -> SingleRankMtpSlot {
+        self.live_slots += 1;
+        let index = slot.target.slot_index();
+        self.enlisted[index] = Some(slot.target);
+        self.c1_ema[index] = self.c1_adaptive_ema.then(C1AdaptiveEma::new);
+        self.pending_slot_tree[index] = None;
+        self.tree_ema[index] = None;
+        slot
+    }
+
+    fn note_acceptance(&mut self, counts: &[(usize, usize, usize)]) {
+        for &(drafted, accepted, emitted) in counts {
+            self.stats.rounds += 1;
+            self.stats.drafted_tokens += drafted as u64;
+            self.stats.accepted_drafts += accepted as u64;
+            self.stats.emitted_tokens += emitted as u64;
+        }
+        if self.stats.rounds.saturating_sub(self.logged_stats.rounds) < MTP_STATS_LOG_INTERVAL {
+            return;
+        }
+        let delta = MtpAcceptanceStats {
+            rounds: self.stats.rounds - self.logged_stats.rounds,
+            drafted_tokens: self.stats.drafted_tokens - self.logged_stats.drafted_tokens,
+            accepted_drafts: self.stats.accepted_drafts - self.logged_stats.accepted_drafts,
+            emitted_tokens: self.stats.emitted_tokens - self.logged_stats.emitted_tokens,
+        };
+        self.logged_stats = self.stats;
+        let _ = self.timing.take_interval();
+        let _ = self.drafter.take_round_phases();
+        let tree_rounds = std::mem::take(&mut self.tree_interval_rounds);
+        let tree_branch_hits = std::mem::take(&mut self.tree_interval_branch_hits);
+        if tree_rounds > 0 {
+            eprintln!(
+                "single-GPU MTP acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds; tree_rounds={} branch_hits={})",
+                delta.mean_drafted_per_round(),
+                delta.mean_accepted_per_round(),
+                delta.mean_emitted_per_round(),
+                delta.rounds,
+                tree_rounds,
+                tree_branch_hits,
+            );
+        } else {
+            eprintln!(
+                "single-GPU MTP acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds)",
+                delta.mean_drafted_per_round(),
+                delta.mean_accepted_per_round(),
+                delta.mean_emitted_per_round(),
+                delta.rounds,
+            );
+        }
+    }
+}
+
+fn single_rank_mtp_absorb<'a>(
+    input: &BatchPrefillInput<'a, SingleRankMtpSlot>,
+) -> (PrefillAbsorb, &'a [i64]) {
+    (
+        PrefillAbsorb {
+            drafter: input.slot.drafter,
+            next_first: input.next_first,
+            want_drafts: input.want_drafts,
+        },
+        input.token_ids,
+    )
+}
+
+impl BatchBackend for SingleRankMtpBackend<'_> {
+    type Slot = SingleRankMtpSlot;
+
+    fn slots(&self) -> usize {
+        self.generator.slot_count().min(self.drafter.slot_count())
+    }
+
+    fn admit(&mut self) -> Result<Self::Slot, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let target = self.generator.admit().map_err(internal)?;
+        let drafter = self.drafter.admit();
+        let slot = self.pair(target, drafter)?;
+        Ok(self.enlist(slot))
+    }
+
+    fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        let slot = self.retain(source)?;
+        Ok(self.enlist(slot))
+    }
+
+    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let target = self.generator.fork(source.target).map_err(internal)?;
+        let drafter = self.drafter.fork(source.drafter);
+        self.pair(target, drafter)
+    }
+
+    fn set_sampling(
+        &mut self,
+        slot: Self::Slot,
+        sampling: Sampling,
+        reply_start: usize,
+    ) -> Result<(), ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        self.generator
+            .set_sampling(slot.target, sampling, reply_start)
+            .map_err(internal)?;
+        if self.draft_sampling {
+            self.drafter
+                .set_sampling(slot.drafter, sampling)
+                .map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
+        self.generator
+            .prefill_chunk(slot.target, token_ids)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn decode_step(
+        &mut self,
+        inputs: &[(Self::Slot, i64)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
+        let inputs: Vec<_> = inputs
+            .iter()
+            .map(|(slot, token)| (slot.target, *token))
+            .collect();
+        self.generator
+            .decode_step(&inputs)
+            .map_err(|e| ApiError::internal(e.to_string()))
+            .and_then(|next| settle_decoded(next, forced))
+    }
+
+    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
+        let target = self.generator.release(slot.target);
+        let drafter = self.drafter.release(slot.drafter);
+        let index = slot.target.slot_index();
+        if self.enlisted[index] == Some(slot.target) {
+            self.enlisted[index] = None;
+            self.c1_ema[index] = None;
+            self.pending_slot_tree[index] = None;
+            self.tree_ema[index] = None;
+            self.live_slots = self.live_slots.saturating_sub(1);
+            if self.live_slots == 0 {
+                self.timing.batch_drained();
+            }
+        }
+        target
+            .and(drafter)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    fn draft_count(&self) -> usize {
+        self.draft_count
+    }
+
+    fn max_draft_count(&self) -> usize {
+        self.draft_count
+            .max(self.c1_draft_count.unwrap_or(0))
+            .max(if self.mtp_tree.enabled {
+                MAX_TREE_NODES - 1
+            } else {
+                0
+            })
+    }
+
+    fn adaptive_mtp_enabled(&self) -> bool {
+        self.drafter.adaptive_mtp().is_some()
+    }
+
+    fn variable_draft_lengths(&self) -> bool {
+        self.adaptive_mtp_enabled()
+            || self.c1_draft_count.is_some_and(|c1| c1 != self.draft_count)
+            || self.c1_adaptive_ema
+            || self.c1_deep_drafts.is_some()
+            || self.mtp_tree.enabled
+            || self
+                .batch_draft_count
+                .is_some_and(|batch_d| batch_d != self.draft_count)
+    }
+
+    fn prefill_chunk_mtp(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+        want_drafts: bool,
+    ) -> Result<(i32, Vec<i32>), ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        self.generator
+            .set_skip_prefill_lm_head(next_first.is_some());
+        let chunk = self
+            .generator
+            .prefill_chunk_mtp(slot.target, token_ids)
+            .map_err(internal)?;
+        let absorb = PrefillAbsorb {
+            drafter: slot.drafter,
+            next_first,
+            want_drafts,
+        };
+        let draft_count = self.active_draft_count_for(1, Some(slot));
+        let mut drafts = absorb_prefill(
+            &mut self.drafter,
+            false,
+            &[(absorb, token_ids)],
+            std::slice::from_ref(&chunk),
+            draft_count,
+        )
+        .map_err(internal)?;
+        Ok((chunk.next_token, drafts.pop().expect("one absorbed chunk")))
+    }
+
+    fn prefill_chunks(
+        &mut self,
+        inputs: &[BatchPrefillInput<'_, Self::Slot>],
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        self.generator.set_skip_prefill_lm_head(
+            !inputs.is_empty() && inputs.iter().all(|i| i.next_first.is_some()),
+        );
+        let target_chunks: Vec<_> = inputs
+            .iter()
+            .map(|input| (input.slot.target, input.token_ids))
+            .collect();
+        let chunks = self
+            .generator
+            .prefill_chunks_mtp(&target_chunks)
+            .map_err(internal)?;
+        let absorbs: Vec<_> = inputs.iter().map(single_rank_mtp_absorb).collect();
+        let draft_count =
+            self.active_draft_count_for(inputs.len(), (inputs.len() == 1).then(|| inputs[0].slot));
+        let drafts = absorb_prefill(&mut self.drafter, true, &absorbs, &chunks, draft_count)
+            .map_err(internal)?;
+        Ok(chunks
+            .into_iter()
+            .zip(drafts)
+            .map(|(chunk, drafts)| BatchPrefillOutcome {
+                next_token: chunk.next_token,
+                drafts,
+            })
+            .collect())
+    }
+
+    fn mtp_round(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        self.mtp_round_with_stop(inputs, forced, &MtpDraftStop::default())
+    }
+
+    fn mtp_round_with_stop(
+        &mut self,
+        inputs: &[(Self::Slot, i64, Vec<i32>)],
+        forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
+    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        // Opt-in solo (`batch == 1`) 100% lossless M<=8 MTP tree verify + draft path.
+        if self.mtp_tree.enabled
+            && inputs.len() == 1
+            && !draft_stop.forbid_tree_verify
+            && forced.iter().all(|rows| rows.is_empty())
+        {
+            let (slot, current, drafts) = &inputs[0];
+            let slot_idx = slot.target.slot_index();
+            let pending_tree = self.pending_slot_tree[slot_idx].take();
+            if let Some((tree, ref tree_props)) = pending_tree
+                && !tree.is_linear_chain()
+                && drafts.len() + 1 == tree.len
+            {
+                let verify_started = std::time::Instant::now();
+                self.timing.round_started(verify_started);
+                let (outcome, multi, verify_timing) = self
+                    .generator
+                    .verify_tree_step_timed(
+                        slot.target,
+                        *current,
+                        drafts,
+                        tree,
+                        Some(tree_props),
+                    )
+                    .map_err(internal)?;
+                let draft_started = std::time::Instant::now();
+                let needs_draft = !draft_stop.finishes(0, &outcome.emitted_tokens);
+                if self.c1_adaptive_ema && self.live_slots <= 1 {
+                    let ema = self.c1_ema[slot_idx].get_or_insert_with(C1AdaptiveEma::new);
+                    ema.observe(outcome.accepted_drafts);
+                }
+                if self.live_slots <= 1 {
+                    self.observe_tree_ema(
+                        slot_idx,
+                        outcome.accepted_drafts,
+                        Some(tree.max_depth()),
+                    );
+                }
+                let draft_count = self.active_draft_count_for(1, Some(*slot));
+                let mut next_drafts = Vec::new();
+                if needs_draft {
+                    if let Some(ev) = self.generator.take_streams_compact_event() {
+                        self.drafter.wait_stream_event_raw(ev).map_err(internal)?;
+                    }
+                    let prefetcher = self.generator.ple_prefetcher();
+                    let prefetch_ctx_bonus = if let Some(prefetcher) = &prefetcher {
+                        let next_ctx = self
+                            .generator
+                            .ngram_context(slot.target)
+                            .map_err(internal)?;
+                        let bonus = i64::from(*outcome.emitted_tokens.last().expect("bonus"));
+                        prefetcher.prefetch_async(vec![PrefetchRequest {
+                            context: next_ctx.to_vec(),
+                            tokens: vec![bonus],
+                        }]);
+                        Some((next_ctx, bonus))
+                    } else {
+                        None
+                    };
+                    let mut on_tree_draft =
+                        |_req: crate::executor::Request, branch_drafts: &[i32]| {
+                            if let (Some(prefetcher), Some((next_ctx, bonus))) =
+                                (&prefetcher, prefetch_ctx_bonus)
+                            {
+                                let mut tokens = Vec::with_capacity(1 + branch_drafts.len());
+                                tokens.push(bonus);
+                                tokens.extend(branch_drafts.iter().map(|&id| i64::from(id)));
+                                prefetcher.prefetch_async(vec![PrefetchRequest {
+                                    context: next_ctx.to_vec(),
+                                    tokens,
+                                }]);
+                            }
+                        };
+                    let draft_as_tree = self.live_slots <= 1
+                        && !draft_stop.forbid_tree_verify
+                        && self.should_draft_tree(*slot);
+                    let mut noop_flush = || Ok(());
+                    if draft_as_tree {
+                        let emitted_i64: Vec<i64> = outcome
+                            .emitted_tokens
+                            .iter()
+                            .map(|&id| i64::from(id))
+                            .collect();
+                        let (drafted, next_tree, next_props) = self
+                            .drafter
+                            .draft_tree_round_with_hooks(
+                                slot.drafter,
+                                &emitted_i64,
+                                self.generator.slot_sampler(slot.target),
+                                multi,
+                                draft_count,
+                                &mut on_tree_draft,
+                                &mut noop_flush,
+                            )
+                            .map_err(internal)?;
+                        if let Some(props) = next_props {
+                            self.pending_slot_tree[slot_idx] = Some((next_tree, props));
+                        }
+                        next_drafts = drafted;
+                    } else {
+                        let accepted_linear = Accepted {
+                            count: outcome.accepted_drafts,
+                            bonus: *outcome.emitted_tokens.last().expect("bonus"),
+                            emitted: outcome.emitted_tokens.clone(),
+                        };
+                        let accepted_branch_drafts = &outcome.committed_tokens[1..];
+                        let mut active = self
+                            .drafter
+                            .draft_next_round_with_hooks(
+                                &[DraftNextInput {
+                                    request: slot.drafter,
+                                    accepted: &accepted_linear,
+                                    drafts: accepted_branch_drafts,
+                                    verify_multi: multi,
+                                }],
+                                draft_count,
+                                &mut on_tree_draft,
+                                &mut noop_flush,
+                            )
+                            .map_err(internal)?;
+                        next_drafts = active.pop().unwrap_or_default();
+                    }
+                }
+                let round_end = std::time::Instant::now();
+                self.timing
+                    .round_ended(verify_started, draft_started, round_end, &verify_timing);
+                self.tree_interval_rounds += 1;
+                if outcome
+                    .accepted_path
+                    .iter()
+                    .enumerate()
+                    .any(|(depth, &node)| node != depth)
+                {
+                    self.tree_interval_branch_hits += 1;
+                }
+                self.note_acceptance(&[(
+                    drafts.len(),
+                    outcome.accepted_drafts,
+                    outcome.emitted_tokens.len(),
+                )]);
+                return Ok(vec![MtpRoundOutcome {
+                    emitted: outcome.emitted_tokens,
+                    accepted: outcome.accepted_drafts,
+                    next_drafts,
+                    replaced: Vec::new(),
+                }]);
+            }
+            self.pending_slot_tree[slot_idx] = pending_tree;
+        }
+
+        let collapsed_inputs;
+        let effective_inputs = if self.mtp_tree.enabled {
+            collapsed_inputs = self.collapse_pending_trees_for_linear(inputs);
+            collapsed_inputs.as_slice()
+        } else {
+            inputs
+        };
+        let variable = self.variable_draft_lengths();
+        let (norm_inputs, verify_forced) =
+            normalize_drafts_and_forced(effective_inputs, forced, variable);
+        let verify_inputs: Vec<_> = norm_inputs
+            .iter()
+            .map(|(slot, current, slice)| (slot.target, *current, *slice))
+            .collect();
+        let verified_drafts = verify_inputs.first().map_or(0, |(_, _, d)| d.len());
+        for (slot, _, _) in effective_inputs {
+            let mut proposals = self.drafter.take_proposals(slot.drafter);
+            if variable {
+                proposals.truncate(verified_drafts);
+            }
+            self.generator
+                .set_draft_proposals(slot.target, proposals)
+                .map_err(internal)?;
+        }
+        let verify_started = std::time::Instant::now();
+        self.timing.round_started(verify_started);
+        let (verified, verify_timing) = self
+            .generator
+            .verify_step_timed(&verify_inputs, &verify_forced)
+            .map_err(internal)?;
+        let draft_started = std::time::Instant::now();
+        let needs_draft: Vec<bool> = verified
+            .iter()
+            .enumerate()
+            .map(|(index, outcome)| !draft_stop.finishes(index, &outcome.accepted.emitted))
+            .collect();
+        let mut active_indices = Vec::with_capacity(effective_inputs.len());
+        let mut next_inputs = Vec::with_capacity(effective_inputs.len());
+        for (index, (((slot, _, _), (_, _, drafts)), outcome)) in effective_inputs
+            .iter()
+            .zip(&verify_inputs)
+            .zip(&verified)
+            .enumerate()
+        {
+            if !needs_draft[index] {
+                continue;
+            }
+            active_indices.push(index);
+            next_inputs.push(DraftNextInput {
+                request: slot.drafter,
+                accepted: &outcome.accepted,
+                drafts,
+                verify_multi: outcome.multi,
+            });
+        }
+        if self.c1_adaptive_ema && self.live_slots <= 1 && effective_inputs.len() == 1 {
+            let idx = effective_inputs[0].0.target.slot_index();
+            let ema = self.c1_ema[idx].get_or_insert_with(C1AdaptiveEma::new);
+            ema.observe(verified[0].accepted.count);
+        }
+        if self.mtp_tree.enabled && self.live_slots <= 1 && effective_inputs.len() == 1 {
+            let idx = effective_inputs[0].0.target.slot_index();
+            self.observe_tree_ema(idx, verified[0].accepted.count, None);
+        }
+        let draft_count = self.active_draft_count_for(
+            effective_inputs.len(),
+            (effective_inputs.len() == 1).then(|| effective_inputs[0].0),
+        );
+        let mut next_drafts = vec![Vec::new(); effective_inputs.len()];
+        if !next_inputs.is_empty() {
+            if self.mtp_tree.enabled
+                && effective_inputs.len() == 1
+                && self.live_slots <= 1
+                && !draft_stop.forbid_tree_verify
+                && self.should_draft_tree(effective_inputs[0].0)
+            {
+                let slot = effective_inputs[0].0;
+                let slot_idx = slot.target.slot_index();
+                let outcome = &verified[0];
+                let prefetcher = self.generator.ple_prefetcher();
+                let prefetch_ctx_bonus = if let Some(prefetcher) = &prefetcher {
+                    let next_ctx = self
+                        .generator
+                        .ngram_context(slot.target)
+                        .map_err(internal)?;
+                    let bonus = i64::from(outcome.accepted.bonus);
+                    prefetcher.prefetch_async(vec![PrefetchRequest {
+                        context: next_ctx.to_vec(),
+                        tokens: vec![bonus],
+                    }]);
+                    Some((next_ctx, bonus))
+                } else {
+                    None
+                };
+                let mut on_tree_draft = |_req: crate::executor::Request, branch_drafts: &[i32]| {
+                    if let (Some(prefetcher), Some((next_ctx, bonus))) =
+                        (&prefetcher, prefetch_ctx_bonus)
+                    {
+                        let mut tokens = Vec::with_capacity(1 + branch_drafts.len());
+                        tokens.push(bonus);
+                        tokens.extend(branch_drafts.iter().map(|&id| i64::from(id)));
+                        prefetcher.prefetch_async(vec![PrefetchRequest {
+                            context: next_ctx.to_vec(),
+                            tokens,
+                        }]);
+                    }
+                };
+                let emitted_i64: Vec<i64> = outcome
+                    .accepted
+                    .emitted
+                    .iter()
+                    .map(|&id| i64::from(id))
+                    .collect();
+                let mut noop_flush = || Ok(());
+                let multi_prefix = outcome.multi.prefix(emitted_i64.len()).ok_or_else(|| {
+                    ApiError::internal("missing verify multi rows for tree draft")
+                })?;
+                let (drafted, next_tree, next_props) = self
+                    .drafter
+                    .draft_tree_round_with_hooks(
+                        slot.drafter,
+                        &emitted_i64,
+                        self.generator.slot_sampler(slot.target),
+                        multi_prefix,
+                        draft_count,
+                        &mut on_tree_draft,
+                        &mut noop_flush,
+                    )
+                    .map_err(internal)?;
+                if let Some(props) = next_props {
+                    self.pending_slot_tree[slot_idx] = Some((next_tree, props));
+                }
+                next_drafts[0] = drafted;
+            } else {
+                let prefetcher = self.generator.ple_prefetcher();
+                let mut noop_flush = || Ok(());
+                let active_drafts = if let Some(prefetcher) = prefetcher {
+                    let mut slot_contexts = Vec::with_capacity(next_inputs.len());
+                    let mut bonus_items = Vec::with_capacity(next_inputs.len());
+                    for (index, ((slot, _, _), outcome)) in
+                        effective_inputs.iter().zip(&verified).enumerate()
+                    {
+                        if !needs_draft[index] {
+                            continue;
+                        }
+                        let next_ctx = self
+                            .generator
+                            .ngram_context(slot.target)
+                            .map_err(internal)?;
+                        let bonus = i64::from(outcome.accepted.bonus);
+                        slot_contexts.push((slot.drafter, next_ctx, bonus));
+                        bonus_items.push(PrefetchRequest {
+                            context: next_ctx.to_vec(),
+                            tokens: vec![bonus],
+                        });
+                    }
+                    if !bonus_items.is_empty() {
+                        prefetcher.prefetch_async(bonus_items);
+                    }
+                    draft_with_async_prefetch_and_post_launch(
+                        &mut self.drafter,
+                        &next_inputs,
+                        draft_count,
+                        &prefetcher,
+                        &slot_contexts,
+                        &mut noop_flush,
+                    )
+                    .map_err(internal)?
+                } else {
+                    self.drafter
+                        .draft_next_round(&next_inputs, draft_count)
+                        .map_err(internal)?
+                };
+                for (index, drafts) in active_indices.into_iter().zip(active_drafts) {
+                    next_drafts[index] = drafts;
+                }
+            }
+        }
+        let round_end = std::time::Instant::now();
+        self.timing
+            .round_ended(verify_started, draft_started, round_end, &verify_timing);
+        let counts: Vec<_> = verified
+            .iter()
+            .map(|outcome| {
+                (
+                    verified_drafts,
+                    outcome.accepted.count,
+                    outcome.accepted.emitted.len(),
+                )
+            })
+            .collect();
+        self.note_acceptance(&counts);
+        Ok(verified
+            .into_iter()
+            .zip(next_drafts)
+            .map(|(outcome, next_drafts)| MtpRoundOutcome {
+                emitted: outcome.accepted.emitted,
+                accepted: outcome.accepted.count,
+                next_drafts,
+                replaced: outcome.replaced,
+            })
+            .collect())
     }
 }
 
@@ -8716,6 +10411,74 @@ pub fn native_batched_engine<'ctx>(
                 .with_thinking_budget(budget),
             ))
         }
+    }
+}
+
+/// Builds a batched [`BatchedScheduler`] backed by a single-GPU full-model
+/// [`SingleRankGenerator`] (with optional same-GPU [`SingleRankMtpBackend`]).
+#[allow(clippy::too_many_arguments)]
+pub fn native_single_gpu_batched_engine<'ctx>(
+    loaded: LoadedSingleRankEngine<'ctx>,
+    config: &EngineConfig,
+    max_batch: usize,
+    batched_prefill: bool,
+    prefix_cache: usize,
+    eos_ids: Vec<i64>,
+    header: Option<HeaderIds>,
+    budget: Option<ThinkingBudget>,
+) -> Result<Box<dyn BatchedEngine + 'ctx>, String> {
+    let LoadedSingleRankEngine {
+        generator, drafter, ..
+    } = loaded;
+    match drafter {
+        Some(drafter) => {
+            let drafter = drafter.into_batched().map_err(|error| error.to_string())?;
+            let backend = SingleRankMtpBackend::new(generator, drafter, config.mtp)?
+                .with_c1_draft_count(config.mtp_c1_drafts)?
+                .with_c1_adaptive_ema(config.mtp_c1_adaptive_ema)?
+                .with_c1_deep_drafts(
+                    config.mtp_c1_deep_drafts,
+                    config.effective_mtp_c1_deep_context(),
+                )?
+                .with_batch_draft_count(config.mtp_batch_drafts)?
+                .with_draft_sampling(config.draft_sampling)
+                .with_mtp_tree(config.options.mtp_tree);
+            Ok(Box::new(
+                BatchedScheduler::new(
+                    backend,
+                    max_batch,
+                    config.prefill_chunk,
+                    config.max_context(),
+                    eos_ids,
+                )
+                .with_batched_prefill(batched_prefill)
+                .with_prefix_cache_options(
+                    prefix_cache,
+                    config.group_prefix_cache,
+                    config.prefix_cache_fine_cut,
+                )
+                .with_lookup_shadow(config.lookup_shadow)
+                .with_tool_call_header_newline(header)
+                .with_thinking_budget(budget),
+            ))
+        }
+        None => Ok(Box::new(
+            BatchedScheduler::new(
+                generator,
+                max_batch,
+                config.prefill_chunk,
+                config.max_context(),
+                eos_ids,
+            )
+            .with_batched_prefill(batched_prefill)
+            .with_prefix_cache_options(
+                prefix_cache,
+                config.group_prefix_cache,
+                config.prefix_cache_fine_cut,
+            )
+            .with_tool_call_header_newline(header)
+            .with_thinking_budget(budget),
+        )),
     }
 }
 

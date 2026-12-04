@@ -11,12 +11,10 @@ use std::path::Path;
 
 use crate::cuda::{Context, DeviceBuffer, Function, LaunchConfig, Stream};
 
-use super::ExecutorError;
 use super::grid::Grid;
 use super::manifest::{KernelManifest, KernelSpec, VerifiedCubins, verify_cubins};
-use super::marlin::{
-    DUAL_W13_GLOBAL_SCALE_KEY, EXPERTS, MarlinLaunch, parse_dual_w13_global_scale,
-};
+use super::marlin::{DUAL_W13_GLOBAL_SCALE_KEY, MarlinLaunch, parse_dual_w13_global_scale};
+use super::{ExecutorError, QwenModelSpec};
 
 const GROUP_SIZE: u32 = 16;
 
@@ -97,6 +95,7 @@ pub(super) struct PreparedMarlinFast {
 }
 
 pub(crate) struct MarlinFastBackend<'ctx> {
+    model: QwenModelSpec,
     gemms: Vec<FastGemmConfig>,
     repack_specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
@@ -114,10 +113,25 @@ pub(crate) struct MarlinFastBackend<'ctx> {
 }
 
 impl<'ctx> MarlinFastBackend<'ctx> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(
         ctx: &'ctx Context,
         directory: &Path,
         config_override: Option<&str>,
+    ) -> Result<Self, ExecutorError> {
+        Self::load_with_spec(
+            ctx,
+            directory,
+            config_override,
+            QwenModelSpec::QWEN38_FLASH_NEXT,
+        )
+    }
+
+    pub fn load_with_spec(
+        ctx: &'ctx Context,
+        directory: &Path,
+        config_override: Option<&str>,
+        model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
         let manifest = KernelManifest::read_native(directory, "marlin_moe_fast")?;
         let sms = ctx.multi_processor_count()?;
@@ -128,7 +142,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             ));
         }
         let prepared = Self::prepare(directory, config_override, manifest, max_shared)?;
-        Self::load_prepared(ctx, prepared, sms)
+        Self::load_prepared_with_spec(ctx, prepared, sms, model)
     }
 
     pub(super) fn prepare(
@@ -282,10 +296,11 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         })
     }
 
-    pub(super) fn load_prepared(
+    pub(super) fn load_prepared_with_spec(
         ctx: &'ctx Context,
         prepared: PreparedMarlinFast,
         sms: i32,
+        model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
         let PreparedMarlinFast {
             specs,
@@ -325,6 +340,7 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         }
 
         Ok(Self {
+            model,
             gemms,
             repack_specs,
             functions,
@@ -581,34 +597,36 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         let mut best = None;
         let m32_n256_enabled = self.m32_n256_enabled();
         let pairs = prob_m.saturating_mul(top_k);
-        let est_active = pairs.min(num_experts.unwrap_or(EXPERTS as u32));
-        // Wave D10a (Q50): `--qwen-moe-w2-dp` dispatches `m8_k64_n64_t32_s3[_swiglu]` ONLY on
-        // W2 (`prob_k <= 640`, `pairs <= 80`, or `pairs <= 640` with Wave P3 `--qwen-moe-w2-dp-batch`)
-        // and M == 1 Layer 48 (`pairs <= 10`), leaving target M >= 2 W13 (`prob_k >= 2560`) 100%
-        // untouched on `n256_t128_s3[_swiglu]`.
-        // Wave D1 (Q41): When `--qwen-moe-m8-dp` is enabled on M<=8 (pairs<=80,
-        // moe_block_size==8), select persistent zero-lock DP Tensor-Core tiles:
-        //   - M == 1 (pairs <= 10, e.g. MTP Layer 48): m8_k64_n64_t32_s3[_swiglu]
-        //   - 2 <= M <= 8 (11 <= pairs <= 80, e.g. c1 verify M=7): m8_k64_n128_t64_s3[_swiglu]
-        // Leaves M > 8 (pairs > 80) and m16/m32/m64 100% untouched.
-        let w2_dp_max_pairs = if self.w2_dp_batch { 640 } else { 80 };
+        let est_active = pairs.min(num_experts.unwrap_or(self.model.experts as u32));
+        let model_h = self.model.hidden_size as u32;
+        let model_inter = self.model.moe_intermediate as u32;
+        let model_topk = self.model.top_k as u32;
+        let m8_pairs_cap = model_topk * 8;
+        let w2_dp_max_pairs = if self.w2_dp_batch {
+            model_topk * 64
+        } else {
+            m8_pairs_cap
+        };
         let dp_target_name = if self.forced_config.is_none() && moe_block_size == 8 {
             if self.dp_v2
                 && fuse_swiglu
-                && prob_k >= 2560
-                && pairs > 10
-                && pairs <= 80
+                && prob_k >= model_h
+                && pairs > model_topk
+                && pairs <= m8_pairs_cap
                 && self.has_dp_v2()
             {
                 Some(M8_DP_V2_KERNEL_NAME)
-            } else if self.w2_dp && pairs <= w2_dp_max_pairs && (prob_k <= 640 || pairs <= 10) {
+            } else if self.w2_dp
+                && pairs <= w2_dp_max_pairs
+                && (prob_k <= model_inter || pairs <= model_topk)
+            {
                 Some(if fuse_swiglu {
                     M8_DP_KERNEL_NAMES[3]
                 } else {
                     M8_DP_KERNEL_NAMES[2]
                 })
-            } else if self.m8_dp && pairs <= 80 {
-                Some(match (pairs <= 10, fuse_swiglu) {
+            } else if self.m8_dp && pairs <= m8_pairs_cap {
+                Some(match (pairs <= model_topk, fuse_swiglu) {
                     (true, false) => M8_DP_KERNEL_NAMES[2],
                     (true, true) => M8_DP_KERNEL_NAMES[3],
                     (false, false) => M8_DP_KERNEL_NAMES[0],
@@ -744,21 +762,22 @@ impl<'ctx> MarlinFastBackend<'ctx> {
         // Clamp to <= 4 CTAs/SM so grid <= sms * 4, matching MarlinBackend's
         // shared locks and c_tmp scratch slots.
         let single_k_warp = thread_n == 256 && threads == 128;
+        let model_h = self.model.hidden_size as u32;
         let large_prefill = if tile_limit.is_some() {
-            prob_k >= 2304 && pairs >= 512
+            prob_k >= model_h.saturating_sub(256) && pairs >= 512
         } else {
-            prob_k >= 2560 && prob_m >= 64
+            prob_k >= model_h && prob_m >= 64
         };
         let max_ctas_per_sm = match (single_k_warp, large_prefill) {
             (true, true) if self.m32_grid3 && config.spec.constexprs["MOE_BLOCK_SIZE"] == 32 => 3,
             (true, true) => 2,
             // Wave Q23a (`--qwen-moe-m8-grid4`): silicon-proven on SM80 CMP 170HX,
             // `marlin_nvfp4_fast_m8_k64_n256_t128_s3[_swiglu]` fits 4 CTAs/SM (`grid = sms * 4`),
-            // accelerating W13 (`prob_k >= 2560`), while W2 (`prob_k = 640`) stays faster at 3.
+            // accelerating W13 (`prob_k >= H`), while W2 (`prob_k = inter`) stays faster at 3.
             (true, false)
                 if self.m8_grid4
                     && config.spec.constexprs["MOE_BLOCK_SIZE"] == 8
-                    && prob_k >= 2560 =>
+                    && prob_k >= model_h =>
             {
                 4
             }

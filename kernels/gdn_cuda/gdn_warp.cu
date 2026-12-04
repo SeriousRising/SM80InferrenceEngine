@@ -59,10 +59,17 @@
 #define GDN_STREAMING_STORE 0
 #endif
 
+#ifndef GDN_HV
+#define GDN_HV 48
+#endif
+
+#ifndef PLE_CHANNELS
+#define PLE_CHANNELS 10240
+#endif
+
 namespace {
 
 constexpr int GDN_H = 16;
-constexpr int GDN_HV = 48;
 constexpr int GDN_GROUP = GDN_HV / GDN_H;
 constexpr int GDN_K = 128;
 constexpr int GDN_V = 128;
@@ -1019,7 +1026,6 @@ void gdn_batch_commit_restore_cuda(
 
 namespace {
 
-constexpr int PLE_CHANNELS = 10240;
 constexpr int PLE_STATE_LEN = 9;
 constexpr int PLE_KERNEL_SIZE = 4;
 

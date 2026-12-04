@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -44,6 +45,24 @@ HC_DOWN_M64_PARTIALS_FLOATS = HC_SPLIT_K * HC_M64_MAX_M * HC_DOWN_MAX_N
 HC_DOWN_SPLIT_COUNTERS_U32 = (HC_DOWN_MAX_N + HC_DOWN_N_TILE - 1) // HC_DOWN_N_TILE
 HC_V5_INJECTION_STAGE_OFFSET_F32 = HC_SPLIT_K * HC_V5_MAX_M * HC_DOWN_MAX_N
 MAX_STATIC_SMEM_BYTES = 48 * 1024
+
+ARCH_CHOICES = ("qwen38", "qwen4_35b")
+ARCH_GEOMETRY: dict[str, dict[str, int]] = {
+    "qwen38": {
+        "HC_H": 2560,
+        "HC_R": 320,
+        "HC_DOWN_MAX_N": 336,
+        "HC_DOWN_SPLIT_K": 5,
+        "HC_COMBINE_160_THREADS": 160,
+    },
+    "qwen4_35b": {
+        "HC_H": 2048,
+        "HC_R": 256,
+        "HC_DOWN_MAX_N": 272,
+        "HC_DOWN_SPLIT_K": 4,
+        "HC_COMBINE_160_THREADS": 128,
+    },
+}
 
 # (name, arguments, warps, shared_bytes, grid, constexprs)
 KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]] = [
@@ -470,8 +489,89 @@ def kernel_entry(
     return entry
 
 
+def _arch_geometry(arch: str) -> dict[str, int]:
+    if arch not in ARCH_GEOMETRY:
+        raise ValueError(f"unsupported arch {arch!r}; expected one of {ARCH_CHOICES}")
+    return ARCH_GEOMETRY[arch]
+
+
+def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
+    geom = _arch_geometry(arch)
+    if arch == "qwen38":
+        return ()
+    return (
+        f"-DHC_H={geom['HC_H']}",
+        f"-DHC_R={geom['HC_R']}",
+        f"-DHC_DOWN_MAX_N={geom['HC_DOWN_MAX_N']}",
+        f"-DHC_DOWN_SPLIT_K={geom['HC_DOWN_SPLIT_K']}",
+        f"-DHC_COMBINE_160_THREADS={geom['HC_COMBINE_160_THREADS']}",
+    )
+
+
+def kernel_configs_for_arch(
+    arch: str = "qwen38",
+) -> list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]]:
+    if arch == "qwen38":
+        return KERNEL_CONFIGS
+    geom = _arch_geometry(arch)
+    hc_h = geom["HC_H"]
+    hc_r = geom["HC_R"]
+    hc_down_max_n = geom["HC_DOWN_MAX_N"]
+    hc_down_split_k = geom["HC_DOWN_SPLIT_K"]
+    hc_down_sk_k_align = hc_down_split_k * 64
+    hc_combine_160_threads = geom["HC_COMBINE_160_THREADS"]
+    hc_combine_160_warps = hc_combine_160_threads // 32
+    hc_gated_mix_chunks = hc_h // 512
+
+    out: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]] = []
+    for name, args, warps, shared, grid, constexprs in KERNEL_CONFIGS:
+        updated_warps = warps
+        updated_grid = grid
+        updated_consts = dict(constexprs)
+        if "H" in updated_consts:
+            updated_consts["H"] = hc_h
+        if "R" in updated_consts:
+            updated_consts["R"] = hc_r
+        if name in (
+            "hc_down_bf16_fused_cuda",
+            "hc_down_w8a16_fused_cuda",
+            "hc_combine_norm_down_w8a16_repacked_m8_cuda",
+            "hc_down_w8a16_repacked_fused_cuda",
+            "hc_down_w8a16_repacked_fused_m64_cuda",
+            "hc_down_w8a16_repacked_n24_sk5_cuda",
+        ):
+            updated_consts["HC_DOWN_MAX_N"] = hc_down_max_n
+        if name in (
+            "hc_up_gated_mix_bf16_cuda",
+            "hc_up_gated_mix_w8a16_cuda",
+            "hc_up_repack_w8a16_cuda",
+            "hc_up_gated_mix_w8a16_repacked_cuda",
+            "hc_up_gated_mix_w8a16_repacked_m64_cuda",
+        ):
+            updated_grid = f"(cdiv({hc_h}, {HC_UP_N_TILE}), 1, 1)"
+        elif name == "hc_up_gated_mix_w8a16_repacked_m8_cuda":
+            updated_grid = f"(cdiv({hc_h}, {HC_UP_V5_N_TILE}), 1, 1)"
+        elif name == "hc_gated_mix_chunks_cuda":
+            updated_grid = f"(M, {hc_gated_mix_chunks}, 1)"
+            updated_consts["CHUNKS"] = hc_gated_mix_chunks
+        elif name == "hc_down_w8a16_repacked_n24_sk5_cuda":
+            updated_grid = f"(cdiv(N, {HC_DOWN_V5_N_TILE}), {hc_down_split_k}, 1)"
+            updated_consts["SPLIT_K"] = hc_down_split_k
+            updated_consts["K_ALIGN"] = hc_down_sk_k_align
+        elif name == "hc_combine_norm_160_cuda":
+            updated_warps = hc_combine_160_warps
+            updated_consts["THREADS"] = hc_combine_160_threads
+            updated_consts["HC_COMBINE_160_THREADS"] = hc_combine_160_threads
+        out.append((name, args, updated_warps, shared, updated_grid, updated_consts))
+    return out
+
+
 def compile_cubin(
-    nvcc: str, source: Path, output: Path
+    nvcc: str,
+    source: Path,
+    output: Path,
+    *,
+    arch: str = "qwen38",
 ) -> tuple[str, dict[str, dict[str, int]]]:
     proc = subprocess.run(
         [
@@ -482,6 +582,7 @@ def compile_cubin(
             "-cubin",
             "-Xptxas=-v",
             f"-I{SOURCE_DIR}",
+            *arch_defines(arch),
             "-o",
             str(output),
             str(source),
@@ -498,6 +599,8 @@ def compile_cubin(
 def manifest_for_digest(
     sha256_hex: str,
     ptxas_stats: dict[str, dict[str, int]] | None = None,
+    *,
+    arch: str = "qwen38",
 ) -> dict[str, Any]:
     kernels = [
         kernel_entry(
@@ -511,7 +614,7 @@ def manifest_for_digest(
             constexprs,
             ptxas_stats.get(name) if ptxas_stats else None,
         )
-        for name, args, warps, shared, grid, constexprs in KERNEL_CONFIGS
+        for name, args, warps, shared, grid, constexprs in kernel_configs_for_arch(arch)
     ]
     manifest: dict[str, Any] = {
         "format": "sm80-cuda-kernels/v1",
@@ -528,7 +631,9 @@ def build_hc_cuda(
     nvcc: str | None = None,
     *,
     check_spills: bool = True,
+    arch: str = "qwen38",
 ) -> dict[str, Any]:
+    _arch_geometry(arch)
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -536,14 +641,34 @@ def build_hc_cuda(
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
+    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, arch=arch)
     if check_spills:
         verify_ptxas_stats(ptxas_stats)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats or None)
+    manifest = manifest_for_digest(digest, ptxas_stats or None, arch=arch)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
         newline="\n",
     )
     return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "hc_cuda")
+    parser.add_argument("--nvcc", type=str, default=None)
+    parser.add_argument("--arch", choices=ARCH_CHOICES, default="qwen38")
+    parser.add_argument("--execute", action="store_true", help="compile cubin and write manifest (default: dry-run)")
+    args = parser.parse_args(argv)
+    if not args.execute:
+        manifest = manifest_for_digest("0" * 64, arch=args.arch)
+        print(json.dumps({"dry_run": True, "arch": args.arch, "defines": list(arch_defines(args.arch)), "kernels": len(manifest["kernels"])}))
+        return 0
+    manifest = build_hc_cuda(args.out, nvcc=args.nvcc, arch=args.arch)
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

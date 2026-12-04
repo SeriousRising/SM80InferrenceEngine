@@ -4,32 +4,40 @@ use std::path::Path;
 use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
 
 use super::manifest::{KernelManifest, KernelSpec};
-use super::{ExecutorError, MoeAlign, TensorBuffer};
+use super::{ExecutorError, MoeAlign, QwenModelSpec, TensorBuffer};
 
 pub(crate) const EXPERTS: usize = 512;
 pub(crate) const MAX_PAIRS: usize = 800;
+#[cfg(test)]
 pub(crate) const MAX_TOKENS_PADDED: usize = MAX_PAIRS + EXPERTS * 7;
+#[cfg(test)]
 pub(crate) const MAX_M_BLOCKS: usize = MAX_TOKENS_PADDED / 8;
 pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
 pub(crate) use super::manifest::DUAL_W13_GLOBAL_SCALE_KEY;
+#[cfg(test)]
 pub(crate) const REPACK_PEAK_BYTES: usize = 1_415_577_600;
 
+#[cfg(test)]
 pub(crate) const fn max_pairs_for(max_flat_rows: usize) -> usize {
     max_flat_rows * 10
 }
 
+#[cfg(test)]
 pub(crate) const fn max_tokens_padded_for_block(max_flat_rows: usize, block_size: usize) -> usize {
     max_pairs_for(max_flat_rows) + EXPERTS * (block_size - 1)
 }
 
+#[cfg(test)]
 pub(crate) const fn max_m_blocks_for_block(max_flat_rows: usize, block_size: usize) -> usize {
     max_tokens_padded_for_block(max_flat_rows, block_size) / block_size
 }
 
+#[cfg(test)]
 pub(crate) const fn max_tokens_padded_for(max_flat_rows: usize) -> usize {
     max_tokens_padded_for_block(max_flat_rows, 8)
 }
 
+#[cfg(test)]
 pub(crate) const fn max_m_blocks_for(max_flat_rows: usize) -> usize {
     max_m_blocks_for_block(max_flat_rows, 8)
 }
@@ -39,8 +47,10 @@ pub(crate) const fn max_m_blocks_for(max_flat_rows: usize) -> usize {
 /// `REPACK_PEAK_BYTES`), plus one FP32 global-scale vector per projection
 /// (`2 * EXPERTS * 4` on legacy single-scale packs, `4 * EXPERTS * 4` on
 /// dual-scale `[E, 2]` packs).
+#[cfg(test)]
 pub(crate) const HYBRID_LAYER_EXTRA_BYTES: usize = REPACK_PEAK_BYTES + 2 * EXPERTS * 4;
 
+#[cfg(test)]
 pub(crate) const fn hybrid_layer_extra_bytes(dual_w13_global_scale: bool) -> usize {
     HYBRID_LAYER_EXTRA_BYTES
         + if dual_w13_global_scale {
@@ -79,6 +89,7 @@ struct GemmConfig {
 }
 
 pub(crate) struct MarlinBackend<'ctx> {
+    model: QwenModelSpec,
     context: &'ctx Context,
     gemms: Vec<GemmConfig>,
     preprocess_specs: HashMap<String, KernelSpec>,
@@ -106,27 +117,46 @@ impl<'ctx> MarlinBackend<'ctx> {
         Self::device_bytes_for(sms, max_flat_rows, max_block_size, false)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn device_bytes_for(
         sms: i32,
         max_flat_rows: usize,
         max_block_size: u32,
         fused_swiglu: bool,
     ) -> usize {
-        let locks = sms as usize * 4 * 4;
-        let c_tmp = c_tmp_elements(
+        Self::device_bytes_for_model(
+            QwenModelSpec::QWEN38_FLASH_NEXT,
             sms,
-            max_tokens_padded_for_block(max_flat_rows, max_block_size as usize),
+            max_flat_rows,
+            max_block_size,
+            fused_swiglu,
+        )
+    }
+
+    pub fn device_bytes_for_model(
+        model: QwenModelSpec,
+        sms: i32,
+        max_flat_rows: usize,
+        max_block_size: u32,
+        fused_swiglu: bool,
+    ) -> usize {
+        let locks = sms as usize * 4 * 4;
+        let c_tmp = c_tmp_elements_for(
+            model,
+            sms,
+            model.marlin_max_tokens_padded(max_flat_rows, max_block_size as usize),
             max_block_size,
         ) * 4;
         let gate_up = if fused_swiglu {
             0
         } else {
-            max_pairs_for(max_flat_rows) * 1280 * 2
+            model.marlin_max_pairs(max_flat_rows) * model.moe_gate_up_n() * 2
         };
         locks + c_tmp + 4 + gate_up
     }
 
-    pub fn load(
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_spec(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
         directory: &Path,
@@ -134,6 +164,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         max_flat_rows: usize,
         max_block_size: u32,
         fused_swiglu: bool,
+        model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -143,7 +174,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         let manifest = KernelManifest::parse_any(&text)?;
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
-            validate_abi(&spec)?;
+            validate_abi(&spec, &model)?;
             specs.insert(spec.name.clone(), spec);
         }
         for name in GEMM_NAMES.iter().chain(&PREPROCESS_NAMES) {
@@ -212,6 +243,7 @@ impl<'ctx> MarlinBackend<'ctx> {
             })
             .collect();
         let backend = Self {
+            model,
             context: ctx,
             gemms,
             preprocess_specs,
@@ -221,16 +253,17 @@ impl<'ctx> MarlinBackend<'ctx> {
             max_flat_rows,
             dual_w13_global_scale,
             locks: ctx.allocate(sms as usize * 4)?,
-            c_tmp: ctx.allocate(c_tmp_elements(
+            c_tmp: ctx.allocate(c_tmp_elements_for(
+                model,
                 sms,
-                max_tokens_padded_for_block(max_flat_rows, max_block_size as usize),
+                model.marlin_max_tokens_padded(max_flat_rows, max_block_size as usize),
                 max_block_size,
             ))?,
             scale_max: ctx.allocate(1)?,
             gate_up: if fused_swiglu {
                 None
             } else {
-                Some(ctx.allocate(max_pairs_for(max_flat_rows) * 1280)?)
+                Some(ctx.allocate(model.marlin_max_pairs(max_flat_rows) * model.moe_gate_up_n())?)
             },
         };
         backend.launch_zero(stream, &backend.locks)?;
@@ -290,11 +323,11 @@ impl<'ctx> MarlinBackend<'ctx> {
     }
 
     pub fn max_tokens_padded(&self) -> usize {
-        max_tokens_padded_for(self.max_flat_rows)
+        self.model.marlin_max_tokens_padded(self.max_flat_rows, 8)
     }
 
     pub fn max_m_blocks(&self) -> usize {
-        max_m_blocks_for(self.max_flat_rows)
+        self.model.marlin_max_m_blocks(self.max_flat_rows, 8)
     }
 
     pub fn has_align_chunk256(&self) -> bool {
@@ -392,14 +425,15 @@ impl<'ctx> MarlinBackend<'ctx> {
             let weight = share_u8(tensors, &weight_name)?;
             let scales = share_u8(tensors, &scale_name)?;
             let globals = share_f32(tensors, &global_name)?;
-            let (size_n, size_k) = projection.shape();
+            let (size_n, size_k) = projection.shape(self.model);
             let groups = size_k / 16;
             let weight_out = self.context.allocate(weight.len())?;
             let scales_out = self.context.allocate(scales.len())?;
+            let experts = self.model.experts;
             let global_elements = if self.dual_w13_global_scale {
-                2 * EXPERTS
+                2 * experts
             } else {
-                EXPERTS
+                experts
             };
             let globals_out = self.context.allocate(global_elements)?;
             let weight_words = size_n * size_k / 8;
@@ -412,7 +446,7 @@ impl<'ctx> MarlinBackend<'ctx> {
                 fast.launch_repack_nvfp4_interleaved(
                     stream,
                     self.sms,
-                    EXPERTS,
+                    experts,
                     &weight,
                     &weight_out,
                     size_k,
@@ -423,7 +457,7 @@ impl<'ctx> MarlinBackend<'ctx> {
                 self.launch_preprocess(
                     stream,
                     "marlin_repack_nvfp4",
-                    LaunchConfig::new([self.sms as u32, EXPERTS as u32, 1], [256, 1, 1], 4096),
+                    LaunchConfig::new([self.sms as u32, experts as u32, 1], [256, 1, 1], 4096),
                     &[
                         weight.as_arg(),
                         weight_out.as_arg(),
@@ -448,7 +482,7 @@ impl<'ctx> MarlinBackend<'ctx> {
             if let Some(fast) = fast_interleaved {
                 fast.launch_process_scales_interleaved(
                     stream,
-                    EXPERTS,
+                    experts,
                     &scales,
                     &scales_out,
                     &self.scale_max,
@@ -460,7 +494,7 @@ impl<'ctx> MarlinBackend<'ctx> {
                     stream,
                     "marlin_nvfp4_process_scales",
                     LaunchConfig::new(
-                        [(groups * size_n).div_ceil(256) as u32, EXPERTS as u32, 1],
+                        [(groups * size_n).div_ceil(256) as u32, experts as u32, 1],
                         [256, 1, 1],
                         0,
                     ),
@@ -476,12 +510,12 @@ impl<'ctx> MarlinBackend<'ctx> {
             self.launch_preprocess(
                 stream,
                 "marlin_nvfp4_process_global_scales",
-                LaunchConfig::one_dimensional(2, 256),
+                LaunchConfig::one_dimensional(experts.div_ceil(256) as u32, 256),
                 &[
                     globals.as_arg(),
                     globals_out.as_arg(),
                     self.scale_max.as_arg(),
-                    (EXPERTS as i32).into(),
+                    (experts as i32).into(),
                     (projection.global_stride() as i32).into(),
                 ],
             )?;
@@ -543,10 +577,10 @@ impl Projection {
         }
     }
 
-    fn shape(self) -> (usize, usize) {
+    fn shape(self, model: QwenModelSpec) -> (usize, usize) {
         match self {
-            Self::GateUp => (1280, 2560),
-            Self::Down => (2560, 640),
+            Self::GateUp => (model.moe_gate_up_n(), model.hidden_size),
+            Self::Down => (model.hidden_size, model.moe_intermediate),
         }
     }
 
@@ -558,12 +592,27 @@ impl Projection {
     }
 }
 
+#[cfg(test)]
 fn c_tmp_elements(sms: i32, max_tokens_padded: usize, max_block_size: u32) -> usize {
+    c_tmp_elements_for(
+        QwenModelSpec::QWEN38_FLASH_NEXT,
+        sms,
+        max_tokens_padded,
+        max_block_size,
+    )
+}
+
+fn c_tmp_elements_for(
+    model: QwenModelSpec,
+    sms: i32,
+    max_tokens_padded: usize,
+    max_block_size: u32,
+) -> usize {
     let lock_slots = sms.max(1) as usize * 4;
     if max_block_size >= 32 {
         return lock_slots * max_block_size as usize * 256;
     }
-    (2560 * max_tokens_padded).min(lock_slots * 8 * 256 * 2)
+    (model.hidden_size * max_tokens_padded).min(lock_slots * 8 * 256 * 2)
 }
 
 fn share_u8<'ctx>(
@@ -625,7 +674,7 @@ fn kernel_cache_size(thread_k: u32, thread_n: u32, _threads: u32) -> u32 {
     tmp + sh_a + sh_s + block_meta
 }
 
-fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
+fn validate_abi(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), ExecutorError> {
     let expected: &[(&str, &str)] = if GEMM_NAMES.contains(&spec.name.as_str()) {
         &[
             ("A", "*bf16"),
@@ -703,6 +752,27 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         .collect();
     if actual != expected {
         return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
+    }
+    if matches!(
+        spec.name.as_str(),
+        "marlin_moe_align8" | "marlin_moe_align8_warp" | ALIGN_CHUNK256_KERNEL
+    ) {
+        if let Some(&e) = spec.constexprs.get("EXPERTS")
+            && e != model.experts as u32
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected EXPERTS={}, got {e}",
+                spec.name, model.experts
+            )));
+        }
+        if let Some(&k) = spec.constexprs.get("TOPK")
+            && k != model.top_k as u32
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "{}: expected TOPK={}, got {k}",
+                spec.name, model.top_k
+            )));
+        }
     }
     Ok(())
 }

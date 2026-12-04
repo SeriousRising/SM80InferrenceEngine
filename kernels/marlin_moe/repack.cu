@@ -240,8 +240,14 @@ extern "C" __global__ void marlin_moe_align8(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  constexpr int experts = 512;
-  constexpr int topk = 10;
+#ifndef MARLIN_ALIGN_EXPERTS
+#define MARLIN_ALIGN_EXPERTS 512
+#endif
+#ifndef MARLIN_ALIGN_TOPK
+#define MARLIN_ALIGN_TOPK 10
+#endif
+  constexpr int experts = MARLIN_ALIGN_EXPERTS;
+  constexpr int topk = MARLIN_ALIGN_TOPK;
   constexpr int block_size = 8;
   __shared__ int scan[experts];
   __shared__ int scratch[experts];
@@ -318,12 +324,21 @@ extern "C" __global__ void marlin_moe_align8_warp(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  constexpr int experts = 512;
-  constexpr int max_warps = 25;  // ceil(80 * 10 / 32)
+#ifndef MARLIN_ALIGN_EXPERTS
+#define MARLIN_ALIGN_EXPERTS 512
+#endif
+#ifndef MARLIN_ALIGN_TOPK
+#define MARLIN_ALIGN_TOPK 10
+#endif
+  constexpr int experts = MARLIN_ALIGN_EXPERTS;
+  constexpr int topk = MARLIN_ALIGN_TOPK;
+  static_assert(experts == 512 || experts == 256,
+                "MARLIN_ALIGN_EXPERTS must be 512 or 256");
+  constexpr int max_warps = (80 * topk + 31) / 32;  // 25 (k=10) or 20 (k=8)
   __shared__ uint32_t counts[max_warps][experts / 2];
   __shared__ int offsets[experts + 1];
   __shared__ int warp_sums[8];
-  const int pairs = tokens * 10;
+  const int pairs = tokens * topk;
   if (pairs > max_warps * 32 || blockDim.x != 256) __trap();
   const int warps = (pairs + 31) / 32;
   const int tid = threadIdx.x;
@@ -331,7 +346,9 @@ extern "C" __global__ void marlin_moe_align8_warp(
   (void)max_num_tokens_padded;
   (void)max_num_m_blocks;
 
-  for (int w = 0; w < warps; ++w) counts[w][tid] = 0;
+  if (tid < experts / 2) {
+    for (int w = 0; w < warps; ++w) counts[w][tid] = 0;
+  }
   __syncthreads();
   for (int base = 0; base < pairs; base += 256) {
     const int pair = base + tid;
@@ -345,15 +362,27 @@ extern "C" __global__ void marlin_moe_align8_warp(
     }
   }
   __syncthreads();
-  int padded[2] = {0, 0};
+  int padded0 = 0;
+  int local = 0;
+  if constexpr (experts == 512) {
+    int padded[2] = {0, 0};
 #pragma unroll
-  for (int half = 0; half < 2; ++half) {
+    for (int half = 0; half < 2; ++half) {
+      int count = 0;
+      for (int w = 0; w < warps; ++w)
+        count += (counts[w][tid] >> (half * 16)) & 0xffff;
+      padded[half] = (count + 7) / 8 * 8;
+    }
+    padded0 = padded[0];
+    local = padded[0] + padded[1];
+  } else {
     int count = 0;
+    const int col = tid / 2;
+    const int shift = (tid & 1) * 16;
     for (int w = 0; w < warps; ++w)
-      count += (counts[w][tid] >> (half * 16)) & 0xffff;
-    padded[half] = (count + 7) / 8 * 8;
+      count += (counts[w][col] >> shift) & 0xffff;
+    local = (count + 7) / 8 * 8;
   }
-  const int local = padded[0] + padded[1];
   int inclusive = local;
 #pragma unroll
   for (int delta = 1; delta < 32; delta *= 2) {
@@ -364,8 +393,12 @@ extern "C" __global__ void marlin_moe_align8_warp(
   __syncthreads();
   int offset = inclusive - local;
   for (int w = 0; w < tid / 32; ++w) offset += warp_sums[w];
-  offsets[2 * tid] = offset;
-  offsets[2 * tid + 1] = offset + padded[0];
+  if constexpr (experts == 512) {
+    offsets[2 * tid] = offset;
+    offsets[2 * tid + 1] = offset + padded0;
+  } else {
+    offsets[tid] = offset;
+  }
   if (tid == 255) {
     offsets[experts] = offset + local;
     *total_tokens_post_pad = offset + local;
@@ -402,12 +435,29 @@ extern "C" __global__ void marlin_moe_align8_chunk256(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-  constexpr int experts = 512;
-  constexpr int max_warps = 80;  // 256 * 10 / 32
+#ifndef MARLIN_ALIGN_EXPERTS
+#ifdef ROUTER_EXPERTS
+#define MARLIN_ALIGN_EXPERTS ROUTER_EXPERTS
+#else
+#define MARLIN_ALIGN_EXPERTS 512
+#endif
+#endif
+#ifndef MARLIN_ALIGN_TOPK
+#ifdef ROUTER_TOPK
+#define MARLIN_ALIGN_TOPK ROUTER_TOPK
+#else
+#define MARLIN_ALIGN_TOPK 10
+#endif
+#endif
+  constexpr int experts = MARLIN_ALIGN_EXPERTS;
+  constexpr int topk = MARLIN_ALIGN_TOPK;
+  constexpr int max_warps = (256 * topk + 31) / 32;  // 80 (k=10) or 64 (k=8)
+  static_assert(experts == 512 || experts == 256,
+                "MARLIN_ALIGN_EXPERTS must be 512 or 256");
   __shared__ uint32_t counts[max_warps][experts / 4];
   __shared__ int offsets[experts + 1];
   __shared__ int warp_sums[8];
-  const int pairs = tokens * 10;
+  const int pairs = tokens * topk;
   if (tokens < 0 || pairs > max_warps * 32 || blockDim.x != 256) __trap();
   const int warps = (pairs + 31) / 32;
   const int tid = threadIdx.x;
@@ -431,18 +481,30 @@ extern "C" __global__ void marlin_moe_align8_chunk256(
     }
   }
   __syncthreads();
-  int padded[2] = {0, 0};
-  const int word_col = tid / 2;
-  const int byte_base = (tid & 1) * 16;
+  int padded0 = 0;
+  int local = 0;
+  if constexpr (experts == 512) {
+    int padded[2] = {0, 0};
+    const int word_col = tid / 2;
+    const int byte_base = (tid & 1) * 16;
 #pragma unroll
-  for (int half = 0; half < 2; ++half) {
+    for (int half = 0; half < 2; ++half) {
+      int count = 0;
+      const int shift = byte_base + half * 8;
+      for (int w = 0; w < warps; ++w)
+        count += (counts[w][word_col] >> shift) & 0xff;
+      padded[half] = (count + 7) / 8 * 8;
+    }
+    padded0 = padded[0];
+    local = padded[0] + padded[1];
+  } else {
+    const int word_col = tid / 4;
+    const int shift = (tid & 3) * 8;
     int count = 0;
-    const int shift = byte_base + half * 8;
     for (int w = 0; w < warps; ++w)
       count += (counts[w][word_col] >> shift) & 0xff;
-    padded[half] = (count + 7) / 8 * 8;
+    local = (count + 7) / 8 * 8;
   }
-  const int local = padded[0] + padded[1];
   int inclusive = local;
 #pragma unroll
   for (int delta = 1; delta < 32; delta *= 2) {
@@ -453,8 +515,12 @@ extern "C" __global__ void marlin_moe_align8_chunk256(
   __syncthreads();
   int offset = inclusive - local;
   for (int w = 0; w < tid / 32; ++w) offset += warp_sums[w];
-  offsets[2 * tid] = offset;
-  offsets[2 * tid + 1] = offset + padded[0];
+  if constexpr (experts == 512) {
+    offsets[2 * tid] = offset;
+    offsets[2 * tid + 1] = offset + padded0;
+  } else {
+    offsets[tid] = offset;
+  }
   if (tid == 255) {
     offsets[experts] = offset + local;
     *total_tokens_post_pad = offset + local;

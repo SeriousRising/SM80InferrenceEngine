@@ -47,11 +47,14 @@
 #include <math.h>
 #include <stdint.h>
 
+#ifndef GDN_HV
+#define GDN_HV 48
+#endif
+
 namespace {
 
 constexpr int GDN_H = 16;
-constexpr int GDN_HV = 48;
-constexpr int GDN_GROUP = GDN_HV / GDN_H;  // 3
+constexpr int GDN_GROUP = GDN_HV / GDN_H;  // 3 for HV=48, 2 for HV=32
 constexpr int GDN_K = 128;
 constexpr int GDN_V = 128;
 constexpr int GDN_CHUNK = 64;

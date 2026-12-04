@@ -244,7 +244,7 @@ impl NativeByteLevelDetokenizer {
     /// Returns `Err(reason)` if the file is missing or uses an unsupported
     /// decoder/normalizer/cleanup configuration so callers can fall back cleanly.
     pub fn load_from_checkpoint_dir(checkpoint_dir: &Path) -> Result<Self, String> {
-        let (root, config) = read_checkpoint_tokenizer(checkpoint_dir)?;
+        let (_, root, config) = read_checkpoint_tokenizer(checkpoint_dir)?;
         Self::from_checkpoint_values(&root, config.as_ref())
     }
 
@@ -586,7 +586,21 @@ impl NativeByteLevelDetokenizer {
     }
 }
 
-fn read_checkpoint_tokenizer(checkpoint_dir: &Path) -> Result<(Value, Option<Value>), String> {
+/// Prefer `tokenizer-compat/` when the checkpoint root lacks a standard fast
+/// `tokenizer.json` (matching `tools/tokenize_prompt.py:resolve_tokenizer_dir`).
+fn resolve_tokenizer_dir(checkpoint_dir: &Path) -> PathBuf {
+    let compat = checkpoint_dir.join("tokenizer-compat");
+    if !checkpoint_dir.join("tokenizer.json").is_file()
+        && compat.is_dir()
+        && (compat.join("tokenizer.json").is_file()
+            || compat.join("tokenizer_config.json").is_file())
+    {
+        return compat;
+    }
+    checkpoint_dir.to_path_buf()
+}
+
+fn read_checkpoint_tokenizer_from(dir: &Path) -> Result<(PathBuf, Value, Option<Value>), String> {
     fn read_json(path: &Path) -> Result<Option<Value>, String> {
         match std::fs::File::open(path) {
             Ok(file) => serde_json::from_reader(BufReader::new(file))
@@ -597,15 +611,32 @@ fn read_checkpoint_tokenizer(checkpoint_dir: &Path) -> Result<(Value, Option<Val
         }
     }
 
-    let tokenizer_path = checkpoint_dir.join("tokenizer.json");
+    let tokenizer_path = dir.join("tokenizer.json");
     let root = read_json(&tokenizer_path)?.ok_or_else(|| {
         format!(
             "could not open {}: file not found",
             tokenizer_path.display()
         )
     })?;
-    let config = read_json(&checkpoint_dir.join("tokenizer_config.json"))?;
-    Ok((root, config))
+    let config = read_json(&dir.join("tokenizer_config.json"))?;
+    Ok((dir.to_path_buf(), root, config))
+}
+
+fn read_checkpoint_tokenizer(
+    checkpoint_dir: &Path,
+) -> Result<(PathBuf, Value, Option<Value>), String> {
+    let target = resolve_tokenizer_dir(checkpoint_dir);
+    match read_checkpoint_tokenizer_from(&target) {
+        Ok(loaded) => Ok(loaded),
+        Err(err) => {
+            let compat = checkpoint_dir.join("tokenizer-compat");
+            if target != compat && compat.join("tokenizer.json").is_file() {
+                read_checkpoint_tokenizer_from(&compat)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 const QWEN_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -634,20 +665,26 @@ struct NativeByteLevelTokenizer {
 
 impl NativeByteLevelTokenizer {
     fn from_checkpoint_values(
-        checkpoint_dir: &Path,
+        tokenizer_dir: &Path,
         root: &Value,
         config: Option<&Value>,
     ) -> Result<Self, String> {
         let config = config.ok_or("tokenizer_config.json is required for native encoding")?;
         let verified =
             |template: &str| Sha256::digest(template.as_bytes()).as_slice() == QWEN_TEMPLATE_SHA256;
-        if !config["chat_template"].as_str().is_some_and(verified) {
-            return Err("unrecognized Qwen3.8 chat template".to_owned());
-        }
-        match std::fs::read_to_string(checkpoint_dir.join("chat_template.jinja")) {
+        // HuggingFace prioritizes `chat_template.jinja` over `tokenizer_config.json["chat_template"]`
+        // (including `tokenizer-compat/chat_template.jinja` checkpoints where `tokenizer_config.json`
+        // omits inline `chat_template`). Any unrecognized template falls back cleanly to the Python
+        // tokenizer helper subprocess.
+        match std::fs::read_to_string(tokenizer_dir.join("chat_template.jinja")) {
             Ok(template) if verified(&template) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err("unrecognized chat_template.jinja override".to_owned()),
+            Ok(_) => return Err("unrecognized chat_template.jinja override".to_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !config["chat_template"].as_str().is_some_and(verified) {
+                    return Err("unrecognized Qwen3.8 chat template".to_owned());
+                }
+            }
+            Err(error) => return Err(format!("could not read chat_template.jinja: {error}")),
         }
         for name in [
             "chat_templates",
@@ -656,7 +693,7 @@ impl NativeByteLevelTokenizer {
             "vocab.json",
             "merges.txt",
         ] {
-            if checkpoint_dir
+            if tokenizer_dir
                 .join(name)
                 .try_exists()
                 .map_err(|e| format!("{name}: {e}"))?
@@ -1328,11 +1365,13 @@ impl NativeTokenizerModels {
         let encoder = spec
             .native_tokenizer
             .then(|| match &files {
-                Ok((root, config)) => NativeByteLevelTokenizer::from_checkpoint_values(
-                    &spec.checkpoint_dir,
-                    root,
-                    config.as_ref(),
-                ),
+                Ok((tokenizer_dir, root, config)) => {
+                    NativeByteLevelTokenizer::from_checkpoint_values(
+                        tokenizer_dir,
+                        root,
+                        config.as_ref(),
+                    )
+                }
                 Err(reason) => Err(reason.clone()),
             })
             .and_then(|encoder| match encoder {
@@ -1348,7 +1387,9 @@ impl NativeTokenizerModels {
                 }
             });
         let decoder = spec.native_detokenizer.then(|| match &files {
-            Ok((root, config)) => NativeByteLevelDetokenizer::from_checkpoint_values(root, config.as_ref()),
+            Ok((_, root, config)) => {
+                NativeByteLevelDetokenizer::from_checkpoint_values(root, config.as_ref())
+            }
             Err(reason) => Err(reason.clone()),
         }).and_then(|decoder| match decoder {
             Ok(decoder) => {
@@ -2285,5 +2326,56 @@ for line in sys.stdin:
             assert_eq!(decoder.decode_marked(ids).unwrap(), *expected, "{ids:?}");
         }
         assert!(decoder.decode_marked(&[307]).is_err());
+    }
+
+    #[test]
+    fn tokenizer_compat_dir_resolves_and_falls_back_cleanly_on_custom_chat_template() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm80-tokenizer-compat-{}",
+            std::process::id()
+        ));
+        let compat = dir.join("tokenizer-compat");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&compat).unwrap();
+
+        let (root, mut config) = native_tokenizer_fixture();
+        // Simulate a Qwen4-35B-A3B checkpoint where root has no `tokenizer.json` and
+        // `tokenizer-compat/` holds `tokenizer.json`, `tokenizer_config.json` (without inline
+        // `chat_template`), and a distinct `chat_template.jinja`.
+        config.as_object_mut().unwrap().remove("chat_template");
+        std::fs::write(
+            compat.join("tokenizer.json"),
+            serde_json::to_vec(&root).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            compat.join("tokenizer_config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            compat.join("chat_template.jinja"),
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+        )
+        .unwrap();
+
+        assert_eq!(resolve_tokenizer_dir(&dir), compat);
+        let spec = TokenizerCommand {
+            python: PathBuf::from("python3"),
+            helper: PathBuf::from("unused.py"),
+            command: None,
+            read_timeout: DEFAULT_READ_TIMEOUT,
+            prefix_cache: false,
+            native_tokenizer: true,
+            native_detokenizer: true,
+            checkpoint_dir: dir.clone(),
+        };
+        let models = NativeTokenizerModels::load(&spec);
+        // Unrecognized `tokenizer-compat/chat_template.jinja` falls back cleanly to Python helper
+        // for encoding while still enabling the native detokenizer from `tokenizer-compat/`.
+        assert!(models.encoder.is_none());
+        assert!(models.decoder.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -185,19 +185,66 @@ class CheckpointTensors:
         return self.file(name).float32(name)
 
 
+def _text_config(config: dict) -> dict:
+    text = config.get("text_config")
+    return text if isinstance(text, dict) else config
+
+
+def _model_prefix(weight_map: dict[str, str]) -> str:
+    if any(name.startswith("model.language_model.") for name in weight_map):
+        return "model.language_model"
+    if any(name.startswith("model.") for name in weight_map):
+        return "model"
+    return "model.language_model"
+
+
+def _layer_types(text_config: dict) -> list[str]:
+    layer_types = text_config.get("layer_types")
+    if layer_types:
+        return list(layer_types)
+    num_layers = text_config.get("num_hidden_layers")
+    interval = text_config.get("full_attention_interval")
+    if num_layers and interval:
+        return [
+            "full_attention" if (layer + 1) % interval == 0 else "linear_attention"
+            for layer in range(num_layers)
+        ]
+    raise KeyError("layer_types")
+
+
 class CheckpointExperts:
-    def __init__(self, root: Path, prefix: str, num_experts: int, layer: int = 0):
+    def __init__(
+        self,
+        root: Path,
+        prefix: str,
+        num_experts: int,
+        layer: int = 0,
+        tensors: CheckpointTensors | None = None,
+    ):
         self.root = root
         self.prefix = prefix
         self.num_experts = num_experts
-        self.files = {
-            start: SafeTensorFile(root / f"layer-{layer:05d}-experts-{start:04d}-{start + 127:04d}.safetensors")
-            for start in range(0, num_experts, 128)
-        }
+        self.layer = layer
+        if tensors is None and (root / "model.safetensors.index.json").is_file():
+            tensors = CheckpointTensors(root)
+        self.tensors = tensors
+        self.files: dict[int, SafeTensorFile] = {}
+
+    def _legacy_file(self, expert_id: int) -> SafeTensorFile:
+        start = (expert_id // 128) * 128
+        if start not in self.files:
+            self.files[start] = SafeTensorFile(
+                self.root / f"layer-{self.layer:05d}-experts-{start:04d}-{start + 127:04d}.safetensors"
+            )
+        return self.files[start]
 
     def get(self, expert_id: int) -> NVFP4Expert:
-        source = self.files[(expert_id // 128) * 128]
         base = f"{self.prefix}{expert_id}"
+        gate_name = f"{base}.gate_proj.weight"
+        if self.tensors is not None and gate_name in self.tensors.weight_map:
+            source = self.tensors
+        else:
+            source = self._legacy_file(expert_id)
         gate_global = source.float32(f"{base}.gate_proj.weight_scale_2").item()
         up_global = source.float32(f"{base}.up_proj.weight_scale_2").item()
         return NVFP4Expert(
@@ -450,7 +497,7 @@ class PLEReference:
     def from_checkpoint(cls, root: str | Path, layer: int) -> "PLEReference":
         root = Path(root)
         with (root / "config.json").open() as f:
-            text = json.load(f)["text_config"]
+            text = _text_config(json.load(f))
         config = PLEConfig(
             hidden_size=text["hidden_size"],
             hc_count=text["hc_count"],
@@ -462,7 +509,7 @@ class PLEReference:
             rms_norm_eps=text["rms_norm_eps"],
         )
         source = CheckpointTensors(root)
-        prefix = f"model.language_model.layers.{layer}.ple."
+        prefix = f"{_model_prefix(source.weight_map)}.layers.{layer}.ple."
         tensors = {
             "key": source.float32(prefix + "key_proj.weight"),
             "value": source.float32(prefix + "value_proj.weight"),
@@ -573,13 +620,14 @@ class DecoderLayer:
     @classmethod
     def from_checkpoint(cls, root: str | Path, index: int) -> "DecoderLayer":
         with (Path(root) / "config.json").open() as f:
-            text = json.load(f)["text_config"]
-        ple = PLEReference.from_checkpoint(root, index) if index + 1 in text["ple_layer_ids"] else None
-        if text["layer_types"][index] == "full_attention" and ple is None:
+            text = _text_config(json.load(f))
+        layer_types = _layer_types(text)
+        ple = PLEReference.from_checkpoint(root, index) if index + 1 in text.get("ple_layer_ids", []) else None
+        if layer_types[index] == "full_attention" and ple is None:
             from reference_qsa import QSALayerReference  # imports this module
 
             return cls(index, QSALayerReference.from_checkpoint(root, index))
-        if text["layer_types"][index] != "linear_attention":
+        if layer_types[index] != "linear_attention":
             raise ValueError(f"layer {index} is neither a GDN layer nor a QSA layer without PLE")
         return cls(index, Layer0Reference.from_checkpoint(root, index), ple)
 
@@ -598,7 +646,7 @@ class Layer0Reference:
     def from_checkpoint(cls, root: str | Path, layer: int = 0) -> "Layer0Reference":
         root = Path(root)
         with (root / "config.json").open() as f:
-            model_config = json.load(f)["text_config"]
+            model_config = _text_config(json.load(f))
         config = Layer0Config(
             hidden_size=model_config["hidden_size"],
             hc_count=model_config["hc_count"],
@@ -612,10 +660,10 @@ class Layer0Reference:
             top_k=model_config["num_experts_per_tok"],
             intermediate_size=model_config["moe_intermediate_size"],
             rms_norm_eps=model_config["rms_norm_eps"],
-            output_gate_type=model_config["output_gate_type"],
+            output_gate_type=model_config.get("output_gate_type", "sigmoid"),
         )
         source = CheckpointTensors(root)
-        prefix = f"model.language_model.layers.{layer}."
+        prefix = f"{_model_prefix(source.weight_map)}.layers.{layer}."
         tensors: dict[str, np.ndarray] = {}
         for role in ("attn", "mlp"):
             hc = f"{prefix}{role}_hyper_connection."
@@ -646,7 +694,11 @@ class Layer0Reference:
             "shared_expert_gate": "shared_expert_gate.weight",
         }.items():
             tensors[short] = source.float32(mlp + checkpoint_name)
-        return cls(config, tensors, CheckpointExperts(root, mlp + "experts.", config.num_experts, layer))
+        return cls(
+            config,
+            tensors,
+            CheckpointExperts(root, mlp + "experts.", config.num_experts, layer, tensors=source),
+        )
 
     def _combine(
         self, streams: np.ndarray, block: np.ndarray | None, injection: np.ndarray | None

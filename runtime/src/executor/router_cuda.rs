@@ -11,9 +11,9 @@ use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stre
 #[cfg(test)]
 use crate::execution_package::sha256;
 
-use super::ExecutorError;
 use super::grid::{Grid, GridVariables};
 use super::manifest::{KernelManifest, KernelSpec};
+use super::{ExecutorError, QwenModelSpec};
 
 pub(crate) const KERNEL_NAMES: [&str; 5] = [
     "router_top10_cuda",
@@ -114,11 +114,28 @@ pub(crate) struct RouterCudaBackend<'ctx> {
 }
 
 impl<'ctx> RouterCudaBackend<'ctx> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(
         ctx: &'ctx Context,
         directory: &Path,
         silu_reduce_v2_enabled: bool,
         ple_decode_enabled: bool,
+    ) -> Result<Self, ExecutorError> {
+        Self::load_with_spec(
+            ctx,
+            directory,
+            silu_reduce_v2_enabled,
+            ple_decode_enabled,
+            QwenModelSpec::QWEN38_FLASH_NEXT,
+        )
+    }
+
+    pub fn load_with_spec(
+        ctx: &'ctx Context,
+        directory: &Path,
+        silu_reduce_v2_enabled: bool,
+        ple_decode_enabled: bool,
+        model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -136,7 +153,7 @@ impl<'ctx> RouterCudaBackend<'ctx> {
             if spec.name == MOE_REDUCE_SHARED_GATE_V3_KERNEL {
                 continue;
             }
-            validate_abi(&spec)?;
+            validate_abi(&spec, &model)?;
             specs.insert(spec.name.clone(), spec);
         }
         for name in KERNEL_NAMES {
@@ -815,11 +832,29 @@ const MOE_REDUCE_STRIDED_ARGS: &[(&str, &str)] = &[
     ("tokens", "i32"),
 ];
 
-fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
+fn validate_abi(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), ExecutorError> {
+    let experts = model.experts as u32;
+    let topk = model.top_k as u32;
+    let h = model.hidden_size as u32;
+    let n = model.moe_intermediate as u32;
+    let hc = model.hc_streams as u32;
+    let c = model.hc_width() as u32;
+    let ple_embed = model.ple_embed as u32;
+    let ba_width = model.gdn_ba_stride() as u32;
+    let half_ba = model.gdn_num_v_heads as u32;
+    let down_width = model.hc_down_n as u32;
+    let lowrank_width = model.hc_lowrank as u32;
+
+    let silu_v1_grid = format!("(M, {}, 1)", model.silu_v1_grid_y());
+    let reduce_grid = format!("(M, {}, 1)", model.router_reduce_grid_y());
+    let embed_grid = format!("(M, {}, 1)", model.embed_ple_grid_y());
+    let ple_decode_grid = format!("(B, {}, 1)", model.ple_conv_grid_y());
+    let ple_prefill_grid = format!("(cdiv(M, 8), {}, 1)", model.ple_conv_grid_y());
+
     let (expected_args, expected_grid_str, expected_consts, expected_warps): (
         &[(&str, &str)],
         &str,
-        &[(&str, u32)],
+        Vec<(&str, u32)>,
         u32,
     ) = match spec.name.as_str() {
         "router_top10_cuda" => (
@@ -831,19 +866,19 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("tokens", "i32"),
             ],
             "(cdiv(M, 4), 1, 1)",
-            &[("E", 512), ("TOPK", 10), ("WARPS_PER_CTA", 4)],
+            vec![("E", experts), ("TOPK", topk), ("WARPS_PER_CTA", 4)],
             4,
         ),
         "silu_and_mul_strided_bf16" => (
             SILU_STRIDED_ARGS,
-            "(M, 5, 1)",
-            &[("N", 640), ("BLOCK_N", 128)],
+            &silu_v1_grid,
+            vec![("N", n), ("BLOCK_N", 128)],
             4,
         ),
         "moe_reduce_shared_gate_strided_bf16" => (
             MOE_REDUCE_STRIDED_ARGS,
-            "(M, 10, 1)",
-            &[("H", 2560), ("TOPK", 10), ("BLOCK_H", 256)],
+            &reduce_grid,
+            vec![("H", h), ("TOPK", topk), ("BLOCK_H", 256)],
             4,
         ),
         "split_ba_bf16" => (
@@ -854,7 +889,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("tokens", "i32"),
             ],
             "(cdiv(M, 4), 1, 1)",
-            &[("BA_WIDTH", 96), ("HALF_WIDTH", 48)],
+            vec![("BA_WIDTH", ba_width), ("HALF_WIDTH", half_ba)],
             4,
         ),
         "split_hc_down_bf16" => (
@@ -865,24 +900,28 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("tokens", "i32"),
             ],
             "(M, 1, 1)",
-            &[
-                ("DOWN_WIDTH", 336),
-                ("LOWRANK_WIDTH", 320),
-                ("INJECTION_WIDTH", 4),
+            vec![
+                ("DOWN_WIDTH", down_width),
+                ("LOWRANK_WIDTH", lowrank_width),
+                ("INJECTION_WIDTH", hc),
             ],
             4,
         ),
         ALIGN_CHUNK256_KERNEL => (
             ALIGN_ARGS,
             "(1, 1, 1)",
-            &[("EXPERTS", 512), ("MAX_TOKENS", 256), ("MOE_BLOCK_SIZE", 8)],
+            vec![
+                ("EXPERTS", experts),
+                ("MAX_TOKENS", 256),
+                ("MOE_BLOCK_SIZE", 8),
+            ],
             8,
         ),
         ALIGN_FAST_8_KERNEL => (
             ALIGN_ARGS,
             "(1, 1, 1)",
-            &[
-                ("EXPERTS", 512),
+            vec![
+                ("EXPERTS", experts),
                 ("MAX_TOKENS", 4096),
                 ("MOE_BLOCK_SIZE", 8),
             ],
@@ -891,8 +930,8 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         ALIGN_FAST_16_KERNEL => (
             ALIGN_ARGS,
             "(1, 1, 1)",
-            &[
-                ("EXPERTS", 512),
+            vec![
+                ("EXPERTS", experts),
                 ("MAX_TOKENS", 4096),
                 ("MOE_BLOCK_SIZE", 16),
             ],
@@ -901,8 +940,8 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         ALIGN_FAST_32_KERNEL => (
             ALIGN_ARGS,
             "(1, 1, 1)",
-            &[
-                ("EXPERTS", 512),
+            vec![
+                ("EXPERTS", experts),
                 ("MAX_TOKENS", 4096),
                 ("MOE_BLOCK_SIZE", 32),
             ],
@@ -911,8 +950,8 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         ALIGN_FAST_64_KERNEL => (
             ALIGN_ARGS,
             "(1, 1, 1)",
-            &[
-                ("EXPERTS", 512),
+            vec![
+                ("EXPERTS", experts),
                 ("MAX_TOKENS", 4096),
                 ("MOE_BLOCK_SIZE", 64),
             ],
@@ -921,33 +960,33 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         FUSED_ROUTER_ALIGN8_KERNEL => (
             FUSED_ROUTER_ALIGN8_ARGS,
             "(1, 1, 1)",
-            &[
-                ("EXPERTS", 512),
+            vec![
+                ("EXPERTS", experts),
                 ("MAX_TOKENS", FUSED_ROUTER_ALIGN8_MAX_TOKENS),
                 ("MOE_BLOCK_SIZE", 8),
-                ("TOPK", 10),
+                ("TOPK", topk),
             ],
             16,
         ),
         FUSED_ROUTER_ALIGN8_M8_V2_KERNEL => (
             FUSED_ROUTER_ALIGN8_ARGS,
             "(1, 1, 1)",
-            &[
-                ("EXPERTS", 512),
+            vec![
+                ("EXPERTS", experts),
                 ("MAX_TOKENS", FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS),
                 ("MOE_BLOCK_SIZE", 8),
-                ("TOPK", 10),
+                ("TOPK", topk),
             ],
             16,
         ),
         FUSED_ROUTER_ALIGN8_M64_V2_KERNEL => (
             FUSED_ROUTER_ALIGN8_ARGS,
             "(1, 1, 1)",
-            &[
-                ("EXPERTS", 512),
+            vec![
+                ("EXPERTS", experts),
                 ("MAX_TOKENS", FUSED_ROUTER_ALIGN8_M64_V2_MAX_TOKENS),
                 ("MOE_BLOCK_SIZE", 8),
-                ("TOPK", 10),
+                ("TOPK", topk),
             ],
             32,
         ),
@@ -960,10 +999,10 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("shared_gate_stride", "i32"),
                 ("tokens", "i32"),
             ],
-            "(M, 10, 1)",
-            &[
-                ("H", 2560),
-                ("TOPK", 10),
+            &reduce_grid,
+            vec![
+                ("H", h),
+                ("TOPK", topk),
                 ("BLOCK_H", 256),
                 ("VEC_WIDTH", 8),
             ],
@@ -978,15 +1017,15 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("ple_out", "*bf16"),
                 ("tokens", "i32"),
             ],
-            "(M, 5, 1)",
-            &[("H", 2560), ("HC_STREAMS", 4), ("PLE_EMBED", 2560)],
+            &embed_grid,
+            vec![("H", h), ("HC_STREAMS", hc), ("PLE_EMBED", ple_embed)],
             2,
         ),
         ALIGN_FAST3072_32_KERNEL => (
             ALIGN_ARGS,
             "(1, 1, 1)",
-            &[
-                ("EXPERTS", 512),
+            vec![
+                ("EXPERTS", experts),
                 ("MAX_TOKENS", 3072),
                 ("MOE_BLOCK_SIZE", 32),
             ],
@@ -995,21 +1034,21 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         SILU_STRIDED_V2_KERNEL => (
             SILU_STRIDED_ARGS,
             "(cdiv(M, 2), 1, 1)",
-            &[("N", 640), ("VEC_WIDTH", 8)],
-            5,
+            vec![("N", n), ("VEC_WIDTH", 8)],
+            model.silu_v2_warps(),
         ),
         MOE_REDUCE_SHARED_GATE_V4_KERNEL => (
             MOE_REDUCE_STRIDED_ARGS,
             "(M, 2, 1)",
-            &[("H", 2560), ("TOPK", 10), ("VEC_WIDTH", 8)],
-            5,
+            vec![("H", h), ("TOPK", topk), ("VEC_WIDTH", 8)],
+            model.moe_reduce_v4_warps(),
         ),
-        PLE_GATE_KERNEL => (PLE_GATE_ARGS, "(M, 4, 1)", &[("H", 2560), ("HC", 4)], 4),
+        PLE_GATE_KERNEL => (PLE_GATE_ARGS, "(M, 4, 1)", vec![("H", h), ("HC", hc)], 4),
         PLE_SHORT_CONV_DECODE_KERNEL => (
             PLE_SHORT_CONV_DECODE_ARGS,
-            "(B, 20, 1)",
-            &[
-                ("C", 10240),
+            &ple_decode_grid,
+            vec![
+                ("C", c),
                 ("DILATION", 3),
                 ("KERNEL_SIZE", 4),
                 ("STATE_LEN", 9),
@@ -1030,9 +1069,9 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("query_start_ptr", "*i32"),
                 ("tokens", "i32"),
             ],
-            "(cdiv(M, 8), 20, 1)",
-            &[
-                ("C", 10240),
+            &ple_prefill_grid,
+            vec![
+                ("C", c),
                 ("DILATION", 3),
                 ("KERNEL_SIZE", 4),
                 ("STATE_LEN", 9),
@@ -1048,7 +1087,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("max_packed_bytes", "i32"),
             ],
             "(cdiv(M, 4), 1, 1)",
-            &[("BLOCK_ELEMS", BF16_PP_BLOCK_ELEMS as u32)],
+            vec![("BLOCK_ELEMS", BF16_PP_BLOCK_ELEMS as u32)],
             4,
         ),
         BF16_PP_UNPACK_KERNEL => (
@@ -1058,7 +1097,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 ("num_blocks", "i32"),
             ],
             "(cdiv(M, 4), 1, 1)",
-            &[("BLOCK_ELEMS", BF16_PP_BLOCK_ELEMS as u32)],
+            vec![("BLOCK_ELEMS", BF16_PP_BLOCK_ELEMS as u32)],
             4,
         ),
         _ => {

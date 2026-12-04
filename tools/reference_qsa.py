@@ -19,12 +19,16 @@ import numpy as np
 
 from reference_layer0 import (
     CheckpointExperts,
+    CheckpointTensors,
     Layer0Config,
     Layer0Reference,
     SafeTensorFile,
+    _layer_types,
     _linear,
+    _model_prefix,
     _rms_norm,
     _sigmoid,
+    _text_config,
 )
 
 
@@ -68,15 +72,17 @@ class QSAConfig:
 
 
 def qsa_config(text_config: dict) -> QSAConfig:
-    rope = text_config["rope_parameters"]
+    rope = text_config.get("rope_parameters") or {}
     head_dim = text_config["head_dim"]
+    partial_rotary = rope.get("partial_rotary_factor", text_config.get("partial_rotary_factor", 1.0))
+    rope_theta = rope.get("rope_theta", text_config.get("rope_theta", 10000000.0))
     return QSAConfig(
         hidden_size=text_config["hidden_size"],
         num_heads=text_config["num_attention_heads"],
         num_kv_heads=text_config["num_key_value_heads"],
         head_dim=head_dim,
-        rotary_dim=int(head_dim * rope["partial_rotary_factor"]),
-        rope_theta=float(rope["rope_theta"]),
+        rotary_dim=int(head_dim * partial_rotary),
+        rope_theta=float(rope_theta),
         index_heads=text_config["indexer_n_heads"],
         index_head_dim=text_config["indexer_head_dim"],
         index_topk=text_config["indexer_budget"],
@@ -258,27 +264,11 @@ class QSAAttention:
 
 
 class LayerExperts(CheckpointExperts):
-    def __init__(self, root: Path, prefix: str, num_experts: int, layer: int):
-        self.root, self.prefix, self.num_experts = root, prefix, num_experts
-        self.files = {
-            start: SafeTensorFile(root / f"layer-{layer:05d}-experts-{start:04d}-{start + 127:04d}.safetensors")
-            for start in range(0, num_experts, 128)
-        }
+    pass
 
 
-class IndexedCheckpoint:
-    # shortcut: duplicates Unit Q's CheckpointTensors (t3/layer-range-ple); switch to it once merged.
-    def __init__(self, root: Path):
-        self.root = root
-        with (root / "model.safetensors.index.json").open() as f:
-            self.weight_map = json.load(f)["weight_map"]
-        self.files: dict[str, SafeTensorFile] = {}
-
-    def float32(self, name: str) -> np.ndarray:
-        shard = self.weight_map[name]
-        if shard not in self.files:
-            self.files[shard] = SafeTensorFile(self.root / shard)
-        return self.files[shard].float32(name)
+class IndexedCheckpoint(CheckpointTensors):
+    pass
 
 
 @dataclass
@@ -303,8 +293,8 @@ class QSALayerReference(Layer0Reference):
     def from_checkpoint(cls, root: str | Path, layer: int = 3) -> "QSALayerReference":
         root = Path(root)
         with (root / "config.json").open() as f:
-            text = json.load(f)["text_config"]
-        if text["layer_types"][layer] != "full_attention":
+            text = _text_config(json.load(f))
+        if _layer_types(text)[layer] != "full_attention":
             raise ValueError(f"layer {layer} is not a full-attention (QSA) layer")
         config = Layer0Config(
             hidden_size=text["hidden_size"],
@@ -319,10 +309,10 @@ class QSALayerReference(Layer0Reference):
             top_k=text["num_experts_per_tok"],
             intermediate_size=text["moe_intermediate_size"],
             rms_norm_eps=text["rms_norm_eps"],
-            output_gate_type=text["output_gate_type"],
+            output_gate_type=text.get("output_gate_type", "sigmoid"),
         )
-        source = IndexedCheckpoint(root)
-        prefix = f"model.language_model.layers.{layer}."
+        source = CheckpointTensors(root)
+        prefix = f"{_model_prefix(source.weight_map)}.layers.{layer}."
         tensors: dict[str, np.ndarray] = {}
         for role in ("attn", "mlp"):
             hc = f"{prefix}{role}_hyper_connection."
@@ -349,7 +339,7 @@ class QSALayerReference(Layer0Reference):
             "index_q_norm": source.float32(attn + "indexer.q_layernorm.weight"),
             "index_k_norm": source.float32(attn + "indexer.k_layernorm.weight"),
         }
-        experts = LayerExperts(root, mlp + "experts.", config.num_experts, layer)
+        experts = LayerExperts(root, mlp + "experts.", config.num_experts, layer, tensors=source)
         return cls(config, QSAAttention(qsa_config(text), qsa_tensors), tensors, experts)
 
     def run_step(

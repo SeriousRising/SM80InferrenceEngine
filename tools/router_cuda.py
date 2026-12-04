@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -14,6 +15,31 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "router_cuda"
 SOURCE_FILE = SOURCE_DIR / "router_top10.cu"
 CUBIN_NAME = "router_top10.cubin"
+ARCH_CHOICES = ("qwen38", "qwen4_35b")
+ARCH_GEOMETRY: dict[str, dict[str, int]] = {
+    "qwen38": {
+        "ROUTER_EXPERTS": 512,
+        "ROUTER_TOPK": 10,
+        "ROUTER_H": 2560,
+        "ROUTER_INTER": 640,
+        "ROUTER_BA_TOTAL": 96,
+        "ROUTER_HC_DOWN_N": 336,
+        "ROUTER_HC_R": 320,
+        "ROUTER_PLE_C": 10240,
+        "PLE_EMBED": 2560,
+    },
+    "qwen4_35b": {
+        "ROUTER_EXPERTS": 256,
+        "ROUTER_TOPK": 8,
+        "ROUTER_H": 2048,
+        "ROUTER_INTER": 512,
+        "ROUTER_BA_TOTAL": 64,
+        "ROUTER_HC_DOWN_N": 272,
+        "ROUTER_HC_R": 256,
+        "ROUTER_PLE_C": 8192,
+        "PLE_EMBED": 2048,
+    },
+}
 ALIGN_FAST_KERNELS = {
     block_size: f"marlin_moe_align{block_size}_fast_e512_k10"
     for block_size in (8, 16, 32, 64)
@@ -301,7 +327,106 @@ def kernel_entry(
     }
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
+def _arch_geometry(arch: str) -> dict[str, int]:
+    if arch not in ARCH_GEOMETRY:
+        raise ValueError(f"unsupported arch {arch!r}; expected one of {ARCH_CHOICES}")
+    return ARCH_GEOMETRY[arch]
+
+
+def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
+    g = _arch_geometry(arch)
+    if arch == "qwen38":
+        return ()
+    return (
+        f"-DROUTER_EXPERTS={g['ROUTER_EXPERTS']}",
+        f"-DROUTER_TOPK={g['ROUTER_TOPK']}",
+        f"-DROUTER_H={g['ROUTER_H']}",
+        f"-DROUTER_INTER={g['ROUTER_INTER']}",
+        f"-DROUTER_BA_TOTAL={g['ROUTER_BA_TOTAL']}",
+        f"-DROUTER_HC_DOWN_N={g['ROUTER_HC_DOWN_N']}",
+        f"-DROUTER_HC_R={g['ROUTER_HC_R']}",
+        f"-DROUTER_PLE_C={g['ROUTER_PLE_C']}",
+    )
+
+
+def kernel_configs_for_arch(
+    arch: str = "qwen38",
+) -> list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]]:
+    if arch == "qwen38":
+        return KERNEL_CONFIGS
+    g = _arch_geometry(arch)
+    experts = g["ROUTER_EXPERTS"]
+    topk = g["ROUTER_TOPK"]
+    h = g["ROUTER_H"]
+    inter = g["ROUTER_INTER"]
+    ba_total = g["ROUTER_BA_TOTAL"]
+    hc_down_n = g["ROUTER_HC_DOWN_N"]
+    hc_r = g["ROUTER_HC_R"]
+    ple_c = g["ROUTER_PLE_C"]
+    ple_embed = g["PLE_EMBED"]
+
+    silu_v1_grid = f"(M, {inter // 128}, 1)"
+    reduce_grid = f"(M, {h // 256}, 1)"
+    embed_grid = f"(M, {h // 512}, 1)"
+    ple_prefill_grid = f"(cdiv(M, 8), {ple_c // 512}, 1)"
+    ple_decode_grid = f"(B, {ple_c // 512}, 1)"
+    silu_v2_warps = (2 * (inter // 8)) // 32
+    reduce_v4_warps = (h // 16) // 32
+
+    out: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]] = []
+    for name, args, warps, shared, grid, constexprs in KERNEL_CONFIGS:
+        updated_warps = warps
+        updated_grid = grid
+        updated_consts = dict(constexprs)
+        if name == "router_top10_cuda":
+            updated_consts["E"] = experts
+            updated_consts["TOPK"] = topk
+        elif name == "silu_and_mul_strided_bf16":
+            updated_grid = silu_v1_grid
+            updated_consts["N"] = inter
+        elif name == "moe_reduce_shared_gate_strided_bf16":
+            updated_grid = reduce_grid
+            updated_consts["H"] = h
+            updated_consts["TOPK"] = topk
+        elif name == "split_ba_bf16":
+            updated_consts["BA_WIDTH"] = ba_total
+            updated_consts["HALF_WIDTH"] = ba_total // 2
+        elif name == "split_hc_down_bf16":
+            updated_consts["DOWN_WIDTH"] = hc_down_n
+            updated_consts["LOWRANK_WIDTH"] = hc_r
+        elif name == "marlin_moe_align8_chunk256" or name in ALIGN_FAST_KERNELS.values() or name == ALIGN_FAST3072_32_KERNEL:
+            updated_consts["EXPERTS"] = experts
+        elif name in (FUSED_ROUTER_ALIGN8_KERNEL, FUSED_ROUTER_ALIGN8_M8_V2_KERNEL, FUSED_ROUTER_ALIGN8_M64_V2_KERNEL):
+            updated_consts["EXPERTS"] = experts
+            updated_consts["TOPK"] = topk
+        elif name == MOE_REDUCE_SHARED_GATE_V2_KERNEL:
+            updated_grid = reduce_grid
+            updated_consts["H"] = h
+            updated_consts["TOPK"] = topk
+        elif name == EMBED_BROADCAST_PLE_FP8_LUT_KERNEL:
+            updated_grid = embed_grid
+            updated_consts["H"] = h
+            updated_consts["PLE_EMBED"] = ple_embed
+        elif name == PLE_SHORT_CONV_PREFILL_KERNEL:
+            updated_grid = ple_prefill_grid
+            updated_consts["C"] = ple_c
+        elif name == "silu_and_mul_strided_bf16_v2":
+            updated_warps = silu_v2_warps
+            updated_consts["N"] = inter
+        elif name == "moe_reduce_shared_gate_strided_bf16_v4":
+            updated_warps = reduce_v4_warps
+            updated_consts["H"] = h
+            updated_consts["TOPK"] = topk
+        elif name == "ple_gate_cuda":
+            updated_consts["H"] = h
+        elif name == "ple_short_conv_decode_k8_cuda":
+            updated_grid = ple_decode_grid
+            updated_consts["C"] = ple_c
+        out.append((name, args, updated_warps, shared, updated_grid, updated_consts))
+    return out
+
+
+def compile_cubin(nvcc: str, source: Path, output: Path, *, arch: str = "qwen38") -> None:
     subprocess.run(
         [
             nvcc,
@@ -310,6 +435,7 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
             "-arch=sm_80",
             "-cubin",
             f"-I{SOURCE_DIR}",
+            *arch_defines(arch),
             "-o",
             str(output),
             str(source),
@@ -319,10 +445,10 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
     )
 
 
-def manifest_for_digest(sha256_hex: str) -> dict[str, Any]:
+def manifest_for_digest(sha256_hex: str, *, arch: str = "qwen38") -> dict[str, Any]:
     kernels = [
         kernel_entry(name, CUBIN_NAME, sha256_hex, args, warps, shared, grid, constexprs)
-        for name, args, warps, shared, grid, constexprs in KERNEL_CONFIGS
+        for name, args, warps, shared, grid, constexprs in kernel_configs_for_arch(arch)
     ]
     return {
         "format": "sm80-cuda-kernels/v1",
@@ -331,7 +457,13 @@ def manifest_for_digest(sha256_hex: str) -> dict[str, Any]:
     }
 
 
-def build_router_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
+def build_router_cuda(
+    out: Path,
+    nvcc: str | None = None,
+    *,
+    arch: str = "qwen38",
+) -> dict[str, Any]:
+    _arch_geometry(arch)
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -339,12 +471,32 @@ def build_router_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    compile_cubin(nvcc, SOURCE_FILE, cubin)
+    compile_cubin(nvcc, SOURCE_FILE, cubin, arch=arch)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest)
+    manifest = manifest_for_digest(digest, arch=arch)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
         newline="\n",
     )
     return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "router_cuda")
+    parser.add_argument("--nvcc", type=str, default=None)
+    parser.add_argument("--arch", choices=ARCH_CHOICES, default="qwen38")
+    parser.add_argument("--execute", action="store_true", help="compile cubin and write manifest (default: dry-run)")
+    args = parser.parse_args(argv)
+    if not args.execute:
+        manifest = manifest_for_digest("0" * 64, arch=args.arch)
+        print(json.dumps({"dry_run": True, "arch": args.arch, "defines": list(arch_defines(args.arch)), "kernels": len(manifest["kernels"])}))
+        return 0
+    manifest = build_router_cuda(args.out, nvcc=args.nvcc, arch=args.arch)
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

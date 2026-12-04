@@ -335,13 +335,146 @@ def w8a16(qkv, z):
     return quantized.tobytes(), scales.astype("<f4", copy=False).tobytes()
 
 
-def is_qsa_layer(text_config, layer):
+def _text_config(config):
+    text = config.get("text_config")
+    return text if isinstance(text, dict) else config
+
+
+def _model_prefix(weight_map):
+    if any(name.startswith("model.language_model.") for name in weight_map):
+        return "model.language_model"
+    if any(name.startswith("model.") for name in weight_map):
+        return "model"
+    return "model.language_model"
+
+
+def _layer_types(text_config):
     layer_types = text_config.get("layer_types")
+    if layer_types:
+        return layer_types
+    num_layers = text_config.get("num_hidden_layers")
+    interval = text_config.get("full_attention_interval")
+    if num_layers and interval:
+        return [
+            "full_attention" if (layer + 1) % interval == 0 else "linear_attention"
+            for layer in range(num_layers)
+        ]
+    return None
+
+
+def _mtp_package_layer(text_config):
+    num_layers = text_config.get("num_hidden_layers")
+    layer_types = _layer_types(text_config)
+    if num_layers is not None:
+        if layer_types and len(layer_types) != num_layers:
+            raise ExportError(
+                f"config has num_hidden_layers={num_layers} but {len(layer_types)} layer_types"
+            )
+        return int(num_layers)
+    if layer_types:
+        return len(layer_types)
+    return MTP_PACKAGE_LAYER
+
+
+def _nvfp4_group_size(checkpoint, prefix=None):
+    quant = checkpoint.config.get("quantization_config") or {}
+    groups = quant.get("config_groups")
+    if isinstance(groups, dict):
+        group_0 = groups.get("group_0")
+        if isinstance(group_0, dict):
+            weights = group_0.get("weights")
+            if isinstance(weights, dict) and weights.get("group_size") is not None:
+                return int(weights["group_size"])
+    if quant.get("group_size") is not None:
+        return int(quant["group_size"])
+    if prefix is not None:
+        weight_name = f"{prefix}.mlp.experts.0.gate_proj.weight"
+        scale_name = f"{prefix}.mlp.experts.0.gate_proj.weight_scale"
+        if weight_name in checkpoint.weight_map and scale_name in checkpoint.weight_map:
+            weight = checkpoint.tensor(weight_name)
+            scale = checkpoint.tensor(scale_name)
+            if weight.shape and scale.shape and scale.shape[-1] > 0:
+                cols = weight.shape[-1] * 2
+                if cols % scale.shape[-1] == 0:
+                    return cols // scale.shape[-1]
+    return 16
+
+
+def _state_specs(checkpoint_config, text_config, *, gdn, qsa, ple):
+    if checkpoint_config.get("model_type") == "qwen4_exp":
+        return (
+            (STATES if gdn else ())
+            + (QSA_STATES if qsa else ())
+            + (PLE_STATES if ple else ())
+        )
+    max_spec = 4
+    max_tokens = 1 + max_spec
+    hidden = text_config["hidden_size"]
+    hc_count = text_config["hc_count"]
+    specs = []
+    if gdn:
+        key_size = text_config["linear_num_key_heads"] * text_config["linear_key_head_dim"]
+        value_heads = text_config["linear_num_value_heads"]
+        value_head_dim = text_config["linear_value_head_dim"]
+        key_head_dim = text_config["linear_key_head_dim"]
+        conv_dim = 2 * key_size + value_heads * value_head_dim
+        conv_cols = (text_config["linear_conv_kernel_dim"] - 1) + max_spec
+        specs.extend(
+            (
+                ("gdn_conv", "bf16", f"{conv_dim},{conv_cols}", "dim-major"),
+                (
+                    "gdn_recurrent",
+                    "f32",
+                    f"{max_tokens},{value_heads},{value_head_dim},{key_head_dim}",
+                    "head-value-key",
+                ),
+                ("hc_streams", "bf16", f"{max_tokens},{hc_count},{hidden}", "row-major"),
+                ("hc_pending_block", "bf16", f"{max_tokens},{hidden}", "row-major"),
+                ("hc_pending_injection", "bf16", f"{max_tokens},{hc_count}", "row-major"),
+                ("position", "i64", "1", "row-major"),
+            )
+        )
+    if qsa:
+        max_pos = text_config.get("max_position_embeddings", 262144)
+        kv_heads = text_config["num_key_value_heads"]
+        head_dim = text_config["head_dim"]
+        compress_ratio = text_config.get("indexer_compress_ratio", 4)
+        ring_rows = compress_ratio * ((compress_ratio + max_spec + compress_ratio - 1) // compress_ratio)
+        index_dim = text_config["indexer_head_dim"]
+        compressed_blocks = (max_pos + compress_ratio - 1) // compress_ratio
+        specs.extend(
+            (
+                ("qsa_key", "bf16", f"{max_pos},{kv_heads},{head_dim}", "qsa-paged-v1"),
+                ("qsa_value", "bf16", f"{max_pos},{kv_heads},{head_dim}", "qsa-paged-v1"),
+                ("qsa_index_ring", "bf16", f"{ring_rows},{index_dim}", "row-major"),
+                ("qsa_index_compressed", "bf16", f"{compressed_blocks},{index_dim}", "qsa-paged-v1"),
+                ("hc_streams", "bf16", f"{max_tokens},{hc_count},{hidden}", "row-major"),
+                ("position", "i64", "1", "row-major"),
+            )
+        )
+    if ple:
+        ple_width = hc_count * hidden
+        ngram = text_config["ngram_size"]
+        ple_state_len = (text_config["ple_conv_kernel_size"] - 1) * ngram
+        specs.extend(
+            (
+                ("ple_conv", "bf16", f"{ple_width},{ple_state_len}", "dim-major"),
+                ("ngram_context", "i64", str(ngram - 1), "row-major"),
+            )
+        )
+    return tuple(specs)
+
+
+def is_qsa_layer(text_config, layer):
+    layer_types = _layer_types(text_config)
     if layer_types and layer == len(layer_types):
         # The MTP layer sits one past the target layers; it is full attention
         # (checkpoint text_config.mtp.layer_types, docs/mtp.md).
-        mtp_types = (text_config.get("mtp") or {}).get("layer_types") or []
-        return mtp_types[:1] == ["full_attention"]
+        mtp_cfg = text_config.get("mtp") or {}
+        mtp_types = mtp_cfg.get("layer_types")
+        if mtp_types is not None:
+            return mtp_types[:1] == ["full_attention"]
+        return bool(text_config.get("mtp_num_hidden_layers") or mtp_cfg.get("num_hidden_layers"))
     return bool(layer_types) and layer_types[layer] == "full_attention"
 
 
@@ -411,19 +544,24 @@ def _add_gdn_tensors(tensors, config, source, add_direct, package_prefix):
         )
     )
     add_direct("linear_attn.dt_bias", "linear_attn.dt_bias", (value_heads,))
-    a_log = source("linear_attn.A_log", "bf16", (value_heads,))
-    converted = bf16_to_f32(a_log.read())
-    tensors.append(
-        PackageTensor(
-            f"{package_prefix}.linear_attn.A_log",
-            "f32",
-            (value_heads,),
-            "row-major",
-            "bf16-to-f32",
-            [a_log],
-            lambda: iter((converted,)),
+    a_log = source("linear_attn.A_log", dtype=None, shape=(value_heads,))
+    if a_log.dtype == "bf16":
+        converted = bf16_to_f32(a_log.read())
+        tensors.append(
+            PackageTensor(
+                f"{package_prefix}.linear_attn.A_log",
+                "f32",
+                (value_heads,),
+                "row-major",
+                "bf16-to-f32",
+                [a_log],
+                lambda: iter((converted,)),
+            )
         )
-    )
+    elif a_log.dtype == "f32":
+        tensors.append(direct_tensor(f"{package_prefix}.linear_attn.A_log", a_log))
+    else:
+        raise ExportError(f"{a_log.name}: expected bf16 or f32 {(value_heads,)}, got {a_log.dtype} {a_log.shape}")
     add_direct(
         "linear_attn.norm.weight",
         "linear_attn.norm.weight",
@@ -584,26 +722,25 @@ def _quantized_experts(package_prefix, gate_up, down, experts, intermediate, hid
 
 
 def build_tensors(checkpoint, layer, source_prefix=None, force_qsa=False, bf16_experts=None):
-    config = checkpoint.config["text_config"]
+    config = _text_config(checkpoint.config)
     hidden = config["hidden_size"]
     hc_count = config["hc_count"]
     lowrank = config["hc_lowrank"]
     intermediate = config["moe_intermediate_size"]
     shared_intermediate = config["shared_expert_intermediate_size"]
     experts = config["num_experts"]
-    group_size = checkpoint.config["quantization_config"]["config_groups"]["group_0"][
-        "weights"
-    ]["group_size"]
+    prefix = source_prefix or f"{_model_prefix(checkpoint.weight_map)}.layers.{layer}"
+    group_size = _nvfp4_group_size(checkpoint, prefix=None if bf16_experts is not None else prefix)
     if hidden % 2 or intermediate % 2 or hidden % group_size or intermediate % group_size:
         raise ExportError("NVFP4 dimensions must support packed pairs and complete scale groups")
 
-    prefix = source_prefix or f"model.language_model.layers.{layer}"
     package_prefix = f"layers.{layer}"
     tensors = []
 
     def source(suffix, dtype="bf16", shape=None):
         tensor = checkpoint.tensor(f"{prefix}.{suffix}")
-        return expect(tensor, dtype, shape if shape is not None else tensor.shape)
+        expected_dtype = tensor.dtype if dtype is None else dtype
+        return expect(tensor, expected_dtype, shape if shape is not None else tensor.shape)
 
     def add_direct(package_suffix, source_suffix, shape=None, dtype="bf16", layout="row-major"):
         src = source(source_suffix, dtype, shape)
@@ -672,7 +809,15 @@ def build_tensors(checkpoint, layer, source_prefix=None, force_qsa=False, bf16_e
         result = []
         for expert in range(experts):
             name = f"{prefix}.mlp.experts.{expert}.{projection}.{suffix}"
-            result.append(expect(checkpoint.tensor(name), dtype, shape))
+            tensor = checkpoint.tensor(name)
+            if suffix == "weight_scale_2" and dtype == "f32" and shape == ():
+                if tensor.dtype != "f32" or tensor.shape not in ((), (1,)):
+                    raise ExportError(
+                        f"{tensor.name}: expected f32 () or (1,), got {tensor.dtype} {tensor.shape}"
+                    )
+                result.append(tensor)
+            else:
+                result.append(expect(tensor, dtype, shape))
         return result
 
     w13 = []
@@ -824,7 +969,7 @@ def build_ple(checkpoint, layer):
 
     Follows vllm/models/qwen4_exp/nvidia/ple_layer.py:96-134 (kv_proj merges key_proj and
     value_proj, model.py:159-160) and ngram_embedding.py:795-825,1003-1035 (table shards)."""
-    config = checkpoint.config["text_config"]
+    config = _text_config(checkpoint.config)
     hidden = config["hidden_size"]
     width = config["hc_count"] * hidden
     embed = config["ple_embed_dim"]
@@ -832,10 +977,15 @@ def build_ple(checkpoint, layer):
     heads = (ngram - 1) * config["heads_per_ngram"]
     kernel = config["ple_conv_kernel_size"]
     parts = config["split_ngram_parts"]
-    if config.get("ple_embedding_dtype") != "float8_e4m3fn" or embed % heads:
-        raise ExportError("PLE export supports FP8 E4M3 tables with whole n-gram heads")
-    prefix = f"model.language_model.layers.{layer}.ple"
+    prefix = f"{_model_prefix(checkpoint.weight_map)}.layers.{layer}.ple"
     package_prefix = f"layers.{layer}.ple"
+    ple_dtype = config.get("ple_embedding_dtype")
+    if ple_dtype is None:
+        shard0 = checkpoint.tensor(f"{prefix}.ple_embedding.ngram_embedding.shard_0.weight")
+        if shard0.dtype == "fp8e4m3":
+            ple_dtype = "float8_e4m3fn"
+    if ple_dtype != "float8_e4m3fn" or embed % heads:
+        raise ExportError("PLE export supports FP8 E4M3 tables with whole n-gram heads")
 
     def source(suffix, dtype, shape):
         return expect(checkpoint.tensor(f"{prefix}.{suffix}"), dtype, shape)
@@ -863,14 +1013,21 @@ def build_ple(checkpoint, layer):
         ("ngram_heads_offsets", (heads,)),
     ):
         tensors.append(direct_tensor(f"{package_prefix}.ple_embedding.{name}", source(f"ple_embedding.{name}", "i64", shape)))
+    weight_scale = checkpoint.tensor(f"{prefix}.ple_embedding.ngram_embedding.weight_scale")
+    if weight_scale.dtype not in ("bf16", "f32") or weight_scale.shape not in ((1,), ()):
+        raise ExportError(
+            f"{weight_scale.name}: expected bf16 or f32 (1,) or (), got {weight_scale.dtype} {weight_scale.shape}"
+        )
     tensors.append(
         direct_tensor(
             f"{package_prefix}.ple_embedding.ngram_embedding.weight_scale",
-            source("ple_embedding.ngram_embedding.weight_scale", "bf16", (1,)),
+            weight_scale,
+            (1,),
         )
     )
     # The hash's EOS boundary token (ngram_embedding.py:762); carried so the package stands alone.
     eos = struct.pack("<q", config["eos_token_id"])
+    eos_path = "text_config.eos_token_id" if isinstance(checkpoint.config.get("text_config"), dict) else "eos_token_id"
     tensors.append(
         PackageTensor(
             f"{package_prefix}.ple_embedding.eos_token_id",
@@ -878,7 +1035,7 @@ def build_ple(checkpoint, layer):
             (1,),
             "row-major",
             "config-value",
-            [ConfigValue("text_config.eos_token_id")],
+            [ConfigValue(eos_path)],
             lambda: iter((eos,)),
         )
     )
@@ -896,20 +1053,19 @@ def build_ple(checkpoint, layer):
     return tensors, host
 
 
-def build_head(
-    checkpoint, mixer_prefix="model.language_model.hyper_connection_mixer", include_lm_head=True
-):
+def build_head(checkpoint, mixer_prefix=None, include_lm_head=True):
     """Final HC mixer + untied lm_head (docs/rank1.md; vLLM model.py:462-475,712-717).
 
     `mixer_prefix` selects the checkpoint mixer: the target's for rank 1,
     `mtp.hyper_connection_mixer` for the MTP package (docs/mtp.md). The MTP
     package omits `lm_head.weight`: the drafter shares rank 1's uploaded
     buffer, exactly as vLLM shares the target head (eagle/utils.py:125)."""
-    text = checkpoint.config["text_config"]
+    text = _text_config(checkpoint.config)
     hidden = text["hidden_size"]
     width = text["hc_count"] * hidden
     lowrank = text["hc_lowrank"]
-    prefix = mixer_prefix
+    model_prefix = _model_prefix(checkpoint.weight_map)
+    prefix = mixer_prefix or f"{model_prefix}.hyper_connection_mixer"
     tensors = [
         direct_tensor(
             "hyper_connection_mixer.hc_norm.weight",
@@ -925,10 +1081,17 @@ def build_head(
         ),
     ]
     if include_lm_head:
+        lm_head_name = (
+            "lm_head.weight"
+            if "lm_head.weight" in checkpoint.weight_map
+            else f"{model_prefix}.lm_head.weight"
+            if f"{model_prefix}.lm_head.weight" in checkpoint.weight_map
+            else "lm_head.weight"
+        )
         tensors.append(
             direct_tensor(
                 "lm_head.weight",
-                expect(checkpoint.tensor("lm_head.weight"), "bf16", (text["vocab_size"], hidden)),
+                expect(checkpoint.tensor(lm_head_name), "bf16", (text["vocab_size"], hidden)),
             )
         )
     return tensors
@@ -950,13 +1113,14 @@ MTP_GLUE_DEVICE_TENSORS = (
 )
 
 
-def build_mtp_layer(checkpoint):
-    """The MTP decoder layer as package layer 48 plus its mixer/head and glue.
+def build_mtp_layer(checkpoint, mtp_layer=None):
+    """The MTP decoder layer as package layer `num_hidden_layers` plus its mixer/head and glue.
 
     Returns (tensors, host): the layer in the executor's per-layer format
     (BF16 experts quantized to NVFP4), the MTP final mixer under the head
     names, and host tensors for the embedding table and glue FCs/norms."""
-    text = checkpoint.config["text_config"]
+    text = _text_config(checkpoint.config)
+    mtp_layer = _mtp_package_layer(text) if mtp_layer is None else mtp_layer
     hidden = text["hidden_size"]
     width = text["hc_count"] * hidden
     experts = text["num_experts"]
@@ -973,7 +1137,7 @@ def build_mtp_layer(checkpoint):
     )
     tensors = build_tensors(
         checkpoint,
-        MTP_PACKAGE_LAYER,
+        mtp_layer,
         source_prefix="mtp.layers.0",
         force_qsa=True,
         bf16_experts=(gate_up, down),
@@ -981,11 +1145,12 @@ def build_mtp_layer(checkpoint):
     tensors.extend(
         build_head(checkpoint, mixer_prefix="mtp.hyper_connection_mixer", include_lm_head=False)
     )
+    embed_name = f"{_model_prefix(checkpoint.weight_map)}.embed_tokens.weight"
     host = [
         HostTensor(
             "embed_tokens.weight",
             expect(
-                checkpoint.tensor("model.language_model.embed_tokens.weight"),
+                checkpoint.tensor(embed_name),
                 "bf16",
                 (text["vocab_size"], hidden),
             ),
@@ -1058,7 +1223,7 @@ def align(value):
 def manifest_lines(
     checkpoint, tensors, host, device, layers, file_bytes, project_root, force_hybrid=False
 ):
-    text = checkpoint.config["text_config"]
+    text = _text_config(checkpoint.config)
     # The MTP package is one QSA layer, but the executor validates the full
     # hybrid state set, so it declares hybrid_decode with both state groups.
     qsa = force_hybrid or any(is_qsa_layer(text, layer) for layer in layers)
@@ -1088,7 +1253,7 @@ def manifest_lines(
         )
     )
     ple = any(layer + 1 in text.get("ple_layer_ids", []) for layer in layers)
-    states = (STATES if gdn else ()) + (QSA_STATES if qsa else ()) + (PLE_STATES if ple else ())
+    states = _state_specs(checkpoint.config, text, gdn=gdn, qsa=qsa, ple=ple)
     tolerances = (TOLERANCES if gdn else ()) + (QSA_TOLERANCES if qsa else ())
     # Dict keys dedupe the records both layer kinds share (hc_streams, position, layer_output, ...).
     for name, dtype, shape, layout in {state[0]: state for state in states}.values():
@@ -1200,8 +1365,6 @@ def export_package(
     if mtp_package:
         if embedding or head or mtp:
             raise ExportError("--mtp-package takes no --embedding/--head/--mtp")
-        first = last = MTP_PACKAGE_LAYER
-        layers = [MTP_PACKAGE_LAYER]
     else:
         first, last = (layers, layers) if isinstance(layers, int) else layers
         layers = list(range(first, last + 1))
@@ -1214,15 +1377,19 @@ def export_package(
     try:
         if output.resolve().is_relative_to(checkpoint.root.resolve()):
             raise ExportError("output must be outside the read-only checkpoint directory")
-        text = checkpoint.config["text_config"]
-        layer_types = text.get("layer_types")
+        text = _text_config(checkpoint.config)
+        layer_types = _layer_types(text)
+        mtp_layer = None
         if mtp_package:
-            if not layer_types or len(layer_types) != MTP_PACKAGE_LAYER:
+            mtp_layer = _mtp_package_layer(text)
+            if not layer_types or len(layer_types) != mtp_layer:
                 raise ExportError(
-                    f"--mtp-package needs exactly {MTP_PACKAGE_LAYER} target layers"
+                    f"--mtp-package needs exactly {mtp_layer} target layers"
                 )
-            if not is_qsa_layer(text, MTP_PACKAGE_LAYER):
+            if not is_qsa_layer(text, mtp_layer):
                 raise ExportError("the MTP layer must be full_attention (docs/mtp.md)")
+            first = last = mtp_layer
+            layers = [mtp_layer]
         elif layer_types and any(
             layer_types[layer] not in ("linear_attention", "full_attention") for layer in layers
         ):
@@ -1232,7 +1399,7 @@ def export_package(
         host = []
         device = []
         if mtp_package:
-            mtp_tensors, host = build_mtp_layer(checkpoint)
+            mtp_tensors, host = build_mtp_layer(checkpoint, mtp_layer=mtp_layer)
             tensors.extend(mtp_tensors)
         for layer in [] if mtp_package else layers:
             tensors.extend(build_tensors(checkpoint, layer))
@@ -1242,7 +1409,7 @@ def export_package(
                 tensors.extend(ple_tensors)
                 host.extend(ple_host)
         if head:
-            num_layers = text.get("num_hidden_layers") or len(text.get("layer_types") or [])
+            num_layers = text.get("num_hidden_layers") or len(layer_types or [])
             if not num_layers or last != num_layers - 1:
                 raise ExportError(
                     "--head requires the range to end at the last model layer "
@@ -1253,8 +1420,9 @@ def export_package(
             tensors.extend(build_mtp(checkpoint))
         if embedding:
             # vLLM embeds on PP rank 0 and repeats the row per HC stream (model.py:539-540).
+            embed_name = f"{_model_prefix(checkpoint.weight_map)}.embed_tokens.weight"
             source = expect(
-                checkpoint.tensor("model.language_model.embed_tokens.weight"),
+                checkpoint.tensor(embed_name),
                 "bf16",
                 (text["vocab_size"], text["hidden_size"]),
             )
@@ -1307,7 +1475,7 @@ def main():
     parser.add_argument(
         "--mtp-package",
         action="store_true",
-        help="export the executable MTP drafter package (layer 48; no --layer/--layers)",
+        help="export the executable MTP drafter package (layer num_hidden_layers; no --layer/--layers)",
     )
     args = parser.parse_args()
     if args.kind == "hy4_flash":
@@ -1327,22 +1495,36 @@ def main():
         return
     if args.hy4_part or args.pp_split is not None or args.w8_head:
         parser.error("--hy4-part, --pp-split and --w8-head require --kind hy4_flash")
-    if args.mtp_package:
+    standalone_mtp = (
+        args.mtp
+        and not args.mtp_package
+        and args.layer is None
+        and args.layers is None
+        and not args.embedding
+        and not args.head
+    )
+    if args.mtp_package or standalone_mtp:
         if args.layer is not None or args.layers is not None:
             parser.error("--mtp-package takes no --layer/--layers")
-        layers = MTP_PACKAGE_LAYER
+        layers = None
+        mtp_package = True
+        mtp = False if standalone_mtp else args.mtp
     elif (args.layer is None) == (args.layers is None):
         parser.error("use exactly one of --layer or --layers")
     elif args.layers is not None:
         first, _, last = args.layers.partition("-")
         layers = (int(first), int(last or first))
+        mtp_package = False
+        mtp = args.mtp
     else:
         layers = args.layer
+        mtp_package = False
+        mtp = args.mtp
     try:
         result = export_package(
             layers, args.checkpoint, args.output, embedding=args.embedding,
-            reference_weights=args.reference_weights, head=args.head, mtp=args.mtp,
-            mtp_package=args.mtp_package,
+            reference_weights=args.reference_weights, head=args.head, mtp=mtp,
+            mtp_package=mtp_package,
         )
     except (ExportError, OSError, KeyError, ValueError) as error:
         parser.exit(1, f"export failed: {error}\n")

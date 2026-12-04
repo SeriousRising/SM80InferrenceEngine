@@ -20,18 +20,25 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
+#ifndef QSA_HEADS
+#define QSA_HEADS 24
+#endif
+
+#ifndef HC_WIDTH
+#define HC_WIDTH 10240
+#endif
+
 namespace {
 
-constexpr int QSA_HEADS = 24;
 constexpr int QSA_KV_HEADS = 2;
 constexpr int QSA_HEAD_DIM = 256;
 constexpr int QSA_ROT = 64;
 constexpr int QSA_HALF_ROT = QSA_ROT / 2;
-constexpr int QSA_QKV_STRIDE = 13952;
 constexpr int QSA_INDEX_HEADS = 4;
 constexpr int QSA_INDEX_DIM = 128;
 constexpr int QSA_INDEX_Q_OFFSET = 2 * QSA_HEADS * QSA_HEAD_DIM + 2 * QSA_KV_HEADS * QSA_HEAD_DIM;
 constexpr int QSA_INDEX_K_OFFSET = QSA_INDEX_Q_OFFSET + QSA_INDEX_HEADS * QSA_INDEX_DIM;
+constexpr int QSA_QKV_STRIDE = QSA_INDEX_K_OFFSET + QSA_INDEX_DIM;
 constexpr int QSA_RATIO = 4;
 constexpr int QSA_RING = 8;
 constexpr int QSA_PAGE = 64;
@@ -39,7 +46,6 @@ constexpr int QSA_CPAGE = QSA_PAGE / QSA_RATIO;  // 16
 constexpr int QSA_SEL_STRIDE = 512 * QSA_RATIO + QSA_RATIO;  // 2052
 constexpr int QSA_MAX_TREE_DEPTH = 8;
 constexpr int QSA_MAX_CLOSED_BLOCKS = 2;
-constexpr int HC_WIDTH = 10240;
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll

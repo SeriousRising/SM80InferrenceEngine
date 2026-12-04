@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -12,6 +13,11 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "topk_cuda"
+ARCH_CHOICES = ("qwen38", "qwen4_35b")
+ARCH_HIDDEN_SIZE = {
+    "qwen38": 2560,
+    "qwen4_35b": 2048,
+}
 
 TOPK_CANDIDATES = 64
 TOPK_FAST_CANDIDATES = 20
@@ -162,13 +168,32 @@ def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
     return [{"name": name, "type": kind} for name, kind in values]
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
+def _arch_hidden_size(arch: str) -> int:
+    if arch not in ARCH_HIDDEN_SIZE:
+        raise ValueError(f"unsupported arch: {arch!r} (expected one of {ARCH_CHOICES})")
+    return ARCH_HIDDEN_SIZE[arch]
+
+
+def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
+    hidden_size = _arch_hidden_size(arch)
+    if arch == "qwen38":
+        return ()
+    return (f"-DCHAIN_HIDDEN_SIZE={hidden_size}",)
+
+
+def compile_cubin(
+    nvcc: str,
+    source: Path,
+    output: Path,
+    defines: tuple[str, ...] = (),
+) -> None:
     subprocess.run(
         [
             nvcc,
             "-std=c++17",
             "-O3",
             "-arch=sm_80",
+            *defines,
             "-cubin",
             "-o",
             str(output),
@@ -179,17 +204,8 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
     )
 
 
-def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
-    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
-    if nvcc is None:
-        raise RuntimeError(
-            "nvcc is required for --set topk_cuda (serving image: /usr/local/cuda/bin/nvcc)"
-        )
-    out.mkdir(parents=True, exist_ok=True)
-    cubin = out / "lm_topk_splitv.cubin"
-    compile_cubin(nvcc, SOURCE_DIR / "lm_topk_splitv.cu", cubin)
-    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-
+def manifest_for_digest(digest: str, arch: str = "qwen38") -> dict[str, Any]:
+    hidden_size = _arch_hidden_size(arch)
     kernels = [
         {
             "name": "lm_topk_split_cuda",
@@ -250,7 +266,7 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
             "hidden_arguments": [],
             "constexprs": {
                 "TOPK": TOPK_CANDIDATES,
-                "HIDDEN_SIZE": CHAIN_HIDDEN_SIZE,
+                "HIDDEN_SIZE": hidden_size,
                 "HC_STREAMS": CHAIN_HC_STREAMS,
             },
             "num_warps": CHAIN_LINK_WARPS,
@@ -267,7 +283,7 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
             "hidden_arguments": [],
             "constexprs": {
                 "TOPK": TOPK_CANDIDATES,
-                "HIDDEN_SIZE": CHAIN_HIDDEN_SIZE,
+                "HIDDEN_SIZE": hidden_size,
                 "HC_STREAMS": CHAIN_HC_STREAMS,
             },
             "num_warps": CHAIN_LINK_WARPS,
@@ -284,7 +300,7 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
             "hidden_arguments": [],
             "constexprs": {
                 "TOPK": TOPK_CANDIDATES,
-                "HIDDEN_SIZE": CHAIN_HIDDEN_SIZE,
+                "HIDDEN_SIZE": hidden_size,
                 "HC_STREAMS": CHAIN_HC_STREAMS,
             },
             "num_warps": CHAIN_LINK_WARPS,
@@ -327,7 +343,7 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
             "hidden_arguments": [],
             "constexprs": {
                 "TOPK": TOPK_CANDIDATES,
-                "HIDDEN_SIZE": CHAIN_HIDDEN_SIZE,
+                "HIDDEN_SIZE": hidden_size,
                 "HC_STREAMS": CHAIN_HC_STREAMS,
             },
             "num_warps": CHAIN_LINK_WARPS,
@@ -382,7 +398,7 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
             "arguments": arguments(GATHER_LAST_ROWS_ARGUMENTS),
             "hidden_arguments": [],
             "constexprs": {
-                "HIDDEN_SIZE": CHAIN_HIDDEN_SIZE,
+                "HIDDEN_SIZE": hidden_size,
                 "HC_STREAMS": CHAIN_HC_STREAMS,
             },
             "num_warps": CHAIN_LINK_WARPS,
@@ -399,7 +415,7 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
             "hidden_arguments": [],
             "constexprs": {
                 "TOPK": TOPK_CANDIDATES,
-                "HIDDEN_SIZE": CHAIN_HIDDEN_SIZE,
+                "HIDDEN_SIZE": hidden_size,
                 "HC_STREAMS": CHAIN_HC_STREAMS,
             },
             "num_warps": CHAIN_LINK_WARPS,
@@ -424,14 +440,79 @@ def build_topk_cuda(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         },
     ]
 
-    manifest = {
+    return {
         "format": "sm80-cuda-kernels/v1",
         "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
         "kernels": kernels,
     }
+
+
+def build_topk_cuda(
+    out: Path,
+    nvcc: str | None = None,
+    arch: str = "qwen38",
+) -> dict[str, Any]:
+    defines = arch_defines(arch)
+    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError(
+            "nvcc is required for --set topk_cuda (serving image: /usr/local/cuda/bin/nvcc)"
+        )
+    out.mkdir(parents=True, exist_ok=True)
+    cubin = out / "lm_topk_splitv.cubin"
+    compile_cubin(nvcc, SOURCE_DIR / "lm_topk_splitv.cu", cubin, defines=defines)
+    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
+
+    manifest = manifest_for_digest(digest, arch=arch)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
         newline="\n",
     )
     return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build SM80 topk_cuda kernels.")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=ROOT / ".local" / "kernels" / "topk_cuda",
+        help="Output directory for cubin and manifest.json.",
+    )
+    parser.add_argument("--nvcc", default=None, help="Path to nvcc binary.")
+    parser.add_argument(
+        "--arch",
+        choices=ARCH_CHOICES,
+        default="qwen38",
+        help="Target model geometry (default: qwen38).",
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Compile cubin and write manifest.json (default is dry-run).",
+    )
+    args = parser.parse_args(argv)
+    if not args.execute:
+        manifest = manifest_for_digest("0" * 64, arch=args.arch)
+        print(
+            json.dumps(
+                {
+                    "mode": "dry-run",
+                    "arch": args.arch,
+                    "out": str(args.out),
+                    "defines": list(arch_defines(args.arch)),
+                    "manifest": manifest,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    manifest = build_topk_cuda(args.out, args.nvcc, arch=args.arch)
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -11,6 +11,8 @@ pub mod hy4;
 pub const FORMAT_VERSION: &str = "sm80-exec/v2";
 pub const FORMAT_VERSION_V3: &str = "sm80-exec/v3";
 pub const TENSOR_ALIGNMENT: u64 = 256;
+pub const MODEL_QWEN4_EXP: &str = "qwen4_exp";
+pub const MODEL_QWEN4_MOE: &str = "qwen4_moe";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Sha256([u8; 32]);

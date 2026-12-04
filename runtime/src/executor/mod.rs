@@ -31,6 +31,8 @@ pub mod sample;
 mod skinny_gemm;
 pub use skinny_gemm::SkinnyBf16Mode;
 pub(crate) mod small_gemm_cuda;
+pub mod spec;
+pub use spec::QwenModelSpec;
 mod topk_cuda;
 pub mod tree_spec;
 pub use tree_spec::{MtpTreeConfig, MtpTreeTopology, TreeProposals, TreeSpec, TreeVerifyOutcome};
@@ -72,8 +74,8 @@ use abi::{
 use grid::{Grid, GridVariables};
 use manifest::{DEFAULT_VARIANT, KernelManifest, KernelSpec};
 use qsa::{
-    ATTENTION_WIDTH, BLOCK_TOPK, COMPRESS_RATIO, INDEX_DIM, KV_HEADS, PAGE, QKV_INDEX_ROWS,
-    QSA_KERNEL_NAMES, QsaStep, RING, SELECTION_STRIDE, qsa_expected_arguments,
+    BLOCK_TOPK, COMPRESS_RATIO, INDEX_DIM, KV_HEADS, PAGE, QSA_KERNEL_NAMES, QsaStep, RING,
+    SELECTION_STRIDE, qsa_expected_arguments,
 };
 pub use tuning::{
     MOE_TUNING_FORMAT, MoeTuning, MoeTuningEntry, MoeTuningMeasurement, TUNING_FORMAT, TuningEntry,
@@ -118,26 +120,12 @@ pub fn pp_layer_ranges(split: u32) -> Result<PpLayerRanges, ExecutorError> {
     Ok(((0, split - 1), (split, LAST_LAYER)))
 }
 
-pub(crate) fn validate_pp_layers(rank0: &[u32], rank1: &[u32]) -> Result<(), ExecutorError> {
-    let split = rank0.last().map_or(0, |last| last.saturating_add(1));
-    let (expected0, expected1) = pp_layer_ranges(split)?;
-    let expected0: Vec<_> = (expected0.0..=expected0.1).collect();
-    let expected1: Vec<_> = (expected1.0..=expected1.1).collect();
-    if rank0 != expected0 || rank1 != expected1 {
-        return Err(ExecutorError::InvalidPackage(format!(
-            "two-rank generation needs complementary contiguous ranges 0..S-1 and S..47 with PLE on rank 0; got {rank0:?} and {rank1:?}"
-        )));
-    }
-    Ok(())
-}
-
 /// Package index of the MTP draft layer (docs/mtp.md); its package is `hybrid_decode 48`.
 pub const MTP_LAYER: u32 = LAST_LAYER + 1;
 pub const CONV_DIM: usize = 10240;
 pub const RECURRENT_STATE_ELEMENTS: usize = 48 * 128 * 128;
 const HC_WIDTH: usize = HC_STREAMS * HIDDEN_SIZE;
 pub const CONV_HISTORY_ELEMENTS: usize = CONV_DIM * 3;
-const QKVZ_WIDTH: usize = 16384;
 const RMS_EPS: f32 = 1e-6;
 const Q_SCALE: f32 = 0.088_388_35;
 const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
@@ -158,8 +146,11 @@ const MTP_NORM_HIDDEN: &str = "mtp.pre_fc_norm_hidden.weight";
 const _: () = assert!(MAX_FLAT_ROWS <= 256 && MAX_LARGE_STEP_TOKENS <= 4096);
 /// PLE short-convolution window: (kernel 4 - 1) * dilation 3 (the n-gram size).
 pub const PLE_STATE_LEN: usize = 9;
+#[cfg(test)]
 const PLE_STATE_ELEMENTS: usize = HC_WIDTH * PLE_STATE_LEN;
+#[cfg(test)]
 const PLE_EMBED: usize = 2560;
+#[cfg(test)]
 const PLE_KV_WIDTH: usize = HC_WIDTH + HIDDEN_SIZE;
 /// Default per-request QSA context capacity in positions (`--max-context`).
 pub const DEFAULT_MAX_CONTEXT: usize = 4096;
@@ -191,9 +182,6 @@ const SHARED_DOWN_Q: &str = "shared_expert.down_proj.sm80_w8a16_q";
 const SHARED_DOWN_SCALE: &str = "shared_expert.down_proj.sm80_w8a16_scale";
 const W8A16_GEMV_VARIANT: &str = "gemv_n32_k128_w4";
 const W8A16_GEMV_SILU_VARIANT: &str = "gemv_silu_n32_k128_w4";
-/// K slices of the `splitk*` MoE builds; the FP32 partials scratch is sized for it and
-/// kernel builds are checked against it at load (`MOE_SPLITS` in `KERNEL_CONSTANTS`).
-pub(crate) const MOE_SPLITS: usize = 5;
 /// Captured step buckets kept per executor. QSA score launches have a fixed
 /// context-sized grid, so long decode only adds buckets when its batch shape
 /// or attention split factor changes. New buckets stay eager at the cap.
@@ -351,6 +339,7 @@ fn fused_mlp_enabled(
 /// separately using the already-resident weight and head scratch buffers.
 #[allow(clippy::too_many_arguments)]
 fn startup_cublaslt_non_vocab_shapes(
+    model: QwenModelSpec,
     has_layers: bool,
     has_gdn: bool,
     has_qsa: bool,
@@ -370,53 +359,55 @@ fn startup_cublaslt_non_vocab_shapes(
         }
     };
     let on_cublas = |family: GemmFamily| !triton_families.contains(&family);
+    let h = model.hidden_size;
+    let hc_w = model.hc_width();
 
     if has_layers && on_cublas(GemmFamily::Hc) {
-        push_unique(336, HC_WIDTH);
-        push_unique(HC_WIDTH, 320);
+        push_unique(model.hc_down_n, hc_w);
+        push_unique(hc_w, model.hc_lowrank);
     }
     if head && on_cublas(GemmFamily::Hc) {
-        push_unique(320, HC_WIDTH);
-        push_unique(HC_WIDTH, 320);
+        push_unique(model.hc_lowrank, hc_w);
+        push_unique(hc_w, model.hc_lowrank);
     }
     if has_gdn && on_cublas(GemmFamily::Gdn) {
-        push_unique(96, HIDDEN_SIZE);
-        push_unique(HIDDEN_SIZE, 6144);
+        push_unique(model.gdn_ba_stride(), h);
+        push_unique(h, model.gdn_value_dim());
         if qkvz_bf16 {
-            push_unique(QKVZ_WIDTH, HIDDEN_SIZE);
+            push_unique(model.gdn_qkvz_width(), h);
         }
     }
     if has_qsa && on_cublas(GemmFamily::Qsa) {
-        push_unique(qsa::QKV_INDEX_ROWS, HIDDEN_SIZE);
-        push_unique(HIDDEN_SIZE, qsa::ATTENTION_WIDTH);
+        push_unique(model.qsa_qkv_index_rows(), h);
+        push_unique(h, model.qsa_attention_width());
     }
     if has_ple && on_cublas(GemmFamily::Ple) {
-        push_unique(PLE_KV_WIDTH, PLE_EMBED);
+        push_unique(model.ple_kv_width(), model.ple_embed);
     }
     if has_layers {
         if fused_mlp {
-            push_unique(FUSED_MLP_N, HIDDEN_SIZE);
-            push_unique(HIDDEN_SIZE, SHARED_DOWN_K);
+            push_unique(model.fused_mlp_n(), h);
+            push_unique(h, model.shared_down_k());
             if shared_int8 {
                 // At M <= GEMV_MAX_M with shared_int8, fused_mlp_active is false so router + gate
                 // still run unfused on cuBLASLt.
-                push_unique(512, HIDDEN_SIZE);
-                push_unique(1, HIDDEN_SIZE);
+                push_unique(model.experts, h);
+                push_unique(1, h);
             }
         } else {
             if on_cublas(GemmFamily::Router) {
-                push_unique(512, HIDDEN_SIZE);
+                push_unique(model.experts, h);
             }
             if on_cublas(GemmFamily::SharedExpert) {
-                push_unique(1, HIDDEN_SIZE);
-                push_unique(SHARED_GATE_UP_N, HIDDEN_SIZE);
-                push_unique(HIDDEN_SIZE, SHARED_DOWN_K);
+                push_unique(1, h);
+                push_unique(model.shared_gate_up_n(), h);
+                push_unique(h, model.shared_down_k());
             }
         }
     }
     if mtp_head {
         // MTP input fusion GEMMs (`mtp.fc_embedding.weight`, `mtp.fc_hidden.weight`).
-        push_unique(HIDDEN_SIZE, HIDDEN_SIZE);
+        push_unique(h, h);
     }
     shapes
 }
@@ -425,7 +416,9 @@ fn startup_cublaslt_non_vocab_shapes(
 /// executor options. Skips shapes routed to `SmallGemm::Triton`, W8A16 `shared_int8` GEMVs (and
 /// the mutually exclusive fused/unfused MLP-input split at `GEMV_MAX_M`), and `M > 64` (`M = 80`)
 /// on the MTP drafter (whose max batch is `MAX_REQUESTS * HC_STREAMS = 64`).
+#[allow(clippy::too_many_arguments)]
 fn startup_cublaslt_shape_active(
+    model: QwenModelSpec,
     m: u32,
     n: u32,
     k: u32,
@@ -434,26 +427,27 @@ fn startup_cublaslt_shape_active(
     shared_int8: bool,
     mtp_head: bool,
 ) -> bool {
-    if mtp_head && m > (MAX_REQUESTS * HC_STREAMS) as u32 {
+    if mtp_head && m > (MAX_REQUESTS * model.hc_streams) as u32 {
         return false;
     }
     if small_gemm == SmallGemm::Triton
         && small_gemm_triton_eligible(m, n, k)
-        && small_gemm_partials_fit(m, n)
+        && small_gemm_partials_fit_for(model, m, n)
     {
         return false;
     }
+    let h = model.hidden_size as u32;
     if shared_int8 {
         if m <= GEMV_MAX_M
-            && ((n == SHARED_GATE_UP_N as u32 && k == HIDDEN_SIZE as u32)
-                || (n == HIDDEN_SIZE as u32 && k == SHARED_DOWN_K as u32)
-                || (fused_mlp && n == FUSED_MLP_N as u32 && k == HIDDEN_SIZE as u32))
+            && ((n == model.shared_gate_up_n() as u32 && k == h)
+                || (n == h && k == model.shared_down_k() as u32)
+                || (fused_mlp && n == model.fused_mlp_n() as u32 && k == h))
         {
             return false;
         }
         if fused_mlp
             && m > GEMV_MAX_M
-            && ((n == 512 && k == HIDDEN_SIZE as u32) || (n == 1 && k == HIDDEN_SIZE as u32))
+            && ((n == model.experts as u32 && k == h) || (n == 1 && k == h))
         {
             return false;
         }
@@ -518,22 +512,10 @@ fn small_gemm_triton_eligible(m: u32, n: u32, k: u32) -> bool {
 
 /// Whether the FP32 split-K partials (`SMALL_GEMM_SPLIT_K * M * N`) fit
 /// the shared `moe_splitk_partials` allocation the kernel borrows.
-fn small_gemm_partials_fit(m: u32, n: u32) -> bool {
+fn small_gemm_partials_fit_for(model: QwenModelSpec, m: u32, n: u32) -> bool {
     (SMALL_GEMM_SPLIT_K as usize) * (m as usize) * (n as usize)
-        <= MOE_SPLITS * MAX_FLAT_ROWS * 10 * HIDDEN_SIZE
+        <= model.moe_splits() * MAX_FLAT_ROWS * model.top_k * model.hidden_size
 }
-
-/// Real output rows of the fused MLP-input GEMM: router (512) ||
-/// shared gate_up (1280) || shared gate (1), all K = 2560 over
-/// `mlp_input`.
-const FUSED_MLP_ROWS: usize = 512 + SHARED_GATE_UP_N + 1;
-/// Zero rows appended after the real rows so the fused GEMM's output
-/// stride is 1800 instead of the odd 1793, which can push cuBLASLt
-/// onto low-alignment kernels. The pad rows produce zero outputs in
-/// scratch columns no slice copies, so the real rows are unchanged.
-const FUSED_MLP_PAD_ROWS: usize = 7;
-/// Padded output rows (the GEMM's N and the fused output stride).
-const FUSED_MLP_N: usize = FUSED_MLP_ROWS + FUSED_MLP_PAD_ROWS;
 
 /// One output slice of the fused MLP-input GEMM, in weight-row order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -545,27 +527,22 @@ struct FusedMlpSlice {
 /// The fused output slices: router, shared gate_up, shared gate. The
 /// load-time weight concatenation and the per-step split copies both
 /// follow this single table.
-fn fused_mlp_slices() -> [FusedMlpSlice; 3] {
+fn fused_mlp_slices_for(model: QwenModelSpec) -> [FusedMlpSlice; 3] {
     [
         FusedMlpSlice {
             offset: 0,
-            rows: 512,
+            rows: model.experts,
         },
         FusedMlpSlice {
-            offset: 512,
-            rows: SHARED_GATE_UP_N,
+            offset: model.experts,
+            rows: model.shared_gate_up_n(),
         },
         FusedMlpSlice {
-            offset: 512 + SHARED_GATE_UP_N,
+            offset: model.experts + model.shared_gate_up_n(),
             rows: 1,
         },
     ]
 }
-
-/// Device bytes of one layer's concatenated fused MLP weight.
-const FUSED_MLP_LAYER_BYTES: usize = FUSED_MLP_N * HIDDEN_SIZE * 2;
-/// Device bytes of one layer's `shared_expert.down_proj.weight` (`[2560, 640]` BF16).
-const SHARED_DOWN_LAYER_BYTES: usize = HIDDEN_SIZE * SHARED_DOWN_K * 2;
 
 fn fused_mlp_weight_name(layer: u32) -> String {
     format!("layers.{layer}.mlp.small_gemm_fused.weight")
@@ -580,21 +557,23 @@ fn shared_down_prepacked_weight_name(layer: u32) -> String {
 }
 
 /// Concatenates the router, shared gate_up and shared gate BF16 weight
-/// rows (each `[rows, HIDDEN_SIZE]` bits) into the fused weight rows in
-/// [`fused_mlp_slices`] order, followed by [`FUSED_MLP_PAD_ROWS`] zero
-/// rows (the row width is read off the inputs, which tile the real
-/// rows exactly).
-fn concat_fused_mlp_bits(router: &[u16], gate_up: &[u16], gate: &[u16]) -> Vec<u16> {
-    let mut fused = Vec::with_capacity(FUSED_MLP_N * HIDDEN_SIZE);
+/// rows (each `[rows, hidden_size]` bits) into the fused weight rows in
+/// [`fused_mlp_slices_for`] order, followed by zero pad rows (the row
+/// width is read off the inputs, which tile the real rows exactly).
+fn concat_fused_mlp_bits_for(
+    model: QwenModelSpec,
+    router: &[u16],
+    gate_up: &[u16],
+    gate: &[u16],
+) -> Vec<u16> {
+    let mut fused = Vec::with_capacity(model.fused_mlp_n() * model.hidden_size);
     fused.extend_from_slice(router);
     fused.extend_from_slice(gate_up);
     fused.extend_from_slice(gate);
-    let width = fused.len() / FUSED_MLP_ROWS;
-    fused.resize(fused.len() + FUSED_MLP_PAD_ROWS * width, 0);
+    let width = fused.len() / model.fused_mlp_rows();
+    fused.resize(fused.len() + model.fused_mlp_pad_rows() * width, 0);
     fused
 }
-
-const HC_RMS_SPLITS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HcKernels {
@@ -770,14 +749,22 @@ impl DraftHead {
         }
     }
 
-    pub(crate) fn device_bytes(self, vocab: Option<&DraftVocab>) -> usize {
-        let rows = vocab.map_or(VOCAB_SIZE, DraftVocab::len);
+    pub(crate) fn device_bytes_for(
+        self,
+        model: QwenModelSpec,
+        vocab: Option<&DraftVocab>,
+    ) -> usize {
+        let rows = vocab.map_or(model.vocab_size, DraftVocab::len);
         let map = vocab.map_or(0, |_| rows * size_of::<i32>());
         match self {
             Self::Bf16 => 0,
-            Self::W8a16 => rows * (HIDDEN_SIZE + size_of::<f32>()) + map,
-            Self::W4a16 => DenseFormat::W4a16.resident_bytes(rows, HIDDEN_SIZE) + map,
+            Self::W8a16 => rows * (model.hidden_size + size_of::<f32>()) + map,
+            Self::W4a16 => DenseFormat::W4a16.resident_bytes(rows, model.hidden_size) + map,
         }
+    }
+
+    pub(crate) fn device_bytes(self, vocab: Option<&DraftVocab>) -> usize {
+        self.device_bytes_for(QwenModelSpec::QWEN38_FLASH_NEXT, vocab)
     }
 }
 
@@ -1072,31 +1059,36 @@ impl Int8ProjectionFamily {
     }
 }
 
-fn int8_projection_shape(weight: &str) -> Option<(Int8ProjectionFamily, usize, usize)> {
+fn int8_projection_shape_for(
+    model: QwenModelSpec,
+    weight: &str,
+) -> Option<(Int8ProjectionFamily, usize, usize)> {
     use Int8ProjectionFamily::{GdnOut, Hc, LmHead, Ple, Qsa, Shared};
+    let h = model.hidden_size;
+    let hc_w = model.hc_width();
     Some(if weight.ends_with(".linear_attn.out_proj.weight") {
-        (GdnOut, HIDDEN_SIZE, ATTENTION_WIDTH)
+        (GdnOut, h, model.gdn_value_dim())
     } else if weight.ends_with(".mlp.shared_expert.gate_up_proj.weight") {
-        (Shared, SHARED_GATE_UP_N, HIDDEN_SIZE)
+        (Shared, model.shared_gate_up_n(), h)
     } else if weight.ends_with(".mlp.shared_expert.down_proj.weight") {
-        (Shared, HIDDEN_SIZE, SHARED_DOWN_K)
+        (Shared, h, model.shared_down_k())
     } else if weight.ends_with(".self_attn.qkv_index_proj.weight") {
-        (Qsa, QKV_INDEX_ROWS, HIDDEN_SIZE)
+        (Qsa, model.qsa_qkv_index_rows(), h)
     } else if weight.ends_with(".self_attn.o_proj.weight") {
-        (Qsa, HIDDEN_SIZE, ATTENTION_WIDTH)
+        (Qsa, h, model.qsa_attention_width())
     } else if weight.ends_with(".ple.kv_proj.weight") {
-        (Ple, PLE_KV_WIDTH, PLE_EMBED)
+        (Ple, model.ple_kv_width(), model.ple_embed)
     } else if weight.contains("hyper_connection")
         && weight.ends_with("input_mix_weight_down_block_inject.weight")
     {
-        (Hc, 336, HC_WIDTH)
+        (Hc, model.hc_down_n, hc_w)
     } else if weight == "hyper_connection_mixer.input_mix_weight_down.weight" {
-        (Hc, 320, HC_WIDTH)
+        (Hc, model.hc_lowrank, hc_w)
     } else if weight.contains("hyper_connection") && weight.ends_with("input_mix_weight_up.weight")
     {
-        (Hc, HC_WIDTH, 320)
+        (Hc, hc_w, model.hc_lowrank)
     } else if weight == "lm_head.weight" {
-        (LmHead, VOCAB_SIZE, HIDDEN_SIZE)
+        (LmHead, model.vocab_size, h)
     } else {
         return None;
     })
@@ -1125,6 +1117,7 @@ fn hc_w8a16_resident_bytes(plan: &[(String, usize, usize)]) -> usize {
 }
 
 fn int8_projection_plan(
+    model: QwenModelSpec,
     layers: &[u32],
     head: bool,
     families: &[Int8ProjectionFamily],
@@ -1158,7 +1151,7 @@ fn int8_projection_plan(
     candidates
         .into_iter()
         .filter_map(|name| {
-            let (family, n, k) = int8_projection_shape(&name)?;
+            let (family, n, k) = int8_projection_shape_for(model, &name)?;
             (families.contains(&family) && present(&name)).then_some((name, n, k))
         })
         .collect()
@@ -2723,12 +2716,17 @@ pub struct PendingInput {
 
 impl PendingInput {
     /// Token rows this pending carries, or None when the shapes disagree.
-    fn rows(&self) -> Option<usize> {
-        let block = self.block_bf16.len().checked_div(HIDDEN_SIZE)?;
-        (self.block_bf16.len() == block * HIDDEN_SIZE
-            && self.injection_bf16.len() == block * HC_STREAMS
-            && block > 0)
+    fn rows_for(&self, model: QwenModelSpec) -> Option<usize> {
+        let h = model.hidden_size;
+        let hc = model.hc_streams;
+        let block = self.block_bf16.len().checked_div(h)?;
+        (self.block_bf16.len() == block * h && self.injection_bf16.len() == block * hc && block > 0)
             .then_some(block)
+    }
+
+    #[cfg(test)]
+    fn rows(&self) -> Option<usize> {
+        self.rows_for(QwenModelSpec::QWEN38_FLASH_NEXT)
     }
 }
 
@@ -2826,23 +2824,25 @@ impl DeviceMultiRows {
 }
 
 impl MtpGlueInput {
-    fn rows(&self) -> Option<usize> {
-        let rows = self.normed_embed_bf16.len().checked_div(HIDDEN_SIZE)?;
+    fn rows_for(&self, model: QwenModelSpec) -> Option<usize> {
+        let h = model.hidden_size;
+        let hc_w = model.hc_width();
+        let rows = self.normed_embed_bf16.len().checked_div(h)?;
         let hidden_rows = match &self.hidden {
-            MtpHidden::HostNormed(normed) => normed.len() == rows * HC_WIDTH,
+            MtpHidden::HostNormed(normed) => normed.len() == rows * hc_w,
             MtpHidden::Device(device) => device.rows == rows,
         };
-        (rows > 0 && self.normed_embed_bf16.len() == rows * HIDDEN_SIZE && hidden_rows)
-            .then_some(rows)
+        (rows > 0 && self.normed_embed_bf16.len() == rows * h && hidden_rows).then_some(rows)
     }
 
     /// Row count derived from `hidden` alone, used when `DecodeRequest::device_inputs`
     /// indicates pre-uploaded device `normed_embed` rows (Wave P2).
-    fn hidden_rows(&self) -> Option<usize> {
+    fn hidden_rows_for(&self, model: QwenModelSpec) -> Option<usize> {
+        let hc_w = model.hc_width();
         match &self.hidden {
             MtpHidden::HostNormed(normed) => {
-                let rows = normed.len().checked_div(HC_WIDTH)?;
-                (rows > 0 && normed.len() == rows * HC_WIDTH).then_some(rows)
+                let rows = normed.len().checked_div(hc_w)?;
+                (rows > 0 && normed.len() == rows * hc_w).then_some(rows)
             }
             MtpHidden::Device(device) => (device.rows > 0).then_some(device.rows),
         }
@@ -2857,18 +2857,22 @@ impl MtpGlueInput {
 }
 
 impl DecodeRequest {
-    pub fn token_count(&self) -> usize {
+    pub fn token_count_for(&self, model: QwenModelSpec) -> usize {
         if let Some(glue) = &self.mtp_glue {
             if self.device_inputs {
-                return glue.hidden_rows().unwrap_or(0);
+                return glue.hidden_rows_for(model).unwrap_or(0);
             }
-            return glue.rows().unwrap_or(0);
+            return glue.rows_for(model).unwrap_or(0);
         }
         if self.tokens_bf16.is_empty() {
             self.token_ids.len()
         } else {
-            self.tokens_bf16.len() / HC_WIDTH
+            self.tokens_bf16.len() / model.hc_width()
         }
+    }
+
+    pub fn token_count(&self) -> usize {
+        self.token_count_for(QwenModelSpec::QWEN38_FLASH_NEXT)
     }
 }
 
@@ -2894,12 +2898,16 @@ pub(crate) struct FlattenedInjections {
     pub has_pending: Vec<i32>,
 }
 
-pub(crate) fn flatten_injections_with_flat(
+pub(crate) fn flatten_injections_with_model(
+    model: QwenModelSpec,
     token_counts: &[usize],
     layers: usize,
     injections: &[LayerInjection],
     flat: usize,
 ) -> Result<FlattenedInjections, ExecutorError> {
+    let h = model.hidden_size;
+    let hc = model.hc_streams;
+    let hc_w = model.hc_width();
     let slots = layers.saturating_sub(1);
     if injections.len() != slots {
         return Err(ExecutorError::InvalidBatch(format!(
@@ -2908,9 +2916,9 @@ pub(crate) fn flatten_injections_with_flat(
         )));
     }
     let mut result = FlattenedInjections {
-        streams: vec![0; slots * flat * HC_WIDTH],
-        block: vec![0; slots * flat * HIDDEN_SIZE],
-        injection: vec![0; slots * flat * HC_STREAMS],
+        streams: vec![0; slots * flat * hc_w],
+        block: vec![0; slots * flat * h],
+        injection: vec![0; slots * flat * hc],
         has_pending: vec![0; slots * flat],
     };
     let invalid = |what: String| ExecutorError::InvalidBatch(what);
@@ -2937,26 +2945,26 @@ pub(crate) fn flatten_injections_with_flat(
         let mut compact = 0;
         for (request, &tokens) in token_counts.iter().enumerate() {
             let streams = &injection.streams_bf16[request];
-            if streams.len() != tokens * HC_WIDTH {
+            if streams.len() != tokens * hc_w {
                 return Err(invalid(format!(
                     "injection {slot} request {request} streams must hold {tokens} HC tokens"
                 )));
             }
-            let dst = (slot * flat + compact) * HC_WIDTH;
+            let dst = (slot * flat + compact) * hc_w;
             result.streams[dst..dst + streams.len()].copy_from_slice(streams);
             if let (Some(blocks), Some(injections)) = (
                 &injection.pending_block_bf16,
                 &injection.pending_injection_bf16,
             ) {
                 let (block, pending) = (&blocks[request], &injections[request]);
-                if block.len() != tokens * HIDDEN_SIZE || pending.len() != tokens * HC_STREAMS {
+                if block.len() != tokens * h || pending.len() != tokens * hc {
                     return Err(invalid(format!(
                         "injection {slot} request {request} pending must hold {tokens} tokens"
                     )));
                 }
-                let dst = (slot * flat + compact) * HIDDEN_SIZE;
+                let dst = (slot * flat + compact) * h;
                 result.block[dst..dst + block.len()].copy_from_slice(block);
-                let dst = (slot * flat + compact) * HC_STREAMS;
+                let dst = (slot * flat + compact) * hc;
                 result.injection[dst..dst + pending.len()].copy_from_slice(pending);
                 result.has_pending[slot * flat + compact..slot * flat + compact + tokens].fill(1);
             }
@@ -3634,9 +3642,9 @@ struct MtpSingleGraphState<'ctx> {
 }
 
 impl<'ctx> MtpSingleGraphState<'ctx> {
-    fn device_bytes(vocab_len: usize) -> usize {
-        vocab_len * HIDDEN_SIZE * size_of::<u16>()
-            + VOCAB_SIZE * size_of::<i32>()
+    fn device_bytes_for(model: QwenModelSpec, vocab_len: usize) -> usize {
+        vocab_len * model.hidden_size * size_of::<u16>()
+            + model.vocab_size * size_of::<i32>()
             + size_of::<i32>()
             + MTP_SINGLE_GRAPH_MAX_STEPS * size_of::<f64>()
             + 4 * size_of::<f32>()
@@ -3647,41 +3655,39 @@ impl<'ctx> MtpSingleGraphState<'ctx> {
     fn load(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
+        model: QwenModelSpec,
         host: Arc<HostTensors>,
         vocab: &DraftVocab,
         enable_batch_chain: bool,
     ) -> Result<Self, ExecutorError> {
+        let h = model.hidden_size;
         let glue = mtp::MtpGlue::from_host(host)?;
         let vocab_len = vocab.len();
         let ids_i64: Vec<i64> = vocab.ids().iter().map(|&id| i64::from(id)).collect();
-        let pre_normed_embed = ctx.allocate::<u16>(vocab_len * HIDDEN_SIZE)?;
-        // Upload in chunks (4096 rows = 20 MiB) to keep transient pinned host RAM small.
+        let pre_normed_embed = ctx.allocate::<u16>(vocab_len * h)?;
+        // Upload in chunks (4096 rows) to keep transient pinned host RAM small.
         const CHUNK_ROWS: usize = 4096;
         let chunk_rows = vocab_len.min(CHUNK_ROWS);
-        let mut staged = ctx.allocate_pinned::<u16>(chunk_rows * HIDDEN_SIZE)?;
+        let mut staged = ctx.allocate_pinned::<u16>(chunk_rows * h)?;
         for (chunk_idx, id_chunk) in ids_i64.chunks(CHUNK_ROWS).enumerate() {
             let normed = glue.normed_embed(id_chunk)?;
             let row_offset = chunk_idx * CHUNK_ROWS;
             if id_chunk.len() == chunk_rows {
                 staged.as_mut_slice()?.copy_from_slice(&normed);
-                stream.copy_from_host_range(
-                    &staged,
-                    &pre_normed_embed,
-                    row_offset * HIDDEN_SIZE,
-                )?;
+                stream.copy_from_host_range(&staged, &pre_normed_embed, row_offset * h)?;
             } else {
                 let mut tail = ctx.allocate_pinned::<u16>(normed.len())?;
                 tail.as_mut_slice()?.copy_from_slice(&normed);
-                stream.copy_from_host_range(&tail, &pre_normed_embed, row_offset * HIDDEN_SIZE)?;
+                stream.copy_from_host_range(&tail, &pre_normed_embed, row_offset * h)?;
             }
         }
-        let mut lut_host = ctx.allocate_pinned::<i32>(VOCAB_SIZE)?;
+        let mut lut_host = ctx.allocate_pinned::<i32>(model.vocab_size)?;
         let lut_slice = lut_host.as_mut_slice()?;
         lut_slice.fill(-1);
         for (local_idx, &global_id) in vocab.ids().iter().enumerate() {
             lut_slice[global_id as usize] = local_idx as i32;
         }
-        let vocab_to_local_lut = ctx.allocate::<i32>(VOCAB_SIZE)?;
+        let vocab_to_local_lut = ctx.allocate::<i32>(model.vocab_size)?;
         stream.copy_from_host(&lut_host, &vocab_to_local_lut)?;
 
         let k_elems = MTP_SINGLE_GRAPH_MAX_STEPS * sample::TOP_K_MAX;
@@ -3897,12 +3903,21 @@ struct PackedLookahead<'ctx> {
     ple_ids: Vec<i64>,
 }
 
-fn packed_embed_ple_len(rows: usize, has_ple: bool) -> usize {
-    rows * (HIDDEN_SIZE + if has_ple { PLE_EMBED / 2 } else { 0 })
+fn packed_embed_ple_len_for(model: QwenModelSpec, rows: usize, has_ple: bool) -> usize {
+    rows * (model.hidden_size + if has_ple { model.ple_embed / 2 } else { 0 })
 }
 
-fn packed_embed_ple_slices(staging: &mut [u16], rows: usize) -> (&mut [u16], &mut [u8]) {
-    let (embed, ple) = staging.split_at_mut(rows * HIDDEN_SIZE);
+#[cfg(test)]
+fn packed_embed_ple_len(rows: usize, has_ple: bool) -> usize {
+    packed_embed_ple_len_for(QwenModelSpec::QWEN38_FLASH_NEXT, rows, has_ple)
+}
+
+fn packed_embed_ple_slices_for(
+    model: QwenModelSpec,
+    staging: &mut [u16],
+    rows: usize,
+) -> (&mut [u16], &mut [u8]) {
+    let (embed, ple) = staging.split_at_mut(rows * model.hidden_size);
     // SAFETY: u8 has alignment 1 and every bit pattern is valid.
     let ple =
         unsafe { std::slice::from_raw_parts_mut(ple.as_mut_ptr().cast::<u8>(), size_of_val(ple)) };
@@ -4061,44 +4076,51 @@ struct PleState<'ctx> {
 
 impl<'ctx> PleState<'ctx> {
     /// Bytes of `state` and `snapshots`, the pools with one region per slot.
-    fn slot_bytes(slots: usize, slot_stride: usize) -> usize {
-        2 * ((slots + 1) * PLE_STATE_ELEMENTS + slots * slot_stride * PLE_STATE_ELEMENTS)
+    fn slot_bytes(model: QwenModelSpec, slots: usize, slot_stride: usize) -> usize {
+        let state_elems = model.ple_state_elements();
+        2 * ((slots + 1) * state_elems + slots * slot_stride * state_elems)
     }
 
-    fn device_bytes(slots: usize, slot_stride: usize, flat: usize) -> usize {
-        Self::slot_bytes(slots, slot_stride)
-            + 2 * (PLE_STATE_ELEMENTS + flat * (PLE_EMBED + PLE_KV_WIDTH + 2 * HC_WIDTH))
+    fn device_bytes(model: QwenModelSpec, slots: usize, slot_stride: usize, flat: usize) -> usize {
+        let state_elems = model.ple_state_elements();
+        Self::slot_bytes(model, slots, slot_stride)
+            + 2 * (state_elems
+                + flat * (model.ple_embed + model.ple_kv_width() + 2 * model.hc_width()))
     }
 
     fn new(
         ctx: &'ctx Context,
+        model: QwenModelSpec,
         slots: usize,
         slot_stride: usize,
         position: usize,
         host: Arc<PleHost>,
         flat: usize,
     ) -> Result<Self, ExecutorError> {
-        if host.hash.context_len() != 2 || host.hash.heads() * host.row_bytes() != PLE_EMBED {
-            return Err(ExecutorError::InvalidPackage(
-                "PLE must hash 2 context tokens into 2560 embedding values".to_owned(),
-            ));
+        let ple_embed = model.ple_embed;
+        if host.hash.context_len() != 2 || host.hash.heads() * host.row_bytes() != ple_embed {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "PLE must hash 2 context tokens into {ple_embed} embedding values"
+            )));
         }
         let heads = host.hash.heads();
+        let state_elems = model.ple_state_elements();
+        let hc_w = model.hc_width();
         Ok(Self {
             position,
             host,
-            state: ctx.allocate((slots + 1) * PLE_STATE_ELEMENTS)?,
-            snapshots: ctx.allocate(slots * slot_stride * PLE_STATE_ELEMENTS)?,
-            zero: ctx.allocate(PLE_STATE_ELEMENTS)?,
-            fp8: vec![0; flat * PLE_EMBED],
+            state: ctx.allocate((slots + 1) * state_elems)?,
+            snapshots: ctx.allocate(slots * slot_stride * state_elems)?,
+            zero: ctx.allocate(state_elems)?,
+            fp8: vec![0; flat * ple_embed],
             ids_scratch: Vec::with_capacity(flat * heads),
-            staged: ctx.allocate_pinned(flat * PLE_EMBED)?,
-            embeddings: ctx.allocate(flat * PLE_EMBED)?,
+            staged: ctx.allocate_pinned(flat * ple_embed)?,
+            embeddings: ctx.allocate(flat * ple_embed)?,
             fp8_lut_dev: None,
             timing: PleTiming::default(),
-            kv: ctx.allocate(flat * PLE_KV_WIDTH)?,
-            gated: ctx.allocate(flat * HC_WIDTH)?,
-            normed: ctx.allocate(flat * HC_WIDTH)?,
+            kv: ctx.allocate(flat * model.ple_kv_width())?,
+            gated: ctx.allocate(flat * hc_w)?,
+            normed: ctx.allocate(flat * hc_w)?,
         })
     }
 }
@@ -4515,6 +4537,7 @@ impl<'ctx> TreeCommitTables<'ctx> {
 
 /// Executes a contiguous range of GDN decoder layers (layer 0 alone, or e.g. 0..=2 with PLE).
 pub struct Layer0Executor<'ctx> {
+    model: QwenModelSpec,
     context: &'ctx Context,
     stream: Stream<'ctx>,
     /// Secondary stream for shared-expert overlap (Unit P6b), declared right after
@@ -4985,6 +5008,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         already_cached_bytes: usize,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
+        let model = QwenModelSpec::from_manifest(package.manifest())?;
         if let Some(shared) = shared_marlin_dequant.as_ref()
             && shared.context_raw != ctx.raw_handle()
         {
@@ -5017,7 +5041,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     shared.max_flat_rows
                 )));
             }
-            if shared.gated.len() != expected_flat * qsa::ATTENTION_WIDTH
+            if shared.gated.len() != expected_flat * model.qsa_attention_width()
                 || shared.selection.len() != expected_flat * SELECTION_STRIDE
                 || shared.scores.len() != expected_flat * expected_max_context / COMPRESS_RATIO
             {
@@ -5051,11 +5075,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             None => package_layers.clone(),
         };
-        if options.final_head && layers.last() != Some(&LAST_LAYER) {
-            return Err(ExecutorError::InvalidPackage(
-                "the final head requires the executed range to end at the last model layer (47)"
-                    .to_owned(),
-            ));
+        if options.final_head && layers.last() != Some(&model.last_layer) {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "the final head requires the executed range to end at the last model layer ({})",
+                model.last_layer
+            )));
         }
         if options.final_head && options.pipeline_payload {
             return Err(ExecutorError::InvalidPackage(
@@ -5068,10 +5092,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .to_owned(),
             ));
         }
-        if options.mtp_head && layers != [MTP_LAYER] {
-            return Err(ExecutorError::InvalidPackage(
-                "mtp_head requires the single MTP layer package (layer 48, docs/mtp.md)".to_owned(),
-            ));
+        if options.mtp_head && layers != [model.mtp_layer] {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "mtp_head requires the single MTP layer package (layer {}, docs/mtp.md)",
+                model.mtp_layer
+            )));
         }
         if options.head_multi && !options.final_head && !options.mtp_head {
             return Err(ExecutorError::InvalidPackage(
@@ -5156,6 +5181,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .collect();
             validate_package(
                 &package,
+                model,
                 &package_layers,
                 ple_layer,
                 &qsa_layers,
@@ -5260,10 +5286,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let shape = dimensions(&descriptor.shape);
                     if descriptor.dtype != DType::Bf16
                         || shape.len() != 2
-                        || shape[1] != HIDDEN_SIZE as u64
+                        || shape[1] != model.hidden_size as u64
                     {
                         return Err(ExecutorError::InvalidPackage(format!(
-                            "{EMBEDDING} must be BF16 [vocab, {HIDDEN_SIZE}]"
+                            "{EMBEDDING} must be BF16 [vocab, {}]",
+                            model.hidden_size
                         )));
                     }
                     Some(host.clone())
@@ -5282,7 +5309,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "the range has a QSA layer; pass the QSA kernel directory".to_owned(),
                 )
             })?;
-            let (manifest, parallel) = read_qsa_manifest(directory)?;
+            let (manifest, parallel) = read_qsa_manifest(directory, model)?;
             Ok((directory, manifest, parallel))
         });
         let parallel = matches!(qsa_manifest, Some(Ok((_, _, true))));
@@ -5797,7 +5824,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .tensor_metadata_with_host(name, options.host_tensors.as_deref())
                         .is_some()
                 })
-                .map(|name| (name.to_owned(), HIDDEN_SIZE, HIDDEN_SIZE))
+                .map(|name| (name.to_owned(), model.hidden_size, model.hidden_size))
                 .collect()
         } else {
             Vec::new()
@@ -5818,7 +5845,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             if options.mtp_head && format == DenseFormat::W4a16 {
                 continue;
             }
-            let weights = int8_projection_plan(&layers, head, families, |name| {
+            let weights = int8_projection_plan(model, &layers, head, families, |name| {
                 !(options.mtp_head && name == "lm_head.weight")
                     && package
                         .tensor_metadata_with_host(name, options.host_tensors.as_deref())
@@ -5833,17 +5860,23 @@ impl<'ctx> Layer0Executor<'ctx> {
             }));
         }
         let hc_w8a16_plan = if options.qwen_hc_cuda.uses_w8a16() {
-            int8_projection_plan(&layers, head, &[Int8ProjectionFamily::Hc], |name| {
-                package
-                    .tensor_metadata_with_host(name, options.host_tensors.as_deref())
-                    .is_some()
-            })
+            int8_projection_plan(
+                model,
+                &layers,
+                head,
+                &[Int8ProjectionFamily::Hc],
+                |name| {
+                    package
+                        .tensor_metadata_with_host(name, options.host_tensors.as_deref())
+                        .is_some()
+                },
+            )
         } else {
             Vec::new()
         };
         let hc_w8a16_bytes = hc_w8a16_resident_bytes(&hc_w8a16_plan);
         let hc_cuda_scratch = if options.qwen_hc_cuda.is_enabled() {
-            hc_cuda::HcCudaBackend::device_bytes_for_max_m(options.qwen_hc_cuda_max_m)
+            hc_cuda::HcCudaBackend::device_bytes_for_model(model, options.qwen_hc_cuda_max_m)
         } else {
             0
         };
@@ -5851,7 +5884,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             && projection_plan
                 .iter()
                 .any(|p| p.replace && p.weight == "lm_head.weight");
-        let deferred_replaced_lm_head_bytes = defer_lm_head.then_some(VOCAB_SIZE * HIDDEN_SIZE * 2);
+        let deferred_replaced_lm_head_bytes =
+            defer_lm_head.then_some(model.vocab_size * model.hidden_size * 2);
         let int8_padded_rows = projection_plan
             .iter()
             .filter(|p| marlin_dense::padded_n(p.n) != p.n)
@@ -5874,21 +5908,22 @@ impl<'ctx> Layer0Executor<'ctx> {
             && marlin::MarlinBackend::peek_dual_w13_global_scale(&marlin_dir);
         let marlin_repack = match options.moe_backend {
             MoeBackend::Marlin => {
-                marlin::REPACK_PEAK_BYTES
+                model.marlin_repack_peak_bytes()
                     + if marlin_dual_global_scale {
-                        layers.len() * marlin::EXPERTS * 4
+                        layers.len() * model.experts * 4
                     } else {
                         0
                     }
             }
             MoeBackend::MarlinHybrid => {
-                layers.len() * marlin::hybrid_layer_extra_bytes(marlin_dual_global_scale)
+                layers.len() * model.marlin_hybrid_layer_extra_bytes(marlin_dual_global_scale)
             }
             MoeBackend::Triton => 0,
         };
         let marlin_scratch = marlin_sms
             .map(|sms| {
-                marlin::MarlinBackend::device_bytes_for(
+                marlin::MarlinBackend::device_bytes_for_model(
+                    model,
                     sms,
                     flat,
                     marlin_max_block,
@@ -5908,14 +5943,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let marlin_dense_repack = if marlin_w8 {
             let gdn_layers = layers.iter().filter(|&&layer| !is_qsa(layer)).count();
-            let mut bytes = gdn_layers * marlin_dense::repacked_bytes(QKVZ_WIDTH, HIDDEN_SIZE);
+            let mut bytes = gdn_layers
+                * marlin_dense::repacked_bytes(model.gdn_qkvz_width(), model.hidden_size);
             if options.mtp_head && options.draft_head == DraftHead::W8a16 {
                 let rows = match &options.draft_vocab {
                     Some(vocab) => vocab.len(),
-                    None => VOCAB_SIZE,
+                    None => model.vocab_size,
                 };
                 if rows == marlin_dense::padded_n(rows) {
-                    bytes += marlin_dense::repacked_bytes(rows, HIDDEN_SIZE);
+                    bytes += marlin_dense::repacked_bytes(rows, model.hidden_size);
                 }
             }
             bytes
@@ -5954,7 +5990,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if projection.replace
                     && projection.format == DenseFormat::W4a16
                     && matches!(
-                        int8_projection_shape(&projection.weight),
+                        int8_projection_shape_for(model, &projection.weight),
                         Some((
                             Int8ProjectionFamily::GdnOut | Int8ProjectionFamily::Qsa,
                             _,
@@ -5982,8 +6018,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     {
                         consider(
                             w8a16_copy_names(&stem),
-                            QKVZ_WIDTH,
-                            HIDDEN_SIZE,
+                            model.gdn_qkvz_width(),
+                            model.hidden_size,
                             DenseFormat::W8a16,
                         );
                     }
@@ -5993,7 +6029,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if projection.replace
                     && projection.format == DenseFormat::W8a16
                     && matches!(
-                        int8_projection_shape(&projection.weight),
+                        int8_projection_shape_for(model, &projection.weight),
                         Some((
                             Int8ProjectionFamily::GdnOut | Int8ProjectionFamily::Qsa,
                             _,
@@ -6015,7 +6051,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let mut max_elems = 0usize;
                 let gdn_layers = layers.iter().filter(|&&layer| !is_qsa(layer)).count();
                 if gdn_layers > 0 {
-                    let elems = marlin_dense::padded_n(QKVZ_WIDTH).saturating_mul(HIDDEN_SIZE);
+                    let elems = marlin_dense::padded_n(model.gdn_qkvz_width())
+                        .saturating_mul(model.hidden_size);
                     if elems <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS {
                         max_elems = max_elems.max(elems);
                     }
@@ -6041,10 +6078,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if options.mtp_head && options.draft_head == DraftHead::W8a16 {
                     let rows = match &options.draft_vocab {
                         Some(vocab) => vocab.len(),
-                        None => VOCAB_SIZE,
+                        None => model.vocab_size,
                     };
                     if rows == marlin_dense::padded_n(rows) {
-                        let elems = rows.saturating_mul(HIDDEN_SIZE);
+                        let elems = rows.saturating_mul(model.hidden_size);
                         if elems <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS {
                             max_elems = max_elems.max(elems);
                         }
@@ -6093,30 +6130,32 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let splitk_partials_elems =
             if !options.qwen_slim_scratch || !options.moe_backend.uses_marlin() {
-                MOE_SPLITS * flat * 10 * HIDDEN_SIZE
+                model.moe_splits() * flat * model.top_k * model.hidden_size
             } else {
                 // Under slim scratch + Marlin MoE, size `moe_splitk_partials` for every remaining
-                // consumer: HC fused-exact norm partials (`flat * HC_STREAMS * 16`), SmallGemm::Triton
-                // split-K partials, and `--gemm-triton-ops gdn` / Triton split-K GDN GEMV.
+                // consumer: HC fused-exact norm partials (`flat * HC_STREAMS * hc_rms_splits`),
+                // SmallGemm::Triton split-K partials, and `--gemm-triton-ops gdn` / Triton split-K GDN GEMV.
                 let mut elems = 1usize;
                 if matches!(options.moe_backend, MoeBackend::MarlinHybrid) {
                     // MarlinHybrid dispatches M=1 through Triton MoE, where a split-K build
-                    // writes `MOE_SPLITS * 1 * 10 * HIDDEN_SIZE` (128,000) FP32 elements.
-                    elems = elems.max(MOE_SPLITS * 10 * HIDDEN_SIZE);
+                    // writes `moe_splits * 1 * top_k * H` FP32 elements.
+                    elems = elems.max(model.moe_splits() * model.top_k * model.hidden_size);
                 }
                 if matches!(
                     options.hc_kernels,
                     HcKernels::FusedExact | HcKernels::FusedElementwise
                 ) {
-                    elems = elems.max(flat * HC_STREAMS * 16);
+                    elems = elems.max(flat * model.hc_streams * model.hc_rms_splits());
                 }
                 if options.small_gemm == SmallGemm::Triton {
-                    elems = elems.max(MOE_SPLITS * MAX_FLAT_ROWS * 10 * HIDDEN_SIZE);
+                    elems = elems.max(
+                        model.moe_splits() * MAX_FLAT_ROWS * model.top_k * model.hidden_size,
+                    );
                 }
                 if matches!(options.gemm, GemmBackend::Triton)
                     || options.gemm_triton_families.contains(&GemmFamily::Gdn)
                 {
-                    elems = elems.max(32 * GEMV_MAX_M as usize * HIDDEN_SIZE);
+                    elems = elems.max(32 * GEMV_MAX_M as usize * model.hidden_size);
                 }
                 elems
             };
@@ -6126,9 +6165,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             vocab.len()
         } else {
-            VOCAB_SIZE
+            model.vocab_size
         };
         let scratch_cfg = ScratchConfig {
+            model,
             layers: layers.len(),
             final_head: head,
             head_vocab_rows,
@@ -6188,11 +6228,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 + if shared_qsa_step.is_some() {
                     0
                 } else {
-                    QsaCaches::step_scratch_bytes(max_context, flat)
+                    QsaCaches::step_scratch_bytes(model, max_context, flat)
                 }
         } else {
             qsa_count
                 * QsaCaches::device_bytes_with_tree(
+                    model,
                     slots,
                     max_context,
                     decode_slot_stride,
@@ -6203,7 +6244,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let draft_head_bytes = if options.mtp_head {
             options
                 .draft_head
-                .device_bytes(options.draft_vocab.as_deref())
+                .device_bytes_for(model, options.draft_vocab.as_deref())
         } else {
             0
         };
@@ -6239,23 +6280,23 @@ impl<'ctx> Layer0Executor<'ctx> {
             + marlin_dense_repack
             + hc_w8a16_bytes
             + if options.shared_int8 {
-                layers.len() * SHARED_INT8_LAYER_BYTES
+                layers.len() * model.shared_int8_layer_bytes()
             } else {
                 0
             }
             + if scratch_cfg.small_gemm_fused {
-                layers.len() * FUSED_MLP_LAYER_BYTES
+                layers.len() * model.fused_mlp_layer_bytes()
             } else {
                 0
             }
             + if options.small_gemm_prepack_b {
                 layers.len()
                     * (if options.qwen_fused_mlp_tc && scratch_cfg.small_gemm_fused {
-                        FUSED_MLP_LAYER_BYTES
+                        model.fused_mlp_layer_bytes()
                     } else {
                         0
                     } + if options.qwen_fused_shared_down {
-                        SHARED_DOWN_LAYER_BYTES
+                        model.hidden_size * model.shared_down_k() * 2
                     } else {
                         0
                     })
@@ -6264,7 +6305,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             + draft_head_bytes
             + if mtp_single_graph_enabled {
-                MtpSingleGraphState::device_bytes(
+                MtpSingleGraphState::device_bytes_for(
+                    model,
                     options
                         .draft_vocab
                         .as_ref()
@@ -6280,7 +6322,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .iter()
                 .any(|(name, _, _)| name.ends_with("input_mix_weight_up.weight"))
         {
-            hc_cuda::HC_CUDA_UP_REPACK_ELEMENTS
+            model.hc_up_repack_elements()
         } else {
             0
         };
@@ -6294,7 +6336,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let resident_weights_bytes = (raw_weights_bytes + projection_added + mtp_fc_resident)
             .saturating_sub(projection_dropped + mtp_fc_replaced_bf16);
         let draft_staging = if w4_draft {
-            DenseFormat::W4a16.packed_bytes(head_vocab_rows, HIDDEN_SIZE)
+            DenseFormat::W4a16.packed_bytes(head_vocab_rows, model.hidden_size)
         } else {
             0
         };
@@ -6335,6 +6377,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             weights: resident_weights_bytes + cache_bytes,
             gdn_state: (layers.len() - qsa_count)
                 * StatePools::device_bytes(
+                    model,
                     slots,
                     decode_slot_stride,
                     recurrent_slot_stride,
@@ -6351,6 +6394,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     0
                 };
                 QsaScratch::device_bytes(
+                    model,
                     max_context,
                     parallel_elements,
                     flat,
@@ -6364,7 +6408,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ple_state: if ple_layers.is_empty() {
                 0
             } else {
-                PleState::device_bytes(slots, decode_slot_stride, flat)
+                PleState::device_bytes(model, slots, decode_slot_stride, flat)
                     + if options.fast_packed_lookahead
                         && embedding.is_some()
                         && !options.fast_gpu_embed_ple_upload
@@ -6388,7 +6432,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     0
                 },
             layer_inputs: if options.layer_inputs {
-                LayerInputs::device_bytes(layers.len(), flat)
+                LayerInputs::device_bytes(model, layers.len(), flat)
             } else {
                 0
             },
@@ -6403,6 +6447,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let slot_pool_bytes = (layers.len() - qsa_count)
             * StatePools::slot_bytes(
+                model,
                 slots,
                 decode_slot_stride,
                 recurrent_slot_stride,
@@ -6419,7 +6464,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             + if ple_layers.is_empty() {
                 0
             } else {
-                PleState::slot_bytes(slots, decode_slot_stride)
+                PleState::slot_bytes(model, slots, decode_slot_stride)
             };
         // Printed before anything allocates, so the cost of a slots/context choice is visible
         // even when the load then fails the memory check.
@@ -6458,6 +6503,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 };
                 let caches = QsaCaches::new(
                     ctx,
+                    model,
                     slots,
                     max_context,
                     decode_slot_stride,
@@ -6472,6 +6518,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 states.push(LayerPools::Gdn(StatePools::new(
                     ctx,
+                    model,
                     slots,
                     decode_slot_stride,
                     recurrent_slot_stride,
@@ -6491,6 +6538,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             Some(QsaScratch::new(
                 ctx,
                 &stream,
+                model,
                 max_context,
                 parallel_elements,
                 flat,
@@ -6527,6 +6575,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .expect("the PLE layer has its embedding tensors");
                 Some(PleState::new(
                     ctx,
+                    model,
                     slots,
                     decode_slot_stride,
                     position,
@@ -6784,7 +6833,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 timing.h2d_upload_seconds += uploaded.as_secs_f64();
             }
             if let Some(ple) = &ple {
-                let mut host = ctx.allocate_pinned::<u16>(PLE_STATE_ELEMENTS)?;
+                let mut host = ctx.allocate_pinned::<u16>(model.ple_state_elements())?;
                 host.as_mut_slice()?.fill(0);
                 stream.copy_from_host_async(&host, &ple.zero)?;
             }
@@ -6821,7 +6870,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .map(|variant| (format!("{}/{}", spec.name, variant.name), variant)),
             );
             for (label, build) in builds {
-                check_constexprs(build)?;
+                check_constexprs(build, model)?;
                 let path = kernels_dir.join(&build.cubin);
                 let (image, digest) = manifest::cubin_image(&path)?;
                 if digest != build.sha256 {
@@ -7011,11 +7060,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("qsa_cuda")
             });
-            let loaded = qsa_cuda::QsaCudaBackend::load_for(
+            let loaded = qsa_cuda::QsaCudaBackend::load_for_with_spec(
                 ctx,
                 &directory,
                 options.qsa_cuda_select,
                 options.qsa_prep_fused_cuda,
+                model,
             )?;
             if options.qsa_scores_fused_hist && !loaded.has_split() {
                 return Err(ExecutorError::Manifest(
@@ -7059,7 +7109,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .unwrap_or_else(|| Path::new("."))
                         .join("qsa_prefill_cuda")
                 });
-                let loaded = qsa_prefill_cuda::QsaPrefillCudaBackend::load(ctx, &directory)?;
+                let loaded =
+                    qsa_prefill_cuda::QsaPrefillCudaBackend::load_with_spec(ctx, &directory, model)?;
                 Some(loaded)
             } else {
                 None
@@ -7172,12 +7223,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("gdn_cuda")
             });
-            let loaded = gdn_cuda::GdnCudaBackend::load(
+            let loaded = gdn_cuda::GdnCudaBackend::load_with_spec(
                 ctx,
                 &directory,
                 options.gdn_decode_fast,
                 options.gdn_prefill_norm_cuda,
                 extended_decode,
+                model,
             )?;
             if options.gdn_linear_conv_window_commit && !loaded.has_conv_window(extended_decode) {
                 return Err(ExecutorError::Manifest(format!(
@@ -7202,10 +7254,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("gdn_chunk_cuda")
             });
-            let loaded = gdn_chunk_cuda::GdnChunkCudaBackend::load(
+            let loaded = gdn_chunk_cuda::GdnChunkCudaBackend::load_with_spec(
                 ctx,
                 &directory,
                 options.gdn_prefill_conv_fused,
+                model,
             )?;
             if options.gdn_prefill_chunk_v4 && !loaded.has_v4() {
                 return Err(ExecutorError::Manifest(format!(
@@ -7253,10 +7306,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_moe_fast")
             });
-            let mut backend = marlin_fast::MarlinFastBackend::load(
+            let mut backend = marlin_fast::MarlinFastBackend::load_with_spec(
                 ctx,
                 &directory,
                 options.marlin_moe_fast_config.as_deref(),
+                model,
             )?;
             if options.qwen_moe_block_size != QwenMoeBlockSize::M8
                 && options
@@ -7393,7 +7447,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("marlin_moe")
             });
-            let backend = marlin::MarlinBackend::load(
+            let backend = marlin::MarlinBackend::load_with_spec(
                 ctx,
                 &stream,
                 &directory,
@@ -7401,6 +7455,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 flat,
                 marlin_max_block,
                 options.qwen_moe_fused_swiglu,
+                model,
             )?;
             if let Some(fast) = &marlin_fast
                 && fast.has_dual_w13_global_scale() != backend.has_dual_w13_global_scale()
@@ -7487,8 +7542,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &mut tensors,
                     &weight_name,
                     &format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_scale"),
-                    QKVZ_WIDTH,
-                    HIDDEN_SIZE,
+                    model.gdn_qkvz_width(),
+                    model.hidden_size,
                 )?;
             }
             // Wave Q3b: quantize and repack selected BF16 dense projections onto Marlin W8A16.
@@ -7663,7 +7718,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("hc_cuda")
             });
-            let loaded = hc_cuda::HcCudaBackend::load(
+            let loaded = hc_cuda::HcCudaBackend::load_with_spec(
                 ctx,
                 &stream,
                 &directory,
@@ -7673,6 +7728,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.qwen_hc_gated_mix_cuda,
                 options.qwen_hc_down_epilogue_cuda,
                 options.qwen_hc_cuda_max_m,
+                model,
             )?;
             if options.qwen_hc_down_epilogue_cuda && !loaded.has_down_epilogue() {
                 return Err(ExecutorError::Manifest(format!(
@@ -7707,7 +7763,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .iter()
                     .any(|(name, _, _)| name.ends_with("input_mix_weight_up.weight"))
             {
-                Some(ctx.allocate::<i8>(hc_cuda::HC_CUDA_UP_REPACK_ELEMENTS)?)
+                Some(ctx.allocate::<i8>(model.hc_up_repack_elements())?)
             } else {
                 None
             };
@@ -7789,7 +7845,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
             for &layer in &layers {
-                quantize_shared_expert(ctx, &stream, &mut tensors, layer)?;
+                quantize_shared_expert(ctx, &stream, &mut tensors, layer, model)?;
             }
         }
         if options.small_gemm == SmallGemm::Triton {
@@ -7805,7 +7861,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             options.qwen_shared_mlp_overlap,
         ) {
             for &layer in &layers {
-                concat_fused_mlp_weight(ctx, &stream, &mut tensors, layer)?;
+                concat_fused_mlp_weight(ctx, &stream, &mut tensors, layer, model)?;
             }
         }
         if options.small_gemm_prepack_b
@@ -7819,13 +7875,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                         Some(TensorBuffer::Bf16(buf)) => buf.share(),
                         _ => return Err(ExecutorError::MissingTensor(src_name)),
                     };
-                    let dst = ctx.allocate::<u16>(FUSED_MLP_N * HIDDEN_SIZE)?;
+                    let dst = ctx.allocate::<u16>(model.fused_mlp_n() * model.hidden_size)?;
                     sg.launch_repack_b(
                         &stream,
                         &src,
                         &dst,
-                        FUSED_MLP_N as u32,
-                        HIDDEN_SIZE as u32,
+                        model.fused_mlp_n() as u32,
+                        model.hidden_size as u32,
                     )?;
                     tensors.insert(
                         fused_mlp_prepacked_weight_name(layer),
@@ -7841,13 +7897,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                         Some(TensorBuffer::Bf16(buf)) => buf.share(),
                         _ => return Err(ExecutorError::MissingTensor(src_name)),
                     };
-                    let dst = ctx.allocate::<u16>(HIDDEN_SIZE * SHARED_DOWN_K)?;
+                    let dst = ctx.allocate::<u16>(model.hidden_size * model.shared_down_k())?;
                     sg.launch_repack_b(
                         &stream,
                         &src,
                         &dst,
-                        HIDDEN_SIZE as u32,
-                        SHARED_DOWN_K as u32,
+                        model.hidden_size as u32,
+                        model.shared_down_k() as u32,
                     )?;
                     tensors.insert(
                         shared_down_prepacked_weight_name(layer),
@@ -7892,11 +7948,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .as_deref()
                 .or_else(|| sibling.exists().then_some(sibling.as_path()))
                 .map(|directory| {
-                    router_cuda::RouterCudaBackend::load(
+                    router_cuda::RouterCudaBackend::load_with_spec(
                         ctx,
                         directory,
                         options.qwen_moe_silu_reduce_v2,
                         options.ple_decode_cuda,
+                        model,
                     )
                 })
                 .transpose()?
@@ -8036,7 +8093,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .unwrap_or_else(|| Path::new("."))
                 .join("router_cuda");
             let directory = options.router_cuda_kernels.as_deref().unwrap_or(&sibling);
-            let router = router_cuda::RouterCudaBackend::load(ctx, directory, false, false)?;
+            let router = router_cuda::RouterCudaBackend::load_with_spec(
+                ctx, directory, false, false, model,
+            )?;
             if !router.has_embed_broadcast_ple_fp8_lut() {
                 return Err(ExecutorError::Manifest(format!(
                     "--fast-packed-lookahead requires `{}` in router_cuda (rebuild router_cuda)",
@@ -8049,7 +8108,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let mut ple = ple;
         let packed_lookahead = if packed_enabled {
-            let len = packed_embed_ple_len(flat, ple.is_some());
+            let len = packed_embed_ple_len_for(model, flat, ple.is_some());
             Some(Box::new(RefCell::new(PackedLookahead {
                 buffers: [ctx.allocate_pinned(len)?, ctx.allocate_pinned(len)?],
                 generations: [0; 2],
@@ -8126,14 +8185,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let topk_cuda = if options.fast_draft_sampling && head {
             if let Some(directory) = &options.topk_cuda_kernels {
-                Some(topk_cuda::TopkCudaBackend::load(ctx, directory)?)
+                Some(topk_cuda::TopkCudaBackend::load_with_spec(
+                    ctx, directory, model,
+                )?)
             } else {
                 let sibling = kernels_dir
                     .parent()
                     .unwrap_or_else(|| Path::new("."))
                     .join("topk_cuda");
                 if sibling.join("manifest.json").exists() {
-                    Some(topk_cuda::TopkCudaBackend::load(ctx, &sibling)?)
+                    Some(topk_cuda::TopkCudaBackend::load_with_spec(
+                        ctx, &sibling, model,
+                    )?)
                 } else {
                     None
                 }
@@ -8232,6 +8295,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             Some(MtpSingleGraphState::load(
                 ctx,
                 &stream,
+                model,
                 host,
                 vocab,
                 options.mtp_batch_fast,
@@ -8248,16 +8312,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             .and_then(|host| host.tensor_ref(EMBEDDING));
         let ple_pool = if options.fast_ple_stage && (ple.is_some() || embed_ref.is_some()) {
             let ple_host = ple.as_ref().map(|state| Arc::clone(&state.host));
-            let embed_host = embedding
-                .as_ref()
-                .zip(embed_ref)
-                .map(|(host, tensor)| EmbedHostRef::new(Arc::clone(host), tensor, HIDDEN_SIZE * 2));
+            let embed_host = embedding.as_ref().zip(embed_ref).map(|(host, tensor)| {
+                EmbedHostRef::new(Arc::clone(host), tensor, model.hidden_size * 2)
+            });
             Some(Arc::new(PleGatherPool::new(ple_host, embed_host)))
         } else {
             None
         };
         let mut scratch = Scratch::new(ctx, scratch_cfg)?;
-        let mut staging = Staging::new(ctx, flat, decode_slot_stride)?;
+        let mut staging = Staging::new(ctx, model, flat, decode_slot_stride)?;
         if options.fast_pipeline_stage {
             // Initialize constant `ones` and default all-zero `has_pending` once on device.
             staging.ones.as_mut_slice()?.fill(1);
@@ -8301,6 +8364,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     options.qwen_shared_mlp_overlap,
                 );
                 let non_vocab_nk = startup_cublaslt_non_vocab_shapes(
+                    model,
                     !layers.is_empty(),
                     has_gdn,
                     qsa.is_some(),
@@ -8320,6 +8384,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 for &(n, k) in &non_vocab_nk {
                     for &m in &startup_m {
                         if startup_cublaslt_shape_active(
+                            model,
                             m,
                             n,
                             k,
@@ -8382,17 +8447,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .contains(&GemmFamily::FinalHead)
                     && !(options.replaces_target_head() && options.draft_head != DraftHead::Bf16)
                     && let Some(TensorBuffer::Bf16(lm_head_weight)) = tensors.get("lm_head.weight")
-                    && lm_head_weight.len() >= VOCAB_SIZE * HIDDEN_SIZE
+                    && lm_head_weight.len() >= model.vocab_size * model.hidden_size
                 {
                     let mut attempted_vocab = false;
                     let vocab_result = (|| -> Result<(), ExecutorError> {
-                        let (n, k) = (VOCAB_SIZE as u32, HIDDEN_SIZE as u32);
+                        let (n, k) = (model.vocab_size as u32, model.hidden_size as u32);
                         for &m in &CUBLASLT_STARTUP_LM_HEAD_M {
                             if blas_handle.has_plan(m, n, k) {
                                 continue;
                             }
-                            if scratch.head_sample.len() < (m as usize) * HIDDEN_SIZE
-                                || scratch.head_logits.len() < (m as usize) * VOCAB_SIZE
+                            if scratch.head_sample.len() < (m as usize) * model.hidden_size
+                                || scratch.head_logits.len() < (m as usize) * model.vocab_size
                             {
                                 continue;
                             }
@@ -8526,8 +8591,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mtp_embed_dma = if scratch_cfg.mtp_embed_staging {
             Some(MtpEmbedAsyncDma {
                 stream: ctx.stream()?,
-                pinned: RefCell::new(ctx.allocate_pinned(flat * HIDDEN_SIZE)?),
-                tail_pinned: RefCell::new(ctx.allocate_pinned(MAX_REQUESTS * HIDDEN_SIZE)?),
+                pinned: RefCell::new(ctx.allocate_pinned(flat * model.hidden_size)?),
+                tail_pinned: RefCell::new(ctx.allocate_pinned(MAX_REQUESTS * model.hidden_size)?),
                 pending_event: RefCell::new(None),
             })
         } else {
@@ -8535,6 +8600,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         Ok((
             Self {
+                model,
                 context: ctx,
                 stream,
                 moe_aux,
@@ -8682,7 +8748,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 embedding,
                 embed_ref,
                 layer_inputs: if options.layer_inputs {
-                    Some(LayerInputs::new(ctx, layers_len, flat)?)
+                    Some(LayerInputs::new(ctx, model, layers_len, flat)?)
                 } else {
                     None
                 },
@@ -8694,7 +8760,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 c1_shared_recurrent_base,
                 staging,
                 generation_payload: if options.pipeline_payload {
-                    Some(ctx.allocate_pinned(flat * HC_WIDTH)?)
+                    Some(ctx.allocate_pinned(flat * model.hc_width())?)
                 } else {
                     None
                 },
@@ -8704,12 +8770,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     None
                 },
                 generation_multi: if head && (options.head_multi || options.mtp_head) {
-                    Some(ctx.allocate_pinned(flat * HC_WIDTH)?)
+                    Some(ctx.allocate_pinned(flat * model.hc_width())?)
                 } else {
                     None
                 },
                 generation_logits: if head && options.head_margins {
-                    Some(ctx.allocate_pinned(flat * VOCAB_SIZE)?)
+                    Some(ctx.allocate_pinned(flat * model.vocab_size)?)
                 } else {
                     None
                 },
@@ -8717,7 +8783,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 presence_topk: None,
                 batch_presence_topk: None,
                 topk_check_logits: if options.head_topk_check {
-                    Some(ctx.allocate_pinned(VOCAB_SIZE)?)
+                    Some(ctx.allocate_pinned(model.vocab_size)?)
                 } else {
                     None
                 },
@@ -8761,6 +8827,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             },
             timing,
         ))
+    }
+
+    /// Model architectural geometry auto-detected from the loaded package.
+    pub fn model_spec(&self) -> QwenModelSpec {
+        self.model
     }
 
     /// Executed layer indices, in order.
@@ -8902,13 +8973,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         let Some(TensorBuffer::Bf16(buffer)) = self.tensors.get("lm_head.weight") else {
             return Err(ExecutorError::MissingTensor("lm_head.weight".to_owned()));
         };
-        if self.initialize_states && buffer.len() != VOCAB_SIZE * HIDDEN_SIZE {
+        let expected_elems = self.model.vocab_size * self.model.hidden_size;
+        if self.initialize_states && buffer.len() != expected_elems {
             return Err(ExecutorError::InvalidPackage(
                 "lm_head has the wrong element count".to_owned(),
             ));
         }
-        let columns = if self.initialize_states || buffer.len() == VOCAB_SIZE * HIDDEN_SIZE {
-            HIDDEN_SIZE
+        let columns = if self.initialize_states || buffer.len() == expected_elems {
+            self.model.hidden_size
         } else {
             buffer.len()
         };
@@ -8924,13 +8996,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         let Some(TensorBuffer::Bf16(buffer)) = self.tensors.get("lm_head.weight") else {
             return Err(ExecutorError::MissingTensor("lm_head.weight".to_owned()));
         };
-        if self.initialize_states && buffer.len() != VOCAB_SIZE * HIDDEN_SIZE {
+        let expected_elems = self.model.vocab_size * self.model.hidden_size;
+        if self.initialize_states && buffer.len() != expected_elems {
             return Err(ExecutorError::InvalidPackage(
                 "lm_head has the wrong element count".to_owned(),
             ));
         }
-        let columns = if self.initialize_states || buffer.len() == VOCAB_SIZE * HIDDEN_SIZE {
-            HIDDEN_SIZE
+        let columns = if self.initialize_states || buffer.len() == expected_elems {
+            self.model.hidden_size
         } else {
             buffer.len()
         };
@@ -8947,7 +9020,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return vocab.len();
         }
-        VOCAB_SIZE
+        self.model.vocab_size
     }
 
     /// Installs a shared `lm_head.weight` from another executor on this
@@ -8970,7 +9043,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         // Strict loads (production) enforce the real head size; non-strict
         // mock loads carry dummy 1-element tensors throughout.
-        if self.initialize_states && shared.buffer.len() != VOCAB_SIZE * HIDDEN_SIZE {
+        if self.initialize_states
+            && shared.buffer.len() != self.model.vocab_size * self.model.hidden_size
+        {
             return Err(ExecutorError::InvalidPackage(
                 "shared lm_head has the wrong element count".to_owned(),
             ));
@@ -8992,7 +9067,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !self.mtp_head
             || self.draft_head != DraftHead::W4a16
             || self.tensors.contains_key("lm_head.sm80_w4a16_q.marlin")
-            || source.buffer.len() != VOCAB_SIZE * HIDDEN_SIZE
+            || source.buffer.len() != self.model.vocab_size * self.model.hidden_size
         {
             return Err(ExecutorError::InvalidPackage(
                 "W4A16 draft head needs the full BF16 donor and an empty W4A16 drafter".into(),
@@ -9017,7 +9092,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             &source.buffer,
             ids.as_ref(),
             rows,
-            HIDDEN_SIZE,
+            self.model.hidden_size,
         )?;
         self.tensors
             .insert("lm_head.sm80_w4a16_q.marlin".into(), TensorBuffer::U8(q));
@@ -9052,7 +9127,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let rows = self.head_vocab_rows();
         if self.initialize_states
-            && (head.quantized.len() != rows * HIDDEN_SIZE
+            && (head.quantized.len() != rows * self.model.hidden_size
                 || head.scales.len() != rows
                 || head.rows != rows
                 || head.id_map.as_ref().is_some_and(|map| map.len() != rows))
@@ -9108,7 +9183,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "lm_head.sm80_w8a16_q",
                 "lm_head.sm80_w8a16_scale",
                 rows,
-                HIDDEN_SIZE,
+                self.model.hidden_size,
             )?;
         }
         Ok(())
@@ -9256,7 +9331,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if let Some((_, table)) = self.embedding.as_ref().and_then(|host| host.get(EMBEDDING)) {
             for &id in token_ids {
-                prefetch_embedding_row(table, id);
+                prefetch_embedding_row(table, id, self.model.hidden_size);
             }
         }
         Ok(())
@@ -9285,11 +9360,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         expected: &[i32],
         top_k: usize,
     ) -> Result<Vec<f32>, ExecutorError> {
+        let experts = self.model.experts;
         let tokens = actual.snapshots.len();
-        if actual.router_logits.len() == tokens * 512 {
+        if actual.router_logits.len() == tokens * experts {
             return Ok(actual.router_logits.clone());
         }
-        let mut rows = vec![0.0; tokens * 512];
+        let mut rows = vec![0.0; tokens * experts];
         if actual.router_indices.len() != expected.len()
             || actual.router_indices.len() != tokens * top_k
         {
@@ -9315,10 +9391,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             let row = read_range(
                 &self.stream,
                 &self.scratch.router_logits[position],
-                compact * 512,
-                512,
+                compact * experts,
+                experts,
             )?;
-            for (target, value) in rows[token * 512..(token + 1) * 512].iter_mut().zip(row) {
+            for (target, value) in rows[token * experts..(token + 1) * experts]
+                .iter_mut()
+                .zip(row)
+            {
                 *target = e1::bf16_to_f32(value);
             }
         }
@@ -9330,16 +9409,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.embedding.is_some()
     }
 
-    /// The HC streams `[tokens, 4, 2560]` the executor stages for `ids`, when it can embed.
+    /// The HC streams `[tokens, 4, H]` the executor stages for `ids`, when it can embed.
     pub fn embed(&self, ids: &[i64]) -> Option<Vec<u16>> {
         let (descriptor, table) = self.embedding.as_ref()?.get(EMBEDDING)?;
         let vocab = descriptor.shape[0].get() as i64;
         if ids.iter().any(|id| !(0..vocab).contains(id)) {
             return None;
         }
-        let mut streams = vec![0; ids.len() * HC_WIDTH];
-        for (&id, target) in ids.iter().zip(streams.as_chunks_mut::<HC_WIDTH>().0) {
-            embed_token(table, id, target);
+        let hc_w = self.model.hc_width();
+        let mut streams = vec![0; ids.len() * hc_w];
+        for (&id, target) in ids.iter().zip(streams.chunks_exact_mut(hc_w)) {
+            embed_token(table, id, self.model.hidden_size, target);
         }
         Some(streams)
     }
@@ -9381,12 +9461,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 queued_reset = true;
             }
             if let Some(ple) = &self.ple {
+                let ple_elems = self.model.ple_state_elements();
                 self.stream.copy_device_range(
                     &ple.zero,
                     0,
                     &ple.state,
-                    (index + 1) * PLE_STATE_ELEMENTS,
-                    PLE_STATE_ELEMENTS,
+                    (index + 1) * ple_elems,
+                    ple_elems,
                 )?;
                 queued_reset = true;
             }
@@ -9480,32 +9561,33 @@ impl<'ctx> Layer0Executor<'ctx> {
             .position(|slot| slot.is_free())
             .ok_or(ExecutorError::SlotExhausted)?;
         let stream = &self.stream;
+        let conv_len = self.model.gdn_conv_dim() * 7;
+        let rec_elems = self.model.gdn_recurrent_elements();
         for pool in &self.states {
             match pool {
                 LayerPools::Gdn(pool) => {
-                    let len = CONV_DIM * 7;
                     stream.copy_device_range(
                         &pool.conv,
-                        (from + 1) * len,
+                        (from + 1) * conv_len,
                         &pool.conv,
-                        (index + 1) * len,
-                        len,
+                        (index + 1) * conv_len,
+                        conv_len,
                     )?;
-                    let src_row = self.physical_recurrent_row(from, from_recurrent_index)
-                        * RECURRENT_STATE_ELEMENTS;
+                    let src_row =
+                        self.physical_recurrent_row(from, from_recurrent_index) * rec_elems;
                     let dst_recurrent_index = if from_recurrent_index >= MAX_TOKENS {
                         0
                     } else {
                         from_recurrent_index
                     };
-                    let dst_row = (1 + index * self.recurrent_slot_stride + dst_recurrent_index)
-                        * RECURRENT_STATE_ELEMENTS;
+                    let dst_row =
+                        (1 + index * self.recurrent_slot_stride + dst_recurrent_index) * rec_elems;
                     stream.copy_device_range(
                         &pool.recurrent,
                         src_row,
                         &pool.recurrent,
                         dst_row,
-                        RECURRENT_STATE_ELEMENTS,
+                        rec_elems,
                     )?;
                 }
                 LayerPools::Qsa(caches) => {
@@ -9536,12 +9618,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         if let Some(ple) = &self.ple {
+            let ple_elems = self.model.ple_state_elements();
             stream.copy_device_range(
                 &ple.state,
-                (from + 1) * PLE_STATE_ELEMENTS,
+                (from + 1) * ple_elems,
                 &ple.state,
-                (index + 1) * PLE_STATE_ELEMENTS,
-                PLE_STATE_ELEMENTS,
+                (index + 1) * ple_elems,
+                ple_elems,
             )?;
         }
         let dst = &mut self.slots[index];
@@ -9615,6 +9698,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         if self.slots[index].is_pending() {
             return Err(ExecutorError::StepPending);
         }
+        let conv_hist_elems = self.model.gdn_conv_history_elements();
+        let rec_elems = self.model.gdn_recurrent_elements();
         if initial.layers.len() != self.layers.len()
             || self
                 .states
@@ -9622,8 +9707,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .zip(&initial.layers)
                 .any(|(pool, layer)| {
                     pool.gdn().is_some()
-                        && (layer.conv_history_bf16.len() != CONV_HISTORY_ELEMENTS
-                            || layer.recurrent_f32.len() != RECURRENT_STATE_ELEMENTS)
+                        && (layer.conv_history_bf16.len() != conv_hist_elems
+                            || layer.recurrent_f32.len() != rec_elems)
                 })
         {
             return Err(ExecutorError::InvalidBatch(
@@ -9697,16 +9782,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let mut ngram_context = self.slots[index].ngram_context;
         if let Some(ple) = &self.ple {
+            let ple_elems = self.model.ple_state_elements();
             if initial.ngram_context.len() != 2
-                || !(initial.ple_conv_bf16.is_empty()
-                    || initial.ple_conv_bf16.len() == PLE_STATE_ELEMENTS)
+                || !(initial.ple_conv_bf16.is_empty() || initial.ple_conv_bf16.len() == ple_elems)
             {
-                return Err(ExecutorError::InvalidBatch(
-                    "initial PLE state needs 2 context tokens and a [10240,9] history".to_owned(),
-                ));
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "initial PLE state needs 2 context tokens and a [{},{PLE_STATE_LEN}] history",
+                    self.model.hc_width()
+                )));
             }
             ngram_context.copy_from_slice(&initial.ngram_context);
-            let mut history = self.stream.allocate_pinned::<u16>(PLE_STATE_ELEMENTS)?;
+            let mut history = self.stream.allocate_pinned::<u16>(ple_elems)?;
             history.as_mut_slice()?.fill(0);
             if !initial.ple_conv_bf16.is_empty() {
                 history
@@ -9716,31 +9802,30 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.stream.copy_from_host_range(
                 &history,
                 &ple.state,
-                (index + 1) * PLE_STATE_ELEMENTS,
+                (index + 1) * ple_elems,
             )?;
         }
+        let conv_dim = self.model.gdn_conv_dim();
         for (pool, layer) in self.states.iter().zip(&initial.layers) {
             let Some(pool) = pool.gdn() else {
                 continue;
             };
-            let mut conv = self.stream.allocate_pinned::<u16>(CONV_DIM * 7)?;
+            let mut conv = self.stream.allocate_pinned::<u16>(conv_dim * 7)?;
             conv.as_mut_slice()?.fill(0);
-            for channel in 0..CONV_DIM {
+            for channel in 0..conv_dim {
                 conv.as_mut_slice()?[channel * 7..channel * 7 + 3]
                     .copy_from_slice(&layer.conv_history_bf16[channel * 3..(channel + 1) * 3]);
             }
-            let mut recurrent = self
-                .stream
-                .allocate_pinned::<f32>(RECURRENT_STATE_ELEMENTS)?;
+            let mut recurrent = self.stream.allocate_pinned::<f32>(rec_elems)?;
             recurrent
                 .as_mut_slice()?
                 .copy_from_slice(&layer.recurrent_f32);
             self.stream
-                .copy_from_host_range(&conv, &pool.conv, (index + 1) * CONV_DIM * 7)?;
+                .copy_from_host_range(&conv, &pool.conv, (index + 1) * conv_dim * 7)?;
             self.stream.copy_from_host_range(
                 &recurrent,
                 &pool.recurrent,
-                (1 + index * self.recurrent_slot_stride) * RECURRENT_STATE_ELEMENTS,
+                (1 + index * self.recurrent_slot_stride) * rec_elems,
             )?;
         }
         self.slots[index].recurrent_index = 0;
@@ -10079,7 +10164,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 return Err(error);
             }
             self.slots[index].uses_c1_shared_recurrent =
-                has_c1_shared && decode.token_count() > MAX_TOKENS;
+                has_c1_shared && decode.token_count_for(self.model) > MAX_TOKENS;
         }
         let mut step_launched = false;
         let outcome = self.step_inner(batch, &mut step_launched).and_then(|()| {
@@ -10219,11 +10304,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "invalid device multi row handle for host fallback".to_owned(),
             ));
         }
+        let hc_w = self.model.hc_width();
         read_range(
             &self.stream,
             &self.scratch.streams_a,
-            rows.first_row * HC_WIDTH,
-            HC_WIDTH,
+            rows.first_row * hc_w,
+            hc_w,
         )
     }
 
@@ -10293,11 +10379,11 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     fn resolve_generation_step_kind(&self, batch: &[DecodeRequest], kind: StepKind) -> StepKind {
         if batch.len() == 1
-            && (batch[0].token_count() > self.max_decode_tokens
+            && (batch[0].token_count_for(self.model) > self.max_decode_tokens
                 || (self.has_gdn
                     && self.c1_shared_recurrent_base.is_some()
                     && kind == StepKind::GenerationPrompt
-                    && batch[0].token_count() > MAX_TOKENS))
+                    && batch[0].token_count_for(self.model) > MAX_TOKENS))
         {
             StepKind::GenerationPrefill
         } else {
@@ -10339,16 +10425,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         if recurrent_index < MAX_TOKENS {
             return Ok(());
         }
-        let src = (shared_base + (recurrent_index - MAX_TOKENS)) * RECURRENT_STATE_ELEMENTS;
-        let dst = (1 + slot_index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS;
+        let rec_elems = self.model.gdn_recurrent_elements();
+        let src = (shared_base + (recurrent_index - MAX_TOKENS)) * rec_elems;
+        let dst = (1 + slot_index * MAX_TOKENS) * rec_elems;
         for pool in self.states.iter().filter_map(LayerPools::gdn) {
-            self.stream.copy_device_range(
-                &pool.recurrent,
-                src,
-                &pool.recurrent,
-                dst,
-                RECURRENT_STATE_ELEMENTS,
-            )?;
+            self.stream
+                .copy_device_range(&pool.recurrent, src, &pool.recurrent, dst, rec_elems)?;
         }
         self.slots[slot_index].recurrent_index = 0;
         Ok(())
@@ -10363,7 +10445,9 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         if self.step_kind.get().is_prefill()
             || self.c1_shared_recurrent_base.is_none()
-            || !batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)
+            || !batch
+                .iter()
+                .any(|decode| decode.token_count_for(self.model) > MAX_TOKENS)
         {
             return Ok(());
         }
@@ -10426,7 +10510,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         else {
             return Ok(None);
         };
-        let vocab = (table.len() / (HIDDEN_SIZE * 2)) as i64;
+        let h = self.model.hidden_size;
+        let vocab = (table.len() / (h * 2)) as i64;
         if token_ids.iter().any(|&id| !(0..vocab).contains(&id)) {
             return Ok(None);
         }
@@ -10474,8 +10559,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .hash
                     .ids_into(token_ids, &expected_ngram_context, ple_ids);
             }
-            let len = packed_embed_ple_len(token_ids.len(), self.ple.is_some());
-            let (embed, raw_ple) = packed_embed_ple_slices(
+            let len = packed_embed_ple_len_for(self.model, token_ids.len(), self.ple.is_some());
+            let (embed, raw_ple) = packed_embed_ple_slices_for(
+                self.model,
                 &mut buffers[buffer_slot].as_mut_slice()?[..len],
                 token_ids.len(),
             );
@@ -10483,7 +10569,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 pool.stage_embed_1x_and_ple_raw_fp8_parallel(
                     token_ids,
                     table,
-                    HIDDEN_SIZE,
+                    h,
                     embed,
                     self.ple
                         .as_ref()
@@ -10492,8 +10578,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )
                 .map_err(ExecutorError::Ple)?;
             } else {
-                for (&id, row) in token_ids.iter().zip(embed.chunks_exact_mut(HIDDEN_SIZE)) {
-                    crate::ple::embed_token_row(table, id, HIDDEN_SIZE, row);
+                for (&id, row) in token_ids.iter().zip(embed.chunks_exact_mut(h)) {
+                    crate::ple::embed_token_row(table, id, h, row);
                 }
                 if let Some(ple) = &self.ple {
                     ple.host
@@ -10523,14 +10609,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if !fast_ple {
             for &id in token_ids {
-                prefetch_embedding_row(table, id);
+                prefetch_embedding_row(table, id, h);
             }
         }
-        let mut embed_bf16 = vec![0u16; token_ids.len() * HIDDEN_SIZE];
+        let mut embed_bf16 = vec![0u16; token_ids.len() * h];
         let mut ple_bf16 = self
             .ple
             .as_ref()
-            .map(|_| vec![0u16; token_ids.len() * PLE_EMBED]);
+            .map(|_| vec![0u16; token_ids.len() * self.model.ple_embed]);
         if fast_ple && let Some(pool) = self.ple_pool.as_ref() {
             let ple_arg = self
                 .ple
@@ -10540,7 +10626,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             pool.stage_embed_and_ple_parallel(
                 token_ids,
                 table,
-                HIDDEN_SIZE,
+                h,
                 1,
                 &mut embed_bf16,
                 ple_arg,
@@ -10548,11 +10634,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             )
             .map_err(ExecutorError::Ple)?;
         } else {
-            for (&id, dst) in token_ids
-                .iter()
-                .zip(embed_bf16.chunks_exact_mut(HIDDEN_SIZE))
-            {
-                crate::ple::embed_token_row(table, id, HIDDEN_SIZE, dst);
+            for (&id, dst) in token_ids.iter().zip(embed_bf16.chunks_exact_mut(h)) {
+                crate::ple::embed_token_row(table, id, h, dst);
             }
             if let (Some(ple), Some(ple_out)) = (&self.ple, ple_bf16.as_deref_mut()) {
                 if let Some(pool) = self.ple_pool.as_ref() {
@@ -10830,7 +10913,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         let has_extra_post_launch = extra_post_launch.is_some();
         let batched = batch.len() > 1;
         let all_argmax_rows = self.generation_multi.is_some() || batched;
-        let total_rows = batch.iter().map(DecodeRequest::token_count).sum::<usize>();
+        let total_rows = batch
+            .iter()
+            .map(|decode| decode.token_count_for(self.model))
+            .sum::<usize>();
         let batch_head_compacted =
             batched && self.head_last_row_only_active(batch.len() as u32, total_rows as u32);
         let argmax_len = if batch_head_compacted {
@@ -10851,7 +10937,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     } else {
                         let decode = &batch[0];
                         exec.scratch.output_compact[decode.request.slot_index()]
-                            [decode.token_count() - 1]
+                            [decode.token_count_for(exec.model) - 1]
                     };
                     if let Some(host) = &exec.generation_argmax {
                         exec.stream.copy_to_host_range_len_async(
@@ -10886,22 +10972,23 @@ impl<'ctx> Layer0Executor<'ctx> {
                             }
                         }
                     }
+                    let hc_w = exec.model.hc_width();
                     if download_payload && let Some(host) = &exec.generation_payload {
                         let first = exec.scratch.output_compact[batch[0].request.slot_index()][0];
                         exec.stream.copy_to_host_range_len_async(
                             &exec.scratch.streams_a,
-                            first * HC_WIDTH,
+                            first * hc_w,
                             host,
-                            total_rows * HC_WIDTH,
+                            total_rows * hc_w,
                         )?;
                     }
                     if download_multi && let Some(multi) = &exec.generation_multi {
                         let first = exec.scratch.output_compact[batch[0].request.slot_index()][0];
                         exec.stream.copy_to_host_range_len_async(
                             &exec.scratch.streams_a,
-                            first * HC_WIDTH,
+                            first * hc_w,
                             multi,
-                            total_rows * HC_WIDTH,
+                            total_rows * hc_w,
                         )?;
                     }
                 }
@@ -10932,7 +11019,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.output_compact[batch[0].request.slot_index()][0]
             } else {
                 let decode = &batch[0];
-                self.scratch.output_compact[decode.request.slot_index()][decode.token_count() - 1]
+                self.scratch.output_compact[decode.request.slot_index()]
+                    [decode.token_count_for(self.model) - 1]
             };
         }
         let mut argmax_download_seconds = 0.0;
@@ -10977,6 +11065,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             !batched || self.scratch.output_compact[batch[0].request.slot_index()][0] == 0,
             "folded downloads assume compact rows start at 0"
         );
+        let hc_w = self.model.hc_width();
         if !fast_d2h
             && batched
             && download_payload
@@ -10986,9 +11075,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             let first = self.scratch.output_compact[batch[0].request.slot_index()][0];
             self.stream.copy_to_host_range_len(
                 &self.scratch.streams_a,
-                first * HC_WIDTH,
+                first * hc_w,
                 host,
-                total_rows * HC_WIDTH,
+                total_rows * hc_w,
             )?;
             payload_download_seconds = download_started.elapsed().as_secs_f64();
         }
@@ -11002,9 +11091,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             let first = self.scratch.output_compact[batch[0].request.slot_index()][0];
             self.stream.copy_to_host_range_len(
                 &self.scratch.streams_a,
-                first * HC_WIDTH,
+                first * hc_w,
                 multi,
-                total_rows * HC_WIDTH,
+                total_rows * hc_w,
             )?;
             multi_download_seconds = download_started.elapsed().as_secs_f64();
         }
@@ -11017,23 +11106,23 @@ impl<'ctx> Layer0Executor<'ctx> {
             if batch_head_compacted {
                 self.scratch.output_compacted_row[slot] = req_idx;
             }
-            let token_count = decode.token_count();
+            let token_count = decode.token_count_for(self.model);
             let mut payload_bf16 = Vec::new();
             if download_payload && let Some(host) = &self.generation_payload {
                 let first = self.scratch.output_compact[slot][0];
-                let len = token_count * HC_WIDTH;
+                let len = token_count * hc_w;
                 if !fast_d2h && !batched {
                     let download_started = Instant::now();
                     self.stream.copy_to_host_range_len(
                         &self.scratch.streams_a,
-                        first * HC_WIDTH,
+                        first * hc_w,
                         host,
                         len,
                     )?;
                     payload_download_seconds += download_started.elapsed().as_secs_f64();
                 }
                 payload_bf16
-                    .extend_from_slice(&host.as_slice()?[first * HC_WIDTH..first * HC_WIDTH + len]);
+                    .extend_from_slice(&host.as_slice()?[first * hc_w..first * hc_w + len]);
             }
             // MTP (docs/mtp.md): every row's argmax verifies drafts, and the
             // pre-mixer multi rows in streams_a feed the drafter.
@@ -11048,12 +11137,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     argmax.extend_from_slice(
                         &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
                     );
-                    let len = token_count * HC_WIDTH;
+                    let len = token_count * hc_w;
                     if !fast_d2h && download_multi && !batched {
                         let download_started = Instant::now();
                         self.stream.copy_to_host_range_len(
                             &self.scratch.streams_a,
-                            first * HC_WIDTH,
+                            first * hc_w,
                             multi,
                             len,
                         )?;
@@ -11061,7 +11150,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     }
                     if download_multi {
                         multi_bf16.extend_from_slice(
-                            &multi.as_slice()?[first * HC_WIDTH..first * HC_WIDTH + len],
+                            &multi.as_slice()?[first * hc_w..first * hc_w + len],
                         );
                     }
                 }
@@ -11262,16 +11351,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "peer payload staging needs a pipeline_payload source and 1..={limit} tokens"
             )));
         }
+        let hc_w = self.model.hc_width();
         let slot = source_request.slot_index();
         let first = source.scratch.output_compact[slot][0];
         let start = timed.then(|| self.stream.record_event()).transpose()?;
         self.stream.copy_peer_range(
             &source.scratch.streams_a,
             source.context,
-            first * HC_WIDTH,
+            first * hc_w,
             &self.scratch.inputs,
             0,
-            tokens * HC_WIDTH,
+            tokens * hc_w,
         )?;
         let events = match start {
             Some(start) => Some(PeerCopyEvents {
@@ -11310,7 +11400,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                  1..={limit} flattened rows in nonempty requests"
             )));
         }
-        if total * HC_WIDTH > self.scratch.inputs.len() {
+        let hc_w = self.model.hc_width();
+        if total * hc_w > self.scratch.inputs.len() {
             return Err(ExecutorError::InvalidBatch(
                 "batched peer payload destination exceeds the inputs buffer".into(),
             ));
@@ -11319,7 +11410,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // rejected batch leaves the destination stream untouched.
         for (source_request, tokens) in rows {
             let first = source.scratch.output_compact[source_request.slot_index()][0];
-            if (first + tokens) * HC_WIDTH > source.scratch.streams_a.len() {
+            if (first + tokens) * hc_w > source.scratch.streams_a.len() {
                 return Err(ExecutorError::InvalidBatch(
                     "batched peer payload source range exceeds the payload buffer".into(),
                 ));
@@ -11332,10 +11423,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.stream.copy_peer_range(
                 &source.scratch.streams_a,
                 source.context,
-                first * HC_WIDTH,
+                first * hc_w,
                 &self.scratch.inputs,
-                destination * HC_WIDTH,
-                tokens * HC_WIDTH,
+                destination * hc_w,
+                tokens * hc_w,
             )?;
             destination += tokens;
         }
@@ -11360,14 +11451,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "peer payload staging needs a pipeline_payload source and 1..={limit} tokens"
             )));
         }
+        let hc_w = self.model.hc_width();
         let first = self.scratch.output_compact[source_request.slot_index()][0];
-        if (first + tokens) * HC_WIDTH > self.scratch.streams_a.len() {
+        if (first + tokens) * hc_w > self.scratch.streams_a.len() {
             return Err(ExecutorError::InvalidBatch(
                 "peer payload source range exceeds the payload buffer".into(),
             ));
         }
         let byte_offset = first
-            .checked_mul(HC_WIDTH * 2)
+            .checked_mul(hc_w * 2)
             .ok_or_else(|| ExecutorError::InvalidBatch("peer payload offset overflow".into()))?;
         let source = self
             .scratch
@@ -11445,10 +11537,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "--pp-prefill-lossless-pack requires router_cuda backend".to_owned(),
             )
         })?;
-        let num_blocks = router_cuda::bf16_pp_num_blocks(total_rows, HC_WIDTH);
-        let raw_bytes = total_rows * HC_WIDTH * 2;
+        let hc_w = self.model.hc_width();
+        let num_blocks = router_cuda::bf16_pp_num_blocks(total_rows, hc_w);
+        let raw_bytes = total_rows * hc_w * 2;
         let data_base = router_cuda::bf16_pp_data_base_offset(num_blocks);
-        let required = router_cuda::bf16_pp_max_packed_bytes(total_rows, HC_WIDTH);
+        let required = router_cuda::bf16_pp_max_packed_bytes(total_rows, hc_w);
         if required > packed_send.len() {
             return Err(ExecutorError::InvalidBatch(
                 "peer_packed_send destination exceeds allocated packed buffer".into(),
@@ -11491,7 +11584,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "peer_staging buffer is not allocated".into(),
             ));
         };
-        if total_rows == 0 || total_rows * HC_WIDTH > peer_staging.len() {
+        if total_rows == 0 || total_rows * self.model.hc_width() > peer_staging.len() {
             return Err(ExecutorError::InvalidBatch(
                 "peer_staging lossless pack range exceeds staging buffer".into(),
             ));
@@ -11529,18 +11622,19 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             total_rows += tokens;
         }
+        let hc_w = self.model.hc_width();
         if !contiguous {
             // Non-contiguous multi-request layout without double-buffer staging: mark incompressible
             // so `peer_packed_payload_handle` falls back cleanly to per-request raw copies.
             if let Some(meta_host_cell) = &self.peer_packed_meta_host {
                 let mut meta_host = meta_host_cell.borrow_mut();
-                let raw_bytes = (total_rows * HC_WIDTH * 2) as u32;
+                let raw_bytes = (total_rows * hc_w * 2) as u32;
                 meta_host.as_mut_slice()?[0..4].copy_from_slice(&raw_bytes.to_le_bytes());
             }
             return Ok(());
         }
         let first = first_row.unwrap_or(0);
-        let src_arg = self.scratch.streams_a.as_arg_at(first * HC_WIDTH)?;
+        let src_arg = self.scratch.streams_a.as_arg_at(first * hc_w)?;
         self.enqueue_pack_peer_payload_arg(src_arg, total_rows)
     }
 
@@ -11561,8 +11655,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         let meta_host = meta_host_cell.borrow();
         let bytes = meta_host.as_slice()?;
         let packed_bytes = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        let num_blocks = router_cuda::bf16_pp_num_blocks(total_rows, HC_WIDTH);
-        let raw_bytes = total_rows * HC_WIDTH * 2;
+        let hc_w = self.model.hc_width();
+        let num_blocks = router_cuda::bf16_pp_num_blocks(total_rows, hc_w);
+        let raw_bytes = total_rows * hc_w * 2;
         let data_base = router_cuda::bf16_pp_data_base_offset(num_blocks);
         if packed_bytes >= data_base
             && packed_bytes < raw_bytes
@@ -11598,6 +11693,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "peer_staging copy needs a pipeline_payload source and nonempty rows".into(),
             ));
         }
+        let hc_w = self.model.hc_width();
         let mut total_rows = 0usize;
         let mut ranges = Vec::with_capacity(rows.len());
         for &(request, tokens) in rows {
@@ -11610,7 +11706,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             let first = self.scratch.output_compact[slot][0];
             let src_end = first
                 .checked_add(tokens)
-                .and_then(|end| end.checked_mul(HC_WIDTH))
+                .and_then(|end| end.checked_mul(hc_w))
                 .ok_or_else(|| {
                     ExecutorError::InvalidBatch("peer_staging source overflow".into())
                 })?;
@@ -11626,7 +11722,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ranges.push((first, dst_row, tokens));
         }
         let dst_elems = total_rows
-            .checked_mul(HC_WIDTH)
+            .checked_mul(hc_w)
             .ok_or_else(|| ExecutorError::InvalidBatch("peer_staging size overflow".into()))?;
         if total_rows > limit || dst_elems > peer_staging.len() {
             return Err(ExecutorError::InvalidBatch(
@@ -11636,10 +11732,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         for (src_row, dst_row, tokens) in ranges {
             self.stream.copy_device_range(
                 &self.scratch.streams_a,
-                src_row * HC_WIDTH,
+                src_row * hc_w,
                 peer_staging,
-                dst_row * HC_WIDTH,
-                tokens * HC_WIDTH,
+                dst_row * hc_w,
+                tokens * hc_w,
             )?;
         }
         Ok(())
@@ -11661,9 +11757,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "peer_staging handle needs a pipeline_payload source and 1..={limit} tokens"
             )));
         }
+        let hc_w = self.model.hc_width();
         let end_elems = row_offset
             .checked_add(tokens)
-            .and_then(|end| end.checked_mul(HC_WIDTH))
+            .and_then(|end| end.checked_mul(hc_w))
             .ok_or_else(|| ExecutorError::InvalidBatch("peer_staging range overflow".into()))?;
         if end_elems > peer_staging.len() {
             return Err(ExecutorError::InvalidBatch(
@@ -11671,7 +11768,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ));
         }
         let byte_offset = row_offset
-            .checked_mul(HC_WIDTH * 2)
+            .checked_mul(hc_w * 2)
             .ok_or_else(|| ExecutorError::InvalidBatch("peer_staging offset overflow".into()))?;
         let source = peer_staging
             .raw_address()
@@ -11695,6 +11792,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         tokens: usize,
         timed: bool,
     ) -> Result<OverlapPeerCopy<'ctx>, ExecutorError> {
+        let hc_w = self.model.hc_width();
         let start = timed.then(|| self.stream.record_event()).transpose()?;
         if let Some(packed_bytes) = payload.packed_bytes {
             let packed_recv = self.scratch.peer_packed_recv.as_ref().ok_or_else(|| {
@@ -11712,7 +11810,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 0,
                 packed_bytes,
             )?;
-            let num_blocks = router_cuda::bf16_pp_num_blocks(tokens, HC_WIDTH);
+            let num_blocks = router_cuda::bf16_pp_num_blocks(tokens, hc_w);
             self.timed(
                 || router_cuda::BF16_PP_UNPACK_KERNEL.to_owned(),
                 || {
@@ -11730,7 +11828,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 payload.source_context,
                 &self.scratch.inputs,
                 0,
-                tokens * HC_WIDTH,
+                tokens * hc_w,
             )?;
         }
         Ok(OverlapPeerCopy {
@@ -11747,8 +11845,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         rows: &[(PeerPayloadHandle, usize)],
         timed: bool,
     ) -> Result<OverlapPeerCopy<'ctx>, ExecutorError> {
+        let hc_w = self.model.hc_width();
         let total: usize = rows.iter().map(|(_, tokens)| *tokens).sum();
-        if rows.is_empty() || total * HC_WIDTH > self.scratch.inputs.len() {
+        if rows.is_empty() || total * hc_w > self.scratch.inputs.len() {
             return Err(ExecutorError::InvalidBatch(
                 "batched peer payload destination exceeds the inputs buffer".into(),
             ));
@@ -11760,8 +11859,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 payload.source,
                 payload.source_context,
                 &self.scratch.inputs,
-                destination * HC_WIDTH,
-                tokens * HC_WIDTH,
+                destination * hc_w,
+                tokens * hc_w,
             )?;
             destination += tokens;
         }
@@ -11825,8 +11924,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )));
             }
         };
+        let hc_w = self.model.hc_width();
         let total: usize = rows.iter().map(|(_, tokens)| *tokens).sum();
-        if rows.is_empty() || total * HC_WIDTH > destination_buf.len() {
+        if rows.is_empty() || total * hc_w > destination_buf.len() {
             return Err(ExecutorError::InvalidBatch(
                 "batched peer payload destination exceeds the receive slot buffer".into(),
             ));
@@ -11841,8 +11941,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 payload.source,
                 payload.source_context,
                 destination_buf,
-                destination * HC_WIDTH,
-                tokens * HC_WIDTH,
+                destination * hc_w,
+                tokens * hc_w,
             )?;
             destination += tokens;
         }
@@ -11958,8 +12058,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if upload_rows > 0 {
             let pinned = dma.pinned.borrow();
-            dma.stream
-                .copy_from_host_prefix_async(&pinned, device, upload_rows * HIDDEN_SIZE)?;
+            dma.stream.copy_from_host_prefix_async(
+                &pinned,
+                device,
+                upload_rows * self.model.hidden_size,
+            )?;
             *dma.pending_event.borrow_mut() = Some(dma.stream.record_event()?);
         }
         Ok(())
@@ -12005,14 +12108,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.stream.wait_event(ev)?;
         }
         if !dst_rows.is_empty() {
+            let h = self.model.hidden_size;
             let tail_buf = dma.tail_pinned.borrow();
             for (tail_idx, &dst_row) in dst_rows.iter().enumerate() {
                 self.stream.copy_from_host_subrange_async(
                     &tail_buf,
-                    tail_idx * HIDDEN_SIZE,
+                    tail_idx * h,
                     device,
-                    dst_row * HIDDEN_SIZE,
-                    HIDDEN_SIZE,
+                    dst_row * h,
+                    h,
                 )?;
             }
         }
@@ -12072,7 +12176,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<StepTiming, ExecutorError> {
-        if batch.len() != 1 || batch[0].token_count() <= self.max_decode_tokens {
+        if batch.len() != 1 || batch[0].token_count_for(self.model) <= self.max_decode_tokens {
             return Err(ExecutorError::InvalidBatch(format!(
                 "prefill bench steps need one request of {}..={} rows",
                 self.max_decode_tokens + 1,
@@ -12177,7 +12281,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return false;
         }
-        let tokens: u32 = batch.iter().map(|decode| decode.token_count() as u32).sum();
+        let tokens: u32 = batch
+            .iter()
+            .map(|decode| decode.token_count_for(self.model) as u32)
+            .sum();
         let batch_len = batch.len() as u32;
         let head_tokens = if self.head_last_row_only_active(batch_len, tokens) {
             batch_len
@@ -12213,7 +12320,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             || self.step_kind.get().is_prefill()
             || self.topk_check_logits.is_some()
             || self.presence_topk.is_none()
-            || self.head_vocab_rows() != VOCAB_SIZE
+            || self.head_vocab_rows() != self.model.vocab_size
             || batch.len() != 1
             || !self.topk_cuda.as_ref().is_some_and(|topk| {
                 if self.active_tree_step.get().is_some() {
@@ -12226,7 +12333,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             return false;
         }
         let decode = &batch[0];
-        let tokens = decode.token_count();
+        let tokens = decode.token_count_for(self.model);
         if tokens == 0
             || tokens > topk_cuda::MAX_PRESENCE_STEP_TOKENS
             || decode.token_ids.len() != tokens
@@ -12297,7 +12404,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             || self.step_kind.get().is_prefill()
             || self.topk_check_logits.is_some()
             || self.batch_presence_topk.is_none()
-            || self.head_vocab_rows() != VOCAB_SIZE
+            || self.head_vocab_rows() != self.model.vocab_size
             || !self
                 .topk_cuda
                 .as_ref()
@@ -12305,7 +12412,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return false;
         }
-        let total_tokens: usize = batch.iter().map(DecodeRequest::token_count).sum();
+        let total_tokens: usize = batch
+            .iter()
+            .map(|decode| decode.token_count_for(self.model))
+            .sum();
         // Keep `v13`'s `c1` (`batch == 1, M <= 8`) path 100% untouched.
         if batch.len() == 1 && total_tokens <= topk_cuda::MAX_PRESENCE_STEP_TOKENS {
             return false;
@@ -12331,8 +12441,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
                 if sampler.sampling().presence_penalty != 0.0
                     && (sampler.presence_mask().is_none()
-                        || decode.token_count() > topk_cuda::MAX_PRESENCE_STEP_TOKENS
-                        || decode.token_ids.len() != decode.token_count())
+                        || decode.token_count_for(self.model) > topk_cuda::MAX_PRESENCE_STEP_TOKENS
+                        || decode.token_ids.len() != decode.token_count_for(self.model))
                 {
                     return false;
                 }
@@ -12342,7 +12452,10 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn stage_batch_presence_topk(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
-        let total_tokens: usize = batch.iter().map(DecodeRequest::token_count).sum();
+        let total_tokens: usize = batch
+            .iter()
+            .map(|decode| decode.token_count_for(self.model))
+            .sum();
         let bp = self
             .batch_presence_topk
             .as_mut()
@@ -12356,7 +12469,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             let mut compact = 0usize;
             for decode in batch {
                 let slot = decode.request.slot_index();
-                let count = decode.token_count();
+                let count = decode.token_count_for(self.model);
                 if let Some(sampler) = &self.samplers[slot]
                     && sampler.sampling().presence_penalty != 0.0
                 {
@@ -12435,7 +12548,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         for decode in batch {
             let slot = &mut self.slots[decode.request.slot_index()];
-            let last_pos = slot.position + decode.token_count() as i64;
+            let last_pos = slot.position + decode.token_count_for(self.model) as i64;
             slot.qsa_ring_max_written = slot.qsa_ring_max_written.max(last_pos);
         }
     }
@@ -12513,7 +12626,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 return Err(error);
             }
             self.slots[index].uses_c1_shared_recurrent =
-                has_c1_shared && decode.token_count() > MAX_TOKENS;
+                has_c1_shared && decode.token_count_for(self.model) > MAX_TOKENS;
         }
         self.timed_kernels.borrow_mut().clear();
         self.timing_stamp.set(TimingStamp::default());
@@ -12554,8 +12667,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 last_rows.len = batch.len();
                 for (i, decode) in batch.iter().enumerate() {
                     let slot = decode.request.slot_index();
-                    last_rows.rows[i] =
-                        self.scratch.output_compact[slot][decode.token_count() - 1] as u32;
+                    last_rows.rows[i] = self.scratch.output_compact[slot]
+                        [decode.token_count_for(self.model) - 1]
+                        as u32;
                 }
             }
             if let Some(injections) = injections {
@@ -12676,7 +12790,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "batch must contain 1..=16 requests".to_owned(),
             ));
         }
-        let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
+        let hc_w = self.model.hc_width();
+        let h = self.model.hidden_size;
+        let total: usize = batch
+            .iter()
+            .map(|decode| decode.token_count_for(self.model))
+            .sum();
         if total > self.max_flat_rows {
             return Err(ExecutorError::InvalidBatch(format!(
                 "a step needs at most {} flattened rows, got {total}",
@@ -12685,7 +12804,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if !self.step_kind.get().is_prefill()
             && self.c1_shared_recurrent_base.is_some()
-            && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)
+            && batch
+                .iter()
+                .any(|decode| decode.token_count_for(self.model) > MAX_TOKENS)
             && (batch.len() > 1 || self.has_other_pending_c1_shared_recurrent_owner(batch))
         {
             return Err(ExecutorError::InvalidBatch(
@@ -12712,7 +12833,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "a request appears more than once".to_owned(),
                 ));
             }
-            let token_count = decode.token_count();
+            let token_count = decode.token_count_for(self.model);
             let limit = if self.step_kind.get().is_prefill() {
                 self.max_flat_rows
             } else {
@@ -12720,8 +12841,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             };
             if token_count == 0
                 || token_count > limit
-                || !decode.tokens_bf16.is_empty()
-                    && decode.tokens_bf16.len() != token_count * HC_WIDTH
+                || !decode.tokens_bf16.is_empty() && decode.tokens_bf16.len() != token_count * hc_w
             {
                 return Err(ExecutorError::InvalidBatch(format!(
                     "request {index} has {token_count} rows; decode needs 1..={}, \
@@ -12735,9 +12855,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let valid_glue_rows = if decode.device_inputs {
                     (self.host_mtp_embed_staged || self.has_mtp_embed_async_dma())
                         && glue.normed_embed_bf16.is_empty()
-                        && glue.hidden_rows() == Some(token_count)
+                        && glue.hidden_rows_for(self.model) == Some(token_count)
                 } else {
-                    glue.rows() == Some(token_count)
+                    glue.rows_for(self.model) == Some(token_count)
                 };
                 if !self.mtp_head
                     || !valid_glue_rows
@@ -12747,7 +12867,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     || glue.device_hidden().is_some_and(|rows| {
                         rows.first_row
                             .checked_add(rows.rows)
-                            .and_then(|end| end.checked_mul(HC_WIDTH * size_of::<u16>()))
+                            .and_then(|end| end.checked_mul(hc_w * size_of::<u16>()))
                             .is_none()
                     })
                 {
@@ -12805,9 +12925,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && (self.layer_inputs.is_none()
                     || decode.layer_inputs.len() + 1 != self.layers.len()
                     || decode.layer_inputs.iter().any(|input| {
-                        input.streams_bf16.len() != token_count * HC_WIDTH
-                            || input.block_bf16.len() != token_count * HIDDEN_SIZE
-                            || input.injection_bf16.len() != token_count * HC_STREAMS
+                        input.streams_bf16.len() != token_count * hc_w
+                            || input.block_bf16.len() != token_count * h
+                            || input.injection_bf16.len() != token_count * self.model.hc_streams
                     }))
             {
                 return Err(ExecutorError::InvalidBatch(format!(
@@ -12833,7 +12953,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )));
             }
             if decode.entry_pending.as_ref().is_some_and(|pending| {
-                pending.rows() != Some(1) && pending.rows() != Some(token_count)
+                pending.rows_for(self.model) != Some(1)
+                    && pending.rows_for(self.model) != Some(token_count)
             }) {
                 return Err(ExecutorError::InvalidBatch(format!(
                     "request {index} has an invalid entry pending block/injection"
@@ -12948,10 +13069,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             return None;
         }
         let tokens = staged.tokens;
-        let first_count = batch[0].token_count();
+        let first_count = batch[0].token_count_for(self.model);
         let uniform = batch
             .iter()
-            .all(|decode| decode.token_count() == first_count);
+            .all(|decode| decode.token_count_for(self.model) == first_count);
         let uneven_max_batch = if self.mtp_batch_fast {
             MAX_MTP_BATCH_CHAIN
         } else {
@@ -14629,11 +14750,19 @@ impl<'ctx> Layer0Executor<'ctx> {
         let fast = self.fast_pipeline_stage;
         let fast_ple = self.fast_ple_stage;
         let prefill_madvise = self.step_kind.get().is_prefill();
-        let total: usize = batch.iter().map(DecodeRequest::token_count).sum();
+        let h = self.model.hidden_size;
+        let hc_w = self.model.hc_width();
+        let ple_embed = self.model.ple_embed;
+        let total: usize = batch
+            .iter()
+            .map(|decode| decode.token_count_for(self.model))
+            .sum();
         let stride = self.decode_slot_stride;
         if !prefill_madvise
             && self.c1_shared_recurrent_base.is_some()
-            && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)
+            && batch
+                .iter()
+                .any(|decode| decode.token_count_for(self.model) > MAX_TOKENS)
             && (batch.len() > 1 || self.has_other_pending_c1_shared_recurrent_owner(batch))
         {
             return Err(ExecutorError::InvalidBatch(
@@ -14642,7 +14771,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .to_owned(),
             ));
         }
-        let lengths = staging_lengths_with_stride(batch.len(), total, stride);
+        let lengths = staging_lengths_with_model(self.model, batch.len(), total, stride);
         let active_tree = self.active_tree_step.get();
         let tree_mode = active_tree.is_some();
         let qsa_skip_ring_write =
@@ -14652,7 +14781,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             && !qsa_skip_ring_write
             && (tree_mode
                 || (stride > MAX_TOKENS
-                    && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS)));
+                    && batch
+                        .iter()
+                        .any(|decode| decode.token_count_for(self.model) > MAX_TOKENS)));
         let gdn_skip_conv_snapshot = self.gdn_linear_conv_window_commit
             && self.gdn_decode_fast
             && self.gdn_cuda.is_some()
@@ -14662,7 +14793,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             && !tree_mode
             && batch
                 .iter()
-                .all(|decode| decode.token_count() <= MAX_TOKENS);
+                .all(|decode| decode.token_count_for(self.model) <= MAX_TOKENS);
         for decode in batch {
             let slot = &mut self.slots[decode.request.slot_index()];
             slot.step_tokens[..decode.token_ids.len()].copy_from_slice(&decode.token_ids);
@@ -14692,12 +14823,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                             && packed.buffers[key.slot].as_slice().is_ok()
                     })
                 } else {
-                    cached.embed_bf16.len() == batch[0].token_ids.len() * HIDDEN_SIZE
+                    cached.embed_bf16.len() == batch[0].token_ids.len() * h
                         && cached.ple_bf16.as_ref().map(Vec::len)
                             == self
                                 .ple
                                 .as_ref()
-                                .map(|_| batch[0].token_ids.len() * PLE_EMBED)
+                                .map(|_| batch[0].token_ids.len() * ple_embed)
                 }
         });
         let lookahead_hit = matched_lookahead.is_some();
@@ -14758,7 +14889,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     continue;
                 }
                 for &id in &decode.token_ids {
-                    prefetch_embedding_row(table, id);
+                    prefetch_embedding_row(table, id, h);
                 }
             }
             stage.ple_prefetch_seconds += prefetch_started.elapsed().as_secs_f64();
@@ -14834,7 +14965,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             for (request_index, decode) in batch.iter().enumerate() {
                 let slot_index = decode.request.slot_index();
                 let recurrent_index = self.slots[slot_index].recurrent_index;
-                let token_count = decode.token_count();
+                let token_count = decode.token_count_for(self.model);
                 query_starts_slice[request_index] = compact as i32;
                 self.scratch.output_tokens[slot_index] = token_count;
                 self.scratch.output_generation[slot_index] = decode.request.generation;
@@ -14964,13 +15095,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     // unit weight.
                     if let MtpHidden::HostNormed(normed) = &glue.hidden {
                         staging.inputs.as_mut_slice()?
-                            [start_compact * HC_WIDTH..(start_compact + token_count) * HC_WIDTH]
-                            .copy_from_slice(&normed[..token_count * HC_WIDTH]);
+                            [start_compact * hc_w..(start_compact + token_count) * hc_w]
+                            .copy_from_slice(&normed[..token_count * hc_w]);
                     }
                     if !decode.device_inputs && !self.host_mtp_embed_staged {
-                        staging.pending_block.as_mut_slice()?[start_compact * HIDDEN_SIZE
-                            ..(start_compact + token_count) * HIDDEN_SIZE]
-                            .copy_from_slice(&glue.normed_embed_bf16[..token_count * HIDDEN_SIZE]);
+                        staging.pending_block.as_mut_slice()?
+                            [start_compact * h..(start_compact + token_count) * h]
+                            .copy_from_slice(&glue.normed_embed_bf16[..token_count * h]);
                     }
                     if !matches!(pending_mode, PendingStageMode::AllMtp) {
                         staging.has_pending.as_mut_slice()?
@@ -14987,17 +15118,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let embed_started = Instant::now();
                     for (token, &id) in decode.token_ids.iter().enumerate() {
                         let c = start_compact + token;
-                        embed_token(
-                            table,
-                            id,
-                            &mut inputs_slice[c * HC_WIDTH..(c + 1) * HC_WIDTH],
-                        );
+                        embed_token(table, id, h, &mut inputs_slice[c * hc_w..(c + 1) * hc_w]);
                     }
                     stage.embed_seconds += embed_started.elapsed().as_secs_f64();
                 } else {
                     staging.inputs.as_mut_slice()?
-                        [start_compact * HC_WIDTH..(start_compact + token_count) * HC_WIDTH]
-                        .copy_from_slice(&decode.tokens_bf16[..token_count * HC_WIDTH]);
+                        [start_compact * hc_w..(start_compact + token_count) * hc_w]
+                        .copy_from_slice(&decode.tokens_bf16[..token_count * hc_w]);
                 }
                 token_request_slice[start_compact..start_compact + token_count]
                     .fill(request_index as i32);
@@ -15009,14 +15136,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let pending_block = staging.pending_block.as_mut_slice()?;
                     let pending_injection = staging.pending_injection.as_mut_slice()?;
                     let has_pending = staging.has_pending.as_mut_slice()?;
-                    let per_token = pending.rows() == Some(token_count);
+                    let per_token = pending.rows_for(self.model) == Some(token_count);
                     for token in 0..token_count {
                         // One pending row broadcasts; per-token rows index by token.
                         let row = if per_token { token } else { 0 };
                         let c = start_compact + token;
-                        pending_block[c * HIDDEN_SIZE..(c + 1) * HIDDEN_SIZE].copy_from_slice(
-                            &pending.block_bf16[row * HIDDEN_SIZE..(row + 1) * HIDDEN_SIZE],
-                        );
+                        pending_block[c * h..(c + 1) * h]
+                            .copy_from_slice(&pending.block_bf16[row * h..(row + 1) * h]);
                         pending_injection[c * HC_STREAMS..(c + 1) * HC_STREAMS].copy_from_slice(
                             &pending.injection_bf16[row * HC_STREAMS..(row + 1) * HC_STREAMS],
                         );
@@ -15055,7 +15181,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             for (request_index, decode) in batch.iter().enumerate() {
                 let slot_index = decode.request.slot_index();
                 let first = self.slots[slot_index].position + 1;
-                let count = decode.token_count();
+                let count = decode.token_count_for(self.model);
                 if let Some((ref f_tree, ref f_nodes, f_base_len)) =
                     *self.active_frontier_override.borrow()
                 {
@@ -15116,7 +15242,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if fast_gpu_embed_ple {
             // Already gathered directly into the pinned upload source.
         } else if let Some(cached) = matched_lookahead {
-            let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * HC_WIDTH];
+            let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * hc_w];
             let copy_started = Instant::now();
             if let Some(pool) = self.ple_pool.as_ref() {
                 let ple_copy = self
@@ -15124,13 +15250,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .as_mut()
                     .zip(cached.ple_bf16.as_deref())
                     .map(|(ple, ple_in)| {
-                        let ple_out = &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED];
-                        Ok::<_, ExecutorError>((ple_in, ple_out, PLE_EMBED))
+                        let ple_out = &mut ple.staged.as_mut_slice()?[..compact * ple_embed];
+                        Ok::<_, ExecutorError>((ple_in, ple_out, ple_embed))
                     })
                     .transpose()?;
                 pool.copy_prestaged_embed_and_ple_parallel(
                     &cached.embed_bf16,
-                    HIDDEN_SIZE,
+                    h,
                     HC_STREAMS,
                     inputs_out,
                     ple_copy,
@@ -15144,17 +15270,17 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 for (row, target) in cached
                     .embed_bf16
-                    .chunks_exact(HIDDEN_SIZE)
-                    .zip(inputs_out.chunks_exact_mut(HC_WIDTH))
+                    .chunks_exact(h)
+                    .zip(inputs_out.chunks_exact_mut(hc_w))
                 {
-                    for stream in target.chunks_exact_mut(HIDDEN_SIZE) {
+                    for stream in target.chunks_exact_mut(h) {
                         stream.copy_from_slice(row);
                     }
                 }
                 stage.embed_seconds = copy_started.elapsed().as_secs_f64();
                 if let (Some(ple), Some(ple_in)) = (&mut self.ple, cached.ple_bf16.as_deref()) {
                     let ple_started = Instant::now();
-                    ple.staged.as_mut_slice()?[..compact * PLE_EMBED].copy_from_slice(ple_in);
+                    ple.staged.as_mut_slice()?[..compact * ple_embed].copy_from_slice(ple_in);
                     ple_gather_seconds = ple_started.elapsed().as_secs_f64();
                 }
             }
@@ -15175,8 +15301,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             let gather_started = Instant::now();
             if use_gpu_embed_ple {
                 fast_gpu_embed_ple = true;
-                let len = packed_embed_ple_len(compact, self.ple.is_some());
-                let (embed_1x_out, ple_fp8_out) = packed_embed_ple_slices(
+                let len = packed_embed_ple_len_for(self.model, compact, self.ple.is_some());
+                let (embed_1x_out, ple_fp8_out) = packed_embed_ple_slices_for(
+                    self.model,
                     &mut self.staging.inputs.as_mut_slice()?[..len],
                     compact,
                 );
@@ -15184,7 +15311,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     pool.stage_embed_1x_and_ple_raw_fp8_parallel(
                         &fused_token_ids[..compact],
                         table,
-                        HIDDEN_SIZE,
+                        h,
                         embed_1x_out,
                         Some((ple.host.as_ref(), &ple.ids_scratch, ple_fp8_out)),
                         prefill_madvise,
@@ -15195,7 +15322,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     pool.stage_embed_1x_and_ple_raw_fp8_parallel(
                         &fused_token_ids[..compact],
                         table,
-                        HIDDEN_SIZE,
+                        h,
                         embed_1x_out,
                         None,
                         prefill_madvise,
@@ -15204,13 +15331,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     stage.embed_seconds = gather_started.elapsed().as_secs_f64();
                 }
             } else {
-                let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * HC_WIDTH];
+                let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * hc_w];
                 if let Some(ple) = &mut self.ple {
-                    let ple_out = &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED];
+                    let ple_out = &mut ple.staged.as_mut_slice()?[..compact * ple_embed];
                     pool.stage_embed_and_ple_parallel(
                         &fused_token_ids[..compact],
                         table,
-                        HIDDEN_SIZE,
+                        h,
                         HC_STREAMS,
                         inputs_out,
                         Some((ple.host.as_ref(), &ple.ids_scratch, ple_out)),
@@ -15222,7 +15349,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     pool.stage_embed_and_ple_parallel(
                         &fused_token_ids[..compact],
                         table,
-                        HIDDEN_SIZE,
+                        h,
                         HC_STREAMS,
                         inputs_out,
                         None,
@@ -15237,7 +15364,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             // staging; gather/dequant/upload keep their own timings.
             let gather_started = Instant::now();
             if let Some(pool) = self.ple_pool.as_ref() {
-                let target = &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED];
+                let target = &mut ple.staged.as_mut_slice()?[..compact * ple_embed];
                 pool.gather_dequant_parallel_with(
                     ple.host.as_ref(),
                     &ple.ids_scratch,
@@ -15247,19 +15374,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .map_err(ExecutorError::Ple)?;
                 ple_gather_seconds = gather_started.elapsed().as_secs_f64();
             } else if fast {
-                let target = &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED];
+                let target = &mut ple.staged.as_mut_slice()?[..compact * ple_embed];
                 ple.host
                     .gather_dequant_into(&ple.ids_scratch, target)
                     .map_err(ExecutorError::Ple)?;
                 ple_gather_seconds = gather_started.elapsed().as_secs_f64();
             } else {
-                let fp8 = &mut ple.fp8[..compact * PLE_EMBED];
+                let fp8 = &mut ple.fp8[..compact * ple_embed];
                 ple.host
                     .gather(&ple.ids_scratch, fp8)
                     .map_err(ExecutorError::Ple)?;
                 let dequant_started = Instant::now();
                 ple.host
-                    .dequantize(fp8, &mut ple.staged.as_mut_slice()?[..compact * PLE_EMBED]);
+                    .dequantize(fp8, &mut ple.staged.as_mut_slice()?[..compact * ple_embed]);
                 ple_gather_seconds = (dequant_started - gather_started).as_secs_f64();
                 ple_dequant_seconds = dequant_started.elapsed().as_secs_f64();
             }
@@ -15368,20 +15495,24 @@ impl<'ctx> Layer0Executor<'ctx> {
             // Every compact request row maps logical page i to slot * pages + i
             // (either uploaded above or verified unchanged from the previous step).
             qsa_contiguous_pages = true;
-            qsa_uniform_five = batch.iter().all(|decode| decode.token_count() == 5);
+            qsa_uniform_five = batch
+                .iter()
+                .all(|decode| decode.token_count_for(self.model) == 5);
             qsa_skip_ring_write =
                 !self.step_kind.get().is_prefill() && self.qsa_skip_ring_write.get();
             qsa_extended_ring = !self.step_kind.get().is_prefill()
                 && !qsa_skip_ring_write
                 && self.decode_slot_stride > MAX_TOKENS
-                && batch.iter().any(|decode| decode.token_count() > MAX_TOKENS);
+                && batch
+                    .iter()
+                    .any(|decode| decode.token_count_for(self.model) > MAX_TOKENS);
         }
         if !fast_gpu_embed_ple && let Some(ple) = &mut self.ple {
             let upload_started = Instant::now();
             self.stream.copy_from_host_prefix_async(
                 &ple.staged,
                 &ple.embeddings,
-                compact * PLE_EMBED,
+                compact * self.model.ple_embed,
             )?;
             ple.timing = PleTiming {
                 ids_seconds: ple_ids_seconds,
@@ -15422,8 +15553,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         let stream = &self.stream;
         if fast_gpu_embed_ple {
             let upload_started = Instant::now();
-            let embed_len = compact * HIDDEN_SIZE;
-            let upload_u16_len = packed_embed_ple_len(compact, self.ple.is_some());
+            let embed_len = compact * self.model.hidden_size;
+            let upload_u16_len = packed_embed_ple_len_for(self.model, compact, self.ple.is_some());
             if let Some(key) = packed_lookahead_key {
                 let packed = self
                     .packed_lookahead
@@ -15620,12 +15751,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let mut run_compact_start = 0usize;
                 let mut run_tokens = 0usize;
                 let mut current_compact = 0usize;
+                let hc_w = self.model.hc_width();
                 let launch_run = |source_first: usize,
                                   compact_start: usize,
                                   tokens: usize|
                  -> Result<(), ExecutorError> {
                     let src_bytes = source_first
-                        .checked_mul(HC_WIDTH)
+                        .checked_mul(hc_w)
                         .and_then(|elems| elems.checked_mul(size_of::<u16>()))
                         .ok_or_else(|| {
                             ExecutorError::InvalidBatch(
@@ -15635,7 +15767,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let x_ptr = source.buffer.checked_add(src_bytes as u64).ok_or_else(|| {
                         ExecutorError::InvalidBatch("device multi row pointer overflow".to_owned())
                     })?;
-                    let out_ptr = self.scratch.normed.as_arg_at(compact_start * HC_WIDTH)?;
+                    let out_ptr = self.scratch.normed.as_arg_at(compact_start * hc_w)?;
                     self.launch(
                         "mtp_hidden_norm",
                         tokens as u32,
@@ -15659,7 +15791,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .as_ref()
                         .and_then(MtpGlueInput::device_hidden)
                         .expect("validated device hidden batch");
-                    let count = decode.token_count();
+                    let count = decode.token_count_for(self.model);
                     match run_source_first {
                         Some(base) if base + run_tokens == rows.first_row => {
                             run_tokens += count;
@@ -15732,8 +15864,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         batch: &[DecodeRequest],
         injections: &[LayerInjection],
     ) -> Result<(), ExecutorError> {
-        let counts: Vec<usize> = batch.iter().map(DecodeRequest::token_count).collect();
-        let flat = flatten_injections_with_flat(
+        let counts: Vec<usize> = batch
+            .iter()
+            .map(|decode| decode.token_count_for(self.model))
+            .collect();
+        let flat = flatten_injections_with_model(
+            self.model,
             &counts,
             self.layers.len(),
             injections,
@@ -15780,6 +15916,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 &self.scratch.attn_input
             };
+            let h_u32 = self.model.hidden_size as u32;
             if self.mtp_fc_overlap
                 && fc_hidden_m <= 32
                 && let Some(aux) = self.moe_aux.as_ref()
@@ -15797,8 +15934,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "mtp.fc_embedding.weight",
                     &self.scratch.pending_block,
                     tokens,
-                    HIDDEN_SIZE as u32,
-                    HIDDEN_SIZE as u32,
+                    h_u32,
+                    h_u32,
                     false,
                 );
                 let hidden_result = if embed_result.is_ok() {
@@ -15809,8 +15946,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         "mtp.fc_hidden.weight",
                         &self.scratch.inputs,
                         fc_hidden_m,
-                        HIDDEN_SIZE as u32,
-                        HIDDEN_SIZE as u32,
+                        h_u32,
+                        h_u32,
                         true,
                     )
                 } else {
@@ -15828,16 +15965,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "mtp.fc_embedding.weight",
                     &self.scratch.pending_block,
                     tokens,
-                    HIDDEN_SIZE as u32,
-                    HIDDEN_SIZE as u32,
+                    h_u32,
+                    h_u32,
                 )?;
                 self.gemm(
                     &self.scratch.normed,
                     "mtp.fc_hidden.weight",
                     &self.scratch.inputs,
                     fc_hidden_m,
-                    HIDDEN_SIZE as u32,
-                    HIDDEN_SIZE as u32,
+                    h_u32,
+                    h_u32,
                 )?;
             }
         }
@@ -15863,8 +16000,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )
             } else if isolated {
                 (
-                    self.scratch.inject_streams.as_arg_at(slot * HC_WIDTH)?,
-                    self.scratch.inject_block.as_arg_at(slot * HIDDEN_SIZE)?,
+                    self.scratch
+                        .inject_streams
+                        .as_arg_at(slot * self.model.hc_width())?,
+                    self.scratch
+                        .inject_block
+                        .as_arg_at(slot * self.model.hidden_size)?,
                     self.scratch.inject_injection.as_arg_at(slot * HC_STREAMS)?,
                     self.scratch.inject_has_pending.as_arg_at(slot)?,
                 )
@@ -15923,7 +16064,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     has_pending,
                     self.scratch.streams_a.as_arg(),
                     !ple_here,
-                    336,
+                    self.model.hc_down_n as u32,
                     &self.scratch.attn_input,
                 )?;
             } else {
@@ -15975,7 +16116,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.ones.as_arg(),
                     self.scratch.streams_b.as_arg(),
                     true,
-                    336,
+                    self.model.hc_down_n as u32,
                     &self.scratch.mlp_input,
                 )?;
             } else {
@@ -16096,7 +16237,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     } else {
                         tokens.saturating_sub(1) as usize
                     };
-                    let row_streams = self.scratch.streams_a.as_arg_at(row * HC_WIDTH)?;
+                    let row_streams = self
+                        .scratch
+                        .streams_a
+                        .as_arg_at(row * self.model.hc_width())?;
                     self.launch_final_hc_mixer_only_row(row_streams, tokens)?;
                     self.launch_lm_head_gemm(0, 1, head_rows)?;
                     self.launch_lm_head_post_at(1, head_rows, row)?;
@@ -16133,19 +16277,21 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             (tokens, 0usize)
         };
+        let hc_w = self.model.hc_width();
+        let h = self.model.hidden_size;
+        let hc_r = self.model.hc_lowrank as u32;
+        let hc_w_u32 = hc_w as u32;
         let streams_arg = if batch_gather {
             self.scratch.inputs.as_arg()
         } else if last_row_only {
-            self.scratch.streams_b.as_arg_at(row_offset * HC_WIDTH)?
+            self.scratch.streams_b.as_arg_at(row_offset * hc_w)?
         } else {
             self.scratch.streams_b.as_arg()
         };
         let block_arg = if batch_gather {
             self.scratch.mlp_input.as_arg()
         } else if last_row_only {
-            self.scratch
-                .pending_block
-                .as_arg_at(row_offset * HIDDEN_SIZE)?
+            self.scratch.pending_block.as_arg_at(row_offset * h)?
         } else {
             self.scratch.pending_block.as_arg()
         };
@@ -16159,7 +16305,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.scratch.pending_injection.as_arg()
         };
         let combined_arg = if !batch_gather && last_row_only {
-            self.scratch.streams_a.as_arg_at(row_offset * HC_WIDTH)?
+            self.scratch.streams_a.as_arg_at(row_offset * hc_w)?
         } else {
             self.scratch.streams_a.as_arg()
         };
@@ -16175,7 +16321,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.ones.as_arg(),
                 combined_arg,
                 true,
-                320,
+                hc_r,
                 &self.scratch.head_sample,
             )?;
             return if batch_gather {
@@ -16221,8 +16367,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             "hyper_connection_mixer.input_mix_weight_down.weight",
             &self.scratch.lowrank,
             head_tokens,
-            320,
-            10240,
+            hc_r,
+            hc_w_u32,
         )?;
         self.launch(
             "hc_lowrank_silu",
@@ -16236,8 +16382,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             "hyper_connection_mixer.input_mix_weight_up.weight",
             &self.scratch.gates,
             head_tokens,
-            10240,
-            320,
+            hc_w_u32,
+            hc_r,
         )?;
         self.launch(
             "hc_gated_mix",
@@ -16320,13 +16466,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                         },
                     )?;
                 }
+                let hc_r = self.model.hc_lowrank as u32;
+                let hc_w_u32 = self.model.hc_width() as u32;
                 self.gemm(
                     &self.scratch.normed,
                     DOWN_W,
                     &self.scratch.down_projection,
                     1,
-                    320,
-                    10240,
+                    hc_r,
+                    hc_w_u32,
                 )?;
                 self.launch(
                     "hc_down_epilogue",
@@ -16337,7 +16485,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         self.scratch.down_projection.as_arg(),
                         self.scratch.lowrank.as_arg(),
                         self.scratch.pending_injection.as_arg(),
-                        320i32.into(),
+                        (hc_r as i32).into(),
                     ],
                 )?;
                 self.gemm(
@@ -16345,8 +16493,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     UP_W,
                     &self.scratch.gates,
                     1,
-                    10240,
-                    320,
+                    hc_w_u32,
+                    hc_r,
                 )?;
                 if self.qwen_hc_gated_mix_cuda && hc.has_gated_mix_chunks() {
                     return self.timed(
@@ -16385,10 +16533,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.ones.as_arg(),
                 row_streams,
                 false,
-                320,
+                self.model.hc_lowrank as u32,
                 &self.scratch.head_sample,
             );
         }
+        let hc_r = self.model.hc_lowrank as u32;
+        let hc_w_u32 = self.model.hc_width() as u32;
         self.launch(
             "hc_gemma_rms_norm",
             1,
@@ -16406,8 +16556,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             DOWN_W,
             &self.scratch.lowrank,
             1,
-            320,
-            10240,
+            hc_r,
+            hc_w_u32,
         )?;
         self.launch(
             "hc_lowrank_silu",
@@ -16421,8 +16571,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             UP_W,
             &self.scratch.gates,
             1,
-            10240,
-            320,
+            hc_w_u32,
+            hc_r,
         )?;
         self.launch(
             "hc_gated_mix",
@@ -16463,7 +16613,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     tokens.saturating_sub(1) as usize
                 };
-                self.launch_lm_head_gemm(row * HIDDEN_SIZE, 1, head_rows)?;
+                self.launch_lm_head_gemm(row * self.model.hidden_size, 1, head_rows)?;
                 self.launch_lm_head_post_at(1, head_rows, row)?;
             }
             return Ok(());
@@ -16488,6 +16638,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.head_logits.len()
             )));
         }
+        let h_u32 = self.model.hidden_size as u32;
         if self.mtp_head && self.draft_head == DraftHead::W4a16 {
             let dense = self
                 .marlin_dense
@@ -16504,7 +16655,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &self.scratch.head_logits,
                 tokens,
                 head_rows as u32,
-                HIDDEN_SIZE as u32,
+                h_u32,
                 false,
                 DenseFormat::W4a16,
             )?;
@@ -16530,7 +16681,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &self.scratch.head_logits,
                 tokens,
                 head_rows as u32,
-                HIDDEN_SIZE as u32,
+                h_u32,
             )?;
         } else if self.mtp_head && self.draft_head == DraftHead::W8a16 {
             // The draft head runs at M=1: UU's GEMV build beats the tiled default there.
@@ -16556,7 +16707,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.head_logits.as_arg(),
                     (tokens as i32).into(),
                     (head_rows as i32).into(),
-                    (HIDDEN_SIZE as i32).into(),
+                    (h_u32 as i32).into(),
                 ],
             )?;
         } else if input_offset == 0 {
@@ -16565,8 +16716,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "lm_head.weight",
                 &self.scratch.head_logits,
                 tokens,
-                VOCAB_SIZE as u32,
-                HIDDEN_SIZE as u32,
+                self.model.vocab_size as u32,
+                h_u32,
             )?;
         } else {
             self.gemm_input_offset(
@@ -16575,8 +16726,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "lm_head.weight",
                 &self.scratch.head_logits,
                 tokens,
-                VOCAB_SIZE as u32,
-                HIDDEN_SIZE as u32,
+                self.model.vocab_size as u32,
+                h_u32,
             )?;
         }
         Ok(())
@@ -16893,13 +17044,14 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         self.set_timing_section(perf::TimingSection::Ple);
         let prefix = format!("layers.{layer}.ple.");
+        let ple_kv_w = self.model.ple_kv_width();
         self.gemm(
             &ple.embeddings,
             &(prefix.clone() + "kv_proj.weight"),
             &ple.kv,
             tokens,
-            PLE_KV_WIDTH as u32,
-            PLE_EMBED as u32,
+            ple_kv_w as u32,
+            self.model.ple_embed as u32,
         )?;
         let decode_cuda = self.router_cuda.as_ref().filter(|_| {
             self.ple_decode_cuda
@@ -16908,7 +17060,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         });
         let gate_args = [
             ple.kv.as_arg(),
-            ple.kv.as_arg_at(HC_WIDTH)?,
+            ple.kv.as_arg_at(self.model.hc_width())?,
             self.scratch.streams_a.as_arg(),
             self.tensor(&(prefix.clone() + "norm_key.weight"))?.as_arg(),
             self.tensor(&(prefix.clone() + "norm_query.weight"))?
@@ -16917,8 +17069,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .as_arg(),
             ple.gated.as_arg(),
             ple.normed.as_arg(),
-            (PLE_KV_WIDTH as i32).into(),
-            (PLE_KV_WIDTH as i32).into(),
+            (ple_kv_w as i32).into(),
+            (ple_kv_w as i32).into(),
             RMS_EPS.into(),
         ];
         if let Some(rc) = decode_cuda {
@@ -17110,7 +17262,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     TensorBuffer::F32(buf) => buf,
                     _ => return Err(ExecutorError::MissingTensor(up_scale_name)),
                 };
-                let write_injection = down_n > 320;
+                let write_injection = down_n > self.model.hc_lowrank as u32;
                 self.timed(
                     || hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL.to_owned(),
                     || {
@@ -17212,7 +17364,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                                     &self.scratch.pending_injection,
                                     tokens,
                                     down_n,
-                                    HC_WIDTH as u32,
+                                    self.model.hc_width() as u32,
                                 )
                             },
                         )?;
@@ -17266,7 +17418,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                                             &self.scratch.pending_injection,
                                             tokens,
                                             down_n,
-                                            HC_WIDTH as u32,
+                                            self.model.hc_width() as u32,
                                         )
                                     },
                                 )?;
@@ -17302,7 +17454,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                                             &self.scratch.pending_injection,
                                             tokens,
                                             down_n,
-                                            HC_WIDTH as u32,
+                                            self.model.hc_width() as u32,
                                         )
                                     },
                                 )?;
@@ -17337,7 +17489,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                                             &self.scratch.pending_injection,
                                             tokens,
                                             down_n,
-                                            HC_WIDTH as u32,
+                                            self.model.hc_width() as u32,
                                         )
                                     },
                                 )?;
@@ -17393,7 +17545,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                                         &self.scratch.pending_injection,
                                         tokens,
                                         down_n,
-                                        HC_WIDTH as u32,
+                                        self.model.hc_width() as u32,
                                     )
                                 },
                             )?;
@@ -17489,13 +17641,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             )?;
         }
+        let hc_w_u32 = self.model.hc_width() as u32;
+        let hc_r_u32 = self.model.hc_lowrank as u32;
         self.gemm(
             &self.scratch.normed,
             down_weight,
             &self.scratch.down_projection,
             tokens,
             down_n,
-            10240,
+            hc_w_u32,
         )?;
         let epilogue_args = [
             self.scratch.down_projection.as_arg(),
@@ -17504,7 +17658,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             (down_n as i32).into(),
         ];
         if self.qwen_hc_down_epilogue_cuda
-            && matches!(down_n, 324 | 336)
+            && (down_n == self.model.hc_down_out_cols() as u32
+                || down_n == self.model.hc_down_n as u32)
             && let Some(hc) = &self.hc_cuda
         {
             self.timed(
@@ -17519,8 +17674,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             up_weight,
             &self.scratch.gates,
             tokens,
-            10240,
-            320,
+            hc_w_u32,
+            hc_r_u32,
         )?;
         if self.qwen_hc_gated_mix_cuda
             && let Some(hc) = &self.hc_cuda
@@ -17575,15 +17730,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 RMS_EPS.into(),
             ],
         )?;
+        let hc_down_n = self.model.hc_down_n;
+        let hc_r = self.model.hc_lowrank;
+        let hc_w = self.model.hc_width();
         self.gemm(
             &self.scratch.normed,
             &(prefix.clone() + "input_mix_weight_down_block_inject.weight"),
             &self.scratch.down_projection,
             batch,
-            336,
-            10240,
+            hc_down_n as u32,
+            hc_w as u32,
         )?;
-        // Split each token's 336 columns into the 320 low-rank and 4 injection values.
+        // Split each token's down_n columns into the low-rank and 4 injection values.
         if self.moe_zero_copy_overlap
             && let Some(rc) = &self.router_cuda
         {
@@ -17604,17 +17762,17 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.stream.copy_device_strided(
                 &self.scratch.down_projection,
                 0,
-                336,
+                hc_down_n,
                 &self.scratch.lowrank,
                 0,
-                320,
-                320,
+                hc_r,
+                hc_r,
                 rows,
             )?;
             self.stream.copy_device_strided(
                 &self.scratch.down_projection,
-                320,
-                336,
+                hc_r,
+                hc_down_n,
                 &self.scratch.pending_injection,
                 0,
                 HC_STREAMS,
@@ -17634,8 +17792,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             &(prefix + "input_mix_weight_up.weight"),
             &self.scratch.gates,
             batch,
-            10240,
-            320,
+            hc_w as u32,
+            hc_r as u32,
         )?;
         self.launch(
             "hc_gated_mix",
@@ -17681,6 +17839,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
+        let h_u32 = self.model.hidden_size as u32;
+        let qkvz_w = self.model.gdn_qkvz_width();
+        let conv_dim = self.model.gdn_conv_dim();
+        let ba_stride = self.model.gdn_ba_stride();
+        let hv = self.model.gdn_num_v_heads;
         if let Some(aux) = overlap_ba_aux {
             let dense = self
                 .marlin_dense
@@ -17698,8 +17861,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &name("in_proj_ba.weight"),
                 &self.scratch.ba,
                 tokens,
-                96,
-                2560,
+                ba_stride as u32,
+                h_u32,
             );
             let qkvz_result = if ba_result.is_ok() {
                 self.launch_marlin_dense_gemm_on_offset(
@@ -17711,8 +17874,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     qkvz_scale,
                     &self.scratch.qkvz,
                     tokens,
-                    QKVZ_WIDTH as u32,
-                    2560,
+                    qkvz_w as u32,
+                    h_u32,
                 )
             } else {
                 Ok(())
@@ -17732,8 +17895,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &name("in_proj_qkvz.weight"),
                     &self.scratch.qkvz,
                     tokens,
-                    QKVZ_WIDTH as u32,
-                    2560,
+                    qkvz_w as u32,
+                    h_u32,
                 )?;
             } else if self.w8a16_backend.use_marlin_for(tokens) {
                 let dense = self
@@ -17749,8 +17912,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?,
                     &self.scratch.qkvz,
                     tokens,
-                    QKVZ_WIDTH as u32,
-                    2560,
+                    qkvz_w as u32,
+                    h_u32,
                 )?;
             } else {
                 self.launch_spec(
@@ -17758,7 +17921,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.w8a16_build(tokens),
                     tokens,
                     batch,
-                    QKVZ_WIDTH as u32,
+                    qkvz_w as u32,
                     &[
                         input.as_arg(),
                         self.tensor(&name("in_proj_qkvz.sm80_w8a16_q"))?.as_arg(),
@@ -17766,8 +17929,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             .as_arg(),
                         self.scratch.qkvz.as_arg(),
                         (tokens as i32).into(),
-                        (QKVZ_WIDTH as i32).into(),
-                        2560_i32.into(),
+                        (qkvz_w as i32).into(),
+                        (h_u32 as i32).into(),
                     ],
                 )?;
             }
@@ -17776,8 +17939,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &name("in_proj_ba.weight"),
                 &self.scratch.ba,
                 tokens,
-                96,
-                2560,
+                ba_stride as u32,
+                h_u32,
             )?;
         }
         let is_prefill = self.step_kind.get().is_prefill();
@@ -17806,15 +17969,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                     },
                 )?;
             } else {
-                for (offset, target) in [(48, &self.scratch.a), (0, &self.scratch.b)] {
+                for (offset, target) in [(hv, &self.scratch.a), (0, &self.scratch.b)] {
                     self.stream.copy_device_strided(
                         &self.scratch.ba,
                         offset,
-                        96,
+                        ba_stride,
                         target,
                         0,
-                        48,
-                        48,
+                        hv,
+                        hv,
                         tokens as usize,
                     )?;
                 }
@@ -17864,8 +18027,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     20.0_f32.into(),
                     (batch as i32).into(),
                     ((self.slots.len() + 1) as i32).into(),
-                    (QKVZ_WIDTH as i64).into(),
-                    (CONV_DIM as i64).into(),
+                    (qkvz_w as i64).into(),
+                    (conv_dim as i64).into(),
                     tree_scratch.conv_anc_arg()?,
                 ];
                 self.timed(
@@ -17966,8 +18129,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         20.0_f32.into(),
                         (batch as i32).into(),
                         ((self.slots.len() + 1) as i32).into(),
-                        (QKVZ_WIDTH as i64).into(),
-                        (CONV_DIM as i64).into(),
+                        (qkvz_w as i64).into(),
+                        (conv_dim as i64).into(),
                     ];
                     if self.decode_slot_stride > MAX_TOKENS {
                         if gdn_skip_conv_snapshot {
@@ -18039,8 +18202,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             20.0_f32.into(),
                             (batch as i32).into(),
                             ((self.slots.len() + 1) as i32).into(),
-                            (QKVZ_WIDTH as i64).into(),
-                            (CONV_DIM as i64).into(),
+                            (qkvz_w as i64).into(),
+                            (conv_dim as i64).into(),
                         ],
                     )?;
                 }
@@ -18210,8 +18373,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     20.0_f32.into(),
                     (batch as i32).into(),
                     ((self.slots.len() + 1) as i32).into(),
-                    (QKVZ_WIDTH as i64).into(),
-                    (CONV_DIM as i64).into(),
+                    (qkvz_w as i64).into(),
+                    (conv_dim as i64).into(),
                 ];
                 if use_gdn_chunk_v5 {
                     self.timed(
@@ -18264,8 +18427,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.conv_output.as_arg(),
                     (batch as i32).into(),
                     ((self.slots.len() + 1) as i32).into(),
-                    (QKVZ_WIDTH as i64).into(),
-                    (CONV_DIM as i64).into(),
+                    (qkvz_w as i64).into(),
+                    (conv_dim as i64).into(),
                 ];
                 if chunk_prefill || cuda_prefill {
                     // Token-parallel conv (same ABI) + final-window
@@ -18283,7 +18446,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                             self.scratch.causal_conv_indices.as_arg(),
                             self.scratch.conv_accepted.as_arg(),
                             self.scratch.query_starts.as_arg(),
-                            (QKVZ_WIDTH as i64).into(),
+                            (qkvz_w as i64).into(),
                         ],
                     )?;
                 } else {
@@ -18549,12 +18712,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             let norm_args = [
                 self.scratch.core.as_arg(),
-                self.scratch.qkvz.as_arg_at(CONV_DIM)?,
+                self.scratch.qkvz.as_arg_at(conv_dim)?,
                 self.tensor(&name("norm.weight"))?.as_arg(),
                 self.scratch.gated.as_arg(),
                 RMS_EPS.into(),
                 (tokens as i32).into(),
-                (QKVZ_WIDTH as i32).into(),
+                (qkvz_w as i32).into(),
             ];
             if tokens >= 32 && gdn_cuda.has_gated_rms_norm_v2() {
                 self.timed(
@@ -18575,7 +18738,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 1,
                 &[
                     self.scratch.core.as_arg(),
-                    self.scratch.qkvz.as_arg_at(CONV_DIM)?,
+                    self.scratch.qkvz.as_arg_at(conv_dim)?,
                     self.tensor(&name("norm.weight"))?.as_arg(),
                     self.scratch.gated.as_arg(),
                     RMS_EPS.into(),
@@ -18588,8 +18751,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             &name("out_proj.weight"),
             &self.scratch.gdn_output,
             tokens,
-            2560,
-            6144,
+            h_u32,
+            self.model.gdn_value_dim() as u32,
         )?;
         Ok(())
     }
@@ -18637,11 +18800,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             scratch.selector(self.step_kind.get())
         };
-        let mut ops = qsa::attention_ops_with_bucketing(
+        let mut ops = qsa::attention_ops_with_spec(
             &step,
             self.qsa_decode_fast || self.qsa_scores_cuda_decode,
             self.qsa_coarse_graph_buckets,
             self.max_flat_rows,
+            self.model,
         )?
         .into_iter()
         .peekable();
@@ -19392,7 +19556,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         if fused_mlp {
             self.launch_fused_mlp(position, layer, batch, input)?;
         } else {
-            self.gemm(input, &name("gate.weight"), router_logits, batch, 512, 2560)?;
+            self.gemm(
+                input,
+                &name("gate.weight"),
+                router_logits,
+                batch,
+                self.model.experts as u32,
+                self.model.hidden_size as u32,
+            )?;
         }
         self.launch(
             "router_top10",
@@ -19409,12 +19580,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             ],
         )?;
         if self.perf_routing_probe {
+            let top_k = self.model.top_k;
             self.stream.copy_device_range(
                 &self.scratch.router_ids,
                 0,
                 &self.scratch.router_ids_history,
-                position * self.max_flat_rows * 10,
-                batch as usize * 10,
+                position * self.max_flat_rows * top_k,
+                batch as usize * top_k,
             )?;
         }
         self.set_timing_section(perf::TimingSection::Moe);
@@ -19427,7 +19599,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &self.scratch.shared_gate,
                 batch,
                 1,
-                2560,
+                self.model.hidden_size as u32,
             )?;
         }
         self.launch(
@@ -19469,14 +19641,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             if use_router_cuda {
                 self.launch_fused_mlp_gemm(layer, batch, input)?;
                 if self.scratch.diagnostics || !self.step_kind.get().is_generation() {
+                    let experts = self.model.experts;
                     self.stream.copy_device_strided(
                         &self.scratch.small_gemm_fused,
                         0,
-                        FUSED_MLP_N,
+                        self.model.fused_mlp_n(),
                         &self.scratch.router_logits[position],
                         0,
-                        512,
-                        512,
+                        experts,
+                        experts,
                         batch as usize,
                     )?;
                 }
@@ -19530,11 +19703,11 @@ impl<'ctx> Layer0Executor<'ctx> {
 
         self.set_timing_section(perf::TimingSection::Moe);
         if let Some(rc) = &self.router_cuda {
-            let slices = fused_mlp_slices();
+            let slices = fused_mlp_slices_for(self.model);
             let (shared_gate_arg, shared_gate_stride) = if fused_mlp {
                 (
                     self.scratch.small_gemm_fused.as_arg_at(slices[2].offset)?,
-                    FUSED_MLP_N as u32,
+                    self.model.fused_mlp_n() as u32,
                 )
             } else {
                 (self.scratch.shared_gate.as_arg(), 1)
@@ -19609,20 +19782,39 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.set_timing_section(perf::TimingSection::Router);
         let router_logits = &self.scratch.router_logits[position];
         let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
+        let experts_u32 = self.model.experts as u32;
         if !fused_mlp {
-            self.gemm(input, &name("gate.weight"), router_logits, batch, 512, 2560)?;
+            self.gemm(
+                input,
+                &name("gate.weight"),
+                router_logits,
+                batch,
+                experts_u32,
+                self.model.hidden_size as u32,
+            )?;
         }
         let block_size = self.qwen_moe_block_size.select_for_batch(batch);
         let mut already_aligned = false;
         if let Some(rc) = &self.router_cuda {
             let (logits_arg, logits_stride) =
                 if let Some(override_logits) = self.perf_router_logits.get(position) {
-                    (override_logits.as_arg(), 512)
+                    (override_logits.as_arg(), experts_u32)
                 } else if fused_mlp {
-                    (self.scratch.small_gemm_fused.as_arg(), FUSED_MLP_N as u32)
+                    (
+                        self.scratch.small_gemm_fused.as_arg(),
+                        self.model.fused_mlp_n() as u32,
+                    )
                 } else {
-                    (router_logits.as_arg(), 512)
+                    (router_logits.as_arg(), experts_u32)
                 };
+            let max_padded_8 = self
+                .model
+                .marlin_max_tokens_padded(MAX_STEP_TOKENS, 8)
+                .min(self.scratch.sorted_expert_pairs.len()) as u32;
+            let max_blocks_8 = self
+                .model
+                .marlin_max_m_blocks(MAX_STEP_TOKENS, 8)
+                .min(self.scratch.expert_block_ids.len()) as u32;
             if self.qwen_router_align_v2
                 && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)
                 && block_size == 8
@@ -19643,8 +19835,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             &self.scratch.expert_block_ids,
                             &self.scratch.expert_block_count,
                             batch,
-                            marlin::MAX_TOKENS_PADDED as u32,
-                            marlin::MAX_M_BLOCKS as u32,
+                            max_padded_8,
+                            max_blocks_8,
                         )
                     },
                 )?;
@@ -19671,8 +19863,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             &self.scratch.expert_block_ids,
                             &self.scratch.expert_block_count,
                             batch,
-                            marlin::MAX_TOKENS_PADDED as u32,
-                            marlin::MAX_M_BLOCKS as u32,
+                            max_padded_8,
+                            max_blocks_8,
                         )
                     },
                 )?;
@@ -19697,8 +19889,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             &self.scratch.expert_block_ids,
                             &self.scratch.expert_block_count,
                             batch,
-                            marlin::MAX_TOKENS_PADDED as u32,
-                            marlin::MAX_M_BLOCKS as u32,
+                            max_padded_8,
+                            max_blocks_8,
                         )
                     },
                 )?;
@@ -19735,12 +19927,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
         }
         if self.perf_routing_probe {
+            let top_k = self.model.top_k;
             self.stream.copy_device_range(
                 &self.scratch.router_ids,
                 0,
                 &self.scratch.router_ids_history,
-                position * self.max_flat_rows * 10,
-                batch as usize * 10,
+                position * self.max_flat_rows * top_k,
+                batch as usize * top_k,
             )?;
         }
         self.set_timing_section(perf::TimingSection::Moe);
@@ -19771,10 +19964,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .get("BLOCK_PAIRS")
                     .copied()
                     .unwrap_or(1024) as usize;
-                if batch as usize * 10 > block_pairs {
+                let top_k = self.model.top_k;
+                if batch as usize * top_k > block_pairs {
                     return Err(ExecutorError::InvalidBatch(format!(
                         "Triton grouped MoE align supports at most {} tokens (BLOCK_PAIRS={block_pairs}), got {batch}",
-                        block_pairs / 10
+                        block_pairs / top_k
                     )));
                 }
                 self.launch(
@@ -19876,10 +20070,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
         let weight_name = fused_mlp_weight_name(layer);
+        let fused_n = self.model.fused_mlp_n() as u32;
+        let h_u32 = self.model.hidden_size as u32;
         if self.qwen_fused_mlp_tc
             && let Some(small_gemm_cuda) = &self.small_gemm_cuda
-            && let Some(tile) =
-                small_gemm_cuda.select(batch, FUSED_MLP_N as u32, HIDDEN_SIZE as u32)
+            && let Some(tile) = small_gemm_cuda.select(batch, fused_n, h_u32)
         {
             if self.small_gemm_prepack_b {
                 let prepacked_name = fused_mlp_prepacked_weight_name(layer);
@@ -19897,9 +20092,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                             weight,
                             &self.scratch.small_gemm_fused,
                             batch,
-                            FUSED_MLP_N as u32,
-                            HIDDEN_SIZE as u32,
-                            FUSED_MLP_N as u32,
+                            fused_n,
+                            h_u32,
+                            fused_n,
                         )
                     },
                 );
@@ -19920,9 +20115,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                         weight,
                         &self.scratch.small_gemm_fused,
                         batch,
-                        FUSED_MLP_N as u32,
-                        HIDDEN_SIZE as u32,
-                        FUSED_MLP_N as u32,
+                        fused_n,
+                        h_u32,
+                        fused_n,
                     )
                 },
             );
@@ -19932,14 +20127,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             &weight_name,
             &self.scratch.small_gemm_fused,
             batch,
-            FUSED_MLP_N as u32,
-            HIDDEN_SIZE as u32,
+            fused_n,
+            h_u32,
         )
     }
 
     /// One GEMM over the concatenated router||gate_up||gate weight,
     /// then one strided copy per output slice into the buffers the
-    /// unfused GEMMs wrote (`fused_mlp_slices` order for both).
+    /// unfused GEMMs wrote (`fused_mlp_slices_for` order for both).
     fn launch_fused_mlp(
         &self,
         position: usize,
@@ -19948,7 +20143,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
         self.launch_fused_mlp_gemm(layer, batch, input)?;
-        let slices = fused_mlp_slices();
+        let slices = fused_mlp_slices_for(self.model);
+        let fused_n = self.model.fused_mlp_n();
         let destinations: [&DeviceBuffer<'ctx, u16>; 3] = [
             &self.scratch.router_logits[position],
             &self.scratch.shared_gate_up,
@@ -19958,7 +20154,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.stream.copy_device_strided(
                 &self.scratch.small_gemm_fused,
                 slice.offset,
-                FUSED_MLP_N,
+                fused_n,
                 destination,
                 0,
                 slice.rows,
@@ -19989,7 +20185,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &self.scratch.shared_gate,
                 batch,
                 1,
-                2560,
+                self.model.hidden_size as u32,
             )?;
         }
         Ok(())
@@ -20022,6 +20218,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         gate_up_done: bool,
     ) -> Result<(), ExecutorError> {
         let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
+        let h_u32 = self.model.hidden_size as u32;
+        let shared_gate_up_n = self.model.shared_gate_up_n() as u32;
+        let shared_down_k = self.model.shared_down_k() as u32;
+        let fused_n = self.model.fused_mlp_n() as u32;
         if !self.shared_int8 || batch > GEMV_MAX_M {
             // `gate_up_done` (the fused MLP GEMM already filled
             // `shared_gate_up` or `small_gemm_fused`) only occurs on this BF16 branch;
@@ -20034,29 +20234,29 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &name("shared_expert.gate_up_proj.weight"),
                     &self.scratch.shared_gate_up,
                     batch,
-                    SHARED_GATE_UP_N as u32,
-                    HIDDEN_SIZE as u32,
+                    shared_gate_up_n,
+                    h_u32,
                 )?;
             }
             if self.qwen_fused_shared_down
                 && batch <= small_gemm_cuda::TC_M8_MAX_M
-                && HIDDEN_SIZE == 2560
-                && SHARED_DOWN_K == 640
+                && self.model.hidden_size.is_multiple_of(16)
+                && self.model.shared_down_k().is_multiple_of(64)
                 && let Some(small_gemm_cuda) = &self.small_gemm_cuda
             {
                 let (gate_up_arg, gate_up_len, lda) =
                     if gate_up_done && self.moe_zero_copy_overlap && self.router_cuda.is_some() {
-                        let slices = fused_mlp_slices();
+                        let slices = fused_mlp_slices_for(self.model);
                         (
                             self.scratch.small_gemm_fused.as_arg_at(slices[1].offset)?,
                             self.scratch.small_gemm_fused.len() - slices[1].offset,
-                            FUSED_MLP_N as u32,
+                            fused_n,
                         )
                     } else {
                         (
                             self.scratch.shared_gate_up.as_arg(),
                             self.scratch.shared_gate_up.len(),
-                            SHARED_GATE_UP_N as u32,
+                            shared_gate_up_n,
                         )
                     };
                 let down_name = if self.small_gemm_prepack_b {
@@ -20101,10 +20301,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                             down_weight,
                             &self.scratch.shared_output,
                             batch,
-                            HIDDEN_SIZE as u32,
-                            SHARED_DOWN_K as u32,
+                            h_u32,
+                            shared_down_k,
                             lda,
-                            HIDDEN_SIZE as u32,
+                            h_u32,
                         )
                     },
                 );
@@ -20112,17 +20312,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             if self.moe_zero_copy_overlap
                 && let Some(rc) = &self.router_cuda
             {
-                let slices = fused_mlp_slices();
+                let slices = fused_mlp_slices_for(self.model);
                 let (x_arg, row_stride) = if gate_up_done {
                     (
                         self.scratch.small_gemm_fused.as_arg_at(slices[1].offset)?,
-                        FUSED_MLP_N as u32,
+                        fused_n,
                     )
                 } else {
-                    (
-                        self.scratch.shared_gate_up.as_arg(),
-                        SHARED_GATE_UP_N as u32,
-                    )
+                    (self.scratch.shared_gate_up.as_arg(), shared_gate_up_n)
                 };
                 let kernel = if self.qwen_moe_silu_reduce_v2 {
                     router_cuda::SILU_STRIDED_V2_KERNEL
@@ -20164,43 +20361,41 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &name("shared_expert.down_proj.weight"),
                 &self.scratch.shared_output,
                 batch,
-                HIDDEN_SIZE as u32,
-                SHARED_DOWN_K as u32,
+                h_u32,
+                shared_down_k,
             );
         }
-        let gate_up_build =
-            match self.w8a16_build_for(SHARED_GATE_UP_N as u32, HIDDEN_SIZE as u32, batch) {
-                Some(build) => build,
-                None => self.kernel_variant("w8a16_gemm", W8A16_GEMV_VARIANT)?,
-            };
+        let gate_up_build = match self.w8a16_build_for(shared_gate_up_n, h_u32, batch) {
+            Some(build) => build,
+            None => self.kernel_variant("w8a16_gemm", W8A16_GEMV_VARIANT)?,
+        };
         self.launch_spec_on(
             stream,
             "w8a16_gemm",
             gate_up_build,
             batch,
             batch,
-            SHARED_GATE_UP_N as u32,
+            shared_gate_up_n,
             &[
                 input.as_arg(),
                 self.tensor(&name(SHARED_GATE_UP_Q))?.as_arg(),
                 self.tensor(&name(SHARED_GATE_UP_SCALE))?.as_arg(),
                 self.scratch.shared_gate_up.as_arg(),
                 (batch as i32).into(),
-                (SHARED_GATE_UP_N as i32).into(),
-                (HIDDEN_SIZE as i32).into(),
+                (shared_gate_up_n as i32).into(),
+                (h_u32 as i32).into(),
             ],
         )?;
-        let (down_build, fused_silu) =
-            match self.w8a16_build_for(HIDDEN_SIZE as u32, SHARED_DOWN_K as u32, batch) {
-                Some(build) => {
-                    let fused = build.name == W8A16_GEMV_SILU_VARIANT;
-                    (build, fused)
-                }
-                None => (
-                    self.kernel_variant("w8a16_gemm", W8A16_GEMV_SILU_VARIANT)?,
-                    true,
-                ),
-            };
+        let (down_build, fused_silu) = match self.w8a16_build_for(h_u32, shared_down_k, batch) {
+            Some(build) => {
+                let fused = build.name == W8A16_GEMV_SILU_VARIANT;
+                (build, fused)
+            }
+            None => (
+                self.kernel_variant("w8a16_gemm", W8A16_GEMV_SILU_VARIANT)?,
+                true,
+            ),
+        };
         let down_input = if fused_silu {
             &self.scratch.shared_gate_up
         } else {
@@ -20224,15 +20419,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             down_build,
             batch,
             batch,
-            HIDDEN_SIZE as u32,
+            h_u32,
             &[
                 down_input.as_arg(),
                 self.tensor(&name(SHARED_DOWN_Q))?.as_arg(),
                 self.tensor(&name(SHARED_DOWN_SCALE))?.as_arg(),
                 self.scratch.shared_output.as_arg(),
                 (batch as i32).into(),
-                (HIDDEN_SIZE as i32).into(),
-                (SHARED_DOWN_K as i32).into(),
+                (h_u32 as i32).into(),
+                (shared_down_k as i32).into(),
             ],
         )
     }
@@ -20263,12 +20458,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && batch as usize <= MAX_STEP_TOKENS);
         if !already_aligned {
             if use_fast_align {
-                let max_padded =
-                    marlin::max_tokens_padded_for_block(self.max_flat_rows, block_size as usize)
-                        .min(self.scratch.sorted_expert_pairs.len());
-                let max_blocks =
-                    marlin::max_m_blocks_for_block(self.max_flat_rows, block_size as usize)
-                        .min(self.scratch.expert_block_ids.len());
+                let max_padded = self
+                    .model
+                    .marlin_max_tokens_padded(self.max_flat_rows, block_size as usize)
+                    .min(self.scratch.sorted_expert_pairs.len());
+                let max_blocks = self
+                    .model
+                    .marlin_max_m_blocks(self.max_flat_rows, block_size as usize)
+                    .min(self.scratch.expert_block_ids.len());
                 let use_align32_fast3072 = block_size == 32
                     && batch > 2048
                     && batch <= 3072
@@ -20342,6 +20539,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     },
                 )?;
             } else {
+                let max_padded_8 = self
+                    .model
+                    .marlin_max_tokens_padded(MAX_STEP_TOKENS, 8)
+                    .min(self.scratch.sorted_expert_pairs.len());
+                let max_blocks_8 = self
+                    .model
+                    .marlin_max_m_blocks(MAX_STEP_TOKENS, 8)
+                    .min(self.scratch.expert_block_ids.len());
                 self.timed(
                     || self.moe_align.kernel().to_owned(),
                     || {
@@ -20354,14 +20559,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                                 self.scratch.expert_block_ids.as_arg(),
                                 self.scratch.expert_block_count.as_arg(),
                                 (batch as i32).into(),
-                                (marlin::MAX_TOKENS_PADDED as i32).into(),
-                                (marlin::MAX_M_BLOCKS as i32).into(),
+                                (max_padded_8 as i32).into(),
+                                (max_blocks_8 as i32).into(),
                             ],
                         )
                     },
                 )?;
             }
         }
+        let top_k = self.model.top_k as u32;
+        let moe_gate_up_n = self.model.moe_gate_up_n() as u32;
+        let moe_inter = self.model.moe_intermediate as u32;
+        let h_u32 = self.model.hidden_size as u32;
         if self.qwen_moe_fused_swiglu {
             self.launch_marlin_gemm(
                 marlin,
@@ -20371,11 +20580,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.tensor(&name("w13_weight_scale"))?,
                 self.tensor(&name("w13_weight_scale_2"))?,
                 &self.scratch.router_weights,
-                10,
+                top_k,
                 0,
                 batch,
-                1280,
-                2560,
+                moe_gate_up_n,
+                h_u32,
                 block_size,
                 true,
             )?;
@@ -20393,18 +20602,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.tensor(&name("w13_weight_scale"))?,
                 self.tensor(&name("w13_weight_scale_2"))?,
                 &self.scratch.router_weights,
-                10,
+                top_k,
                 0,
                 batch,
-                1280,
-                2560,
+                moe_gate_up_n,
+                h_u32,
                 block_size,
                 false,
             )?;
             self.launch(
                 "silu_and_mul",
-                batch * 10,
-                batch * 10,
+                batch * top_k,
+                batch * top_k,
                 1,
                 &[gate_up.as_arg(), self.scratch.expert_act.as_arg()],
             )?;
@@ -20419,9 +20628,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             &self.scratch.router_weights,
             1,
             1,
-            batch * 10,
-            2560,
-            640,
+            batch * top_k,
+            h_u32,
+            moe_inter,
             block_size,
             false,
         )
@@ -20762,7 +20971,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if self.mtp_fc_w8a16
             && self.mtp_head
             && matches!(weight, "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight")
-            && (n, k) == (HIDDEN_SIZE as u32, HIDDEN_SIZE as u32)
+            && (n, k) == (self.model.hidden_size as u32, self.model.hidden_size as u32)
         {
             let (q_name, scale_name) = w8a16_copy_names(weight);
             let repacked_q = format!("{q_name}{}", marlin_dense::REPACKED_SUFFIX);
@@ -20999,7 +21208,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         if gemm_use_triton(self.blas.is_some(), family, &self.gemm_triton_families) {
             let gdn_gemv =
                 self.blas.is_some() && family == Some(GemmFamily::Gdn) && m <= GEMV_MAX_M;
-            if gdn_gemv && (n, k) == (QKVZ_WIDTH as u32, HIDDEN_SIZE as u32) {
+            let h_u32 = self.model.hidden_size as u32;
+            if gdn_gemv && (n, k) == (self.model.gdn_qkvz_width() as u32, h_u32) {
                 let build = self.kernel_variant("bf16_gemm", "gemv_n32_k128_w4")?;
                 return self.launch_spec_on(
                     stream,
@@ -21018,10 +21228,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ],
                 );
             }
-            if gdn_gemv && (n, k) == (96, HIDDEN_SIZE as u32) {
+            if gdn_gemv && (n, k) == (self.model.gdn_ba_stride() as u32, h_u32) {
                 return self.launch_gdn_bf16_splitk(input, weight, output, m, n, k, true);
             }
-            if gdn_gemv && (n, k) == (HIDDEN_SIZE as u32, 6144) {
+            if gdn_gemv && (n, k) == (h_u32, self.model.gdn_value_dim() as u32) {
                 return self.launch_gdn_bf16_splitk(input, weight, output, m, n, k, false);
             }
             return self.launch_spec_on(
@@ -21108,7 +21318,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // bucket, so captured graphs freeze the same choice.
         if self.small_gemm == SmallGemm::Triton
             && small_gemm_triton_eligible(m, n, k)
-            && small_gemm_partials_fit(m, n)
+            && small_gemm_partials_fit_for(self.model, m, n)
         {
             return self.launch_small_gemm_splitk(input, weight, output, m, n, k);
         }
@@ -21227,8 +21437,12 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// The W8A16 build the tuning table picks for this M, or the manifest default.
     fn w8a16_build(&self, m: u32) -> &KernelSpec {
-        self.w8a16_build_for(QKVZ_WIDTH as u32, HIDDEN_SIZE as u32, m)
-            .unwrap_or(&self.kernels["w8a16_gemm"])
+        self.w8a16_build_for(
+            self.model.gdn_qkvz_width() as u32,
+            self.model.hidden_size as u32,
+            m,
+        )
+        .unwrap_or(&self.kernels["w8a16_gemm"])
     }
 
     /// The W8A16 build the tuning table picks for shape (n, k) at this M:
@@ -21304,8 +21518,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             &mut tuning,
             m_values,
             repetitions,
-            QKVZ_WIDTH as u32,
-            HIDDEN_SIZE as u32,
+            self.model.gdn_qkvz_width() as u32,
+            self.model.hidden_size as u32,
             &format!(
                 "layers.{}.linear_attn.in_proj_qkvz.sm80_w8a16_q",
                 self.layers[0]
@@ -21330,8 +21544,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &mut tuning,
                 &small,
                 repetitions,
-                SHARED_GATE_UP_N as u32,
-                HIDDEN_SIZE as u32,
+                self.model.shared_gate_up_n() as u32,
+                self.model.hidden_size as u32,
                 &format!("layers.{layer}.mlp.{SHARED_GATE_UP_Q}"),
                 &format!("layers.{layer}.mlp.{SHARED_GATE_UP_SCALE}"),
                 &self.scratch.attn_input,
@@ -21342,8 +21556,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &mut tuning,
                 &small,
                 repetitions,
-                HIDDEN_SIZE as u32,
-                SHARED_DOWN_K as u32,
+                self.model.hidden_size as u32,
+                self.model.shared_down_k() as u32,
                 &format!("layers.{layer}.mlp.{SHARED_DOWN_Q}"),
                 &format!("layers.{layer}.mlp.{SHARED_DOWN_SCALE}"),
                 &self.scratch.shared_hidden,
@@ -21469,8 +21683,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             ));
         }
         let mut tuning = MoeTuning::default();
+        let top_k = self.model.top_k;
         for &m in m_values {
-            let pairs = m as usize * 10;
+            let pairs = m as usize * top_k;
             let sampled = routing.ids_for_m(m);
             let mut ids = self.stream.allocate_pinned::<i32>(pairs)?;
             let mut weights = self.stream.allocate_pinned::<f32>(pairs)?;
@@ -21859,6 +22074,14 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn collect_outputs(&self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
+        let h = self.model.hidden_size;
+        let hc_w = self.model.hc_width();
+        let ple_elems = self.model.ple_state_elements();
+        let conv_hist = self.model.gdn_conv_history_elements();
+        let rec_elems = self.model.gdn_recurrent_elements();
+        let qsa_attn_w = self.model.qsa_attention_width();
+        let top_k = self.model.top_k;
+        let experts = self.model.experts;
         let mut layers = Vec::with_capacity(self.layers.len());
         for (position, &layer) in self.layers.iter().enumerate() {
             let pool = &self.states[position];
@@ -21867,7 +22090,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             for decode in batch {
                 let slot_index = decode.request.slot_index();
                 let slot_position = self.slots[slot_index].position;
-                let token_count = decode.token_count();
+                let token_count = decode.token_count_for(self.model);
                 let mut snapshots = Vec::with_capacity(token_count);
                 for token in 0..token_count {
                     let compact = self.scratch.output_compact[slot_index][token];
@@ -21876,14 +22099,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                         streams_bf16: read_range(
                             &self.stream,
                             &self.scratch.output_streams,
-                            output * HC_WIDTH,
-                            HC_WIDTH,
+                            output * hc_w,
+                            hc_w,
                         )?,
                         pending_block_bf16: read_range(
                             &self.stream,
                             &self.scratch.output_pending_block,
-                            output * HIDDEN_SIZE,
-                            HIDDEN_SIZE,
+                            output * h,
+                            h,
                         )?,
                         pending_injection_bf16: read_range(
                             &self.stream,
@@ -21898,8 +22121,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             Some(ple) => read_range(
                                 &self.stream,
                                 &ple.snapshots,
-                                (slot_index * self.decode_slot_stride + token) * PLE_STATE_ELEMENTS,
-                                PLE_STATE_ELEMENTS,
+                                (slot_index * self.decode_slot_stride + token) * ple_elems,
+                                ple_elems,
                             )?,
                             None => Vec::new(),
                         },
@@ -21910,9 +22133,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             snapshot.conv_history_bf16 = read_range(
                                 &self.stream,
                                 &pool.conv_snapshots,
-                                (slot_index * self.decode_slot_stride + token)
-                                    * CONV_HISTORY_ELEMENTS,
-                                CONV_HISTORY_ELEMENTS,
+                                (slot_index * self.decode_slot_stride + token) * conv_hist,
+                                conv_hist,
                             )?;
                             let recurrent_row = if let Some(shared_base) =
                                 self.c1_shared_recurrent_base
@@ -21925,8 +22147,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             snapshot.recurrent_f32 = read_range(
                                 &self.stream,
                                 &pool.recurrent,
-                                recurrent_row * RECURRENT_STATE_ELEMENTS,
-                                RECURRENT_STATE_ELEMENTS,
+                                recurrent_row * rec_elems,
+                                rec_elems,
                             )?;
                         }
                         LayerPools::Qsa(caches) => {
@@ -21937,8 +22159,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             snapshot.qsa_gated_bf16 = read_range(
                                 &self.stream,
                                 &caches.gated,
-                                compact * qsa::ATTENTION_WIDTH,
-                                qsa::ATTENTION_WIDTH,
+                                compact * qsa_attn_w,
+                                qsa_attn_w,
                             )?;
                             snapshot.qsa_selection = read_range(
                                 &self.stream,
@@ -21963,8 +22185,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     }
                     snapshots.push(snapshot);
                 }
-                let mut router_indices = Vec::with_capacity(token_count * 10);
-                let mut router_weights = Vec::with_capacity(token_count * 10);
+                let mut router_indices = Vec::with_capacity(token_count * top_k);
+                let mut router_weights = Vec::with_capacity(token_count * top_k);
                 let mut router_logits = Vec::new();
                 let mut moe_input_bf16 = Vec::new();
                 for token in 0..token_count {
@@ -21973,22 +22195,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                     router_indices.extend(read_range(
                         &self.stream,
                         &self.scratch.router_ids_history,
-                        history * 10,
-                        10,
+                        history * top_k,
+                        top_k,
                     )?);
                     router_weights.extend(read_range(
                         &self.stream,
                         &self.scratch.router_weights_history,
-                        history * 10,
-                        10,
+                        history * top_k,
+                        top_k,
                     )?);
                     if self.scratch.diagnostics {
                         router_logits.extend(
                             read_range(
                                 &self.stream,
                                 &self.scratch.router_logits[position],
-                                self.scratch.output_compact[slot_index][token] * 512,
-                                512,
+                                self.scratch.output_compact[slot_index][token] * experts,
+                                experts,
                             )?
                             .into_iter()
                             .map(e1::bf16_to_f32),
@@ -21996,8 +22218,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         moe_input_bf16.extend(read_range(
                             &self.stream,
                             &self.scratch.moe_input_history,
-                            history * HIDDEN_SIZE,
-                            HIDDEN_SIZE,
+                            history * h,
+                            h,
                         )?);
                     }
                 }
@@ -22018,8 +22240,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             let head_rows = self.head_vocab_rows();
             for decode in batch {
                 let slot_index = decode.request.slot_index();
-                let token_count = decode.token_count();
-                let mut sample_bf16 = Vec::with_capacity(token_count * HIDDEN_SIZE);
+                let token_count = decode.token_count_for(self.model);
+                let mut sample_bf16 = Vec::with_capacity(token_count * h);
                 let mut logits_bf16 = Vec::with_capacity(token_count * head_rows);
                 let mut argmax = Vec::with_capacity(token_count);
                 let mut multi_bf16 = Vec::new();
@@ -22028,8 +22250,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     sample_bf16.extend(read_range(
                         &self.stream,
                         &self.scratch.head_sample,
-                        compact * HIDDEN_SIZE,
-                        HIDDEN_SIZE,
+                        compact * h,
+                        h,
                     )?);
                     logits_bf16.extend(read_range(
                         &self.stream,
@@ -22047,8 +22269,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         multi_bf16.extend(read_range(
                             &self.stream,
                             &self.scratch.streams_a,
-                            compact * HC_WIDTH,
-                            HC_WIDTH,
+                            compact * hc_w,
+                            hc_w,
                         )?);
                     }
                 }
@@ -22237,13 +22459,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         let index = self.validate_commit(request, accepted)?;
         let prefill = self.slots[index].pending_kind()?.is_prefill();
         if let Some(ple) = &self.ple {
+            let ple_elems = self.model.ple_state_elements();
             let snapshot = if prefill { 0 } else { accepted };
             self.stream.copy_device_range(
                 &ple.snapshots,
-                (index * self.decode_slot_stride + snapshot) * PLE_STATE_ELEMENTS,
+                (index * self.decode_slot_stride + snapshot) * ple_elems,
                 &ple.state,
-                (index + 1) * PLE_STATE_ELEMENTS,
-                PLE_STATE_ELEMENTS,
+                (index + 1) * ple_elems,
+                ple_elems,
             )?;
             let slot = &mut self.slots[index];
             let accepted = &slot.step_tokens[..=accepted];
@@ -22294,16 +22517,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             && accepted >= MAX_TOKENS
             && !zero_copy_shared
         {
-            let src = (shared_base + (accepted - MAX_TOKENS)) * RECURRENT_STATE_ELEMENTS;
-            let dst = (1 + index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS;
+            let rec_elems = self.model.gdn_recurrent_elements();
+            let src = (shared_base + (accepted - MAX_TOKENS)) * rec_elems;
+            let dst = (1 + index * MAX_TOKENS) * rec_elems;
             for pool in self.states.iter().filter_map(LayerPools::gdn) {
-                self.stream.copy_device_range(
-                    &pool.recurrent,
-                    src,
-                    &pool.recurrent,
-                    dst,
-                    RECURRENT_STATE_ELEMENTS,
-                )?;
+                self.stream
+                    .copy_device_range(&pool.recurrent, src, &pool.recurrent, dst, rec_elems)?;
             }
         }
         let slot = &mut self.slots[index];
@@ -22417,10 +22636,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "tree speculation step requires --mtp-tree enabled at executor load".to_owned(),
             ));
         }
-        if request.token_count() != tree.len {
+        if request.token_count_for(self.model) != tree.len {
             return Err(ExecutorError::InvalidBatch(format!(
                 "tree step token count {} does not match TreeSpec::len {}",
-                request.token_count(),
+                request.token_count_for(self.model),
                 tree.len
             )));
         }
@@ -22533,10 +22752,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "step_mtp_tree_frontier requires mtp_head with --mtp-tree enabled".to_owned(),
             ));
         }
-        if frontier_nodes.is_empty() || request.token_count() != frontier_nodes.len() {
+        if frontier_nodes.is_empty() || request.token_count_for(self.model) != frontier_nodes.len()
+        {
             return Err(ExecutorError::InvalidBatch(format!(
                 "frontier token count {} does not match frontier_nodes {}",
-                request.token_count(),
+                request.token_count_for(self.model),
                 frontier_nodes.len()
             )));
         }
@@ -22731,12 +22951,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             .map(|&n| self.slots[index].step_tokens[n])
             .collect();
         if let Some(ple) = &self.ple {
+            let ple_elems = self.model.ple_state_elements();
             self.stream.copy_device_range(
                 &ple.snapshots,
-                (index * self.decode_slot_stride + accepted_node) * PLE_STATE_ELEMENTS,
+                (index * self.decode_slot_stride + accepted_node) * ple_elems,
                 &ple.state,
-                (index + 1) * PLE_STATE_ELEMENTS,
-                PLE_STATE_ELEMENTS,
+                (index + 1) * ple_elems,
+                ple_elems,
             )?;
             let slot = &mut self.slots[index];
             if self.fast_host_stage {
@@ -22756,16 +22977,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             && accepted_node >= MAX_TOKENS
             && !zero_copy_shared
         {
-            let src = (shared_base + (accepted_node - MAX_TOKENS)) * RECURRENT_STATE_ELEMENTS;
-            let dst = (1 + index * MAX_TOKENS) * RECURRENT_STATE_ELEMENTS;
+            let rec_elems = self.model.gdn_recurrent_elements();
+            let src = (shared_base + (accepted_node - MAX_TOKENS)) * rec_elems;
+            let dst = (1 + index * MAX_TOKENS) * rec_elems;
             for pool in self.states.iter().filter_map(LayerPools::gdn) {
-                self.stream.copy_device_range(
-                    &pool.recurrent,
-                    src,
-                    &pool.recurrent,
-                    dst,
-                    RECURRENT_STATE_ELEMENTS,
-                )?;
+                self.stream
+                    .copy_device_range(&pool.recurrent, src, &pool.recurrent, dst, rec_elems)?;
             }
         }
 
@@ -22843,42 +23060,39 @@ impl Drop for Layer0Executor<'_> {
     }
 }
 
-/// Compile-time constants a kernel may declare and the executor's value for each. A kernel built
-/// with another value would index the executor's buffers with the wrong layout.
-const KERNEL_CONSTANTS: &[(&str, usize)] = &[
-    ("HC", HC_STREAMS),
-    ("NSPLIT_H", HC_RMS_SPLITS),
-    ("CONV_DIM", CONV_DIM),
-    ("CONV_STATE_STRIDE", 7),
-    ("QKVZ_STRIDE", QKVZ_WIDTH),
-    ("SNAPSHOT_TOKENS", MAX_TOKENS),
-    ("MAX_TOKENS", MAX_TOKENS),
-    ("STATE_LEN", PLE_STATE_LEN),
-    ("TOPK", 10),
-    ("CANDIDATES", sample::TOP_K_MAX),
-    ("MOE_SPLITS", MOE_SPLITS),
-    ("PAGE", PAGE),
-    ("RING", RING),
-    ("RATIO", COMPRESS_RATIO),
-    ("BLOCK_TOPK", qsa::BLOCK_TOPK),
-    ("SEL_STRIDE", SELECTION_STRIDE),
-    ("SELECT_GROUP", qsa::SELECT_GROUP),
-    ("SELECT_CANDIDATES", qsa::SELECT_CANDIDATES),
-    ("QKV_STRIDE", qsa::QKV_INDEX_ROWS),
-    ("HEADS", qsa::NUM_HEADS),
-    ("KV_HEADS", KV_HEADS),
-    ("INDEX_HEADS", qsa::INDEX_HEADS),
-];
-
-fn check_constexprs(spec: &KernelSpec) -> Result<(), ExecutorError> {
+fn check_constexprs(spec: &KernelSpec, model: QwenModelSpec) -> Result<(), ExecutorError> {
     let is_k8 = spec.name.ends_with("_k8");
-    for (name, expected) in KERNEL_CONSTANTS {
-        let expected = if is_k8 && matches!(*name, "SNAPSHOT_TOKENS" | "MAX_TOKENS") {
+    let kernel_constants: [(&str, usize); 22] = [
+        ("HC", model.hc_streams),
+        ("NSPLIT_H", model.hc_rms_splits()),
+        ("CONV_DIM", model.gdn_conv_dim()),
+        ("CONV_STATE_STRIDE", 7),
+        ("QKVZ_STRIDE", model.gdn_qkvz_width()),
+        ("SNAPSHOT_TOKENS", MAX_TOKENS),
+        ("MAX_TOKENS", MAX_TOKENS),
+        ("STATE_LEN", PLE_STATE_LEN),
+        ("TOPK", model.top_k),
+        ("CANDIDATES", sample::TOP_K_MAX),
+        ("MOE_SPLITS", model.moe_splits()),
+        ("PAGE", PAGE),
+        ("RING", RING),
+        ("RATIO", COMPRESS_RATIO),
+        ("BLOCK_TOPK", qsa::BLOCK_TOPK),
+        ("SEL_STRIDE", SELECTION_STRIDE),
+        ("SELECT_GROUP", qsa::SELECT_GROUP),
+        ("SELECT_CANDIDATES", qsa::SELECT_CANDIDATES),
+        ("QKV_STRIDE", model.qsa_qkv_index_rows()),
+        ("HEADS", model.qsa_num_heads),
+        ("KV_HEADS", model.qsa_kv_heads),
+        ("INDEX_HEADS", model.qsa_index_heads),
+    ];
+    for (name, expected) in kernel_constants {
+        let expected = if is_k8 && matches!(name, "SNAPSHOT_TOKENS" | "MAX_TOKENS") {
             MAX_EXTENDED_TOKENS
         } else {
-            *expected
+            expected
         };
-        if let Some(&actual) = spec.constexprs.get(*name)
+        if let Some(&actual) = spec.constexprs.get(name)
             && actual as usize != expected
         {
             return Err(ExecutorError::Manifest(format!(
@@ -22886,6 +23100,44 @@ fn check_constexprs(spec: &KernelSpec) -> Result<(), ExecutorError> {
                 spec.name
             )));
         }
+    }
+    // Additional model-specific checks on Triton kernels that declare shape constexprs.
+    let check_opt = |key: &str, expected: usize| -> Result<(), ExecutorError> {
+        if let Some(&actual) = spec.constexprs.get(key)
+            && actual as usize != expected
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "{} was built with {key}={actual}, the executor uses {expected}",
+                spec.name
+            )));
+        }
+        Ok(())
+    };
+    check_opt("HV", model.gdn_num_v_heads)?;
+    check_opt("NUM_VALUE_HEADS", model.gdn_num_v_heads)?;
+    check_opt("VALUE_DIM", model.gdn_value_dim())?;
+    check_opt("dim", model.gdn_conv_dim())?;
+    check_opt("stride_conv_state_seq", model.gdn_conv_state_seq_stride() as usize)?;
+    check_opt("stride_final_state_token", model.gdn_recurrent_elements())?;
+    check_opt("stride_init_state_token", model.gdn_recurrent_elements())?;
+    check_opt("E", model.experts)?;
+    check_opt("R", model.hc_lowrank)?;
+    check_opt("C", model.hc_width())?;
+    check_opt("W", model.hc_width())?;
+    if spec.name.starts_with("hc_")
+        || spec.name.starts_with("ple_")
+        || spec.name.starts_with("moe_reduce")
+    {
+        check_opt("H", model.hidden_size)?;
+    }
+    if spec.name.starts_with("silu_and_mul")
+        || spec.name.starts_with("nvfp4_gate_up")
+        || spec.name.starts_with("nvfp4_down")
+    {
+        check_opt("N", model.moe_intermediate)?;
+    }
+    if spec.name.starts_with("nvfp4_gate_up") || spec.name.starts_with("nvfp4_down") {
+        check_opt("K", model.hidden_size)?;
     }
     if is_k8 {
         match spec.name.as_str() {
@@ -22955,7 +23207,10 @@ fn check_small_gemm_builds(kernels: &HashMap<String, KernelSpec>) -> Result<(), 
     Ok(())
 }
 
-fn read_qsa_manifest(directory: &Path) -> Result<(KernelManifest, bool), ExecutorError> {
+fn read_qsa_manifest(
+    directory: &Path,
+    model: QwenModelSpec,
+) -> Result<(KernelManifest, bool), ExecutorError> {
     let path = directory.join("manifest.json");
     let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
         path: path.clone(),
@@ -23010,13 +23265,13 @@ fn read_qsa_manifest(directory: &Path) -> Result<(KernelManifest, bool), Executo
         } else if spec.name == qsa::FULL80_SCORES {
             check_full80_qsa_spec(spec, &manifest)?;
         } else if spec.name == qsa::FULL80_ATTENTION {
-            check_flat_qsa_spec(spec, &manifest)?;
+            check_flat_qsa_spec(spec, &manifest, model)?;
         } else if qsa::DECODE_FAST_KERNEL_NAMES.contains(&spec.name.as_str()) {
-            check_decode_fast_qsa_spec(spec, &manifest)?;
+            check_decode_fast_qsa_spec(spec, &manifest, model)?;
         }
         if qsa_expected_arguments(&spec.name).is_some() {
             for build in std::iter::once(spec).chain(&spec.variants) {
-                check_constexprs(build)?;
+                check_constexprs(build, model)?;
             }
         }
     }
@@ -23095,16 +23350,20 @@ fn check_full80_qsa_spec(
     Ok(())
 }
 
-fn check_flat_qsa_spec(spec: &KernelSpec, manifest: &KernelManifest) -> Result<(), ExecutorError> {
+fn check_flat_qsa_spec(
+    spec: &KernelSpec,
+    manifest: &KernelManifest,
+    model: QwenModelSpec,
+) -> Result<(), ExecutorError> {
     let constants = BTreeMap::from([
         ("BLOCK_M".to_owned(), 16),
         ("BLOCK_N".to_owned(), 32),
-        ("D".to_owned(), qsa::HEAD_DIM as u32),
+        ("D".to_owned(), model.qsa_head_dim as u32),
         ("DIRECT".to_owned(), 1),
-        ("HEADS".to_owned(), qsa::NUM_HEADS as u32),
-        ("KV_HEADS".to_owned(), qsa::KV_HEADS as u32),
+        ("HEADS".to_owned(), model.qsa_num_heads as u32),
+        ("KV_HEADS".to_owned(), model.qsa_kv_heads as u32),
         ("PAGE".to_owned(), PAGE as u32),
-        ("QKV_STRIDE".to_owned(), qsa::QKV_INDEX_ROWS as u32),
+        ("QKV_STRIDE".to_owned(), model.qsa_qkv_index_rows() as u32),
         ("SEL_STRIDE".to_owned(), SELECTION_STRIDE as u32),
     ]);
     if spec.cubin != "qsa_attention_direct_pages.cubin"
@@ -23127,6 +23386,7 @@ fn check_flat_qsa_spec(spec: &KernelSpec, manifest: &KernelManifest) -> Result<(
 fn check_decode_fast_qsa_spec(
     spec: &KernelSpec,
     manifest: &KernelManifest,
+    model: QwenModelSpec,
 ) -> Result<(), ExecutorError> {
     let (cubin, symbol, grid, constants) = match spec.name.as_str() {
         qsa::DECODE_FAST_SCORES5 => (
@@ -23162,12 +23422,12 @@ fn check_decode_fast_qsa_spec(
             BTreeMap::from([
                 ("BLOCK_M".to_owned(), 16),
                 ("BLOCK_N".to_owned(), 32),
-                ("D".to_owned(), qsa::HEAD_DIM as u32),
+                ("D".to_owned(), model.qsa_head_dim as u32),
                 ("DIRECT".to_owned(), 0),
-                ("HEADS".to_owned(), qsa::NUM_HEADS as u32),
-                ("KV_HEADS".to_owned(), qsa::KV_HEADS as u32),
+                ("HEADS".to_owned(), model.qsa_num_heads as u32),
+                ("KV_HEADS".to_owned(), model.qsa_kv_heads as u32),
                 ("PAGE".to_owned(), PAGE as u32),
-                ("QKV_STRIDE".to_owned(), qsa::QKV_INDEX_ROWS as u32),
+                ("QKV_STRIDE".to_owned(), model.qsa_qkv_index_rows() as u32),
                 ("SEL_STRIDE".to_owned(), SELECTION_STRIDE as u32),
             ]),
         ),
@@ -23413,21 +23673,22 @@ fn quantize_shared_expert<'ctx>(
     stream: &Stream<'ctx>,
     tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
     layer: u32,
+    model: QwenModelSpec,
 ) -> Result<(), ExecutorError> {
     for (weight, q_name, scale_name, rows, k) in [
         (
             "shared_expert.gate_up_proj.weight",
             SHARED_GATE_UP_Q,
             SHARED_GATE_UP_SCALE,
-            SHARED_GATE_UP_N,
-            HIDDEN_SIZE,
+            model.shared_gate_up_n(),
+            model.hidden_size,
         ),
         (
             "shared_expert.down_proj.weight",
             SHARED_DOWN_Q,
             SHARED_DOWN_SCALE,
-            HIDDEN_SIZE,
-            SHARED_DOWN_K,
+            model.hidden_size,
+            model.shared_down_k(),
         ),
     ] {
         let name = format!("layers.{layer}.mlp.{weight}");
@@ -23522,9 +23783,11 @@ fn concat_fused_mlp_weight<'ctx>(
     stream: &Stream<'ctx>,
     tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
     layer: u32,
+    model: QwenModelSpec,
 ) -> Result<(), ExecutorError> {
-    let slices = fused_mlp_slices();
+    let slices = fused_mlp_slices_for(model);
     let mut parts: Vec<Vec<u16>> = Vec::with_capacity(slices.len());
+    let hidden_size = model.hidden_size;
     for (weight, slice) in [
         "gate.weight",
         "shared_expert.gate_up_proj.weight",
@@ -23540,18 +23803,18 @@ fn concat_fused_mlp_weight<'ctx>(
         // As in `quantize_shared_expert`: shorter tensors are
         // zero-padded so the mock's 1-element placeholders load; real
         // packages are hash-checked against their manifest shapes.
-        if buffer.len() > slice.rows * HIDDEN_SIZE {
+        if buffer.len() > slice.rows * hidden_size {
             return Err(ExecutorError::InvalidPackage(format!(
                 "{name} has {} elements, expected {}",
                 buffer.len(),
-                slice.rows * HIDDEN_SIZE
+                slice.rows * hidden_size
             )));
         }
         let mut bits = read_range(stream, buffer, 0, buffer.len())?;
-        bits.resize(slice.rows * HIDDEN_SIZE, 0);
+        bits.resize(slice.rows * hidden_size, 0);
         parts.push(bits);
     }
-    let fused = concat_fused_mlp_bits(&parts[0], &parts[1], &parts[2]);
+    let fused = concat_fused_mlp_bits_for(model, &parts[0], &parts[1], &parts[2]);
     let bytes: Vec<u8> = fused.iter().flat_map(|bits| bits.to_le_bytes()).collect();
     upload_tensor(
         ctx,
@@ -23658,12 +23921,13 @@ impl<'ctx> QsaCaches<'ctx> {
                 + tree_comp)
     }
 
-    fn step_scratch_bytes(max_context: usize, flat: usize) -> usize {
-        2 * flat * qsa::ATTENTION_WIDTH
+    fn step_scratch_bytes(model: QwenModelSpec, max_context: usize, flat: usize) -> usize {
+        2 * flat * model.qsa_attention_width()
             + 4 * flat * (SELECTION_STRIDE + max_context / COMPRESS_RATIO)
     }
 
     fn device_bytes_with_tree(
+        model: QwenModelSpec,
         slots: usize,
         max_context: usize,
         slot_stride: usize,
@@ -23671,7 +23935,7 @@ impl<'ctx> QsaCaches<'ctx> {
         tree_enabled: bool,
     ) -> usize {
         Self::slot_bytes_with_tree(slots, max_context, slot_stride, tree_enabled)
-            + Self::step_scratch_bytes(max_context, flat)
+            + Self::step_scratch_bytes(model, max_context, flat)
     }
 
     fn step_buffers(
@@ -23684,8 +23948,10 @@ impl<'ctx> QsaCaches<'ctx> {
         (&self.gated, &self.selection, &self.scores)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &'ctx Context,
+        model: QwenModelSpec,
         slots: usize,
         max_context: usize,
         slot_stride: usize,
@@ -23711,7 +23977,7 @@ impl<'ctx> QsaCaches<'ctx> {
             (gated.share(), selection.share(), scores.share())
         } else {
             (
-                ctx.allocate(flat * qsa::ATTENTION_WIDTH)?,
+                ctx.allocate(flat * model.qsa_attention_width())?,
                 ctx.allocate(flat * SELECTION_STRIDE)?,
                 ctx.allocate(flat * max_context / COMPRESS_RATIO)?,
             )
@@ -23790,6 +24056,7 @@ impl<'ctx> QsaScratch<'ctx> {
     }
 
     fn device_bytes(
+        model: QwenModelSpec,
         max_context: usize,
         parallel_elements: [usize; 2],
         flat: usize,
@@ -23804,9 +24071,12 @@ impl<'ctx> QsaScratch<'ctx> {
         } else {
             0
         };
-        2 * (flat * (qsa::QKV_INDEX_ROWS + qsa::ATTENTION_WIDTH + qsa::INDEX_HEADS * INDEX_DIM)
+        let qkv_rows = model.qsa_qkv_index_rows();
+        let attn_w = model.qsa_attention_width();
+        let num_heads = model.qsa_num_heads;
+        2 * (flat * (qkv_rows + attn_w + model.qsa_index_heads * model.qsa_index_dim)
             + max_context * crate::reference::qsa::ROTARY_DIM)
-            + 4 * (partial_slots * (qsa::ATTENTION_WIDTH + qsa::NUM_HEADS)
+            + 4 * (partial_slots * (attn_w + num_heads)
                 + select_elems
                 + flat
                 + MAX_REQUESTS
@@ -23815,9 +24085,11 @@ impl<'ctx> QsaScratch<'ctx> {
             + split_bytes
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
+        model: QwenModelSpec,
         max_context: usize,
         parallel_elements: [usize; 2],
         flat: usize,
@@ -23831,16 +24103,19 @@ impl<'ctx> QsaScratch<'ctx> {
         let select_split = (qsa_split_max_rows > 0)
             .then(|| qsa_cuda::QsaCudaSplitScratch::new(ctx, stream, qsa_split_max_rows))
             .transpose()?;
+        let qkv_rows = model.qsa_qkv_index_rows();
+        let attn_w = model.qsa_attention_width();
+        let num_heads = model.qsa_num_heads;
         let scratch = Self {
             max_context,
             max_position: 0,
             partial_slots,
-            qkv: ctx.allocate(flat * qsa::QKV_INDEX_ROWS)?,
-            query: ctx.allocate(flat * qsa::ATTENTION_WIDTH)?,
-            index_query: ctx.allocate(flat * qsa::INDEX_HEADS * INDEX_DIM)?,
+            qkv: ctx.allocate(flat * qkv_rows)?,
+            query: ctx.allocate(flat * attn_w)?,
+            index_query: ctx.allocate(flat * model.qsa_index_heads * model.qsa_index_dim)?,
             cos_sin: ctx.allocate(max_context * rotary)?,
-            partial_out: ctx.allocate(partial_slots * qsa::ATTENTION_WIDTH)?,
-            partial_lse: ctx.allocate(partial_slots * qsa::NUM_HEADS)?,
+            partial_out: ctx.allocate(partial_slots * attn_w)?,
+            partial_lse: ctx.allocate(partial_slots * num_heads)?,
             select_scratch: ctx.allocate(select_elems)?,
             select_runs: parallel_elements
                 .into_iter()
@@ -23896,10 +24171,6 @@ impl<'a, 'ctx> QsaOperand<'a, 'ctx> {
 
 const GDN_DELTA_BANKS: usize = 2;
 const GDN_DELTA_MAX_STEPS: usize = 8;
-const GDN_DELTA_H: usize = 16;
-const GDN_DELTA_HV: usize = 48;
-const GDN_DELTA_K: usize = 128;
-const GDN_DELTA_V: usize = 128;
 
 struct GdnDeltaReplayPool<'ctx> {
     delta_decay: DeviceBuffer<'ctx, f32>,
@@ -23908,17 +24179,19 @@ struct GdnDeltaReplayPool<'ctx> {
 }
 
 impl<'ctx> GdnDeltaReplayPool<'ctx> {
-    fn device_bytes(slots: usize) -> usize {
+    fn device_bytes(model: QwenModelSpec, slots: usize) -> usize {
         let entries = slots * GDN_DELTA_BANKS * GDN_DELTA_MAX_STEPS;
-        4 * entries * (GDN_DELTA_HV + GDN_DELTA_H * GDN_DELTA_K + GDN_DELTA_HV * GDN_DELTA_V)
+        let hv = model.gdn_num_v_heads;
+        4 * entries * (hv + model.gdn_key_dim() + hv * model.gdn_v_dim)
     }
 
-    fn new(ctx: &'ctx Context, slots: usize) -> Result<Self, ExecutorError> {
+    fn new(ctx: &'ctx Context, model: QwenModelSpec, slots: usize) -> Result<Self, ExecutorError> {
         let entries = slots * GDN_DELTA_BANKS * GDN_DELTA_MAX_STEPS;
+        let hv = model.gdn_num_v_heads;
         Ok(Self {
-            delta_decay: ctx.allocate(entries * GDN_DELTA_HV)?,
-            delta_k: ctx.allocate(entries * GDN_DELTA_H * GDN_DELTA_K)?,
-            delta_dv: ctx.allocate(entries * GDN_DELTA_HV * GDN_DELTA_V)?,
+            delta_decay: ctx.allocate(entries * hv)?,
+            delta_k: ctx.allocate(entries * model.gdn_key_dim())?,
+            delta_dv: ctx.allocate(entries * hv * model.gdn_v_dim)?,
         })
     }
 }
@@ -24037,6 +24310,7 @@ impl<'ctx> GdnDeltaReplayScratch<'ctx> {
 }
 
 struct StatePools<'ctx> {
+    model: QwenModelSpec,
     recurrent_slot_stride: usize,
     conv: DeviceBuffer<'ctx, u16>,
     recurrent: DeviceBuffer<'ctx, f32>,
@@ -24053,41 +24327,49 @@ impl<'ctx> StatePools<'ctx> {
 
     /// Bytes of `conv`, `recurrent` and `conv_snapshots`, the pools with one region per slot.
     fn slot_bytes(
+        model: QwenModelSpec,
         slots: usize,
         conv_slot_stride: usize,
         recurrent_slot_stride: usize,
         extra_shared: usize,
         delta_replay: bool,
     ) -> usize {
-        2 * ((slots + 1) * CONV_DIM * 7 + slots * conv_slot_stride * CONV_HISTORY_ELEMENTS)
-            + 4 * Self::recurrent_rows(slots, recurrent_slot_stride, extra_shared)
-                * RECURRENT_STATE_ELEMENTS
+        let conv_dim = model.gdn_conv_dim();
+        let conv_hist = model.gdn_conv_history_elements();
+        let rec_elems = model.gdn_recurrent_elements();
+        2 * ((slots + 1) * conv_dim * 7 + slots * conv_slot_stride * conv_hist)
+            + 4 * Self::recurrent_rows(slots, recurrent_slot_stride, extra_shared) * rec_elems
             + if delta_replay {
-                GdnDeltaReplayPool::device_bytes(slots)
+                GdnDeltaReplayPool::device_bytes(model, slots)
             } else {
                 0
             }
     }
 
     fn device_bytes(
+        model: QwenModelSpec,
         slots: usize,
         conv_slot_stride: usize,
         recurrent_slot_stride: usize,
         extra_shared: usize,
         delta_replay: bool,
     ) -> usize {
+        let conv_dim = model.gdn_conv_dim();
+        let rec_elems = model.gdn_recurrent_elements();
         Self::slot_bytes(
+            model,
             slots,
             conv_slot_stride,
             recurrent_slot_stride,
             extra_shared,
             delta_replay,
-        ) + 2 * CONV_DIM * 7
-            + 4 * recurrent_slot_stride * RECURRENT_STATE_ELEMENTS
+        ) + 2 * conv_dim * 7
+            + 4 * recurrent_slot_stride * rec_elems
     }
 
     fn new(
         ctx: &'ctx Context,
+        model: QwenModelSpec,
         slots: usize,
         conv_slot_stride: usize,
         recurrent_slot_stride: usize,
@@ -24095,20 +24377,23 @@ impl<'ctx> StatePools<'ctx> {
         delta_replay: bool,
     ) -> Result<Self, ExecutorError> {
         let delta_replay = if delta_replay {
-            Some(GdnDeltaReplayPool::new(ctx, slots)?)
+            Some(GdnDeltaReplayPool::new(ctx, model, slots)?)
         } else {
             None
         };
+        let conv_dim = model.gdn_conv_dim();
+        let conv_hist = model.gdn_conv_history_elements();
+        let rec_elems = model.gdn_recurrent_elements();
         Ok(Self {
+            model,
             recurrent_slot_stride,
-            conv: ctx.allocate((slots + 1) * CONV_DIM * 7)?,
+            conv: ctx.allocate((slots + 1) * conv_dim * 7)?,
             recurrent: ctx.allocate(
-                Self::recurrent_rows(slots, recurrent_slot_stride, extra_shared)
-                    * RECURRENT_STATE_ELEMENTS,
+                Self::recurrent_rows(slots, recurrent_slot_stride, extra_shared) * rec_elems,
             )?,
-            conv_snapshots: ctx.allocate(slots * conv_slot_stride * CONV_HISTORY_ELEMENTS)?,
-            zero_conv: ctx.allocate(CONV_DIM * 7)?,
-            zero_recurrent: ctx.allocate(recurrent_slot_stride * RECURRENT_STATE_ELEMENTS)?,
+            conv_snapshots: ctx.allocate(slots * conv_slot_stride * conv_hist)?,
+            zero_conv: ctx.allocate(conv_dim * 7)?,
+            zero_recurrent: ctx.allocate(recurrent_slot_stride * rec_elems)?,
             delta_replay,
         })
     }
@@ -24131,31 +24416,27 @@ impl<'ctx> StatePools<'ctx> {
                 uploaded += started.elapsed();
             }};
         }
-        zero!(u16, zero_conv, CONV_DIM * 7);
+        zero!(u16, zero_conv, self.model.gdn_conv_dim() * 7);
         zero!(
             f32,
             zero_recurrent,
-            self.recurrent_slot_stride * RECURRENT_STATE_ELEMENTS
+            self.recurrent_slot_stride * self.model.gdn_recurrent_elements()
         );
         Ok((staged, uploaded))
     }
 
     fn zero_slot(&self, stream: &Stream<'ctx>, slot: usize) -> Result<(), ExecutorError> {
-        stream.copy_device_range(
-            &self.zero_conv,
-            0,
-            &self.conv,
-            (slot + 1) * CONV_DIM * 7,
-            CONV_DIM * 7,
-        )?;
+        let conv_row = self.model.gdn_conv_dim() * 7;
+        let rec_elems = self.model.gdn_recurrent_elements();
+        stream.copy_device_range(&self.zero_conv, 0, &self.conv, (slot + 1) * conv_row, conv_row)?;
         // Only the committed row (logical row 0) is read on a fresh slot's first step;
         // every GDN kernel writes snapshot rows before any subsequent commit or step reads them.
         stream.copy_device_range(
             &self.zero_recurrent,
             0,
             &self.recurrent,
-            (1 + slot * self.recurrent_slot_stride) * RECURRENT_STATE_ELEMENTS,
-            RECURRENT_STATE_ELEMENTS,
+            (1 + slot * self.recurrent_slot_stride) * rec_elems,
+            rec_elems,
         )?;
         Ok(())
     }
@@ -24170,6 +24451,7 @@ enum DeviceHasPending {
 }
 
 struct Scratch<'ctx> {
+    model: QwenModelSpec,
     inputs: DeviceBuffer<'ctx, u16>,
     streams_a: DeviceBuffer<'ctx, u16>,
     streams_b: DeviceBuffer<'ctx, u16>,
@@ -24280,6 +24562,7 @@ struct Scratch<'ctx> {
 
 #[derive(Clone, Copy)]
 struct ScratchConfig {
+    model: QwenModelSpec,
     layers: usize,
     final_head: bool,
     head_vocab_rows: usize,
@@ -24346,86 +24629,98 @@ impl ScratchConfig {
 
 impl<'ctx> Scratch<'ctx> {
     fn device_bytes(cfg: ScratchConfig) -> usize {
+        let m = cfg.model;
+        let h = m.hidden_size;
+        let hc = m.hc_streams;
+        let hc_w = m.hc_width();
+        let hv = m.gdn_num_v_heads;
+        let key_dim = m.gdn_key_dim();
+        let val_dim = m.gdn_value_dim();
+        let conv_dim = m.gdn_conv_dim();
+        let qkvz_w = m.gdn_qkvz_width();
+        let ba_w = m.gdn_ba_stride();
+        let top_k = m.top_k;
+        let inter = m.moe_intermediate;
         let flat = cfg.flat;
         let outputs = cfg.outputs_rows();
         let head_flat = if cfg.final_head { flat } else { 0 };
         let head_logits_rows = cfg.head_logits_rows();
         let diagnostics_rows = if cfg.diagnostics { outputs } else { 0 };
         let inject = cfg.inject_rows();
-        let router_logits_elems = cfg.router_logits_layers() * flat * 512;
+        let router_logits_elems = cfg.router_logits_layers() * flat * m.experts;
         let fused_bf16 = if cfg.small_gemm_fused {
-            flat * FUSED_MLP_N
+            flat * m.fused_mlp_n()
         } else {
             1
         };
         let int8_padded = cfg.int8_padded_rows * INT8_PADDED_N;
-        let peer_staging = if cfg.peer_staging { flat * HC_WIDTH } else { 0 };
+        let peer_staging = if cfg.peer_staging { flat * hc_w } else { 0 };
         let peer_recv_staging = if cfg.peer_recv_staging {
-            flat * HC_WIDTH
+            flat * hc_w
         } else {
             0
         };
-        let mtp_embed_staging = if cfg.mtp_embed_staging {
-            flat * HIDDEN_SIZE
-        } else {
-            0
-        };
+        let mtp_embed_staging = if cfg.mtp_embed_staging { flat * h } else { 0 };
         let bf16 = flat
-            * (5 * HC_WIDTH
-                + 336
-                + 320
-                + 5 * HIDDEN_SIZE
-                + HC_STREAMS
-                + QKVZ_WIDTH
-                + 96
-                + 2 * 48
-                + CONV_DIM
-                + 2 * 2048
-                + 3 * 6144
-                + 10 * 640
-                + 10 * HIDDEN_SIZE
-                + 1280
-                + 640
+            * (5 * hc_w
+                + m.hc_down_n
+                + m.hc_lowrank
+                + 5 * h
+                + hc
+                + qkvz_w
+                + ba_w
+                + 2 * hv
+                + conv_dim
+                + 2 * key_dim
+                + 3 * val_dim
+                + top_k * inter
+                + top_k * h
+                + m.shared_gate_up_n()
+                + m.shared_down_k()
                 + 1)
             + fused_bf16
             + router_logits_elems
-            + (head_flat * HIDDEN_SIZE).max(1)
+            + (head_flat * h).max(1)
             + (head_logits_rows * cfg.head_vocab_rows).max(1)
-            + (diagnostics_rows * HIDDEN_SIZE).max(1)
-            + (outputs * HC_WIDTH).max(1)
-            + (outputs * HIDDEN_SIZE).max(1)
-            + (outputs * HC_STREAMS).max(1)
-            + inject * (HC_WIDTH + HIDDEN_SIZE + HC_STREAMS)
+            + (diagnostics_rows * h).max(1)
+            + (outputs * hc_w).max(1)
+            + (outputs * h).max(1)
+            + (outputs * hc).max(1)
+            + inject * (hc_w + h + hc)
             + int8_padded
             + peer_staging
             + peer_recv_staging
             + mtp_embed_staging;
         let prepared = if cfg.fused_gdn {
-            flat * (2 * 2048 + 2 * 48)
+            flat * (2 * key_dim + 2 * hv)
         } else {
             4
         };
         let gdn_chunk_bytes = if cfg.gdn_chunk_cuda {
-            gdn_chunk_cuda::GdnChunkCudaBackend::workspace_bytes_with_v5(flat, cfg.gdn_chunk_v5)
+            gdn_chunk_cuda::GdnChunkCudaBackend::workspace_bytes_with_v5_for(
+                m,
+                flat,
+                cfg.gdn_chunk_v5,
+            )
         } else {
             0
         };
-        let four_byte = flat * (10 + 10 + 3 + 10 * 16 + 10)
+        let four_byte = flat * (top_k + top_k + 3 + top_k * 16 + top_k)
             + cfg.splitk_partials_elems()
             + MAX_REQUESTS * (1 + 2 * cfg.decode_slot_stride + 1 + 2)
             + 1
             + 1
             + inject
             + head_flat.max(1)
-            + (outputs * 10).max(1)
-            + (outputs * 10).max(1)
+            + (outputs * top_k).max(1)
+            + (outputs * top_k).max(1)
             + prepared;
         let peer_packed_bytes = if cfg.peer_packed_send {
-            router_cuda::bf16_pp_max_packed_bytes(flat, HC_WIDTH)
+            router_cuda::bf16_pp_max_packed_bytes(flat, hc_w)
         } else {
             0
         } + if cfg.peer_packed_recv {
-            router_cuda::bf16_pp_max_packed_bytes(flat, HC_WIDTH)
+            router_cuda::bf16_pp_max_packed_bytes(flat, hc_w)
         } else {
             0
         };
@@ -24437,6 +24732,18 @@ impl<'ctx> Scratch<'ctx> {
     /// Step-output snapshots are kept for every executed layer (or omitted as 1-element
     /// placeholders under `--qwen-slim-scratch`).
     fn new(ctx: &'ctx Context, cfg: ScratchConfig) -> Result<Self, ExecutorError> {
+        let m = cfg.model;
+        let h = m.hidden_size;
+        let hc = m.hc_streams;
+        let hc_w = m.hc_width();
+        let hv = m.gdn_num_v_heads;
+        let key_dim = m.gdn_key_dim();
+        let val_dim = m.gdn_value_dim();
+        let conv_dim = m.gdn_conv_dim();
+        let qkvz_w = m.gdn_qkvz_width();
+        let ba_w = m.gdn_ba_stride();
+        let top_k = m.top_k;
+        let inter = m.moe_intermediate;
         let flat = cfg.flat;
         let outputs = cfg.outputs_rows();
         let head_flat = if cfg.final_head { flat } else { 0 };
@@ -24444,92 +24751,93 @@ impl<'ctx> Scratch<'ctx> {
         let diagnostics_rows = if cfg.diagnostics { outputs } else { 0 };
         let inject = cfg.inject_rows();
         Ok(Self {
-            inputs: ctx.allocate(flat * HC_WIDTH)?,
-            streams_a: ctx.allocate(flat * HC_WIDTH)?,
-            streams_b: ctx.allocate(flat * HC_WIDTH)?,
+            model: m,
+            inputs: ctx.allocate(flat * hc_w)?,
+            streams_a: ctx.allocate(flat * hc_w)?,
+            streams_b: ctx.allocate(flat * hc_w)?,
             peer_staging: cfg
                 .peer_staging
-                .then(|| ctx.allocate(flat * HC_WIDTH))
+                .then(|| ctx.allocate(flat * hc_w))
                 .transpose()?,
             peer_recv_staging: cfg
                 .peer_recv_staging
-                .then(|| ctx.allocate(flat * HC_WIDTH))
+                .then(|| ctx.allocate(flat * hc_w))
                 .transpose()?,
             peer_packed_send: cfg
                 .peer_packed_send
-                .then(|| ctx.allocate(router_cuda::bf16_pp_max_packed_bytes(flat, HC_WIDTH)))
+                .then(|| ctx.allocate(router_cuda::bf16_pp_max_packed_bytes(flat, hc_w)))
                 .transpose()?,
             peer_packed_recv: cfg
                 .peer_packed_recv
-                .then(|| ctx.allocate(router_cuda::bf16_pp_max_packed_bytes(flat, HC_WIDTH)))
+                .then(|| ctx.allocate(router_cuda::bf16_pp_max_packed_bytes(flat, hc_w)))
                 .transpose()?,
             mtp_embed_device: cfg
                 .mtp_embed_staging
-                .then(|| ctx.allocate(flat * HIDDEN_SIZE))
+                .then(|| ctx.allocate(flat * h))
                 .transpose()?,
-            normed: ctx.allocate(flat * HC_WIDTH)?,
-            down_projection: ctx.allocate(flat * 336)?,
-            lowrank: ctx.allocate(flat * 320)?,
-            gates: ctx.allocate(flat * HC_WIDTH)?,
-            pending_block: ctx.allocate(flat * HIDDEN_SIZE)?,
-            pending_injection: ctx.allocate(flat * HC_STREAMS)?,
-            attn_input: ctx.allocate(flat * HIDDEN_SIZE)?,
-            mlp_input: ctx.allocate(flat * HIDDEN_SIZE)?,
-            qkvz: ctx.allocate(flat * QKVZ_WIDTH)?,
-            ba: ctx.allocate(flat * 96)?,
-            a: ctx.allocate(flat * 48)?,
-            b: ctx.allocate(flat * 48)?,
-            conv_output: ctx.allocate(flat * CONV_DIM)?,
-            q: ctx.allocate(flat * 2048)?,
-            k: ctx.allocate(flat * 2048)?,
-            v: ctx.allocate(flat * 6144)?,
-            prepared_q: ctx.allocate(if cfg.fused_gdn { flat * 2048 } else { 1 })?,
-            prepared_k: ctx.allocate(if cfg.fused_gdn { flat * 2048 } else { 1 })?,
-            decay: ctx.allocate(if cfg.fused_gdn { flat * 48 } else { 1 })?,
-            beta: ctx.allocate(if cfg.fused_gdn { flat * 48 } else { 1 })?,
+            normed: ctx.allocate(flat * hc_w)?,
+            down_projection: ctx.allocate(flat * m.hc_down_n)?,
+            lowrank: ctx.allocate(flat * m.hc_lowrank)?,
+            gates: ctx.allocate(flat * hc_w)?,
+            pending_block: ctx.allocate(flat * h)?,
+            pending_injection: ctx.allocate(flat * hc)?,
+            attn_input: ctx.allocate(flat * h)?,
+            mlp_input: ctx.allocate(flat * h)?,
+            qkvz: ctx.allocate(flat * qkvz_w)?,
+            ba: ctx.allocate(flat * ba_w)?,
+            a: ctx.allocate(flat * hv)?,
+            b: ctx.allocate(flat * hv)?,
+            conv_output: ctx.allocate(flat * conv_dim)?,
+            q: ctx.allocate(flat * key_dim)?,
+            k: ctx.allocate(flat * key_dim)?,
+            v: ctx.allocate(flat * val_dim)?,
+            prepared_q: ctx.allocate(if cfg.fused_gdn { flat * key_dim } else { 1 })?,
+            prepared_k: ctx.allocate(if cfg.fused_gdn { flat * key_dim } else { 1 })?,
+            decay: ctx.allocate(if cfg.fused_gdn { flat * hv } else { 1 })?,
+            beta: ctx.allocate(if cfg.fused_gdn { flat * hv } else { 1 })?,
             gdn_chunk_w: cfg
                 .gdn_chunk_cuda
-                .then(|| ctx.allocate(flat * 48 * 128))
+                .then(|| ctx.allocate(flat * hv * m.gdn_k_dim))
                 .transpose()?,
             gdn_chunk_u: cfg
                 .gdn_chunk_cuda
-                .then(|| ctx.allocate(flat * 48 * 128))
+                .then(|| ctx.allocate(flat * hv * m.gdn_v_dim))
                 .transpose()?,
             gdn_chunk_g_cum: cfg
                 .gdn_chunk_cuda
-                .then(|| ctx.allocate(flat * 48))
+                .then(|| ctx.allocate(flat * hv))
                 .transpose()?,
             gdn_chunk_p: cfg
                 .gdn_chunk_v5
-                .then(|| ctx.allocate(flat * 48 * 64))
+                .then(|| ctx.allocate(flat * hv * 64))
                 .transpose()?,
-            core: ctx.allocate(flat * 6144)?,
-            gated: ctx.allocate(flat * 6144)?,
-            gdn_output: ctx.allocate(flat * HIDDEN_SIZE)?,
+            core: ctx.allocate(flat * val_dim)?,
+            gated: ctx.allocate(flat * val_dim)?,
+            gdn_output: ctx.allocate(flat * h)?,
             router_logits: if cfg.slim && !cfg.diagnostics && cfg.layers > 0 {
-                let shared = ctx.allocate(flat * 512)?;
+                let shared = ctx.allocate(flat * m.experts)?;
                 (0..cfg.layers).map(|_| shared.share()).collect()
             } else {
                 (0..cfg.layers)
-                    .map(|_| ctx.allocate(flat * 512))
+                    .map(|_| ctx.allocate(flat * m.experts))
                     .collect::<Result<_, _>>()?
             },
-            router_ids: ctx.allocate(flat * 10)?,
-            router_weights: ctx.allocate(flat * 10)?,
-            sorted_expert_pairs: ctx.allocate(flat * 10 * 16)?,
+            router_ids: ctx.allocate(flat * top_k)?,
+            router_weights: ctx.allocate(flat * top_k)?,
+            sorted_expert_pairs: ctx.allocate(flat * top_k * 16)?,
             moe_splitk_partials: ctx.allocate(cfg.splitk_partials_elems())?,
-            expert_block_ids: ctx.allocate(flat * 10)?,
+            expert_block_ids: ctx.allocate(flat * top_k)?,
             expert_block_count: ctx.allocate(1)?,
-            expert_act: ctx.allocate(flat * 10 * 640)?,
-            expert_partial: ctx.allocate(flat * 10 * HIDDEN_SIZE)?,
+            expert_act: ctx.allocate(flat * top_k * inter)?,
+            expert_partial: ctx.allocate(flat * top_k * h)?,
             small_gemm_fused: ctx.allocate(if cfg.small_gemm_fused {
-                flat * FUSED_MLP_N
+                flat * m.fused_mlp_n()
             } else {
                 1
             })?,
-            shared_gate_up: ctx.allocate(flat * 1280)?,
-            shared_hidden: ctx.allocate(flat * 640)?,
-            shared_output: ctx.allocate(flat * HIDDEN_SIZE)?,
+            shared_gate_up: ctx.allocate(flat * m.shared_gate_up_n())?,
+            shared_hidden: ctx.allocate(flat * m.shared_down_k())?,
+            shared_output: ctx.allocate(flat * h)?,
             shared_gate: ctx.allocate(flat)?,
             conv_indices: ctx.allocate(MAX_REQUESTS)?,
             causal_conv_indices: ctx.allocate(MAX_REQUESTS * cfg.decode_slot_stride)?,
@@ -24541,24 +24849,24 @@ impl<'ctx> Scratch<'ctx> {
             has_pending: ctx.allocate(flat)?,
             ones: ctx.allocate(flat)?,
             device_has_pending: DeviceHasPending::Unknown,
-            inject_streams: ctx.allocate(inject * HC_WIDTH)?,
-            inject_block: ctx.allocate(inject * HIDDEN_SIZE)?,
-            inject_injection: ctx.allocate(inject * HC_STREAMS)?,
+            inject_streams: ctx.allocate(inject * hc_w)?,
+            inject_block: ctx.allocate(inject * h)?,
+            inject_injection: ctx.allocate(inject * hc)?,
             inject_has_pending: ctx.allocate(inject)?,
             // Zero-length buffers are rejected; one dummy element stands in when unused.
-            head_sample: ctx.allocate((head_flat * HIDDEN_SIZE).max(1))?,
+            head_sample: ctx.allocate((head_flat * h).max(1))?,
             head_logits: ctx.allocate((head_logits_rows * cfg.head_vocab_rows).max(1))?,
             head_argmax: ctx.allocate(head_flat.max(1))?,
             int8_padded_output: (cfg.int8_padded_rows > 0)
                 .then(|| ctx.allocate(cfg.int8_padded_rows * INT8_PADDED_N))
                 .transpose()?,
-            router_ids_history: ctx.allocate((outputs * 10).max(1))?,
-            router_weights_history: ctx.allocate((outputs * 10).max(1))?,
-            moe_input_history: ctx.allocate((diagnostics_rows * HIDDEN_SIZE).max(1))?,
+            router_ids_history: ctx.allocate((outputs * top_k).max(1))?,
+            router_weights_history: ctx.allocate((outputs * top_k).max(1))?,
+            moe_input_history: ctx.allocate((diagnostics_rows * h).max(1))?,
             diagnostics: cfg.diagnostics,
-            output_streams: ctx.allocate((outputs * HC_WIDTH).max(1))?,
-            output_pending_block: ctx.allocate((outputs * HIDDEN_SIZE).max(1))?,
-            output_pending_injection: ctx.allocate((outputs * HC_STREAMS).max(1))?,
+            output_streams: ctx.allocate((outputs * hc_w).max(1))?,
+            output_pending_block: ctx.allocate((outputs * h).max(1))?,
+            output_pending_injection: ctx.allocate((outputs * hc).max(1))?,
             flat,
             output_compact: (0..MAX_REQUESTS)
                 .map(|_| vec![0; flat].into_boxed_slice())
@@ -24581,14 +24889,14 @@ impl<'ctx> Scratch<'ctx> {
         tokens: usize,
     ) -> Result<(), ExecutorError> {
         let first = position * self.flat;
+        let h = self.model.hidden_size;
+        let hc_w = self.model.hc_width();
+        let hc = self.model.hc_streams;
+        let top_k = self.model.top_k;
         for (source, target, width) in [
-            (&self.streams_b, &self.output_streams, HC_WIDTH),
-            (&self.pending_block, &self.output_pending_block, HIDDEN_SIZE),
-            (
-                &self.pending_injection,
-                &self.output_pending_injection,
-                HC_STREAMS,
-            ),
+            (&self.streams_b, &self.output_streams, hc_w),
+            (&self.pending_block, &self.output_pending_block, h),
+            (&self.pending_injection, &self.output_pending_injection, hc),
         ] {
             stream.copy_device_range(source, 0, target, first * width, tokens * width)?;
         }
@@ -24596,15 +24904,15 @@ impl<'ctx> Scratch<'ctx> {
             &self.router_ids,
             0,
             &self.router_ids_history,
-            first * 10,
-            tokens * 10,
+            first * top_k,
+            tokens * top_k,
         )?;
         stream.copy_device_range(
             &self.router_weights,
             0,
             &self.router_weights_history,
-            first * 10,
-            tokens * 10,
+            first * top_k,
+            tokens * top_k,
         )?;
         if self.diagnostics {
             // save_snapshots runs right after launch_moe, while mlp_input holds this layer's rows.
@@ -24612,8 +24920,8 @@ impl<'ctx> Scratch<'ctx> {
                 &self.mlp_input,
                 0,
                 &self.moe_input_history,
-                first * HIDDEN_SIZE,
-                tokens * HIDDEN_SIZE,
+                first * h,
+                tokens * h,
             )?;
         }
         Ok(())
@@ -24623,6 +24931,7 @@ impl<'ctx> Scratch<'ctx> {
 /// Per-layer inputs of isolated requests: `[layer - 1, compact token, ...]`, staged with the
 /// step's inputs and copied over the previous layer's outputs before each layer's entry combine.
 struct LayerInputs<'ctx> {
+    model: QwenModelSpec,
     flat: usize,
     /// Whether the current step has any isolated request.
     used: bool,
@@ -24637,24 +24946,35 @@ struct LayerInputs<'ctx> {
 }
 
 impl<'ctx> LayerInputs<'ctx> {
-    const TOKEN_ELEMENTS: usize = HC_WIDTH + HIDDEN_SIZE + HC_STREAMS;
-
-    fn device_bytes(layers: usize, flat: usize) -> usize {
-        2 * layers.saturating_sub(1).max(1) * flat * Self::TOKEN_ELEMENTS
+    fn token_elements(model: QwenModelSpec) -> usize {
+        model.hc_width() + model.hidden_size + model.hc_streams
     }
 
-    fn new(ctx: &'ctx Context, layers: usize, flat: usize) -> Result<Self, ExecutorError> {
+    fn device_bytes(model: QwenModelSpec, layers: usize, flat: usize) -> usize {
+        2 * layers.saturating_sub(1).max(1) * flat * Self::token_elements(model)
+    }
+
+    fn new(
+        ctx: &'ctx Context,
+        model: QwenModelSpec,
+        layers: usize,
+        flat: usize,
+    ) -> Result<Self, ExecutorError> {
         let rows = layers.saturating_sub(1).max(1) * flat;
+        let hc_w = model.hc_width();
+        let h = model.hidden_size;
+        let hc = model.hc_streams;
         Ok(Self {
+            model,
             flat,
             used: false,
             rows: Vec::new(),
-            staged_streams: ctx.allocate_pinned(rows * HC_WIDTH)?,
-            staged_block: ctx.allocate_pinned(rows * HIDDEN_SIZE)?,
-            staged_injection: ctx.allocate_pinned(rows * HC_STREAMS)?,
-            streams: ctx.allocate(rows * HC_WIDTH)?,
-            block: ctx.allocate(rows * HIDDEN_SIZE)?,
-            injection: ctx.allocate(rows * HC_STREAMS)?,
+            staged_streams: ctx.allocate_pinned(rows * hc_w)?,
+            staged_block: ctx.allocate_pinned(rows * h)?,
+            staged_injection: ctx.allocate_pinned(rows * hc)?,
+            streams: ctx.allocate(rows * hc_w)?,
+            block: ctx.allocate(rows * h)?,
+            injection: ctx.allocate(rows * hc)?,
         })
     }
 
@@ -24664,6 +24984,9 @@ impl<'ctx> LayerInputs<'ctx> {
         compact: &[Box<[usize]>],
     ) -> Result<(), ExecutorError> {
         let flat = self.flat;
+        let hc_w = self.model.hc_width();
+        let h = self.model.hidden_size;
+        let hc = self.model.hc_streams;
         self.rows.clear();
         for decode in batch
             .iter()
@@ -24671,18 +24994,14 @@ impl<'ctx> LayerInputs<'ctx> {
         {
             let slot = decode.request.slot_index();
             // A request's tokens are contiguous in compact order (stage_inputs).
-            self.rows.push((compact[slot][0], decode.token_count()));
+            self.rows.push((compact[slot][0], decode.token_count_for(self.model)));
             for (layer, input) in decode.layer_inputs.iter().enumerate() {
-                for token in 0..decode.token_count() {
+                for token in 0..decode.token_count_for(self.model) {
                     let row = layer * flat + compact[slot][token];
                     for (source, target, width) in [
-                        (&input.streams_bf16, &mut self.staged_streams, HC_WIDTH),
-                        (&input.block_bf16, &mut self.staged_block, HIDDEN_SIZE),
-                        (
-                            &input.injection_bf16,
-                            &mut self.staged_injection,
-                            HC_STREAMS,
-                        ),
+                        (&input.streams_bf16, &mut self.staged_streams, hc_w),
+                        (&input.block_bf16, &mut self.staged_block, h),
+                        (&input.injection_bf16, &mut self.staged_injection, hc),
                     ] {
                         target.as_mut_slice()?[row * width..(row + 1) * width]
                             .copy_from_slice(&source[token * width..(token + 1) * width]);
@@ -24701,12 +25020,15 @@ impl<'ctx> LayerInputs<'ctx> {
         position: usize,
     ) -> Result<(), ExecutorError> {
         let flat = self.flat;
+        let hc_w = self.model.hc_width();
+        let h = self.model.hidden_size;
+        let hc = self.model.hc_streams;
         for &(first, tokens) in &self.rows {
             let row = (position - 1) * flat + first;
             for (source, target, width) in [
-                (&self.streams, &scratch.streams_b, HC_WIDTH),
-                (&self.block, &scratch.pending_block, HIDDEN_SIZE),
-                (&self.injection, &scratch.pending_injection, HC_STREAMS),
+                (&self.streams, &scratch.streams_b, hc_w),
+                (&self.block, &scratch.pending_block, h),
+                (&self.injection, &scratch.pending_injection, hc),
             ] {
                 stream.copy_device_range(
                     source,
@@ -24756,15 +25078,30 @@ pub(crate) fn staging_lengths(batch: usize, total_tokens: usize) -> StagingLengt
     staging_lengths_with_stride(batch, total_tokens, MAX_TOKENS)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn staging_lengths_with_stride(
     batch: usize,
     total_tokens: usize,
     slot_stride: usize,
 ) -> StagingLengths {
+    staging_lengths_with_model(
+        QwenModelSpec::QWEN38_FLASH_NEXT,
+        batch,
+        total_tokens,
+        slot_stride,
+    )
+}
+
+pub(crate) fn staging_lengths_with_model(
+    model: QwenModelSpec,
+    batch: usize,
+    total_tokens: usize,
+    slot_stride: usize,
+) -> StagingLengths {
     StagingLengths {
-        inputs: total_tokens * HC_WIDTH,
-        pending_block: total_tokens * HIDDEN_SIZE,
-        pending_injection: total_tokens * HC_STREAMS,
+        inputs: total_tokens * model.hc_width(),
+        pending_block: total_tokens * model.hidden_size,
+        pending_injection: total_tokens * model.hc_streams,
         per_request: batch,
         per_request_tokens: batch * slot_stride,
         query_starts: batch + 1,
@@ -24774,11 +25111,16 @@ pub(crate) fn staging_lengths_with_stride(
 }
 
 impl<'ctx> Staging<'ctx> {
-    fn new(ctx: &'ctx Context, flat: usize, slot_stride: usize) -> Result<Self, ExecutorError> {
+    fn new(
+        ctx: &'ctx Context,
+        model: QwenModelSpec,
+        flat: usize,
+        slot_stride: usize,
+    ) -> Result<Self, ExecutorError> {
         Ok(Self {
-            inputs: ctx.allocate_pinned(flat * HC_WIDTH)?,
-            pending_block: ctx.allocate_pinned(flat * HIDDEN_SIZE)?,
-            pending_injection: ctx.allocate_pinned(flat * HC_STREAMS)?,
+            inputs: ctx.allocate_pinned(flat * model.hc_width())?,
+            pending_block: ctx.allocate_pinned(flat * model.hidden_size)?,
+            pending_injection: ctx.allocate_pinned(flat * model.hc_streams)?,
             conv_indices: ctx.allocate_pinned(MAX_REQUESTS)?,
             causal_conv_indices: ctx.allocate_pinned(MAX_REQUESTS * slot_stride)?,
             recurrent_indices: ctx.allocate_pinned(MAX_REQUESTS * slot_stride)?,
@@ -24796,16 +25138,16 @@ impl<'ctx> Staging<'ctx> {
 /// (model.py:539-540). `id` is in range (checked by the caller).
 /// Starts paging in token `id`'s embedding row (bounds-checked hint; an
 /// out-of-range id is skipped here and still rejected by batch validation).
-fn prefetch_embedding_row(table: &[u8], id: i64) {
+fn prefetch_embedding_row(table: &[u8], id: i64, hidden_size: usize) {
     let Ok(id) = usize::try_from(id) else { return };
-    let row = id * HIDDEN_SIZE * 2;
-    if let Some(bytes) = table.get(row..row + HIDDEN_SIZE * 2) {
+    let row = id * hidden_size * 2;
+    if let Some(bytes) = table.get(row..row + hidden_size * 2) {
         crate::host_tensors::prefetch_mapped(bytes);
     }
 }
 
-fn embed_token(table: &[u8], id: i64, target: &mut [u16]) {
-    crate::ple::embed_token_row(table, id, HIDDEN_SIZE, target);
+fn embed_token(table: &[u8], id: i64, hidden_size: usize, target: &mut [u16]) {
+    crate::ple::embed_token_row(table, id, hidden_size, target);
 }
 
 fn has_unequal_w13_global_scales(shape: &[std::num::NonZeroU64], bytes: &[u8]) -> bool {
@@ -25686,6 +26028,7 @@ fn upload_device_group<'ctx>(
 
 fn validate_package(
     package: &LoadPackage<'_>,
+    model: QwenModelSpec,
     layers: &[u32],
     ple_layer: Option<u32>,
     qsa_layers: &[u32],
@@ -25702,28 +26045,58 @@ fn validate_package(
             ));
         }
     }
+    let layer_specs = tensor_specs_for(model);
+    let qsa_specs = qsa_tensor_specs_for(model);
+    let ple_specs = ple_tensor_specs_for(model);
+    let head_specs = head_tensor_specs_for(model);
     let mut expected = 0;
     for &layer in layers {
         let qsa = qsa_layers.contains(&layer);
         // QSA layers share the HC and MoE tensors and replace `linear_attn.*` with `self_attn.*`.
-        let mixer: &[TensorSpec] = if qsa { QSA_TENSOR_SPECS } else { &[] };
-        let specs = TENSOR_SPECS
+        let mixer: &[OwnedTensorSpec] = if qsa { &qsa_specs } else { &[] };
+        let specs = layer_specs
             .iter()
             .filter(|spec| !(qsa && spec.name.starts_with("linear_attn.")))
             .chain(mixer)
             .map(|spec| ("", spec))
             .chain(
-                PLE_TENSOR_SPECS
+                ple_specs
                     .iter()
                     .filter(|_| ple_layer == Some(layer))
                     .map(|spec| ("ple.", spec)),
             );
+        let mut ple_heads_len: Option<u64> = None;
         for (group, spec) in specs {
             let name = format!("layers.{layer}.{group}{}", spec.name);
             let (dtype, shape, layout) = package
                 .tensor_metadata_with_host(&name, host)
                 .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
-            if dtype != spec.dtype || dimensions(shape) != spec.shape || layout != spec.layout {
+            let actual_shape = dimensions(shape);
+            let dtype_ok = if spec.name == "ple_embedding.ngram_embedding.weight_scale" {
+                matches!(dtype, DType::Bf16 | DType::F32)
+            } else {
+                dtype == spec.dtype
+            };
+            let shape_ok = if matches!(
+                spec.name,
+                "ple_embedding.ngram_heads_vocab_sizes" | "ple_embedding.ngram_heads_offsets"
+            ) {
+                actual_shape.len() == 1
+                    && actual_shape[0] > 0
+                    && actual_shape[0].is_multiple_of(2)
+                    && (model.ple_embed as u64).is_multiple_of(actual_shape[0])
+                    && ple_heads_len.map_or(true, |prev| prev == actual_shape[0])
+            } else {
+                actual_shape == spec.shape
+            };
+            if matches!(
+                spec.name,
+                "ple_embedding.ngram_heads_vocab_sizes" | "ple_embedding.ngram_heads_offsets"
+            ) && actual_shape.len() == 1
+            {
+                ple_heads_len.get_or_insert(actual_shape[0]);
+            }
+            if !dtype_ok || !shape_ok || layout != spec.layout {
                 return Err(ExecutorError::InvalidPackage(format!(
                     "wrong dtype/shape/layout for {name}"
                 )));
@@ -25735,11 +26108,11 @@ fn validate_package(
     // by-reference; MTP tensors (`mtp.*`) are carried unexecuted and only counted.
     // The mixer is all-or-none; `lm_head.weight` may be absent when the load
     // installs a shared one instead (the MTP package, docs/mtp.md).
-    if HEAD_TENSOR_SPECS
+    if head_specs
         .iter()
         .any(|spec| package.tensor_metadata_with_host(spec.name, host).is_some())
     {
-        for spec in HEAD_TENSOR_SPECS {
+        for spec in &head_specs {
             let Some((dtype, shape, layout)) = package.tensor_metadata_with_host(spec.name, host)
             else {
                 if spec.name == "lm_head.weight" {
@@ -25781,29 +26154,30 @@ fn validate_package(
             "unexpected extra tensors".to_owned(),
         ));
     }
-    let ple_states: &[StateSpec] = if ple_layer.is_some() {
-        PLE_STATE_SPECS
+    let core_states = state_specs_for(model);
+    let ple_states = if ple_layer.is_some() {
+        ple_state_specs_for(model)
     } else {
-        &[]
+        Vec::new()
     };
-    let qsa_states: &[StateSpec] = if qsa_layers.is_empty() {
-        &[]
+    let qsa_states = if qsa_layers.is_empty() {
+        Vec::new()
     } else {
-        QSA_STATE_SPECS
+        qsa_state_specs_for(model)
     };
-    for spec in STATE_SPECS.iter().chain(ple_states).chain(qsa_states) {
+    for spec in core_states.iter().chain(&ple_states).chain(&qsa_states) {
         let state = package
             .manifest()
             .states
             .iter()
             .find(|state| state.name == spec.name)
             .ok_or_else(|| ExecutorError::InvalidPackage(format!("missing state {}", spec.name)))?;
-        validate_state(state, spec)?;
+        validate_owned_state(state, spec)?;
     }
     Ok(())
 }
 
-fn validate_state(state: &StateBuffer, spec: &StateSpec) -> Result<(), ExecutorError> {
+fn validate_owned_state(state: &StateBuffer, spec: &OwnedStateSpec) -> Result<(), ExecutorError> {
     if state.dtype != spec.dtype
         || dimensions(&state.shape) != spec.shape
         || state.layout != spec.layout
@@ -25816,10 +26190,417 @@ fn validate_state(state: &StateBuffer, spec: &StateSpec) -> Result<(), ExecutorE
     Ok(())
 }
 
+struct OwnedTensorSpec {
+    name: &'static str,
+    dtype: DType,
+    shape: Vec<u64>,
+    layout: Layout,
+}
+
+struct OwnedStateSpec {
+    name: &'static str,
+    dtype: DType,
+    shape: Vec<u64>,
+    layout: Layout,
+}
+
+fn head_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
+    let h = model.hidden_size as u64;
+    let hc_w = model.hc_width() as u64;
+    let r = model.hc_lowrank as u64;
+    let v = model.vocab_size as u64;
+    vec![
+        OwnedTensorSpec {
+            name: "hyper_connection_mixer.hc_norm.weight",
+            dtype: DType::Bf16,
+            shape: vec![hc_w],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "hyper_connection_mixer.input_mix_weight_down.weight",
+            dtype: DType::Bf16,
+            shape: vec![r, hc_w],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "hyper_connection_mixer.input_mix_weight_up.weight",
+            dtype: DType::Bf16,
+            shape: vec![hc_w, r],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "lm_head.weight",
+            dtype: DType::Bf16,
+            shape: vec![v, h],
+            layout: Layout::RowMajor,
+        },
+    ]
+}
+
+fn tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
+    let h = model.hidden_size as u64;
+    let hc_w = model.hc_width() as u64;
+    let r = model.hc_lowrank as u64;
+    let down_n = model.hc_down_n as u64;
+    let qkvz = model.gdn_qkvz_width() as u64;
+    let ba = model.gdn_ba_stride() as u64;
+    let conv_dim = model.gdn_conv_dim() as u64;
+    let hv = model.gdn_num_v_heads as u64;
+    let v_dim = model.gdn_v_dim as u64;
+    let val_dim = model.gdn_value_dim() as u64;
+    let e = model.experts as u64;
+    let inter = model.moe_intermediate as u64;
+    let gate_up = model.moe_gate_up_n() as u64;
+    vec![
+        OwnedTensorSpec {
+            name: "attn_hyper_connection.hc_norm.weight",
+            dtype: DType::Bf16,
+            shape: vec![hc_w],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "attn_hyper_connection.input_mix_weight_down_block_inject.weight",
+            dtype: DType::Bf16,
+            shape: vec![down_n, hc_w],
+            layout: Layout::HcDownInjectV1,
+        },
+        OwnedTensorSpec {
+            name: "attn_hyper_connection.input_mix_weight_up.weight",
+            dtype: DType::Bf16,
+            shape: vec![hc_w, r],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "mlp_hyper_connection.hc_norm.weight",
+            dtype: DType::Bf16,
+            shape: vec![hc_w],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "mlp_hyper_connection.input_mix_weight_down_block_inject.weight",
+            dtype: DType::Bf16,
+            shape: vec![down_n, hc_w],
+            layout: Layout::HcDownInjectV1,
+        },
+        OwnedTensorSpec {
+            name: "mlp_hyper_connection.input_mix_weight_up.weight",
+            dtype: DType::Bf16,
+            shape: vec![hc_w, r],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "linear_attn.in_proj_qkvz.weight",
+            dtype: DType::Bf16,
+            shape: vec![qkvz, h],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "linear_attn.in_proj_qkvz.sm80_w8a16_q",
+            dtype: DType::I8,
+            shape: vec![qkvz, h],
+            layout: Layout::W8a16Sm80V1,
+        },
+        OwnedTensorSpec {
+            name: "linear_attn.in_proj_qkvz.sm80_w8a16_scale",
+            dtype: DType::F32,
+            shape: vec![qkvz],
+            layout: Layout::W8a16Sm80ScaleV1,
+        },
+        OwnedTensorSpec {
+            name: "linear_attn.in_proj_ba.weight",
+            dtype: DType::Bf16,
+            shape: vec![ba, h],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "linear_attn.conv1d.weight",
+            dtype: DType::Bf16,
+            shape: vec![conv_dim, 4],
+            layout: Layout::GdnConvV1,
+        },
+        OwnedTensorSpec {
+            name: "linear_attn.dt_bias",
+            dtype: DType::Bf16,
+            shape: vec![hv],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "linear_attn.A_log",
+            dtype: DType::F32,
+            shape: vec![hv],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "linear_attn.norm.weight",
+            dtype: DType::Bf16,
+            shape: vec![v_dim],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "linear_attn.out_proj.weight",
+            dtype: DType::Bf16,
+            shape: vec![h, val_dim],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "mlp.gate.weight",
+            dtype: DType::Bf16,
+            shape: vec![e, h],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "mlp.shared_expert_gate.weight",
+            dtype: DType::Bf16,
+            shape: vec![1, h],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "mlp.shared_expert.gate_up_proj.weight",
+            dtype: DType::Bf16,
+            shape: vec![gate_up, h],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "mlp.shared_expert.down_proj.weight",
+            dtype: DType::Bf16,
+            shape: vec![h, inter],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "mlp.experts.w13_weight",
+            dtype: DType::U8,
+            shape: vec![e, gate_up, h / 2],
+            layout: Layout::ModeloptNvfp4WeightV1,
+        },
+        OwnedTensorSpec {
+            name: "mlp.experts.w13_weight_scale",
+            dtype: DType::Fp8E4m3,
+            shape: vec![e, gate_up, h / 16],
+            layout: Layout::ModeloptNvfp4BlockScaleV1,
+        },
+        OwnedTensorSpec {
+            name: "mlp.experts.w13_weight_scale_2",
+            dtype: DType::F32,
+            shape: vec![e, 2],
+            layout: Layout::ModeloptNvfp4GlobalScaleV1,
+        },
+        OwnedTensorSpec {
+            name: "mlp.experts.w2_weight",
+            dtype: DType::U8,
+            shape: vec![e, h, inter / 2],
+            layout: Layout::ModeloptNvfp4WeightV1,
+        },
+        OwnedTensorSpec {
+            name: "mlp.experts.w2_weight_scale",
+            dtype: DType::Fp8E4m3,
+            shape: vec![e, h, inter / 16],
+            layout: Layout::ModeloptNvfp4BlockScaleV1,
+        },
+        OwnedTensorSpec {
+            name: "mlp.experts.w2_weight_scale_2",
+            dtype: DType::F32,
+            shape: vec![e],
+            layout: Layout::ModeloptNvfp4GlobalScaleV1,
+        },
+    ]
+}
+
+fn ple_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
+    let hc_w = model.hc_width() as u64;
+    let kv_w = model.ple_kv_width() as u64;
+    let ple_e = model.ple_embed as u64;
+    vec![
+        OwnedTensorSpec {
+            name: "kv_proj.weight",
+            dtype: DType::Bf16,
+            shape: vec![kv_w, ple_e],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "norm_key.weight",
+            dtype: DType::Bf16,
+            shape: vec![hc_w],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "norm_query.weight",
+            dtype: DType::Bf16,
+            shape: vec![hc_w],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "norm_conv.weight",
+            dtype: DType::Bf16,
+            shape: vec![hc_w],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "conv1d.weight",
+            dtype: DType::Bf16,
+            shape: vec![hc_w, 4],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "ple_embedding.layer_multipliers",
+            dtype: DType::I64,
+            shape: vec![3],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "ple_embedding.ngram_heads_vocab_sizes",
+            dtype: DType::I64,
+            shape: vec![16],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "ple_embedding.ngram_heads_offsets",
+            dtype: DType::I64,
+            shape: vec![16],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "ple_embedding.eos_token_id",
+            dtype: DType::I64,
+            shape: vec![1],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "ple_embedding.ngram_embedding.weight_scale",
+            dtype: DType::Bf16,
+            shape: vec![1],
+            layout: Layout::RowMajor,
+        },
+    ]
+}
+
+fn qsa_tensor_specs_for(model: QwenModelSpec) -> Vec<OwnedTensorSpec> {
+    let h = model.hidden_size as u64;
+    vec![
+        OwnedTensorSpec {
+            name: QSA_MARKER,
+            dtype: DType::Bf16,
+            shape: vec![model.qsa_qkv_index_rows() as u64, h],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "self_attn.q_norm.weight",
+            dtype: DType::Bf16,
+            shape: vec![model.qsa_head_dim as u64],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "self_attn.k_norm.weight",
+            dtype: DType::Bf16,
+            shape: vec![model.qsa_head_dim as u64],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "self_attn.indexer.q_layernorm.weight",
+            dtype: DType::Bf16,
+            shape: vec![model.qsa_index_dim as u64],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "self_attn.indexer.k_layernorm.weight",
+            dtype: DType::Bf16,
+            shape: vec![model.qsa_index_dim as u64],
+            layout: Layout::RowMajor,
+        },
+        OwnedTensorSpec {
+            name: "self_attn.o_proj.weight",
+            dtype: DType::Bf16,
+            shape: vec![h, model.qsa_attention_width() as u64],
+            layout: Layout::RowMajor,
+        },
+    ]
+}
+
+fn state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
+    vec![
+        OwnedStateSpec {
+            name: "gdn_conv",
+            dtype: DType::Bf16,
+            shape: vec![model.gdn_conv_dim() as u64, 7],
+            layout: Layout::DimMajor,
+        },
+        OwnedStateSpec {
+            name: "gdn_recurrent",
+            dtype: DType::F32,
+            shape: vec![
+                5,
+                model.gdn_num_v_heads as u64,
+                model.gdn_v_dim as u64,
+                model.gdn_k_dim as u64,
+            ],
+            layout: Layout::HeadValueKey,
+        },
+        OwnedStateSpec {
+            name: "hc_streams",
+            dtype: DType::Bf16,
+            shape: vec![5, model.hc_streams as u64, model.hidden_size as u64],
+            layout: Layout::RowMajor,
+        },
+        OwnedStateSpec {
+            name: "position",
+            dtype: DType::I64,
+            shape: vec![1],
+            layout: Layout::RowMajor,
+        },
+    ]
+}
+
+fn ple_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
+    vec![
+        OwnedStateSpec {
+            name: "ple_conv",
+            dtype: DType::Bf16,
+            shape: vec![model.hc_width() as u64, PLE_STATE_LEN as u64],
+            layout: Layout::DimMajor,
+        },
+        OwnedStateSpec {
+            name: "ngram_context",
+            dtype: DType::I64,
+            shape: vec![2],
+            layout: Layout::RowMajor,
+        },
+    ]
+}
+
+fn qsa_state_specs_for(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
+    vec![
+        OwnedStateSpec {
+            name: "qsa_key",
+            dtype: DType::Bf16,
+            shape: vec![262144, model.qsa_kv_heads as u64, model.qsa_head_dim as u64],
+            layout: Layout::QsaPagedV1,
+        },
+        OwnedStateSpec {
+            name: "qsa_value",
+            dtype: DType::Bf16,
+            shape: vec![262144, model.qsa_kv_heads as u64, model.qsa_head_dim as u64],
+            layout: Layout::QsaPagedV1,
+        },
+        OwnedStateSpec {
+            name: "qsa_index_ring",
+            dtype: DType::Bf16,
+            shape: vec![RING as u64, model.qsa_index_dim as u64],
+            layout: Layout::RowMajor,
+        },
+        OwnedStateSpec {
+            name: "qsa_index_compressed",
+            dtype: DType::Bf16,
+            shape: vec![65536, model.qsa_index_dim as u64],
+            layout: Layout::QsaPagedV1,
+        },
+    ]
+}
+
 fn dimensions(shape: &[std::num::NonZeroU64]) -> Vec<u64> {
     shape.iter().map(|dimension| dimension.get()).collect()
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 struct TensorSpec {
     /// Name below `layers.<L>.`.
     name: &'static str,
@@ -25828,6 +26609,8 @@ struct TensorSpec {
     layout: Layout,
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 struct StateSpec {
     name: &'static str,
     dtype: DType,
@@ -25836,6 +26619,7 @@ struct StateSpec {
 }
 
 /// Final-head tensors (docs/rank1.md); present all-or-none in rank-1 packages.
+#[cfg(test)]
 const HEAD_TENSOR_SPECS: &[TensorSpec] = &[
     TensorSpec {
         name: "hyper_connection_mixer.hc_norm.weight",
@@ -25863,6 +26647,7 @@ const HEAD_TENSOR_SPECS: &[TensorSpec] = &[
     },
 ];
 
+#[cfg(test)]
 const TENSOR_SPECS: &[TensorSpec] = &[
     TensorSpec {
         name: "attn_hyper_connection.hc_norm.weight",
@@ -26017,6 +26802,7 @@ const TENSOR_SPECS: &[TensorSpec] = &[
 ];
 
 /// Names below `layers.<L>.ple.`; the FP8 table shards are host tensors, checked by PleHost.
+#[cfg(test)]
 const PLE_TENSOR_SPECS: &[TensorSpec] = &[
     TensorSpec {
         name: "kv_proj.weight",
@@ -26080,6 +26866,7 @@ const PLE_TENSOR_SPECS: &[TensorSpec] = &[
     },
 ];
 
+#[cfg(test)]
 const PLE_STATE_SPECS: &[StateSpec] = &[
     StateSpec {
         name: "ple_conv",
@@ -26099,6 +26886,7 @@ const PLE_STATE_SPECS: &[StateSpec] = &[
 const QSA_MARKER: &str = "self_attn.qkv_index_proj.weight";
 
 /// Names below `layers.<L>.` of a QSA layer's attention (docs/kernels-qsa.md).
+#[cfg(test)]
 const QSA_TENSOR_SPECS: &[TensorSpec] = &[
     TensorSpec {
         name: QSA_MARKER,
@@ -26139,6 +26927,7 @@ const QSA_TENSOR_SPECS: &[TensorSpec] = &[
 ];
 
 /// Package-wide maxima at the native context limit; the executor allocates `--max-context`.
+#[cfg(test)]
 const QSA_STATE_SPECS: &[StateSpec] = &[
     StateSpec {
         name: "qsa_key",
@@ -26166,6 +26955,7 @@ const QSA_STATE_SPECS: &[StateSpec] = &[
     },
 ];
 
+#[cfg(test)]
 const STATE_SPECS: &[StateSpec] = &[
     StateSpec {
         name: "gdn_conv",
@@ -26195,6 +26985,8 @@ const STATE_SPECS: &[StateSpec] = &[
 
 #[cfg(test)]
 pub(crate) use tests::mock_startup_rank;
+#[cfg(test)]
+mod qwen4_35b_tests;
 #[cfg(test)]
 mod tests;
 

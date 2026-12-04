@@ -24,9 +24,9 @@ use crate::cuda::{Context, Function, KernelArg, LaunchConfig, Stream};
 #[cfg(test)]
 use crate::execution_package::sha256;
 
-use super::ExecutorError;
 use super::abi;
 use super::manifest::{KernelManifest, KernelSpec};
+use super::{ExecutorError, QwenModelSpec};
 
 pub(crate) const PREFILL_PREPARE_KERNEL: &str = "gdn_prefill_prepare";
 pub(crate) const PREFILL_KERNEL: &str = "gdn_prefill_warp";
@@ -304,17 +304,37 @@ const FLUSH_DELTA_REPLAY_ARGS: &[(&str, &str)] = &[
 ];
 
 pub(crate) struct GdnCudaBackend<'ctx> {
+    model: QwenModelSpec,
     specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
 }
 
 impl<'ctx> GdnCudaBackend<'ctx> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(
         ctx: &'ctx Context,
         directory: &Path,
         require_decode_fast: bool,
         require_gated_rms_norm: bool,
         require_k8: bool,
+    ) -> Result<Self, ExecutorError> {
+        Self::load_with_spec(
+            ctx,
+            directory,
+            require_decode_fast,
+            require_gated_rms_norm,
+            require_k8,
+            QwenModelSpec::QWEN38_FLASH_NEXT,
+        )
+    }
+
+    pub fn load_with_spec(
+        ctx: &'ctx Context,
+        directory: &Path,
+        require_decode_fast: bool,
+        require_gated_rms_norm: bool,
+        require_k8: bool,
+        model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -337,7 +357,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
             ) {
                 continue;
             }
-            validate_spec(&spec)?;
+            validate_spec(&spec, &model)?;
             if specs.insert(spec.name.clone(), spec).is_some() {
                 return Err(ExecutorError::Manifest(
                     "gdn_cuda kernel set has duplicate entries".to_owned(),
@@ -388,7 +408,11 @@ impl<'ctx> GdnCudaBackend<'ctx> {
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
             functions.insert(spec.name.clone(), function);
         }
-        Ok(Self { specs, functions })
+        Ok(Self {
+            model,
+            specs,
+            functions,
+        })
     }
 
     pub fn prefill_prepare_function(&self) -> &Function<'ctx> {
@@ -398,7 +422,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     pub fn prefill_prepare_config(&self, tokens: u32) -> LaunchConfig {
         let spec = &self.specs[PREFILL_PREPARE_KERNEL];
         LaunchConfig::new(
-            [tokens, 80, 1],
+            [tokens, self.model.gdn_conv_chunks(), 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         )
@@ -409,7 +433,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     }
 
     pub fn prefill_config(&self, batch: u32) -> LaunchConfig {
-        recurrent_config(&self.specs[PREFILL_KERNEL], batch)
+        recurrent_config(&self.specs[PREFILL_KERNEL], batch, &self.model)
     }
 
     pub fn recurrent_function(&self) -> &Function<'ctx> {
@@ -417,7 +441,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     }
 
     pub fn recurrent_config(&self, batch: u32) -> LaunchConfig {
-        recurrent_config(&self.specs[RECURRENT_KERNEL], batch)
+        recurrent_config(&self.specs[RECURRENT_KERNEL], batch, &self.model)
     }
 
     pub fn recurrent_k8_function(&self) -> &Function<'ctx> {
@@ -425,13 +449,13 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     }
 
     pub fn recurrent_k8_config(&self, batch: u32) -> LaunchConfig {
-        recurrent_config(&self.specs[RECURRENT_K8_KERNEL], batch)
+        recurrent_config(&self.specs[RECURRENT_K8_KERNEL], batch, &self.model)
     }
 
     pub fn conv_prepare_ba_config(&self, batch: u32) -> LaunchConfig {
         let spec = &self.specs[CONV_PREPARE_BA_KERNEL];
         LaunchConfig::new(
-            [batch, 80, 1],
+            [batch, self.model.gdn_conv_chunks(), 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         )
@@ -452,7 +476,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     pub fn conv_prepare_ba_k8_config(&self, batch: u32) -> LaunchConfig {
         let spec = &self.specs[CONV_PREPARE_BA_K8_KERNEL];
         LaunchConfig::new(
-            [batch, 80, 1],
+            [batch, self.model.gdn_conv_chunks(), 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         )
@@ -493,7 +517,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         })?;
         let function = &self.functions[CONV_PREPARE_BA_WINDOW_KERNEL];
         let config = LaunchConfig::new(
-            [batch, 80, 1],
+            [batch, self.model.gdn_conv_chunks(), 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -518,7 +542,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
             })?;
         let function = &self.functions[CONV_PREPARE_BA_K8_WINDOW_KERNEL];
         let config = LaunchConfig::new(
-            [batch, 80, 1],
+            [batch, self.model.gdn_conv_chunks(), 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -536,7 +560,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     pub fn gated_rms_norm_config(&self, tokens: u32) -> LaunchConfig {
         let spec = &self.specs[GATED_RMS_NORM_KERNEL];
         LaunchConfig::new(
-            [tokens, 48, 1],
+            [tokens, self.model.gdn_num_v_heads as u32, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         )
@@ -545,7 +569,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     pub fn gated_rms_norm_v2_config(&self, tokens: u32) -> LaunchConfig {
         let spec = &self.specs[GATED_RMS_NORM_V2_KERNEL];
         LaunchConfig::new(
-            [tokens, 12, 1],
+            [tokens, (self.model.gdn_num_v_heads / 4) as u32, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         )
@@ -589,7 +613,11 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         let spec = &self.specs[BATCH_COMMIT_RESTORE_KERNEL];
         let gdn_work = num_gdn_layers * gdn_restores;
         let qsa_work = num_qsa_layers * qsa_restores;
-        let grid_x = if gdn_work > 0 { 80 } else { 1 };
+        let grid_x = if gdn_work > 0 {
+            self.model.gdn_conv_chunks()
+        } else {
+            1
+        };
         LaunchConfig::new(
             [grid_x, gdn_work + qsa_work, 1],
             [spec.num_warps * 32, 1, 1],
@@ -629,7 +657,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     }
 
     pub fn recurrent_tree_k8_config(&self, batch: u32) -> LaunchConfig {
-        recurrent_config(&self.specs[RECURRENT_TREE_K8_KERNEL], batch)
+        recurrent_config(&self.specs[RECURRENT_TREE_K8_KERNEL], batch, &self.model)
     }
 
     pub fn launch_conv_prepare_ba_tree_k8(
@@ -642,7 +670,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         let spec = &self.specs[CONV_PREPARE_BA_TREE_K8_KERNEL];
         let function = &self.functions[CONV_PREPARE_BA_TREE_K8_KERNEL];
         let config = LaunchConfig::new(
-            [batch, 80, 1],
+            [batch, self.model.gdn_conv_chunks(), 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -659,7 +687,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         let spec = &self.specs[PLE_SHORT_CONV_TREE_K8_KERNEL];
         let function = &self.functions[PLE_SHORT_CONV_TREE_K8_KERNEL];
         let config = LaunchConfig::new(
-            [tokens, 80, 1],
+            [tokens, (self.model.hc_width() / 128) as u32, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -680,7 +708,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     ) -> Result<(), ExecutorError> {
         debug_assert_eq!(args.len(), DELTA_REPLAY_ARGS.len());
         let function = &self.functions[DELTA_REPLAY_K8_KERNEL];
-        let config = recurrent_config(&self.specs[DELTA_REPLAY_K8_KERNEL], batch);
+        let config = recurrent_config(&self.specs[DELTA_REPLAY_K8_KERNEL], batch, &self.model);
         Ok(stream.launch(function, config, args)?)
     }
 
@@ -692,7 +720,7 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     ) -> Result<(), ExecutorError> {
         debug_assert_eq!(args.len(), DELTA_REPLAY_TREE_ARGS.len());
         let function = &self.functions[DELTA_REPLAY_TREE_K8_KERNEL];
-        let config = recurrent_config(&self.specs[DELTA_REPLAY_TREE_K8_KERNEL], batch);
+        let config = recurrent_config(&self.specs[DELTA_REPLAY_TREE_K8_KERNEL], batch, &self.model);
         Ok(stream.launch(function, config, args)?)
     }
 
@@ -704,21 +732,21 @@ impl<'ctx> GdnCudaBackend<'ctx> {
     ) -> Result<(), ExecutorError> {
         debug_assert_eq!(args.len(), FLUSH_DELTA_REPLAY_ARGS.len());
         let function = &self.functions[FLUSH_DELTA_REPLAY_KERNEL];
-        let config = recurrent_config(&self.specs[FLUSH_DELTA_REPLAY_KERNEL], batch);
+        let config = recurrent_config(&self.specs[FLUSH_DELTA_REPLAY_KERNEL], batch, &self.model);
         Ok(stream.launch(function, config, args)?)
     }
 }
 
-fn recurrent_config(spec: &KernelSpec, batch: u32) -> LaunchConfig {
+fn recurrent_config(spec: &KernelSpec, batch: u32, model: &QwenModelSpec) -> LaunchConfig {
     let v_tiles = spec.constexprs["V_TILES"];
     LaunchConfig::new(
-        [v_tiles, batch * 48, 1],
+        [v_tiles, batch * model.gdn_num_v_heads as u32, 1],
         [spec.num_warps * 32, 1, 1],
         spec.shared_memory_bytes,
     )
 }
 
-fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
+fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), ExecutorError> {
     let expected_args: &[(&str, &str)] = match spec.name.as_str() {
         PREFILL_PREPARE_KERNEL => PREFILL_PREPARE_ARGS,
         PREFILL_KERNEL | RECURRENT_KERNEL | RECURRENT_K8_KERNEL => {
@@ -778,7 +806,10 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         let hv = get("HV")?;
         let v = get("V")?;
         let value_dim = get("VALUE_DIM")?;
-        if hv != 48 || v != 128 || value_dim != 6144 {
+        if hv != model.gdn_num_v_heads as u32
+            || v != model.gdn_v_dim as u32
+            || value_dim != model.gdn_value_dim() as u32
+        {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported norm geometry HV={hv} V={v} VALUE_DIM={value_dim}",
                 spec.name
@@ -802,7 +833,11 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         let state_len = get("STATE_LEN")?;
         let index_dim = get("INDEX_DIM")?;
         let ring = get("RING")?;
-        if conv_dim != 10_240 || state_len != 7 || index_dim != 128 || ring != 8 {
+        if conv_dim != model.gdn_conv_dim() as u32
+            || state_len != 7
+            || index_dim != model.qsa_index_dim as u32
+            || ring != 8
+        {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported batch commit geometry CONV_DIM={conv_dim} STATE_LEN={state_len} \
                  INDEX_DIM={index_dim} RING={ring}",
@@ -823,7 +858,12 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         let kernel_size = get("KERNEL_SIZE")?;
         let dilation = get("DILATION")?;
         let max_tokens = get("MAX_TOKENS")?;
-        if c != 10_240 || state_len != 9 || kernel_size != 4 || dilation != 3 || max_tokens != 8 {
+        if c != model.hc_width() as u32
+            || state_len != 9
+            || kernel_size != 4
+            || dilation != 3
+            || max_tokens != 8
+        {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported ple_short_conv_tree geometry C={c} STATE_LEN={state_len} \
                  KERNEL_SIZE={kernel_size} DILATION={dilation} MAX_TOKENS={max_tokens}",
@@ -842,7 +882,11 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     let hv = get("HV")?;
     let k = get("K")?;
     let v = get("V")?;
-    if h != 16 || hv != 48 || k != 128 || v != 128 {
+    if h != model.gdn_num_k_heads as u32
+        || hv != model.gdn_num_v_heads as u32
+        || k != model.gdn_k_dim as u32
+        || v != model.gdn_v_dim as u32
+    {
         return Err(ExecutorError::Manifest(format!(
             "{}: unsupported head geometry H={h} HV={hv} K={k} V={v}",
             spec.name
@@ -850,7 +894,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     }
     if spec.name == PREFILL_PREPARE_KERNEL {
         let conv_dim = get("CONV_DIM")?;
-        if conv_dim != 10_240 {
+        if conv_dim != model.gdn_conv_dim() as u32 {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported CONV_DIM={conv_dim}",
                 spec.name
@@ -889,13 +933,13 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         let stride_conv_state_seq = get("STRIDE_CONV_STATE_SEQ")?;
         let stride_state_indices = get("STRIDE_STATE_INDICES")?;
         let ba_stride = get("BA_STRIDE")?;
-        if conv_dim != 10_240
+        if conv_dim != model.gdn_conv_dim() as u32
             || seqlen != expected_tokens
             || state_len != 7
             || snapshot_tokens != expected_tokens
-            || stride_conv_state_seq != 71_680
+            || stride_conv_state_seq != model.gdn_conv_state_seq_stride()
             || stride_state_indices != expected_tokens
-            || ba_stride != 96
+            || ba_stride != model.gdn_ba_stride() as u32
         {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported conv_prepare_ba geometry CONV_DIM={conv_dim} SEQLEN={seqlen} \

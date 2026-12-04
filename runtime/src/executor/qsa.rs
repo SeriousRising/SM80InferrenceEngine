@@ -4,7 +4,9 @@
 //! runs its own HC/MoE launches and interprets [`attention_ops`], resolving each [`Buffer`] to
 //! executor-owned scratch, metadata and per-slot caches.
 
-use super::{ExecutorError, HC_STREAMS, HIDDEN_SIZE, MAX_FLAT_ROWS, MAX_REQUESTS, RMS_EPS};
+use super::{
+    ExecutorError, HC_STREAMS, HIDDEN_SIZE, MAX_FLAT_ROWS, MAX_REQUESTS, QwenModelSpec, RMS_EPS,
+};
 
 pub const NUM_HEADS: usize = 24;
 pub const KV_HEADS: usize = 2;
@@ -427,6 +429,22 @@ pub(crate) fn attention_ops_with_bucketing(
     coarse_buckets: bool,
     max_flat_rows: usize,
 ) -> Result<Vec<Op>, ExecutorError> {
+    attention_ops_with_spec(
+        step,
+        fast_decode,
+        coarse_buckets,
+        max_flat_rows,
+        QwenModelSpec::QWEN38_FLASH_NEXT,
+    )
+}
+
+pub(crate) fn attention_ops_with_spec(
+    step: &QsaStep,
+    fast_decode: bool,
+    coarse_buckets: bool,
+    max_flat_rows: usize,
+    model: QwenModelSpec,
+) -> Result<Vec<Op>, ExecutorError> {
     let (m, b) = (step.tokens, step.requests);
     if !(1..=MAX_REQUESTS as u32).contains(&b) || m < b || m > max_flat_rows as u32 {
         return Err(ExecutorError::InvalidBatch(format!(
@@ -480,8 +498,8 @@ pub(crate) fn attention_ops_with_bucketing(
         B::AttnInput,
         "self_attn.qkv_index_proj.weight",
         B::Qkv,
-        QKV_INDEX_ROWS,
-        HIDDEN_SIZE,
+        model.qsa_qkv_index_rows(),
+        model.hidden_size,
     );
     let paged = [Buf(B::PageTable), page_stride.clone()];
     let mut args = vec![
@@ -595,8 +613,8 @@ pub(crate) fn attention_ops_with_bucketing(
         B::Gated,
         "self_attn.o_proj.weight",
         B::AttnOutput,
-        HIDDEN_SIZE,
-        ATTENTION_WIDTH,
+        model.hidden_size,
+        model.qsa_attention_width(),
     );
     Ok(ops)
 }

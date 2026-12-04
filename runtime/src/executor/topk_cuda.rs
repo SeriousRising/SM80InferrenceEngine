@@ -12,7 +12,9 @@ use crate::cuda::{Context, DeviceBuffer, Function, LaunchConfig};
 use crate::execution_package::sha256;
 
 use super::manifest::{KernelManifest, KernelSpec};
-use super::{ExecutorError, HC_STREAMS, HIDDEN_SIZE, MAX_FLAT_ROWS, sample};
+#[cfg(test)]
+use super::{HC_STREAMS, HIDDEN_SIZE};
+use super::{ExecutorError, MAX_FLAT_ROWS, QwenModelSpec, sample};
 
 pub(crate) const TOPK_FAST: usize = 20;
 pub(crate) const PRESENCE_MASK_WORDS: usize = super::VOCAB_SIZE.div_ceil(32);
@@ -240,7 +242,16 @@ pub(crate) struct TopkCudaBackend<'ctx> {
 }
 
 impl<'ctx> TopkCudaBackend<'ctx> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
+        Self::load_with_spec(ctx, directory, QwenModelSpec::QWEN38_FLASH_NEXT)
+    }
+
+    pub fn load_with_spec(
+        ctx: &'ctx Context,
+        directory: &Path,
+        model: QwenModelSpec,
+    ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
             path: path.clone(),
@@ -254,7 +265,7 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         }
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
-            validate_spec(&spec)?;
+            validate_spec(&spec, &model)?;
             if specs.insert(spec.name.clone(), spec).is_some() {
                 return Err(ExecutorError::Manifest(
                     "topk_cuda kernel set has duplicate entries".to_owned(),
@@ -680,7 +691,7 @@ impl<'ctx> TopkCudaBackend<'ctx> {
     }
 }
 
-fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
+fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), ExecutorError> {
     let (expected_args, expected_warps): (&[(&str, &str)], u32) = match spec.name.as_str() {
         SPLIT_KERNEL | SPLIT20_KERNEL | ARGMAX_SPLIT_KERNEL => (SPLIT_ARGS, 8),
         SPLIT20_PENALIZED_KERNEL => (SPLIT20_PENALIZED_ARGS, 8),
@@ -743,8 +754,8 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             | CHAIN_LINK_BATCH_KERNEL
     ) {
         if get("TOPK")? != sample::TOP_K_MAX as u32
-            || get("HIDDEN_SIZE")? != HIDDEN_SIZE as u32
-            || get("HC_STREAMS")? != HC_STREAMS as u32
+            || get("HIDDEN_SIZE")? != model.hidden_size as u32
+            || get("HC_STREAMS")? != model.hc_streams as u32
         {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported topk_cuda chain-link geometry",
@@ -752,7 +763,9 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             )));
         }
     } else if spec.name == GATHER_LAST_ROWS_KERNEL {
-        if get("HIDDEN_SIZE")? != HIDDEN_SIZE as u32 || get("HC_STREAMS")? != HC_STREAMS as u32 {
+        if get("HIDDEN_SIZE")? != model.hidden_size as u32
+            || get("HC_STREAMS")? != model.hc_streams as u32
+        {
             return Err(ExecutorError::Manifest(format!(
                 "{}: unsupported topk_cuda gather geometry",
                 spec.name

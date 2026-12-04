@@ -403,10 +403,18 @@ impl PleHost {
         let scale_name = format!("{prefix}ngram_embedding.weight_scale");
         let (dtype, _, _, bytes) =
             read_tensor(&scale_name)?.ok_or_else(|| format!("missing tensor {scale_name}"))?;
-        if dtype != DType::Bf16 || bytes.len() != 2 {
-            return Err(format!("{scale_name} must be one bf16 value"));
-        }
-        let scale = decode_bf16(u16::from_le_bytes([bytes[0], bytes[1]]));
+        let scale = match dtype {
+            DType::Bf16 if bytes.len() == 2 => decode_bf16(u16::from_le_bytes([bytes[0], bytes[1]])),
+            DType::F32 if bytes.len() == 4 => {
+                f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            }
+            _ => {
+                return Err(format!(
+                    "{scale_name} must be one bf16 or f32 value (got {dtype:?}, {} bytes)",
+                    bytes.len()
+                ));
+            }
+        };
         let mut shards = Vec::new();
         let mut shard_rows = 0;
         let mut row_bytes = 0;

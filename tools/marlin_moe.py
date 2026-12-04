@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -12,6 +13,30 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "marlin_moe"
+ARCH_CHOICES = ("qwen38", "qwen4_35b")
+ALIGN_KERNELS = (
+    "marlin_moe_align8",
+    "marlin_moe_align8_warp",
+    "marlin_moe_align8_chunk256",
+)
+
+
+def _arch_align_params(arch: str) -> tuple[int, int]:
+    if arch == "qwen38":
+        return 512, 10
+    if arch == "qwen4_35b":
+        return 256, 8
+    raise ValueError(f"unsupported arch: {arch!r} (expected one of {ARCH_CHOICES})")
+
+
+def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
+    if arch == "qwen38":
+        return ()
+    experts, topk = _arch_align_params(arch)
+    return (
+        f"-DMARLIN_ALIGN_EXPERTS={experts}",
+        f"-DMARLIN_ALIGN_TOPK={topk}",
+    )
 
 GEMM_ARGUMENTS = [
     ("A", "*bf16"),
@@ -130,13 +155,19 @@ def kernel_entry(
     }
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
+def compile_cubin(
+    nvcc: str,
+    source: Path,
+    output: Path,
+    defines: tuple[str, ...] = (),
+) -> None:
     subprocess.run(
         [
             nvcc,
             "-std=c++17", "--expt-relaxed-constexpr",
             "-O3",
             "-arch=sm_80",
+            *defines,
             "-cubin",
             f"-I{SOURCE_DIR}",
             f"-I{SOURCE_DIR.parent / 'marlin_common'}",
@@ -149,17 +180,11 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> None:
     )
 
 
-def build_marlin(out: Path, nvcc: str | None = None) -> dict[str, Any]:
-    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
-    if nvcc is None:
-        raise RuntimeError("nvcc is required for --set marlin_moe (serving image: /usr/local/cuda/bin/nvcc)")
-    out.mkdir(parents=True, exist_ok=True)
-    digests = {}
-    for stem in ("marlin_moe", "repack"):
-        cubin = out / f"{stem}.cubin"
-        compile_cubin(nvcc, SOURCE_DIR / f"{stem}.cu", cubin)
-        digests[f"{stem}.cubin"] = hashlib.sha256(cubin.read_bytes()).hexdigest()
-
+def manifest_for_digests(
+    digests: dict[str, str],
+    arch: str = "qwen38",
+) -> dict[str, Any]:
+    experts, topk = _arch_align_params(arch)
     kernels = []
     for name, thread_k, thread_n, threads, shared in GEMM_CONFIGS:
         entry = kernel_entry(
@@ -181,23 +206,97 @@ def build_marlin(out: Path, nvcc: str | None = None) -> dict[str, Any]:
         entry["sha256"] = digests["marlin_moe.cubin"]
         kernels.append(entry)
     for name, args, warps, shared in PREPROCESS_CONFIGS:
-        constexprs = (
-            {"dual_w13_global_scale": 1}
-            if name == "marlin_nvfp4_process_global_scales"
-            else None
-        )
+        if name == "marlin_nvfp4_process_global_scales":
+            constexprs: dict[str, int] | None = {"dual_w13_global_scale": 1}
+        elif arch != "qwen38" and name in ALIGN_KERNELS:
+            constexprs = {"EXPERTS": experts, "TOPK": topk}
+        else:
+            constexprs = None
         entry = kernel_entry(name, "repack.cubin", args, warps, shared, constexprs)
         entry["sha256"] = digests["repack.cubin"]
         kernels.append(entry)
 
-    manifest = {
+    return {
         "format": "sm80-cuda-kernels/v1",
         "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
         "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472",
         "kernels": kernels,
     }
+
+
+def build_marlin(
+    out: Path,
+    nvcc: str | None = None,
+    arch: str = "qwen38",
+) -> dict[str, Any]:
+    defines = arch_defines(arch)
+    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
+    if nvcc is None:
+        raise RuntimeError("nvcc is required for --set marlin_moe (serving image: /usr/local/cuda/bin/nvcc)")
+    out.mkdir(parents=True, exist_ok=True)
+    digests = {}
+    for stem in ("marlin_moe", "repack"):
+        cubin = out / f"{stem}.cubin"
+        compile_cubin(
+            nvcc,
+            SOURCE_DIR / f"{stem}.cu",
+            cubin,
+            defines=defines if stem == "repack" else (),
+        )
+        digests[f"{stem}.cubin"] = hashlib.sha256(cubin.read_bytes()).hexdigest()
+
+    manifest = manifest_for_digests(digests, arch=arch)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build SM80 Marlin MoE CUDA kernels.")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=ROOT / ".local" / "kernels" / "marlin_moe",
+        help="Output directory for cubins and manifest.json.",
+    )
+    parser.add_argument("--nvcc", default=None, help="Path to nvcc binary.")
+    parser.add_argument(
+        "--arch",
+        choices=ARCH_CHOICES,
+        default="qwen38",
+        help="Target model geometry (default: qwen38).",
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Compile cubins and write manifest.json (default is dry-run).",
+    )
+    args = parser.parse_args(argv)
+    if not args.execute:
+        manifest = manifest_for_digests(
+            {"marlin_moe.cubin": "0" * 64, "repack.cubin": "0" * 64},
+            arch=args.arch,
+        )
+        print(
+            json.dumps(
+                {
+                    "mode": "dry-run",
+                    "arch": args.arch,
+                    "out": str(args.out),
+                    "defines": list(arch_defines(args.arch)),
+                    "manifest": manifest,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    manifest = build_marlin(args.out, args.nvcc, arch=args.arch)
+    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

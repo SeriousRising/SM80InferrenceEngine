@@ -2,10 +2,14 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
+#ifndef HEADS
+#define HEADS 24
+#endif
+
 namespace {
 
 using bf16 = __nv_bfloat16;
-constexpr int HEADS = 24, KV_HEADS = 2, D = 256, DI = 128, INDEX_HEADS = 4;
+constexpr int KV_HEADS = 2, D = 256, DI = 128, INDEX_HEADS = 4;
 constexpr int PAGE = 64, RATIO = 4, RING = 8;
 constexpr int INDEX_Q = (2 * HEADS + 2 * KV_HEADS) * D;
 constexpr int INDEX_K = INDEX_Q + INDEX_HEADS * DI;

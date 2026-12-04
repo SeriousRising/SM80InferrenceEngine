@@ -25,9 +25,9 @@ use std::path::Path;
 
 use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
 
-use super::ExecutorError;
 use super::grid::Grid;
 use super::manifest::{KernelManifest, KernelSpec};
+use super::{ExecutorError, QwenModelSpec};
 
 pub(crate) const COMBINE_NORM_KERNEL: &str = "hc_combine_norm_cuda";
 pub(crate) const DOWN_BF16_FUSED_KERNEL: &str = "hc_down_bf16_fused_cuda";
@@ -51,9 +51,6 @@ pub(crate) const UP_GATED_MIX_BF16_LARGE_M_KERNEL: &str = "hc_up_gated_mix_bf16_
 pub(crate) const DOWN_W8A16_REPACKED_N24_SK5_KERNEL: &str = "hc_down_w8a16_repacked_n24_sk5_cuda";
 pub(crate) const DOWN_EPILOGUE_KERNEL: &str = "hc_down_epilogue_cuda";
 pub(crate) const COMBINE_NORM_160_KERNEL: &str = "hc_combine_norm_160_cuda";
-pub(crate) const HC_CUDA_GATED_MIX_CHUNKS: u32 = 5;
-pub(crate) const HC_CUDA_DOWN_SK5: u32 = 5;
-pub(crate) const HC_CUDA_DOWN_SK5_K_ALIGN: u32 = 320;
 
 pub const HC_CUDA_DEFAULT_MAX_M: usize = 16;
 pub(crate) const HC_CUDA_M16_MAX_M: u32 = 16;
@@ -64,30 +61,39 @@ pub(crate) const HC_CUDA_V5_MAX_M: u32 = 8;
 /// `M = 6..=8` wins on `hc_combine_norm_cuda` + `hc_down_w8a16_repacked_fused_cuda` (`N_TILE=8`,
 /// 168 CTAs) paired with `hc_up_gated_mix_w8a16_repacked_m8_cuda` (`hc_up_v2`, wins every `M <= 8`).
 pub(crate) const HC_V5_STREAM_FUSED_MAX_M: u32 = 5;
+#[cfg(test)]
 pub(crate) const HC_CUDA_MAX_DOWN_N: usize = 336;
 pub(crate) const HC_CUDA_DOWN_N_TILE: u32 = 8;
 pub(crate) const HC_CUDA_DOWN_V5_N_TILE: u32 = 24;
 pub(crate) const HC_CUDA_DOWN_SPLIT_K: u32 = 4;
-pub(crate) const HC_CUDA_DOWN_SPLIT_COUNTERS_U32: usize =
-    HC_CUDA_MAX_DOWN_N.div_ceil(HC_CUDA_DOWN_N_TILE as usize);
 
-pub(crate) const fn partials_floats_for_max_m(max_m: usize) -> usize {
+pub(crate) const fn partials_floats_for_model(model: QwenModelSpec, max_m: usize) -> usize {
     let alloc_m = if max_m > HC_CUDA_DEFAULT_MAX_M {
         max_m
     } else {
         HC_CUDA_DEFAULT_MAX_M
     };
-    HC_CUDA_DOWN_SPLIT_K as usize * alloc_m * HC_CUDA_MAX_DOWN_N
+    HC_CUDA_DOWN_SPLIT_K as usize * alloc_m * model.hc_down_n
+}
+
+pub(crate) const fn v5_injection_stage_offset_f32_for(model: QwenModelSpec) -> usize {
+    HC_CUDA_DOWN_SPLIT_K as usize * HC_CUDA_V5_MAX_M as usize * model.hc_down_n
+}
+
+pub(crate) const fn split_counters_u32_for(model: QwenModelSpec) -> usize {
+    model.hc_down_n.div_ceil(HC_CUDA_DOWN_N_TILE as usize)
 }
 /// Offset (in FP32 elements) inside `partials` used to stage the `<= 8 * 4` BF16
 /// `pending_injection` outputs of `hc_combine_norm_down_w8a16_repacked_m8_cuda`
 /// (the active `M <= 8` partials only occupy `0..10_752`; `10_752 * 4 = 43_008 B`
 /// is 16-byte aligned and leaves `43_008 B` free -> 0 B extra VRAM).
+#[cfg(test)]
 pub(crate) const HC_CUDA_V5_INJECTION_STAGE_OFFSET_F32: usize =
     HC_CUDA_DOWN_SPLIT_K as usize * HC_CUDA_V5_MAX_M as usize * HC_CUDA_MAX_DOWN_N;
 pub(crate) const HC_CUDA_UP_N_TILE: u32 = 8;
 pub(crate) const HC_CUDA_UP_V5_N_TILE: u32 = 16;
 /// Exact element count / byte size of `W_up_q[10240, 320]` int8 (`3,276,800 B`).
+#[cfg(test)]
 pub(crate) const HC_CUDA_UP_REPACK_ELEMENTS: usize = 10_240 * 320;
 
 const CORE_KERNEL_NAMES: [&str; 5] = [
@@ -148,6 +154,7 @@ impl QwenHcCudaMode {
 }
 
 pub(crate) struct HcCudaBackend<'ctx> {
+    model: QwenModelSpec,
     mode: QwenHcCudaMode,
     specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
@@ -160,9 +167,14 @@ impl<'ctx> HcCudaBackend<'ctx> {
     /// Self-cleaning split-K=4 workspace sized for `max_m.max(16)`:
     /// `86,184 B` at default `max_m <= 16` (`4 * 16 * 336` FP32 partials + `42` `u32` counters),
     /// scaling to `344,232 B` (`+0.25 MiB`) only when `--qwen-hc-cuda-max-m 64` is enabled.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn device_bytes_for_max_m(max_m: usize) -> usize {
-        partials_floats_for_max_m(max_m) * size_of::<f32>()
-            + HC_CUDA_DOWN_SPLIT_COUNTERS_U32 * size_of::<u32>()
+        Self::device_bytes_for_model(QwenModelSpec::QWEN38_FLASH_NEXT, max_m)
+    }
+
+    pub const fn device_bytes_for_model(model: QwenModelSpec, max_m: usize) -> usize {
+        partials_floats_for_model(model, max_m) * size_of::<f32>()
+            + split_counters_u32_for(model) * size_of::<u32>()
     }
 
     /// Default Wave Q5d self-cleaning split-K=4 workspace (`86,184 B` at `max_m = 16`).
@@ -172,6 +184,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
@@ -182,6 +195,33 @@ impl<'ctx> HcCudaBackend<'ctx> {
         require_gated_mix_chunks: bool,
         down_epilogue_enabled: bool,
         max_m: usize,
+    ) -> Result<Self, ExecutorError> {
+        Self::load_with_spec(
+            ctx,
+            stream,
+            directory,
+            mode,
+            require_up_repacked,
+            require_v5,
+            require_gated_mix_chunks,
+            down_epilogue_enabled,
+            max_m,
+            QwenModelSpec::QWEN38_FLASH_NEXT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_spec(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        directory: &Path,
+        mode: QwenHcCudaMode,
+        require_up_repacked: bool,
+        require_v5: bool,
+        require_gated_mix_chunks: bool,
+        down_epilogue_enabled: bool,
+        max_m: usize,
+        model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
         if !mode.is_enabled() {
             return Err(ExecutorError::Manifest(
@@ -225,7 +265,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
             if spec.name == UP_GATED_MIX_BF16_LARGE_M_KERNEL {
                 continue;
             }
-            validate_spec(&spec)?;
+            validate_spec(&spec, &model)?;
             if specs.insert(spec.name.clone(), spec).is_some() {
                 return Err(ExecutorError::Manifest(
                     "hc_cuda manifest has duplicate kernel entry".to_owned(),
@@ -320,14 +360,16 @@ impl<'ctx> HcCudaBackend<'ctx> {
         }
 
         let partials_max_m = max_m.max(HC_CUDA_DEFAULT_MAX_M) as u32;
-        let partials = ctx.allocate::<f32>(partials_floats_for_max_m(max_m))?;
-        let split_counters = ctx.allocate::<u32>(HC_CUDA_DOWN_SPLIT_COUNTERS_U32)?;
+        let partials = ctx.allocate::<f32>(partials_floats_for_model(model, max_m))?;
+        let counters_len = split_counters_u32_for(model);
+        let split_counters = ctx.allocate::<u32>(counters_len)?;
         // Zero-initialize arrival counters once at load time; each 4th split-K CTA
         // self-resets its counter to 0 via `atomicExch` so CUDA Graph replay needs no memset.
-        let zeros = ctx.allocate_pinned::<u32>(HC_CUDA_DOWN_SPLIT_COUNTERS_U32)?;
+        let zeros = ctx.allocate_pinned::<u32>(counters_len)?;
         stream.copy_from_host(&zeros, &split_counters)?;
 
         Ok(Self {
+            model,
             mode,
             specs,
             functions,
@@ -390,7 +432,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
             ))
         })?;
         let config = LaunchConfig::new(
-            [tokens, HC_CUDA_GATED_MIX_CHUNKS, 1],
+            [tokens, self.model.hc_gated_mix_chunks(), 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -462,7 +504,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        check_down_dims(m, n, k)?;
+        check_down_dims(m, n, k, self.model.hc_down_n)?;
         let spec = &self.specs[DOWN_BF16_FUSED_KERNEL];
         let config = LaunchConfig::new(
             [n.div_ceil(HC_CUDA_DOWN_N_TILE), HC_CUDA_DOWN_SPLIT_K, 1],
@@ -500,7 +542,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        check_down_dims(m, n, k)?;
+        check_down_dims(m, n, k, self.model.hc_down_n)?;
         let spec = &self.specs[DOWN_W8A16_FUSED_KERNEL];
         let config = LaunchConfig::new(
             [n.div_ceil(HC_CUDA_DOWN_N_TILE), HC_CUDA_DOWN_SPLIT_K, 1],
@@ -542,7 +584,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         }
         let spec = &self.specs[UP_GATED_MIX_BF16_KERNEL];
         let config = LaunchConfig::new(
-            [2560_u32.div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
+            [(self.model.hidden_size as u32).div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -578,7 +620,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         }
         let spec = &self.specs[UP_GATED_MIX_W8A16_KERNEL];
         let config = LaunchConfig::new(
-            [2560_u32.div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
+            [(self.model.hidden_size as u32).div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -603,11 +645,10 @@ impl<'ctx> HcCudaBackend<'ctx> {
         w_up_q: &DeviceBuffer<'ctx, i8>,
         w_up_q_repacked: &DeviceBuffer<'ctx, i8>,
     ) -> Result<(), ExecutorError> {
-        if w_up_q.len() != HC_CUDA_UP_REPACK_ELEMENTS
-            || w_up_q_repacked.len() != HC_CUDA_UP_REPACK_ELEMENTS
-        {
+        let expected_elems = self.model.hc_up_repack_elements();
+        if w_up_q.len() != expected_elems || w_up_q_repacked.len() != expected_elems {
             return Err(ExecutorError::InvalidBatch(format!(
-                "hc_up_repack_w8a16_cuda expects {HC_CUDA_UP_REPACK_ELEMENTS} i8 elements, \
+                "hc_up_repack_w8a16_cuda expects {expected_elems} i8 elements, \
                  got src={} dst={}",
                 w_up_q.len(),
                 w_up_q_repacked.len()
@@ -629,7 +670,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
             ))
         })?;
         let config = LaunchConfig::new(
-            [2560_u32.div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
+            [(self.model.hidden_size as u32).div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -674,7 +715,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
                 ))
             })?;
         let config = LaunchConfig::new(
-            [2560_u32.div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
+            [(self.model.hidden_size as u32).div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -700,7 +741,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        if n == 0 || n as usize > HC_CUDA_MAX_DOWN_N || k == 0 || !k.is_multiple_of(64) {
+        if n == 0 || n as usize > self.model.hc_down_n || k == 0 || !k.is_multiple_of(64) {
             return Err(ExecutorError::InvalidBatch(format!(
                 "hc_repack_down_w8a16_cuda invalid dims n={n} k={k}"
             )));
@@ -758,7 +799,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         m: u32,
         n: u32,
     ) -> Result<(), ExecutorError> {
-        if m == 0 || m > HC_CUDA_V5_MAX_M || n == 0 || n as usize > HC_CUDA_MAX_DOWN_N {
+        if m == 0 || m > HC_CUDA_V5_MAX_M || n == 0 || n as usize > self.model.hc_down_n {
             return Err(ExecutorError::InvalidBatch(format!(
                 "hc_combine_norm_down_w8a16_repacked_m8_cuda invalid dims m={m} n={n}"
             )));
@@ -781,7 +822,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
             })?;
         let injection_out_arg = if write_injection {
             self.partials
-                .as_arg_at(HC_CUDA_V5_INJECTION_STAGE_OFFSET_F32)?
+                .as_arg_at(v5_injection_stage_offset_f32_for(self.model))?
         } else {
             KernelArg::from(0u64)
         };
@@ -829,7 +870,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        check_down_dims(m, n, k)?;
+        check_down_dims(m, n, k, self.model.hc_down_n)?;
         if !k.is_multiple_of(256) {
             return Err(ExecutorError::InvalidBatch(format!(
                 "hc_down_w8a16_repacked_fused_cuda requires k % 256 == 0, got k={k}"
@@ -911,13 +952,13 @@ impl<'ctx> HcCudaBackend<'ctx> {
         let (staged_arg, inj_out_arg) = match injection_out {
             Some(buf) => (
                 self.partials
-                    .as_arg_at(HC_CUDA_V5_INJECTION_STAGE_OFFSET_F32)?,
+                    .as_arg_at(v5_injection_stage_offset_f32_for(self.model))?,
                 buf.as_arg(),
             ),
             None => (KernelArg::from(0u64), KernelArg::from(0u64)),
         };
         let config = LaunchConfig::new(
-            [2560_u32.div_ceil(HC_CUDA_UP_V5_N_TILE), 1, 1],
+            [(self.model.hidden_size as u32).div_ceil(HC_CUDA_UP_V5_N_TILE), 1, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -954,7 +995,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
         if m == 0
             || m > self.partials_max_m
             || n == 0
-            || n as usize > HC_CUDA_MAX_DOWN_N
+            || n as usize > self.model.hc_down_n
             || k == 0
             || !k.is_multiple_of(256)
         {
@@ -1036,7 +1077,7 @@ impl<'ctx> HcCudaBackend<'ctx> {
                 ))
             })?;
         let config = LaunchConfig::new(
-            [2560_u32.div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
+            [(self.model.hidden_size as u32).div_ceil(HC_CUDA_UP_N_TILE), 1, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -1150,9 +1191,9 @@ impl<'ctx> HcCudaBackend<'ctx> {
         if m == 0
             || m > HC_CUDA_V5_MAX_M
             || n == 0
-            || n as usize > HC_CUDA_MAX_DOWN_N
+            || n as usize > self.model.hc_down_n
             || k == 0
-            || !k.is_multiple_of(HC_CUDA_DOWN_SK5_K_ALIGN)
+            || !k.is_multiple_of(self.model.hc_down_n24_k_align() as u32)
         {
             return Err(ExecutorError::InvalidBatch(format!(
                 "hc_down_w8a16_repacked_n24_sk5_cuda invalid dims m={m} n={n} k={k}"
@@ -1175,7 +1216,11 @@ impl<'ctx> HcCudaBackend<'ctx> {
                 ))
             })?;
         let config = LaunchConfig::new(
-            [n.div_ceil(HC_CUDA_DOWN_V5_N_TILE), HC_CUDA_DOWN_SK5, 1],
+            [
+                n.div_ceil(HC_CUDA_DOWN_V5_N_TILE),
+                self.model.hc_down_n24_split_k(),
+                1,
+            ],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -1199,11 +1244,11 @@ impl<'ctx> HcCudaBackend<'ctx> {
     }
 }
 
-fn check_down_dims(m: u32, n: u32, k: u32) -> Result<(), ExecutorError> {
+fn check_down_dims(m: u32, n: u32, k: u32, max_down_n: usize) -> Result<(), ExecutorError> {
     if m == 0
         || m > HC_CUDA_M16_MAX_M
         || n == 0
-        || n as usize > HC_CUDA_MAX_DOWN_N
+        || n as usize > max_down_n
         || k == 0
         || !k.is_multiple_of(64)
     {
@@ -1214,7 +1259,15 @@ fn check_down_dims(m: u32, n: u32, k: u32) -> Result<(), ExecutorError> {
     Ok(())
 }
 
-fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
+fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), ExecutorError> {
+    let h = model.hidden_size;
+    let up_grid8 = format!("(cdiv({h}, 8), 1, 1)");
+    let up_grid16 = format!("(cdiv({h}, 16), 1, 1)");
+    let gated_mix_grid = format!("(M, {}, 1)", model.hc_gated_mix_chunks());
+    let down_n24_sk = model.hc_down_n24_split_k();
+    let down_n24_grid = format!("(cdiv(N, 24), {down_n24_sk}, 1)");
+    let combine_160_warps = model.hc_combine_160_warps();
+
     let (expected_args, expected_warps, expected_grid): (&[(&str, &str)], u32, &str) =
         match spec.name.as_str() {
             COMBINE_NORM_KERNEL => (
@@ -1273,7 +1326,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("m", "i32"),
                 ],
                 4,
-                "(cdiv(2560, 8), 1, 1)",
+                &up_grid8,
             ),
             UP_GATED_MIX_W8A16_KERNEL => (
                 &[
@@ -1285,13 +1338,9 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("m", "i32"),
                 ],
                 4,
-                "(cdiv(2560, 8), 1, 1)",
+                &up_grid8,
             ),
-            UP_REPACK_W8A16_KERNEL => (
-                &[("w_up_q", "*i8"), ("w_up_q_repacked", "*i8")],
-                4,
-                "(cdiv(2560, 8), 1, 1)",
-            ),
+            UP_REPACK_W8A16_KERNEL => (&[("w_up_q", "*i8"), ("w_up_q_repacked", "*i8")], 4, &up_grid8),
             UP_GATED_MIX_W8A16_REPACKED_KERNEL => (
                 &[
                     ("lowrank", "*bf16"),
@@ -1302,7 +1351,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("m", "i32"),
                 ],
                 4,
-                "(cdiv(2560, 8), 1, 1)",
+                &up_grid8,
             ),
             REPACK_DOWN_W8A16_KERNEL => (
                 &[("w_down_q", "*i8"), ("n", "i32"), ("k", "i32")],
@@ -1360,7 +1409,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("m", "i32"),
                 ],
                 4,
-                "(cdiv(2560, 16), 1, 1)",
+                &up_grid16,
             ),
             DOWN_W8A16_REPACKED_FUSED_M64_KERNEL => (
                 &[
@@ -1388,7 +1437,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("m", "i32"),
                 ],
                 4,
-                "(cdiv(2560, 8), 1, 1)",
+                &up_grid8,
             ),
             GATED_MIX_CHUNKS_KERNEL => (
                 &[
@@ -1398,7 +1447,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("tokens", "i32"),
                 ],
                 2,
-                "(M, 5, 1)",
+                &gated_mix_grid,
             ),
             DOWN_W8A16_REPACKED_N24_SK5_KERNEL => (
                 &[
@@ -1414,7 +1463,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("k", "i32"),
                 ],
                 8,
-                "(cdiv(N, 24), 5, 1)",
+                &down_n24_grid,
             ),
             DOWN_EPILOGUE_KERNEL => (
                 &[
@@ -1439,7 +1488,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
                     ("eps", "fp32"),
                     ("tokens", "i32"),
                 ],
-                5,
+                combine_160_warps,
                 "(M, 4, 1)",
             ),
             _ => {
@@ -1477,6 +1526,35 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
             "hc_cuda entry symbol {} does not match name {}",
             spec.entry_symbol, spec.name
         )));
+    }
+    // Validate model-specific constexprs whenever the manifest declares them.
+    let check_opt = |key: &str, expected: u32| -> Result<(), ExecutorError> {
+        if let Some(&actual) = spec.constexprs.get(key)
+            && actual != expected
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "wrong hc_cuda constexpr {key} for {}: expected {expected}, got {actual}",
+                spec.name
+            )));
+        }
+        Ok(())
+    };
+    check_opt("H", model.hidden_size as u32)?;
+    check_opt("HC_H", model.hidden_size as u32)?;
+    check_opt("R", model.hc_lowrank as u32)?;
+    check_opt("HC_R", model.hc_lowrank as u32)?;
+    check_opt("HC", model.hc_streams as u32)?;
+    check_opt("HC_DOWN_MAX_N", model.hc_down_n as u32)?;
+    if spec.name == DOWN_W8A16_REPACKED_N24_SK5_KERNEL {
+        check_opt("SPLIT_K", down_n24_sk)?;
+        check_opt("K_ALIGN", model.hc_down_n24_k_align() as u32)?;
+    }
+    if spec.name == COMBINE_NORM_160_KERNEL {
+        check_opt("THREADS", model.hc_combine_160_threads())?;
+        check_opt("HC_COMBINE_160_THREADS", model.hc_combine_160_threads())?;
+    }
+    if spec.name == GATED_MIX_CHUNKS_KERNEL {
+        check_opt("CHUNKS", model.hc_gated_mix_chunks())?;
     }
     Ok(())
 }

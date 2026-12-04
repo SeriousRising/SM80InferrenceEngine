@@ -21,6 +21,9 @@ SOURCE_DIR = ROOT / "kernels" / "gdn_chunk_cuda"
 SOURCE_FILE = SOURCE_DIR / "gdn_chunk_prefill.cu"
 CUBIN_NAME = "gdn_chunk_prefill.cubin"
 
+ARCH_CHOICES = ("qwen38", "qwen4_35b")
+ARCH_HV: dict[str, int] = {"qwen38": 48, "qwen4_35b": 32}
+
 GDN_H = 16
 GDN_HV = 48
 GDN_GROUP = GDN_HV // GDN_H
@@ -273,7 +276,133 @@ def verify_ptxas_stats(
             raise RuntimeError(f"{name}: expected register count in 1..168, got {registers}")
 
 
-def compile_cubin(nvcc: str, source: Path, output: Path) -> tuple[str, dict[str, dict[str, int]]]:
+def _arch_hv(arch: str) -> int:
+    if arch not in ARCH_HV:
+        raise ValueError(f"unsupported arch {arch!r}; expected one of {ARCH_CHOICES}")
+    return ARCH_HV[arch]
+
+
+def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
+    hv = _arch_hv(arch)
+    if arch == "qwen38":
+        return ()
+    return (f"-DGDN_HV={hv}",)
+
+
+def kernel_configs_for_arch(
+    arch: str = "qwen38",
+) -> list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]]:
+    hv = _arch_hv(arch)
+    value_dim = hv * GDN_V
+    conv_dim = 2 * GDN_KEY_DIM + value_dim
+    conv_chunks = conv_dim // GDN_K
+    conv_state_seq_stride = conv_dim * GDN_CONV_STATE_STRIDE
+    ba_stride = 2 * hv
+    wy_prep_constexprs = {
+        "H": GDN_H,
+        "HV": hv,
+        "K": GDN_K,
+        "V": GDN_V,
+        "CHUNK": GDN_CHUNK,
+        "INDICES_SEQ_STRIDE": GDN_INDICES_SEQ_STRIDE,
+    }
+    state_scan_constexprs = {
+        "H": GDN_H,
+        "HV": hv,
+        "K": GDN_K,
+        "V": GDN_V,
+        "CHUNK": GDN_CHUNK,
+        "BV": GDN_BV,
+        "V_TILES": GDN_V_TILES,
+        "INDICES_SEQ_STRIDE": GDN_INDICES_SEQ_STRIDE,
+    }
+    conv_prepare_constexprs = {
+        "H": GDN_H,
+        "HV": hv,
+        "K": GDN_K,
+        "V": GDN_V,
+        "CONV_DIM": conv_dim,
+        "STATE_LEN": GDN_CONV_STATE_STRIDE,
+        "STRIDE_CONV_STATE_SEQ": conv_state_seq_stride,
+        "STRIDE_STATE_INDICES": GDN_INDICES_SEQ_STRIDE,
+        "BA_STRIDE": ba_stride,
+        "TILE_T": GDN_CHUNK,
+    }
+    return [
+        (
+            WY_PREP_KERNEL,
+            WY_PREP_ARGUMENTS,
+            GDN_NUM_WARPS,
+            0,
+            f"(cdiv(M, 64), B * {hv}, 1)",
+            wy_prep_constexprs,
+        ),
+        (
+            STATE_SCAN_KERNEL,
+            STATE_SCAN_ARGUMENTS,
+            GDN_NUM_WARPS,
+            0,
+            f"({GDN_V_TILES}, B * {hv}, 1)",
+            state_scan_constexprs,
+        ),
+        (
+            CONV_PREPARE_BA_PREFILL_KERNEL,
+            CONV_PREPARE_BA_PREFILL_ARGUMENTS,
+            GDN_NUM_WARPS,
+            0,
+            f"(cdiv(M, 64), B * {conv_chunks}, 1)",
+            conv_prepare_constexprs,
+        ),
+        (
+            STATE_SCAN_V4_KERNEL,
+            STATE_SCAN_V4_ARGUMENTS,
+            GDN_NUM_WARPS,
+            0,
+            f"({GDN_V_TILES}, B * {hv}, 1)",
+            state_scan_constexprs,
+        ),
+        (
+            CONV_PREPARE_BA_PREFILL_V4_KERNEL,
+            CONV_PREPARE_BA_PREFILL_V4_ARGUMENTS,
+            GDN_NUM_WARPS,
+            0,
+            f"(cdiv(M, 64), B * {conv_chunks}, 1)",
+            conv_prepare_constexprs,
+        ),
+        (
+            WY_PREP_V5_KERNEL,
+            WY_PREP_V5_ARGUMENTS,
+            GDN_NUM_WARPS,
+            0,
+            f"(cdiv(M, 64), B * {hv}, 1)",
+            wy_prep_constexprs,
+        ),
+        (
+            STATE_SCAN_V5_KERNEL,
+            STATE_SCAN_V5_ARGUMENTS,
+            GDN_NUM_WARPS,
+            0,
+            f"({GDN_V_TILES}, B * {hv}, 1)",
+            state_scan_constexprs,
+        ),
+        (
+            CONV_PREPARE_BA_PREFILL_V5_KERNEL,
+            CONV_PREPARE_BA_PREFILL_V5_ARGUMENTS,
+            GDN_NUM_WARPS,
+            0,
+            f"(cdiv(M, 64), B * {conv_chunks}, 1)",
+            conv_prepare_constexprs,
+        ),
+    ]
+
+
+def compile_cubin(
+    nvcc: str,
+    source: Path,
+    output: Path,
+    *,
+    arch: str = "qwen38",
+) -> tuple[str, dict[str, dict[str, int]]]:
     proc = subprocess.run(
         [
             nvcc,
@@ -282,6 +411,7 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> tuple[str, dict[str,
             "-arch=sm_80",
             "--cubin",
             "--ptxas-options=-v",
+            *arch_defines(arch),
             "-o",
             str(output),
             str(source),
@@ -299,9 +429,11 @@ def compile_cubin(nvcc: str, source: Path, output: Path) -> tuple[str, dict[str,
 def manifest_for_digest(
     sha256_hex: str,
     ptxas_stats: dict[str, dict[str, int]] | None = None,
+    *,
+    arch: str = "qwen38",
 ) -> dict[str, Any]:
     kernels = []
-    for name, args, warps, shared, grid, constexprs in KERNEL_CONFIGS:
+    for name, args, warps, shared, grid, constexprs in kernel_configs_for_arch(arch):
         entry: dict[str, Any] = {
             "name": name,
             "entry_symbol": name,
@@ -333,7 +465,9 @@ def build_gdn_chunk_cuda(
     nvcc: str | None = None,
     *,
     check_spills: bool = True,
+    arch: str = "qwen38",
 ) -> dict[str, Any]:
+    _arch_hv(arch)
     nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc is None:
         raise RuntimeError(
@@ -341,11 +475,11 @@ def build_gdn_chunk_cuda(
         )
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin)
+    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, arch=arch)
     if check_spills:
         verify_ptxas_stats(ptxas_stats, require_all_kernels=True)
     digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats or None)
+    manifest = manifest_for_digest(digest, ptxas_stats or None, arch=arch)
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -364,15 +498,40 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--nvcc", type=str, default=None, help="path to nvcc binary")
     parser.add_argument(
+        "--arch",
+        choices=ARCH_CHOICES,
+        default="qwen38",
+        help="target model geometry (default: qwen38)",
+    )
+    parser.add_argument(
         "--no-check-spills",
         action="store_true",
         help="skip ptxas spill/smem verification",
     )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="compile cubin and write manifest (default: dry-run)",
+    )
     args = parser.parse_args(argv)
+    if not args.execute:
+        manifest = manifest_for_digest("0" * 64, arch=args.arch)
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "arch": args.arch,
+                    "defines": list(arch_defines(args.arch)),
+                    "kernels": len(manifest["kernels"]),
+                }
+            )
+        )
+        return 0
     manifest = build_gdn_chunk_cuda(
         args.out,
         nvcc=args.nvcc,
         check_spills=not args.no_check_spills,
+        arch=args.arch,
     )
     print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
     return 0

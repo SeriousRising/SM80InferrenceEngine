@@ -18,9 +18,9 @@ use std::path::Path;
 
 use crate::cuda::{Context, Function, KernelArg, LaunchConfig, Stream};
 
-use super::ExecutorError;
 use super::grid::Grid;
 use super::manifest::{KernelManifest, KernelSpec};
+use super::{ExecutorError, QwenModelSpec};
 
 pub(crate) const WY_PREP_KERNEL: &str = "gdn_chunk64_wy_prep_cuda";
 pub(crate) const WY_PREP_V5_KERNEL: &str = "gdn_chunk64_wy_prep_v5_cuda";
@@ -31,15 +31,7 @@ pub(crate) const CONV_PREPARE_BA_PREFILL_KERNEL: &str = "gdn_conv_prepare_ba_pre
 pub(crate) const CONV_PREPARE_BA_PREFILL_V4_KERNEL: &str = "gdn_conv_prepare_ba_prefill_v4_cuda";
 pub(crate) const CONV_PREPARE_BA_PREFILL_V5_KERNEL: &str = "gdn_conv_prepare_ba_prefill_v5_cuda";
 
-pub(crate) const GDN_H: u32 = 16;
-pub(crate) const GDN_HV: u32 = 48;
-pub(crate) const GDN_K: u32 = 128;
-pub(crate) const GDN_V: u32 = 128;
-pub(crate) const GDN_CONV_DIM: u32 = 10_240;
-pub(crate) const GDN_CONV_CHUNKS: u32 = GDN_CONV_DIM / GDN_K;
 pub(crate) const GDN_CONV_STATE_STRIDE: u32 = 7;
-pub(crate) const GDN_CONV_STATE_SEQ_STRIDE: u32 = GDN_CONV_DIM * GDN_CONV_STATE_STRIDE;
-pub(crate) const GDN_BA_STRIDE: u32 = 2 * GDN_HV;
 pub(crate) const GDN_CHUNK_SIZE: u32 = 64;
 pub(crate) const GDN_BV: u32 = 32;
 pub(crate) const GDN_V_TILES: u32 = 4;
@@ -180,37 +172,67 @@ const CONV_PREPARE_BA_PREFILL_V4_ARGS: &[(&str, &str)] = &[
 ];
 
 pub(crate) struct GdnChunkCudaBackend<'ctx> {
+    model: QwenModelSpec,
     specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
 }
 
 impl<'ctx> GdnChunkCudaBackend<'ctx> {
     /// Device scratch bytes (`w` and `u` in BF16, `g_cum` in FP32) required by `gdn_chunk_cuda`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn workspace_bytes(flat_rows: usize) -> usize {
+        Self::workspace_bytes_for(QwenModelSpec::QWEN38_FLASH_NEXT, flat_rows)
+    }
+
+    pub(crate) const fn workspace_bytes_for(model: QwenModelSpec, flat_rows: usize) -> usize {
         flat_rows
-            * (GDN_HV as usize * (GDN_K as usize + GDN_V as usize) * size_of::<u16>()
-                + GDN_HV as usize * size_of::<f32>())
+            * (model.gdn_num_v_heads * (model.gdn_k_dim + model.gdn_v_dim) * size_of::<u16>()
+                + model.gdn_num_v_heads * size_of::<f32>())
     }
 
-    /// Additional BF16 hoisted-`P` scratch bytes (`[flat_rows, 48, 64]` = `flat_rows * 6,144 B`)
+    /// Additional BF16 hoisted-`P` scratch bytes (`[flat_rows, HV, 64]`)
     /// allocated ONLY when `--gdn-prefill-chunk-v5` is enabled (`0 B` when off).
-    pub(crate) const fn v5_p_workspace_bytes(flat_rows: usize) -> usize {
-        flat_rows * GDN_HV as usize * GDN_CHUNK_SIZE as usize * size_of::<u16>()
+    pub(crate) const fn v5_p_workspace_bytes_for(model: QwenModelSpec, flat_rows: usize) -> usize {
+        flat_rows * model.gdn_num_v_heads * GDN_CHUNK_SIZE as usize * size_of::<u16>()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn workspace_bytes_with_v5(flat_rows: usize, v5: bool) -> usize {
-        Self::workspace_bytes(flat_rows)
+        Self::workspace_bytes_with_v5_for(QwenModelSpec::QWEN38_FLASH_NEXT, flat_rows, v5)
+    }
+
+    pub(crate) const fn workspace_bytes_with_v5_for(
+        model: QwenModelSpec,
+        flat_rows: usize,
+        v5: bool,
+    ) -> usize {
+        Self::workspace_bytes_for(model, flat_rows)
             + if v5 {
-                Self::v5_p_workspace_bytes(flat_rows)
+                Self::v5_p_workspace_bytes_for(model, flat_rows)
             } else {
                 0
             }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(
         ctx: &'ctx Context,
         directory: &Path,
         require_conv_prepare_prefill: bool,
+    ) -> Result<Self, ExecutorError> {
+        Self::load_with_spec(
+            ctx,
+            directory,
+            require_conv_prepare_prefill,
+            QwenModelSpec::QWEN38_FLASH_NEXT,
+        )
+    }
+
+    pub fn load_with_spec(
+        ctx: &'ctx Context,
+        directory: &Path,
+        require_conv_prepare_prefill: bool,
+        model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -225,7 +247,7 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         }
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
-            validate_spec(&spec)?;
+            validate_spec(&spec, &model)?;
             if specs.insert(spec.name.clone(), spec).is_some() {
                 return Err(ExecutorError::Manifest(
                     "gdn_chunk_cuda manifest has duplicate kernel entry".to_owned(),
@@ -256,7 +278,11 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
             let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
             functions.insert(spec.name.clone(), function);
         }
-        Ok(Self { specs, functions })
+        Ok(Self {
+            model,
+            specs,
+            functions,
+        })
     }
 
     pub fn has_conv_prepare_ba_prefill(&self) -> bool {
@@ -342,7 +368,7 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         })?;
         let max_tiles = tokens.div_ceil(GDN_CHUNK_SIZE);
         let config = LaunchConfig::new(
-            [max_tiles, batch * GDN_CONV_CHUNKS, 1],
+            [max_tiles, batch * self.model.gdn_conv_chunks(), 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -375,7 +401,7 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         let spec = &self.specs[WY_PREP_KERNEL];
         let max_chunks = tokens.div_ceil(GDN_CHUNK_SIZE);
         let config = LaunchConfig::new(
-            [max_chunks, batch * GDN_HV, 1],
+            [max_chunks, batch * self.model.gdn_num_v_heads as u32, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -436,7 +462,7 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         })?;
         let max_chunks = tokens.div_ceil(GDN_CHUNK_SIZE);
         let config = LaunchConfig::new(
-            [max_chunks, batch * GDN_HV, 1],
+            [max_chunks, batch * self.model.gdn_num_v_heads as u32, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -568,7 +594,7 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
             ExecutorError::Manifest(format!("gdn_chunk_cuda kernel set is missing {name}"))
         })?;
         let config = LaunchConfig::new(
-            [GDN_V_TILES, batch * GDN_HV, 1],
+            [GDN_V_TILES, batch * self.model.gdn_num_v_heads as u32, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -629,7 +655,7 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
             ))
         })?;
         let config = LaunchConfig::new(
-            [GDN_V_TILES, batch * GDN_HV, 1],
+            [GDN_V_TILES, batch * self.model.gdn_num_v_heads as u32, 1],
             [spec.num_warps * 32, 1, 1],
             spec.shared_memory_bytes,
         );
@@ -657,18 +683,21 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
     }
 }
 
-fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
+fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), ExecutorError> {
+    let hv_expected = model.gdn_num_v_heads as u32;
+    let conv_chunks = model.gdn_conv_chunks();
+    let wy_grid = format!("(cdiv(M, 64), B * {hv_expected}, 1)");
+    let scan_grid = format!("(4, B * {hv_expected}, 1)");
+    let conv_grid = format!("(cdiv(M, 64), B * {conv_chunks}, 1)");
     let (expected_args, expected_grid): (&[(&str, &str)], &str) = match spec.name.as_str() {
-        WY_PREP_KERNEL => (WY_PREP_ARGS, "(cdiv(M, 64), B * 48, 1)"),
-        WY_PREP_V5_KERNEL => (WY_PREP_V5_ARGS, "(cdiv(M, 64), B * 48, 1)"),
-        STATE_SCAN_KERNEL => (STATE_SCAN_ARGS, "(4, B * 48, 1)"),
-        STATE_SCAN_V4_KERNEL => (STATE_SCAN_V4_ARGS, "(4, B * 48, 1)"),
-        STATE_SCAN_V5_KERNEL => (STATE_SCAN_V5_ARGS, "(4, B * 48, 1)"),
-        CONV_PREPARE_BA_PREFILL_KERNEL => {
-            (CONV_PREPARE_BA_PREFILL_ARGS, "(cdiv(M, 64), B * 80, 1)")
-        }
+        WY_PREP_KERNEL => (WY_PREP_ARGS, &wy_grid),
+        WY_PREP_V5_KERNEL => (WY_PREP_V5_ARGS, &wy_grid),
+        STATE_SCAN_KERNEL => (STATE_SCAN_ARGS, &scan_grid),
+        STATE_SCAN_V4_KERNEL => (STATE_SCAN_V4_ARGS, &scan_grid),
+        STATE_SCAN_V5_KERNEL => (STATE_SCAN_V5_ARGS, &scan_grid),
+        CONV_PREPARE_BA_PREFILL_KERNEL => (CONV_PREPARE_BA_PREFILL_ARGS, &conv_grid),
         CONV_PREPARE_BA_PREFILL_V4_KERNEL | CONV_PREPARE_BA_PREFILL_V5_KERNEL => {
-            (CONV_PREPARE_BA_PREFILL_V4_ARGS, "(cdiv(M, 64), B * 80, 1)")
+            (CONV_PREPARE_BA_PREFILL_V4_ARGS, &conv_grid)
         }
         other => {
             return Err(ExecutorError::Manifest(format!(
@@ -724,15 +753,15 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         let stride_state_indices = get("STRIDE_STATE_INDICES")?;
         let ba_stride = get("BA_STRIDE")?;
         let tile_t = get("TILE_T")?;
-        if h != GDN_H
-            || hv != GDN_HV
-            || k != GDN_K
-            || v != GDN_V
-            || conv_dim != GDN_CONV_DIM
+        if h != model.gdn_num_k_heads as u32
+            || hv != hv_expected
+            || k != model.gdn_k_dim as u32
+            || v != model.gdn_v_dim as u32
+            || conv_dim != model.gdn_conv_dim() as u32
             || state_len != GDN_CONV_STATE_STRIDE
-            || stride_conv_state_seq != GDN_CONV_STATE_SEQ_STRIDE
+            || stride_conv_state_seq != model.gdn_conv_state_seq_stride()
             || stride_state_indices != GDN_INDICES_SEQ_STRIDE
-            || ba_stride != GDN_BA_STRIDE
+            || ba_stride != model.gdn_ba_stride() as u32
             || tile_t != GDN_CHUNK_SIZE
         {
             return Err(ExecutorError::Manifest(format!(
@@ -746,10 +775,10 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     }
     let chunk = get("CHUNK")?;
     let stride = get("INDICES_SEQ_STRIDE")?;
-    if h != GDN_H
-        || hv != GDN_HV
-        || k != GDN_K
-        || v != GDN_V
+    if h != model.gdn_num_k_heads as u32
+        || hv != hv_expected
+        || k != model.gdn_k_dim as u32
+        || v != model.gdn_v_dim as u32
         || chunk != GDN_CHUNK_SIZE
         || stride != GDN_INDICES_SEQ_STRIDE
     {

@@ -133,9 +133,12 @@ def plain_encode(tokenizer, text):
     """
     held = _PLAIN.get(id(tokenizer))
     if held is None or held[0] is not tokenizer:
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is None:
+            return tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)
         from tokenizers import Tokenizer
 
-        data = json.loads(tokenizer.backend_tokenizer.to_str())
+        data = json.loads(backend.to_str())
         data["added_tokens"] = []
         # Keep the tokenizer reference alongside its cached plain copy so its id() cannot alias a new instance.
         held = _PLAIN[id(tokenizer)] = (tokenizer, Tokenizer.from_str(json.dumps(data)))
@@ -202,8 +205,12 @@ class PromptEncodingCache:
     def for_tokenizer(cls, tokenizer, *, enhanced=False):
         kind = type(tokenizer)
         is_qwen = (
-            kind.__name__ in ("Qwen2Tokenizer", "Qwen2TokenizerFast")
-            and kind.__module__.startswith("transformers.models.qwen2.")
+            kind.__name__ in ("Qwen2Tokenizer", "Qwen2TokenizerFast", "Qwen4Tokenizer", "Qwen4TokenizerFast")
+            and (
+                kind.__module__.startswith("transformers.models.qwen2.")
+                or kind.__module__.startswith("transformers.models.qwen4")
+                or kind.__name__.startswith("Qwen4Tokenizer")
+            )
         )
         if not is_qwen:
             return None
@@ -521,13 +528,39 @@ def serve(tokenizer, stdin, stdout, prefix_cache=None):
         print(json.dumps(serve_one(tokenizer, line, prefix_cache), ensure_ascii=False), file=stdout, flush=True)
 
 
+def resolve_tokenizer_dir(checkpoint_dir):
+    """Prefer `tokenizer-compat/` when the checkpoint root lacks a standard fast `tokenizer.json`."""
+    checkpoint_dir = Path(checkpoint_dir)
+    compat = checkpoint_dir / "tokenizer-compat"
+    if (
+        not (checkpoint_dir / "tokenizer.json").is_file()
+        and compat.is_dir()
+        and ((compat / "tokenizer.json").is_file() or (compat / "tokenizer_config.json").is_file())
+    ):
+        return compat
+    return checkpoint_dir
+
+
+def load_tokenizer(checkpoint_dir):
+    from transformers import AutoTokenizer
+
+    checkpoint_dir = Path(checkpoint_dir)
+    target = resolve_tokenizer_dir(checkpoint_dir)
+    try:
+        return AutoTokenizer.from_pretrained(target, local_files_only=True)
+    except Exception:
+        compat = checkpoint_dir / "tokenizer-compat"
+        if target != compat and compat.is_dir():
+            return AutoTokenizer.from_pretrained(compat, local_files_only=True)
+        raise
+
+
 def main():
     args = arguments()
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-    from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(args.checkpoint_dir, local_files_only=True)
+    tokenizer = load_tokenizer(args.checkpoint_dir)
     if args.serve:
         import sys
 

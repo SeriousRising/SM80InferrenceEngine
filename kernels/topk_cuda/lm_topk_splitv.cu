@@ -493,7 +493,9 @@ extern "C" __global__ void __launch_bounds__(THREADS) lm_argmax_merge_cuda(
 namespace {
 
 constexpr int CHAIN_LINK_THREADS = 128;
-constexpr int CHAIN_HIDDEN_SIZE = 2560;
+#ifndef CHAIN_HIDDEN_SIZE
+#define CHAIN_HIDDEN_SIZE 2560
+#endif
 constexpr int CHAIN_HC_STREAMS = 4;
 constexpr int CHAIN_VEC_COUNT = (CHAIN_HIDDEN_SIZE * 2) / 16;
 constexpr int CHAIN_HC_WIDTH = CHAIN_HC_STREAMS * CHAIN_HIDDEN_SIZE;
@@ -1184,7 +1186,10 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
       // Exact 1024-lane accumulation: 10 chunks of 1024 BF16s (128 uint4s/chunk),
       // thread tid owns 8 consecutive lanes [tid*8 .. tid*8+7].
       constexpr int NORM_CHUNKS = CHAIN_HC_WIDTH / (CHAIN_LINK_THREADS * 8);
-      static_assert(NORM_CHUNKS == 10, "W=10240 with 128 threads x 8 lanes");
+      static_assert(
+          CHAIN_HC_WIDTH % (CHAIN_LINK_THREADS * 8) == 0 &&
+              NORM_CHUNKS == CHAIN_HC_WIDTH / 1024,
+          "CHAIN_HC_WIDTH must be divisible by 1024 (128 threads x 8 lanes)");
       float sq0 = 0.0f;
       float sq1 = 0.0f;
       float sq2 = 0.0f;
@@ -1908,7 +1913,10 @@ extern "C" __global__ void __launch_bounds__(CHAIN_LINK_THREADS, 1) mtp_chain_st
 
     if (hidden_norm_weight_ptr != nullptr && hidden_norm_out_ptr != nullptr) {
       constexpr int NORM_CHUNKS = CHAIN_HC_WIDTH / (CHAIN_LINK_THREADS * 8);
-      static_assert(NORM_CHUNKS == 10, "W=10240 with 128 threads x 8 lanes");
+      static_assert(
+          CHAIN_HC_WIDTH % (CHAIN_LINK_THREADS * 8) == 0 &&
+              NORM_CHUNKS == CHAIN_HC_WIDTH / 1024,
+          "CHAIN_HC_WIDTH must be divisible by 1024 (128 threads x 8 lanes)");
       const uint4* __restrict__ src_streams = reinterpret_cast<const uint4*>(
           streams_a_ptr + static_cast<size_t>(b) * CHAIN_HC_WIDTH);
       float sq0 = 0.0f;

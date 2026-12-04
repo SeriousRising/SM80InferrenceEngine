@@ -20,7 +20,7 @@ use crate::execution_package::sha256;
 
 use super::grid::{Grid, GridVariables};
 use super::manifest::{KernelManifest, KernelSpec};
-use super::{ExecutorError, qsa};
+use super::{ExecutorError, QwenModelSpec, qsa};
 
 pub(crate) const SELECT_KERNEL: &str = "qsa_select_hist_cuda";
 pub(crate) const SELECT_SPLIT_HIST_KERNEL: &str = "qsa_select_split_hist_cuda";
@@ -273,11 +273,28 @@ impl<'ctx> QsaCudaBackend<'ctx> {
         Self::load_for(ctx, directory, true, false)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_for(
         ctx: &'ctx Context,
         directory: &Path,
         select: bool,
         prep: bool,
+    ) -> Result<Self, ExecutorError> {
+        Self::load_for_with_spec(
+            ctx,
+            directory,
+            select,
+            prep,
+            QwenModelSpec::QWEN38_FLASH_NEXT,
+        )
+    }
+
+    pub fn load_for_with_spec(
+        ctx: &'ctx Context,
+        directory: &Path,
+        select: bool,
+        prep: bool,
+        model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
@@ -292,7 +309,7 @@ impl<'ctx> QsaCudaBackend<'ctx> {
         }
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
-            validate_spec(&spec)?;
+            validate_spec(&spec, &model)?;
             specs.insert(spec.name.clone(), spec);
         }
         if prep && !specs.contains_key(PREP_KERNEL) {
@@ -678,12 +695,14 @@ fn expected_constexprs(pairs: &[(&str, u32)]) -> BTreeMap<String, u32> {
     pairs.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect()
 }
 
-fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
+fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), ExecutorError> {
     let block_topk = qsa::BLOCK_TOPK as u32;
     let ratio = qsa::COMPRESS_RATIO as u32;
     let sel_stride = qsa::SELECTION_STRIDE as u32;
     let hist12_bins = HIST12_BINS as u32;
     let cand_cap = CAND_CAP as u32;
+    let prep_grid = format!("(M, {}, 1)", model.qsa_prep_grid_y());
+    let tree_qk_grid = format!("(M, {}, 1)", model.qsa_tree_qk_grid_y());
 
     let (expected_args, expected_grid_str, expected_consts, expected_warps): (
         &[(&str, &str)],
@@ -693,7 +712,7 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
     ) = match spec.name.as_str() {
         PREP_KERNEL => (
             PREP_ARGS,
-            "(M, 33, 1)",
+            &prep_grid,
             expected_constexprs(&[("RATIO", ratio), ("RING", qsa::RING as u32)]),
             1,
         ),
@@ -750,11 +769,11 @@ fn validate_spec(spec: &KernelSpec) -> Result<(), ExecutorError> {
         ),
         TREE_QK_NORM_ROPE_CACHE_KERNEL => (
             TREE_QK_NORM_ROPE_CACHE_ARGS,
-            "(M, 28, 1)",
+            &tree_qk_grid,
             expected_constexprs(&[
-                ("HEADS", qsa::NUM_HEADS as u32),
-                ("KV_HEADS", qsa::KV_HEADS as u32),
-                ("D", qsa::HEAD_DIM as u32),
+                ("HEADS", model.qsa_num_heads as u32),
+                ("KV_HEADS", model.qsa_kv_heads as u32),
+                ("D", model.qsa_head_dim as u32),
                 ("ROT", 64),
                 ("PAGE", qsa::PAGE as u32),
             ]),

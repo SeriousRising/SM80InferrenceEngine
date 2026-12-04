@@ -17,8 +17,9 @@ use std::sync::Arc;
 
 use sm80_runtime::executor::sample::{Sampling, TOP_K_MAX};
 use sm80_runtime::serve::engine::{
-    ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, ThinkingBudget, eos_ids, load_engine,
-    load_engine_batched, native_batched_engine,
+    ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, SingleRankNativeEngine, ThinkingBudget,
+    eos_ids, load_engine, load_engine_batched, load_single_gpu_engine,
+    load_single_gpu_engine_batched, native_batched_engine, native_single_gpu_batched_engine,
 };
 use sm80_runtime::serve::http::{spawn_worker_batched_with_contexts, spawn_worker_with_contexts};
 use sm80_runtime::serve::thinking::close_id;
@@ -34,6 +35,7 @@ struct Arguments {
     listen: SocketAddr,
     serve: ServeConfig,
     mock_engine: bool,
+    dry_run: bool,
     dp: usize,
     max_batch: usize,
     pipeline_decode: bool,
@@ -47,6 +49,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     let mut listen: SocketAddr = "127.0.0.1:18431".parse().unwrap();
     let mut serve = ServeConfig::default();
     let mut mock_engine = false;
+    let mut dry_run = false;
     let mut dp: usize = 1;
     let mut max_batch: usize = 1;
     let mut pipeline_decode = false;
@@ -73,7 +76,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      sm80-serve hy4-replay --help     native two-rank Hy4 short-prefix replay server\n\
                      --listen ADDR                bind address (default 127.0.0.1:18431)\n\
                      --model ID                   served model id for /v1/models and responses (default qwen3.8-flash-next)\n\
-                     --dp N                       data-parallel independent replicas (1 or 2, default 1; --dp 2 requires --mock-engine)\n\
+                     --dp N                       data-parallel independent replicas (1 or 2, default 1; --dp 2 requires --package single-GPU mode or --mock-engine)\n\
                      --default-max-tokens N       completion cap when the request sets none (default 256); a request's max_tokens above the room its prompt leaves in --max-context is lowered to that room\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
                      --max-batch N                concurrent greedy requests decoded together, 1..=--slots (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
@@ -104,13 +107,14 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --prefix-cache-fine-cut      retain and learn prefix cuts on a 64-token grid (default off; 0 B extra VRAM)\n\
                      --fast-native-tokenizer      encode supported Qwen3.8 ASCII prompts in-process (default off; 0 B extra VRAM)\n\
                      --fast-native-detokenizer    enable in-process Rust ByteLevel detokenizer parsed once from checkpoint tokenizer.json (default off; 0 B extra VRAM; falls back cleanly to helper if unsupported)\n\
+                     --dry-run                    validate arguments and print the resolved launch configuration without loading GPUs or binding a socket\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
                 );
                 return Ok(None);
             }
             "--allow-nongreedy-as-greedy" => serve.allow_nongreedy_as_greedy = true,
-            "--parallel-rank-load" => engine.parallel_rank_load = true,
+            "--parallel-rank-load" => engine.mark_parallel_rank_load_cli(),
             "--fast-startup-parallel" => {
                 engine.fast_startup_parallel = true;
                 engine.parallel_rank_load = true;
@@ -132,6 +136,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--draft-sampling" => engine.draft_sampling = true,
             "--tool-call-header-newline" => engine.tool_call_header_newline = true,
             "--mock-engine" => mock_engine = true,
+            "--dry-run" => dry_run = true,
             "--pp-pipeline-decode" => pipeline_decode = true,
             "--pp-pipeline-mtp" => pipeline_mtp = true,
             "--overlap-mixed-turns" => engine.overlap_mixed_turns = true,
@@ -250,14 +255,36 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         }
     }
     engine.finish()?;
-    if !mock_engine {
-        if dp > 1 {
+    if engine.is_single_gpu() {
+        if pipeline_decode {
             return Err(
-                "--dp 2 is not supported with 2-rank Qwen pipeline parallel (already uses both GPUs); use --mock-engine"
+                "--pp-pipeline-decode cannot be used with --package (single-GPU mode)".to_owned(),
+            );
+        }
+        if pipeline_mtp {
+            return Err(
+                "--pp-pipeline-mtp cannot be used with --package (single-GPU mode)".to_owned(),
+            );
+        }
+        if dp > 1 && engine.device0 == engine.device1 {
+            return Err(
+                "--dp 2 with --package requires distinct --device0 and --device1 ordinals"
                     .to_owned(),
             );
         }
-        engine.require_packages()?;
+    }
+    if !mock_engine {
+        if engine.is_single_gpu() {
+            engine.require_single_gpu_package()?;
+        } else {
+            if dp > 1 {
+                return Err(
+                    "--dp 2 is not supported with 2-rank Qwen pipeline parallel (already uses both GPUs); use --package (single-GPU mode) or --mock-engine"
+                        .to_owned(),
+                );
+            }
+            engine.require_packages()?;
+        }
     }
     let slots = engine.slots();
     if max_batch > slots {
@@ -337,6 +364,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         listen,
         serve,
         mock_engine,
+        dry_run,
         dp,
         max_batch,
         pipeline_decode,
@@ -345,6 +373,68 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         prefix_cache,
         engine,
     }))
+}
+
+fn format_dry_run_summary(arguments: &Arguments) -> String {
+    let single_gpu = arguments.engine.is_single_gpu();
+    let mode = if arguments.mock_engine {
+        if arguments.max_batch > 1 {
+            if arguments.dp > 1 {
+                format!("mock-batched-dp{}", arguments.dp)
+            } else {
+                "mock-batched".to_owned()
+            }
+        } else if arguments.dp > 1 {
+            format!("mock-dp{}", arguments.dp)
+        } else {
+            "mock".to_owned()
+        }
+    } else if single_gpu {
+        if arguments.max_batch > 1 {
+            if arguments.dp > 1 {
+                format!("native-single-gpu-batched-dp{}", arguments.dp)
+            } else {
+                "native-single-gpu-batched".to_owned()
+            }
+        } else if arguments.dp > 1 {
+            format!("native-single-gpu-dp{}", arguments.dp)
+        } else {
+            "native-single-gpu".to_owned()
+        }
+    } else if arguments.max_batch > 1 {
+        "native-batched".to_owned()
+    } else {
+        "native".to_owned()
+    };
+    let devices = if single_gpu {
+        if arguments.dp > 1 {
+            format!("[{}, {}]", arguments.engine.device0, arguments.engine.device1)
+        } else {
+            format!("[{}]", arguments.engine.device0)
+        }
+    } else {
+        format!("[{}, {}]", arguments.engine.device0, arguments.engine.device1)
+    };
+    let package = arguments
+        .engine
+        .package
+        .as_deref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "-".to_owned());
+    format!(
+        "sm80-serve dry-run: mode={mode} single_gpu={single_gpu} dp={} devices={devices} \
+         listen={} model={} max_batch={} slots={} max_context={} prefill_chunk={} mtp={} \
+         prefix_cache={} package={package}",
+        arguments.dp,
+        arguments.listen,
+        arguments.serve.model,
+        arguments.max_batch,
+        arguments.engine.slots(),
+        arguments.engine.max_context(),
+        arguments.engine.prefill_chunk,
+        arguments.engine.mtp,
+        arguments.prefix_cache,
+    )
 }
 
 fn describe(error: &dyn Error) -> String {
@@ -451,6 +541,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // the native executors are not Send and never leave that thread.
     let mut arguments = arguments;
     arguments.serve.max_context = arguments.engine.max_context();
+    if arguments.dry_run {
+        println!("{}", format_dry_run_summary(&arguments));
+        return Ok(());
+    }
     let max_context = arguments.serve.max_context;
     let batched = arguments.max_batch > 1;
     let batched_prefill = arguments.batched_prefill && batched;
@@ -651,6 +745,108 @@ async fn run() -> Result<(), Box<dyn Error>> {
             };
             (handles, mode)
         }
+    } else if arguments.engine.is_single_gpu() && batched {
+        let eos = eos_ids(&arguments.engine)?;
+        eprintln!("eos token ids: {eos:?}");
+        let config = arguments.engine.clone();
+        let max_batch = arguments.max_batch;
+        let device_ordinals: Vec<i32> = if dp == 2 {
+            vec![config.device0, config.device1]
+        } else {
+            vec![config.device0]
+        };
+        eprintln!(
+            "single-GPU batched serving: dp {dp}, devices {device_ordinals:?}, up to {max_batch} concurrent requests/replica, prefill chunk {}, batched prefill {batched_prefill}, MTP drafts {}, adaptive MTP {}, prefix cache {prefix_cache}",
+            config.prefill_chunk, config.mtp, config.adaptive_mtp,
+        );
+        let mut handles = Vec::with_capacity(dp);
+        for device_ordinal in device_ordinals {
+            let config = config.clone();
+            let eos = eos.clone();
+            let handle = spawn_worker_batched_with_contexts(
+                arguments.serve.fast_tokenizer_ipc,
+                move |contexts| {
+                    let (start_tokenizer, start_detok) =
+                        PersistentTokenizer::worker_startup(config.tokenizer_command()?);
+                    let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
+                        || {
+                            load_single_gpu_engine_batched(contexts, &config, device_ordinal, false)
+                                .map_err(|error| describe(&*error))
+                        },
+                        start_tokenizer,
+                        start_detok,
+                    )?;
+                    let header = config
+                        .tool_call_header_newline
+                        .then(|| header_ids(&mut tokenizer))
+                        .flatten();
+                    let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
+                    let engine = native_single_gpu_batched_engine(
+                        loaded,
+                        &config,
+                        max_batch,
+                        batched_prefill,
+                        prefix_cache,
+                        eos,
+                        header,
+                        budget,
+                    )?;
+                    Ok((
+                        engine,
+                        Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                        Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                    ))
+                },
+            )
+            .map_err(Box::<dyn Error>::from)?;
+            handles.push(handle);
+        }
+        let mode = if dp > 1 {
+            format!("native-single-gpu-batched-dp{dp}")
+        } else {
+            "native-single-gpu-batched".to_owned()
+        };
+        (handles, mode)
+    } else if arguments.engine.is_single_gpu() {
+        let eos = eos_ids(&arguments.engine)?;
+        eprintln!("eos token ids: {eos:?}");
+        let config = arguments.engine.clone();
+        let device_ordinals: Vec<i32> = if dp == 2 {
+            vec![config.device0, config.device1]
+        } else {
+            vec![config.device0]
+        };
+        let mut handles = Vec::with_capacity(dp);
+        for device_ordinal in device_ordinals {
+            let config = config.clone();
+            let eos = eos.clone();
+            let handle = spawn_worker_with_contexts(eos, move |contexts| {
+                let (start_tokenizer, start_detok) =
+                    PersistentTokenizer::worker_startup(config.tokenizer_command()?);
+                let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
+                    || {
+                        load_single_gpu_engine(contexts, &config, device_ordinal, false)
+                            .map_err(|error| describe(&*error))
+                    },
+                    start_tokenizer,
+                    start_detok,
+                )?;
+                let engine = SingleRankNativeEngine::new(loaded, &config)?;
+                Ok((
+                    Box::new(engine) as Box<dyn sm80_runtime::serve::Engine>,
+                    Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
+                    Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                ))
+            })
+            .map_err(Box::<dyn Error>::from)?;
+            handles.push(handle);
+        }
+        let mode = if dp > 1 {
+            format!("native-single-gpu-dp{dp}")
+        } else {
+            "native-single-gpu".to_owned()
+        };
+        (handles, mode)
     } else if batched {
         let eos = eos_ids(&arguments.engine)?;
         eprintln!("eos token ids: {eos:?}");
@@ -1074,5 +1270,131 @@ mod tests {
             assert_eq!(result.err().as_deref(), Some(error));
             assert_eq!(dropped.load(Ordering::Relaxed), joined);
         }
+    }
+
+    #[test]
+    fn single_gpu_package_cli_dry_run_dp2_and_pp_flag_rejection() {
+        let base = [
+            "--package",
+            "qwen4-35b.qep",
+            "--kernels",
+            "kernels",
+            "--qsa-kernels",
+            "qsa",
+            "--checkpoint-dir",
+            "checkpoint",
+            "--dry-run",
+        ];
+        // 1. Single-GPU serial dry-run.
+        let args = parse(&base).unwrap().unwrap();
+        assert!(args.dry_run);
+        assert!(args.engine.is_single_gpu());
+        assert_eq!(args.dp, 1);
+        assert_eq!(args.max_batch, 1);
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("mode=native-single-gpu "), "{summary}");
+        assert!(summary.contains("single_gpu=true"), "{summary}");
+        assert!(summary.contains("devices=[0]"), "{summary}");
+
+        // 2. Single-GPU batched + MTP + --dp 2 dry-run.
+        let mut batched_dp2 = base.to_vec();
+        batched_dp2.extend_from_slice(&[
+            "--dp",
+            "2",
+            "--device0",
+            "0",
+            "--device1",
+            "1",
+            "--slots",
+            "8",
+            "--max-batch",
+            "4",
+            "--prefix-cache",
+            "2",
+            "--mtp",
+            "4",
+            "--mtp-package",
+            "qwen4-35b-mtp.qep",
+            "--batched-prefill",
+        ]);
+        let args = parse(&batched_dp2).unwrap().unwrap();
+        assert!(args.dry_run);
+        assert_eq!(args.dp, 2);
+        assert_eq!(args.max_batch, 4);
+        assert_eq!(args.engine.mtp, 4);
+        let summary = super::format_dry_run_summary(&args);
+        assert!(
+            summary.contains("mode=native-single-gpu-batched-dp2 "),
+            "{summary}"
+        );
+        assert!(summary.contains("devices=[0, 1]"), "{summary}");
+
+        // 3. Mutual exclusion with --rank0-package / --rank1-package.
+        for conflict in [
+            vec!["--rank0-package", "r0.qep"],
+            vec!["--rank1-package", "r1.qep"],
+            vec!["--rank0-package", "r0.qep", "--rank1-package", "r1.qep"],
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend(conflict.iter().copied());
+            assert!(parse(&argv).is_err(), "expected conflict for {conflict:?}");
+        }
+
+        // 4. PP-only flags are cleanly rejected in single-GPU mode.
+        for pp_only in [
+            vec!["--pp-split", "20"],
+            vec!["--pp-peer", "on"],
+            vec!["--pp-overlap-prefill"],
+            vec!["--pp-overlap-prefill", "--pp-peer-double-buffer"],
+            vec![
+                "--pp-overlap-prefill",
+                "--pp-peer-double-buffer",
+                "--pp-prefill-async-dma",
+            ],
+            vec!["--moe-zero-copy-overlap", "--pp-prefill-lossless-pack"],
+            vec!["--max-batch", "2", "--pp-pipeline-decode"],
+            vec![
+                "--max-batch",
+                "2",
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "m.qep",
+                "--pp-pipeline-mtp",
+            ],
+            vec![
+                "--max-batch",
+                "2",
+                "--mtp",
+                "4",
+                "--mtp-package",
+                "m.qep",
+                "--overlap-mixed-turns",
+            ],
+            vec!["--rebalance-groups"],
+            vec!["--parallel-rank-load"],
+            vec!["--dp", "2", "--device0", "0", "--device1", "0"],
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend(pp_only.iter().copied());
+            assert!(parse(&argv).is_err(), "expected PP flag error for {pp_only:?}");
+        }
+
+        // 5. --dp 2 is still rejected for 2-rank PP.
+        let pp_dp2 = [
+            "--rank0-package",
+            "r0.qep",
+            "--rank1-package",
+            "r1.qep",
+            "--kernels",
+            "kernels",
+            "--qsa-kernels",
+            "qsa",
+            "--checkpoint-dir",
+            "checkpoint",
+            "--dp",
+            "2",
+        ];
+        assert!(parse(&pp_dp2).is_err());
     }
 }

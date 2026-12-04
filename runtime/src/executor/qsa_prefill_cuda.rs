@@ -15,10 +15,9 @@ use std::path::Path;
 
 use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
 
-use super::ExecutorError;
 use super::grid::{Grid, GridVariables};
 use super::manifest::{KernelManifest, KernelSpec};
-use super::qsa;
+use super::{ExecutorError, QwenModelSpec, qsa};
 
 pub(crate) const DIRECT_KERNEL: &str = "qsa_prefill_attn_direct_cuda";
 pub(crate) const SPLIT_KERNEL: &str = "qsa_prefill_attn_split_cuda";
@@ -239,7 +238,16 @@ pub(crate) struct QsaPrefillCudaBackend<'ctx> {
 }
 
 impl<'ctx> QsaPrefillCudaBackend<'ctx> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
+        Self::load_with_spec(ctx, directory, QwenModelSpec::QWEN38_FLASH_NEXT)
+    }
+
+    pub fn load_with_spec(
+        ctx: &'ctx Context,
+        directory: &Path,
+        model: QwenModelSpec,
+    ) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
         let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
             path: path.clone(),
@@ -259,7 +267,7 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
             ) {
                 continue;
             }
-            validate_abi(&spec)?;
+            validate_abi(&spec, &model)?;
             specs.insert(spec.name.clone(), spec);
         }
         for name in KERNEL_NAMES {
@@ -377,45 +385,50 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
     }
 }
 
-fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
+fn validate_abi(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), ExecutorError> {
+    let heads = model.qsa_num_heads as u32;
+    let kv_heads = model.qsa_kv_heads as u32;
+    let head_dim = model.qsa_head_dim as u32;
+    let qkv_stride = model.qsa_qkv_index_rows() as u32;
+    let merge_grid = format!("(M, {}, 1)", model.qsa_merge_grid_y());
     let (expected_args, expected_grid_str, expected_consts): (
         &[(&str, &str)],
         &str,
-        &[(&str, u32)],
+        Vec<(&str, u32)>,
     ) = match spec.name.as_str() {
         DIRECT_KERNEL => (
             ATTN_ARGS,
             "(M, 2, 1)",
-            &[
-                ("HEADS", qsa::NUM_HEADS as u32),
-                ("KV_HEADS", qsa::KV_HEADS as u32),
-                ("D", qsa::HEAD_DIM as u32),
+            vec![
+                ("HEADS", heads),
+                ("KV_HEADS", kv_heads),
+                ("D", head_dim),
                 ("BN", BN),
                 ("PAGE", qsa::PAGE as u32),
                 ("SEL_STRIDE", qsa::SELECTION_STRIDE as u32),
-                ("QKV_STRIDE", qsa::QKV_INDEX_ROWS as u32),
+                ("QKV_STRIDE", qkv_stride),
             ],
         ),
         SPLIT_KERNEL => (
             ATTN_ARGS,
             "(M, N, 2)",
-            &[
-                ("HEADS", qsa::NUM_HEADS as u32),
-                ("KV_HEADS", qsa::KV_HEADS as u32),
-                ("D", qsa::HEAD_DIM as u32),
+            vec![
+                ("HEADS", heads),
+                ("KV_HEADS", kv_heads),
+                ("D", head_dim),
                 ("BN", BN),
                 ("PAGE", qsa::PAGE as u32),
                 ("SEL_STRIDE", qsa::SELECTION_STRIDE as u32),
-                ("QKV_STRIDE", qsa::QKV_INDEX_ROWS as u32),
+                ("QKV_STRIDE", qkv_stride),
             ],
         ),
         MERGE_KERNEL => (
             MERGE_ARGS,
-            "(M, 6, 1)",
-            &[
-                ("HEADS", qsa::NUM_HEADS as u32),
-                ("D", qsa::HEAD_DIM as u32),
-                ("QKV_STRIDE", qsa::QKV_INDEX_ROWS as u32),
+            &merge_grid,
+            vec![
+                ("HEADS", heads),
+                ("D", head_dim),
+                ("QKV_STRIDE", qkv_stride),
                 ("MAX_SPLITS", qsa::MAX_SPLITS),
             ],
         ),

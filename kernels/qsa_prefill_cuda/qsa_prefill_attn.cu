@@ -32,21 +32,34 @@
 #include <math.h>
 #include <stdint.h>
 
+#ifndef HEADS
+#define HEADS 24
+#endif
+
+#ifndef GROUP
+#define GROUP (HEADS / 2)
+#endif
+
+#ifndef QKV_STRIDE
+#define QKV_STRIDE ((2 * HEADS + 2 * 2) * 256 + 4 * 128 + 128)
+#endif
+
 namespace {
 
-constexpr int HEADS = 24;
 constexpr int KV_HEADS = 2;
-constexpr int GROUP = HEADS / KV_HEADS;   // 12
 constexpr int D = 256;
 constexpr int BN = 32;
 constexpr int PAGE = 64;
 constexpr int SEL_STRIDE = 2052;          // 512 * 4 + 4
-constexpr int QKV_STRIDE = 13952;
 constexpr int MAX_SPLITS = 32;
 
 constexpr int NUM_WARPS = 4;
 constexpr int BLOCK_THREADS = NUM_WARPS * 32;  // 128
+constexpr int HEADS_PER_WARP = GROUP / NUM_WARPS;  // 3 for GROUP=12, 2 for GROUP=8
 constexpr int D_PER_WARP = D / NUM_WARPS;      // 64
+static_assert(HEADS == KV_HEADS * GROUP, "HEADS must equal KV_HEADS * GROUP");
+static_assert(GROUP % NUM_WARPS == 0, "GROUP must be divisible by NUM_WARPS");
+static_assert(GROUP >= 8 && GROUP <= 16, "GROUP must be in [8, 16]");
 constexpr int P_STRIDE = 40;                   // 80 bytes: 16B-aligned, 0 bank conflicts
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float NEG_INF_SCORE = -1.0e20f;
@@ -229,9 +242,14 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
         o_acc[nt][3] = 0.0f;
     }
 
-    // Per-warp online softmax state for 3 heads: head_local = warp * 3 + r_idx.
-    float row_max[3] = {NEG_INF_SCORE, NEG_INF_SCORE, NEG_INF_SCORE};
-    float row_norm[3] = {0.0f, 0.0f, 0.0f};
+    // Per-warp online softmax state for HEADS_PER_WARP heads: head_local = warp * HEADS_PER_WARP + r_idx.
+    float row_max[HEADS_PER_WARP];
+    float row_norm[HEADS_PER_WARP];
+    #pragma unroll
+    for (int r_idx = 0; r_idx < HEADS_PER_WARP; ++r_idx) {
+        row_max[r_idx] = NEG_INF_SCORE;
+        row_norm[r_idx] = 0.0f;
+    }
 
     auto load_tile_tokens = [&](int tile, int buf_idx) {
         if (tid < BN) {
@@ -271,7 +289,7 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
     };
 
     if (tile_start < tile_end) {
-        // Load Q[12, 64] slice for this warp directly into MMA A-fragment registers (16 regs/thread).
+        // Load Q[GROUP, 64] slice for this warp directly into MMA A-fragment registers (16 regs/thread).
         uint32_t q_reg[4][4];
         const int r0 = g_id;
         const int r1 = g_id + 8;
@@ -284,17 +302,25 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
             const int k_col0 = warp * D_PER_WARP + kt * 16 + 2 * tid_g;
             const int k_col1 = k_col0 + 8;
             q_reg[kt][0] = *reinterpret_cast<const uint32_t*>(q_ptr + q_row0_base + k_col0);
-            q_reg[kt][1] = (r1 < GROUP)
-                               ? *reinterpret_cast<const uint32_t*>(q_ptr + q_row1_base + k_col0)
-                               : 0u;
             q_reg[kt][2] = *reinterpret_cast<const uint32_t*>(q_ptr + q_row0_base + k_col1);
-            q_reg[kt][3] = (r1 < GROUP)
-                               ? *reinterpret_cast<const uint32_t*>(q_ptr + q_row1_base + k_col1)
-                               : 0u;
+            if constexpr (GROUP > 8) {
+                q_reg[kt][1] = (r1 < GROUP)
+                                   ? *reinterpret_cast<const uint32_t*>(q_ptr + q_row1_base + k_col0)
+                                   : 0u;
+                q_reg[kt][3] = (r1 < GROUP)
+                                   ? *reinterpret_cast<const uint32_t*>(q_ptr + q_row1_base + k_col1)
+                                   : 0u;
+            } else {
+                q_reg[kt][1] = 0u;
+                q_reg[kt][3] = 0u;
+            }
         }
 
-        // Zero bottom 4 padded rows of s_p[12..15][0..31] once before the loop.
-        s_p[12 + warp][lane] = __float2bfloat16_rn(0.0f);
+        // Zero padded rows of s_p[GROUP..15][0..31] once before the loop.
+        #pragma unroll
+        for (int p_row = GROUP + warp; p_row < 16; p_row += NUM_WARPS) {
+            s_p[p_row][lane] = __float2bfloat16_rn(0.0f);
+        }
 
         // Prologue: resolve token addresses and prefetch K[tile_start] and V[tile_start].
         load_tile_tokens(tile_start, 0);
@@ -347,10 +373,12 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
                 const int swiz0 = col_pair ^ ((r0 & 3) << 2);
                 *reinterpret_cast<float2*>(&s_scores[warp][r0][swiz0 * 2]) =
                     make_float2(s_acc[nt][0], s_acc[nt][1]);
-                if (r1 < GROUP) {
-                    const int swiz1 = col_pair ^ ((r1 & 3) << 2);
-                    *reinterpret_cast<float2*>(&s_scores[warp][r1][swiz1 * 2]) =
-                        make_float2(s_acc[nt][2], s_acc[nt][3]);
+                if constexpr (GROUP > 8) {
+                    if (r1 < GROUP) {
+                        const int swiz1 = col_pair ^ ((r1 & 3) << 2);
+                        *reinterpret_cast<float2*>(&s_scores[warp][r1][swiz1 * 2]) =
+                            make_float2(s_acc[nt][2], s_acc[nt][3]);
+                    }
                 }
             }
 
@@ -366,13 +394,13 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
             }
 
             // 2. Reduce 4 partial scores across warps + online FlashAttention-2 softmax.
-            // Each of the 4 warps owns 3 heads (4 * 3 = 12 heads); 32 lanes map 1:1 to BN = 32 keys.
+            // Each of the 4 warps owns HEADS_PER_WARP heads; 32 lanes map 1:1 to BN = 32 keys.
             const bool valid_col = (s_phys_tok[curr][lane] >= 0);
             const int col_pair = lane >> 1;
             const int col_sub = lane & 1;
             #pragma unroll
-            for (int r_idx = 0; r_idx < 3; ++r_idx) {
-                const int h = warp * 3 + r_idx;
+            for (int r_idx = 0; r_idx < HEADS_PER_WARP; ++r_idx) {
+                const int h = warp * HEADS_PER_WARP + r_idx;
                 const int swiz_c = ((col_pair ^ ((h & 3) << 2)) << 1) | col_sub;
                 const float dot =
                     (s_scores[0][h][swiz_c] + s_scores[1][h][swiz_c]) +
@@ -401,7 +429,10 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
 
             // 3. Rescale O accumulators and compute O += P[tile] @ V[tile].
             const float a0 = s_alpha[r0];
-            const float a1 = (r1 < GROUP) ? s_alpha[r1] : 0.0f;
+            float a1 = 0.0f;
+            if constexpr (GROUP > 8) {
+                a1 = (r1 < GROUP) ? s_alpha[r1] : 0.0f;
+            }
             #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
                 o_acc[nt][0] *= a0;
@@ -446,8 +477,8 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
     // Publish final per-head max and normalizer to all 4 warps.
     if (lane == 0) {
         #pragma unroll
-        for (int r_idx = 0; r_idx < 3; ++r_idx) {
-            const int h = warp * 3 + r_idx;
+        for (int r_idx = 0; r_idx < HEADS_PER_WARP; ++r_idx) {
+            const int h = warp * HEADS_PER_WARP + r_idx;
             s_row_max[h] = row_max[r_idx];
             s_row_norm[h] = row_norm[r_idx];
         }
@@ -457,9 +488,12 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
     const int r0 = g_id;
     const int r1 = g_id + 8;
     const float l0 = s_row_norm[r0];
-    const float l1 = (r1 < GROUP) ? s_row_norm[r1] : 0.0f;
+    float l1 = 0.0f;
+    if constexpr (GROUP > 8) {
+        l1 = (r1 < GROUP) ? s_row_norm[r1] : 0.0f;
+    }
     const bool has0 = (l0 > 0.0f);
-    const bool has1 = (r1 < GROUP) && (l1 > 0.0f);
+    const bool has1 = (GROUP > 8) && (r1 < GROUP) && (l1 > 0.0f);
     const float inv_l0 = has0 ? (1.0f / fmaxf(l0, NORM_FLOOR)) : 0.0f;
     const float inv_l1 = has1 ? (1.0f / fmaxf(l1, NORM_FLOOR)) : 0.0f;
 
@@ -482,12 +516,14 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
                 gate_pair_bf162(o_acc[nt][0] * inv_l0, o_acc[nt][1] * inv_l0, g0);
             *reinterpret_cast<__nv_bfloat162*>(out_ptr + out_row0 + d) = res0;
 
-            if (r1 < GROUP) {
-                const __nv_bfloat162 g1 =
-                    *reinterpret_cast<const __nv_bfloat162*>(qkv_ptr + gate_row1 + d);
-                const __nv_bfloat162 res1 =
-                    gate_pair_bf162(o_acc[nt][2] * inv_l1, o_acc[nt][3] * inv_l1, g1);
-                *reinterpret_cast<__nv_bfloat162*>(out_ptr + out_row1 + d) = res1;
+            if constexpr (GROUP > 8) {
+                if (r1 < GROUP) {
+                    const __nv_bfloat162 g1 =
+                        *reinterpret_cast<const __nv_bfloat162*>(qkv_ptr + gate_row1 + d);
+                    const __nv_bfloat162 res1 =
+                        gate_pair_bf162(o_acc[nt][2] * inv_l1, o_acc[nt][3] * inv_l1, g1);
+                    *reinterpret_cast<__nv_bfloat162*>(out_ptr + out_row1 + d) = res1;
+                }
             }
         }
     } else {
@@ -500,9 +536,11 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
             const int d = warp * D_PER_WARP + nt * 8 + 2 * tid_g;
             *reinterpret_cast<float2*>(partial_out_ptr + p_row0 + d) =
                 make_float2(o_acc[nt][0] * inv_l0, o_acc[nt][1] * inv_l0);
-            if (r1 < GROUP) {
-                *reinterpret_cast<float2*>(partial_out_ptr + p_row1 + d) =
-                    make_float2(o_acc[nt][2] * inv_l1, o_acc[nt][3] * inv_l1);
+            if constexpr (GROUP > 8) {
+                if (r1 < GROUP) {
+                    *reinterpret_cast<float2*>(partial_out_ptr + p_row1 + d) =
+                        make_float2(o_acc[nt][2] * inv_l1, o_acc[nt][3] * inv_l1);
+                }
             }
         }
         if (warp == 0 && lane < GROUP) {
