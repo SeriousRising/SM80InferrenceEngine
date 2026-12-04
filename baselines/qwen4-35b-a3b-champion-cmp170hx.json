@@ -1,0 +1,191 @@
+{
+  "schema": "qwen4-35b-cmp170hx-champion/v1",
+  "date": "2026-12-04",
+  "release": "qwen4-35b-a3b-native-sm80-wave-h5a",
+  "branch": "t3/qwen4-35b-sm80",
+  "commit": "fd1eaec3",
+  "environment_scope": "vm131_single_cmp170hx_and_dp2_qualification",
+  "hardware": {
+    "gpu": "1x NVIDIA GA100 CMP 170HX (64 GiB HBM2e, 63.39 GiB usable, 74 SMs, 175 W enforced power cap, SM80)",
+    "dp2_bonus_gpus": "2x NVIDIA GA100 CMP 170HX (independent DP=2 replicas, 56.86 GiB each)",
+    "calibrated_hbm2e_gb_s": {
+      "16_mib_stream": 1538.4,
+      "1024_mib_stream": 1588.2
+    },
+    "calibrated_pcie_h2d_gb_s": 6.17,
+    "cpu": "16x Intel Xeon E5-2697 v4 @ 2.30 GHz (AVX2), ~104 GiB guest RAM (20.48 GiB host-resident FP8 PLE n-gram tables)",
+    "calibrated_ceilings": {
+      "lm_head_achieved_gb_s": 1516.0,
+      "lm_head_pct_hbm_peak": 98.6,
+      "moe_w13_achieved_gb_s": 1481.0,
+      "moe_w13_pct_hbm_peak": 96.3,
+      "m8_verify_realistic_serving_floor_ms": 7.65,
+      "m8_verify_achieved_ms": 7.93,
+      "m8_round_achieved_ms": 8.97,
+      "verified_startup_s": 21.27
+    }
+  },
+  "model": {
+    "target_repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "target_revision": "7d83fac3c8f0",
+    "target_bytes": 46921000000,
+    "drafter_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "drafter_revision": "cb9d9b218715",
+    "drafter_bytes": 790000000,
+    "architecture": "40 layers (30 GDN + 10 QSA), 256 routed NVFP4 experts (top-8) + 1 shared BF16 expert, hidden=2048, vocab=248320, host-offloaded 20.48 GiB FP8 PLE n-gram tables, native 5L SWA-2048 DFlash2 drafter (block_size=8, attn_mix tap [20,24,28,32,36])",
+    "quantization_modes": {
+      "champion": "NVFP4 routed MoE + Marlin W8A16 gdn_out/qsa/lm_head (--int8-projections gdn_out,qsa,lm_head --int8-projections-replace) + Marlin W8A16 DFlash2 backbone (--dflash2-w8a16) + Marlin W4A16 draft lm_head (--draft-head w4a16, 100% lossless for target outputs)",
+      "pure_bf16_target_lossless": "Drop --int8-projections flags to keep 100% BF16 dense target weights while keeping 100% lossless W8A16/W4A16 DFlash2 drafter (9.96 ms/round, 561.5 tok/s JSON, 9,618 tok/s prefill)"
+    }
+  },
+  "profiles": {
+    "profile_a_single_card_262k5": {
+      "description": "Single CMP 170HX card, 262,144 context x 5 slots (max-batch 3, prefix-cache 2), 8.68 GiB free VRAM",
+      "vram_mib": 56856,
+      "gpu1_vram_mib": 6,
+      "verified_startup_s": 21.27,
+      "round_timing_ms": {
+        "verify": 7.93,
+        "accept": 0.00,
+        "commit": 0.02,
+        "project": 0.01,
+        "draft": 1.01,
+        "total": 8.97
+      },
+      "c1_greedy_4rep_median_tok_s": {
+        "math": 476.13,
+        "json": 456.12,
+        "code": 454.03,
+        "prose": 261.25,
+        "ttft_ms_range": [19.12, 22.53],
+        "deterministic": true
+      },
+      "c1_sampled_4rep_median_tok_s": {
+        "json": 459.76,
+        "math": 420.75,
+        "code": 279.08,
+        "prose": 250.47,
+        "deterministic_with_seed": true
+      },
+      "long_context": {
+        "depth_24899": {
+          "cold_prefill_tok_s": 9442.19,
+          "warm_prefix_ttft_ms_without_fine_cut": 22.53,
+          "deep_decode_tok_s": 484.25,
+          "dual_needles_exact": true
+        },
+        "depth_88899": {
+          "cold_prefill_tok_s": 9290.59,
+          "deep_decode_tok_s": 537.57,
+          "dual_needles_exact": true
+        }
+      },
+      "concurrency_c3_agg_tok_s": 475.31,
+      "gates": {
+        "warmup": "READY",
+        "think_17x23": "391 (570.3 tok/s, PASS)",
+        "utf8_accents": "exact (705.2 tok/s, PASS)"
+      }
+    },
+    "profile_b_single_card_16k16_k3": {
+      "description": "Single CMP 170HX card, 16K context x 16 slots (max-batch 16, dflash2-draft-steps 3)",
+      "vram_mib": 36676,
+      "c4_agg_tok_s": 721.40,
+      "c4_per_user_tok_s": 180.35,
+      "c8_agg_tok_s": 1064.60,
+      "c8_per_user_tok_s": 133.07,
+      "c16_agg_tok_s": 1374.93,
+      "c16_per_user_tok_s": 85.93
+    },
+    "profile_1m_single_card_capacity_check": {
+      "description": "Single CMP 170HX card, 1,011,712 context x 1 slot capacity stress test",
+      "vram_mib": 52476,
+      "prompt_tokens_prefilled": 980104,
+      "effective_prefill_tok_s": 7035.5,
+      "dual_needles_exact": false,
+      "honest_note": "Physically fits and prefills 980K tokens on one card with 13.1 GiB free, but checkpoint native max_position_embeddings is 262,144 without YaRN scaling so needle recall degrades beyond 262K."
+    },
+    "bonus_dp2_dual_card_262k5": {
+      "description": "2x CMP 170HX cards (--dp 2, GPUs 0+1, 262K x 5 per replica)",
+      "vram_per_gpu_mib": 56856,
+      "c2_agg_tok_s": 1112.42,
+      "c4_agg_tok_s": 1704.73,
+      "c6_agg_tok_s": 2083.84
+    }
+  },
+  "champion_flags": [
+    "--gemm cublas",
+    "--moe-backend marlin",
+    "--moe-align warp",
+    "--marlin-moe-fast",
+    "--qwen-moe-dp-v2",
+    "--qwen-moe-m8-grid4",
+    "--qwen-moe-m32-grid3",
+    "--qwen-moe-w2-dp",
+    "--qwen-moe-w2-dp-batch",
+    "--qwen-moe-block-size auto",
+    "--qwen-moe-m32-n256",
+    "--qwen-fast-moe-align",
+    "--qwen-fast-moe-align-decode",
+    "--qwen-moe-fused-swiglu",
+    "--moe-zero-copy-overlap",
+    "--qwen-router-align-v2",
+    "--qwen-router-align-v2-batch",
+    "--qwen-moe-silu-reduce-v2",
+    "--qwen-moe-reduce-v2-all-m",
+    "--w8a16-backend marlin",
+    "--marlin-dense-tiles wide",
+    "--marlin-dense-fast-decode",
+    "--marlin-dense-sk4-decode",
+    "--marlin-dense-dequant-cublas",
+    "--marlin-dense-batch-decode",
+    "--int8-projections gdn_out,qsa,lm_head",
+    "--int8-projections-replace",
+    "--prefill-dequant-cache-mib 4096",
+    "--small-gemm fused",
+    "--qwen-fused-mlp-tc",
+    "--small-gemm-prepack-b",
+    "--hc-kernels fused-exact",
+    "--qwen-hc-cuda w8a16",
+    "--qwen-hc-cuda-max-m 64",
+    "--qwen-hc-up-repacked",
+    "--qwen-hc-cuda-v5",
+    "--qwen-hc-gated-mix-cuda",
+    "--qwen-hc-down-epilogue-cuda",
+    "--gdn-kernels cuda-chunk",
+    "--gdn-decode-fast",
+    "--gdn-delta-replay",
+    "--gdn-linear-conv-window-commit",
+    "--gdn-prefill-conv-fused",
+    "--gdn-prefill-chunk-v4",
+    "--gdn-prefill-chunk-v5",
+    "--fast-ple-stage",
+    "--fast-gpu-embed-ple-upload",
+    "--ple-prefill-cuda",
+    "--ple-decode-cuda",
+    "--fast-tokenizer-ipc",
+    "--fast-native-tokenizer",
+    "--fast-native-detokenizer",
+    "--fast-commit",
+    "--fast-packed-lookahead",
+    "--fast-host-stage",
+    "--fast-startup-parallel",
+    "--fast-startup-single-pass",
+    "--fast-draft-sampling",
+    "--fast-argmax-cuda",
+    "--fast-presence-topk20",
+    "--fast-batch-topk",
+    "--dflash2-draft-steps 7",
+    "--draft-head w4a16",
+    "--dflash2-w8a16",
+    "--qwen-prefill-last-logits",
+    "--qwen-skip-prefill-final-hc",
+    "--qwen-slim-scratch",
+    "--cuda-graph",
+    "--max-context 262144",
+    "--slots 5",
+    "--max-batch 3",
+    "--prefix-cache 2",
+    "--prefill-chunk 3072"
+  ]
+}

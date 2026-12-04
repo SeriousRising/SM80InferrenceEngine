@@ -321,6 +321,8 @@ pub const ENGINE_USAGE: &str = "\
  --dflash2-checkpoint-dir DIR  directory containing DFlash2 model.safetensors (defaults to parent of --dflash2-package)\n\
  --dflash2-kernels DIR        directory containing qwen4_dflash2.cubin + manifest.json (defaults to sibling qwen4_dflash2 next to --kernels)\n\
  --dflash2-draft-steps N      DFlash2 speculative draft steps per verify round, 1..=7 (default 7)\n\
+ --dflash2-w8a16              quantize DFlash2 5-layer dense backbone weights to Marlin W8A16 on GPU at load (requires --dflash2-package; saves ~722 MiB VRAM and speeds up drafting; default off)\n\
+ --dflash2-host-embed         keep DFlash2 embed_tokens on host RAM and stage anchor rows per round (requires --dflash2-package; saves ~0.95 GiB VRAM for 12 GiB GPUs; default off)\n\
  --mtp-c1-drafts N            batch-aware Qwen 3.8 c1 MTP draft width (1..=7; requires --mtp; drafts N at c1 and --mtp at c2+, default off)\n\
  --mtp-c1-adaptive-ema        Wave D10d/D11c opt-in host-EMA adaptive c1 draft length (alpha=0.25, init=4.0, 2-bucket 2.45/2.65 -> 4/c1_drafts; requires --mtp-c1-drafts >= 6; 0 B VRAM; default off)\n\
  --mtp-c1-deep-drafts N       Wave D13b opt-in deterministic deep-context solo c1 draft width once slot position >= --mtp-c1-deep-context (1..=--mtp-c1-drafts; requires --mtp and --mtp-c1-drafts; incompatible with --mtp-c1-adaptive-ema; 0 B VRAM; default off)\n\
@@ -6811,8 +6813,17 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
         let draft_started = std::time::Instant::now();
         let mut next_drafts = vec![Vec::new(); inputs.len()];
         if !active_slots.is_empty() {
-            let drafted =
-                self.draft_for_slots(&active_slots, &active_anchors, &active_anchor_positions)?;
+            let drafted = match self.draft_for_slots(
+                &active_slots,
+                &active_anchors,
+                &active_anchor_positions,
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    let _ = self.drafter.sync_stream();
+                    return Err(err);
+                }
+            };
             for (req_idx, drafts) in active_indices.into_iter().zip(drafted) {
                 next_drafts[req_idx] = drafts;
             }

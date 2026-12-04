@@ -844,6 +844,12 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         self.draft_graphs.len()
     }
 
+    /// Synchronizes the drafter's CUDA stream (used on error recovery after async projection).
+    pub fn sync_stream(&self) -> Result<(), ExecutorError> {
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
     pub fn graph_replays(&self) -> u64 {
         self.graph_replays
     }

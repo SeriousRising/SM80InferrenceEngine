@@ -1,0 +1,169 @@
+{
+  "schema": "qwen4-35b-rtx3080ti-champion/v1",
+  "date": "2026-12-04",
+  "release": "qwen4-35b-a3b-native-sm86-wave-h5a",
+  "branch": "t3/qwen4-35b-sm80",
+  "commit": "fd1eaec3",
+  "environment_scope": "250d_rtx3080ti_12gb_sm86_qualification",
+  "hardware": {
+    "gpu": "1x NVIDIA GeForce RTX 3080 Ti (12 GiB GDDR6X, 11.63 GiB usable, 80 SMs, 350 W TDP, SM86)",
+    "cpu": "AMD Ryzen 5 5600X, 30 GiB system RAM (17.28 GiB pinned host-offloaded Marlin NVFP4 routed MoE + mmap PLE n-gram tables)",
+    "calibrated_gddr6x_gb_s": {
+      "16_mib_stream": 769.2,
+      "512_mib_stream": 866.1
+    },
+    "calibrated_pcie_gen4_h2d_gb_s": {
+      "bulk_pinned": 26.27,
+      "single_expert_1_77mb": 25.71,
+      "single_expert_us": 68.8
+    },
+    "calibrated_ceilings": {
+      "k2_prose_verify_floor_ms": 21.50,
+      "k2_prose_verify_achieved_ms": 21.54,
+      "pct_calibrated_pcie_gpu_ceiling": 99.8,
+      "swap_used_mib": 11
+    }
+  },
+  "model": {
+    "target_repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "target_revision": "7d83fac3c8f0",
+    "drafter_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "drafter_revision": "cb9d9b218715",
+    "offload_strategy": "All 40 routed MoE layers pinned in host RAM (--moe-gpu-layers 0) + per-layer GPU LRU hot-expert cache with Hybrid D2D-hit / H2D-miss / D2D-promote overflow staging + host-resident DFlash2 embeddings (--dflash2-host-embed, 0.567 GiB drafter VRAM) + Marlin W8A16 DFlash2 backbone (--dflash2-w8a16) + zero-extra-VRAM shared W8A16 draft head (--draft-head w8a16) + CUDA Graph drafter (--cuda-graph) + PCIe Pareto optimum --dflash2-draft-steps 2"
+  },
+  "profiles": {
+    "profile_balanced_8kx2_mb2": {
+      "description": "Full greedy + lossless sampled + c2 (8K context x 2 slots, max-batch 2, 48 LRU cache slots/layer)",
+      "vram_mib": 11130,
+      "gpu_temp_c": 61,
+      "gpu_power_w": 132.4,
+      "verified_startup_s": 24.25,
+      "moe_cache_hit_rate_pct": 72.1,
+      "round_timing_ms": {
+        "verify_range": [23.53, 25.36],
+        "project": 0.01,
+        "draft": 1.43,
+        "total_range": [24.98, 26.81]
+      },
+      "c1_greedy_4rep_median_tok_s": {
+        "json": 103.27,
+        "math": 102.73,
+        "code": 94.25,
+        "prose": 85.00,
+        "mean_4domain": 96.31,
+        "deterministic": true
+      },
+      "c1_sampled_4rep_median_tok_s": {
+        "math": 102.22,
+        "json": 94.67,
+        "code": 83.48,
+        "prose": 80.99,
+        "mean_4domain": 90.34,
+        "deterministic_with_seed": true
+      },
+      "long_context_6241": {
+        "cold_prefill_tok_s": 603.54,
+        "deep_decode_tok_s": 126.44,
+        "dual_needles_exact": true
+      },
+      "concurrency_c2_agg_tok_s": 74.30,
+      "gates": {
+        "warmup": "READY",
+        "think_17x23": "391 (96.7 tok/s, PASS)",
+        "utf8_accents": "exact (91.3 tok/s, PASS)"
+      }
+    },
+    "profile_max_context_16kx1_mb1": {
+      "description": "Max 16K context single-user greedy (16K x 1 slot, 52 LRU cache slots/layer, 74.8% hit rate)",
+      "vram_mib": 11298,
+      "gpu_temp_c": 62,
+      "gpu_power_w": 134.1,
+      "verified_startup_s": 25.25,
+      "moe_cache_hit_rate_pct": 74.8,
+      "verify_ms_prose": 21.54,
+      "total_round_ms_prose": 22.99,
+      "c1_greedy_5prompt_sweep_mean_tok_s": 75.5,
+      "long_context_15140": {
+        "prompt_tokens": 15140,
+        "total_s": 27.43,
+        "dual_needles_exact": true
+      }
+    }
+  },
+  "champion_flags_8kx2": [
+    "--gemm cublas",
+    "--moe-backend marlin",
+    "--moe-align warp",
+    "--marlin-moe-fast",
+    "--qwen-moe-dp-v2",
+    "--qwen-moe-m8-grid4",
+    "--qwen-moe-m32-grid3",
+    "--qwen-moe-w2-dp",
+    "--qwen-moe-w2-dp-batch",
+    "--qwen-moe-block-size auto",
+    "--qwen-moe-m32-n256",
+    "--qwen-fast-moe-align",
+    "--qwen-fast-moe-align-decode",
+    "--qwen-moe-fused-swiglu",
+    "--moe-zero-copy-overlap",
+    "--qwen-router-align-v2",
+    "--qwen-router-align-v2-batch",
+    "--qwen-moe-silu-reduce-v2",
+    "--qwen-moe-reduce-v2-all-m",
+    "--w8a16-backend marlin",
+    "--marlin-dense-tiles wide",
+    "--marlin-dense-fast-decode",
+    "--marlin-dense-sk4-decode",
+    "--marlin-dense-dequant-cublas",
+    "--marlin-dense-batch-decode",
+    "--int8-projections gdn_out,qsa,lm_head",
+    "--int8-projections-replace",
+    "--small-gemm fused",
+    "--qwen-fused-mlp-tc",
+    "--small-gemm-prepack-b",
+    "--hc-kernels fused-exact",
+    "--qwen-hc-cuda w8a16",
+    "--qwen-hc-cuda-max-m 64",
+    "--qwen-hc-up-repacked",
+    "--qwen-hc-cuda-v5",
+    "--qwen-hc-gated-mix-cuda",
+    "--qwen-hc-down-epilogue-cuda",
+    "--gdn-kernels cuda-chunk",
+    "--gdn-decode-fast",
+    "--gdn-delta-replay",
+    "--gdn-linear-conv-window-commit",
+    "--gdn-prefill-conv-fused",
+    "--gdn-prefill-chunk-v4",
+    "--gdn-prefill-chunk-v5",
+    "--fast-ple-stage",
+    "--fast-gpu-embed-ple-upload",
+    "--ple-prefill-cuda",
+    "--ple-decode-cuda",
+    "--fast-tokenizer-ipc",
+    "--fast-native-tokenizer",
+    "--fast-native-detokenizer",
+    "--fast-commit",
+    "--fast-packed-lookahead",
+    "--fast-host-stage",
+    "--fast-startup-parallel",
+    "--fast-startup-single-pass",
+    "--fast-draft-sampling",
+    "--fast-argmax-cuda",
+    "--fast-presence-topk20",
+    "--fast-batch-topk",
+    "--dflash2-draft-steps 2",
+    "--draft-head w8a16",
+    "--dflash2-w8a16",
+    "--dflash2-host-embed",
+    "--moe-gpu-layers 0",
+    "--moe-expert-cache-slots 48",
+    "--cuda-graph",
+    "--qwen-prefill-last-logits",
+    "--qwen-skip-prefill-final-hc",
+    "--qwen-slim-scratch",
+    "--max-context 8192",
+    "--slots 2",
+    "--max-batch 2",
+    "--prefill-chunk 512"
+  ]
+}

@@ -12,7 +12,12 @@
 //!   uploads ONLY miss experts into their assigned cache slots, builds bit-exact block
 //!   alignment with `expert_block_ids` carrying each expert's cache slot `0..C`, and runs
 //!   unmodified `marlin_moe` / `marlin_moe_fast` GEMM kernels directly on the cache buffer.
-//! - **Uncached Sparse Active-Expert Path (`batch <= 32`, cache disabled or `active > C`)**:
+//! - **Hybrid Overflow Path (`batch <= 32`, `--moe-expert-cache-slots C`, `active > C`)**:
+//!   reads `router_ids[0..batch * top_k]` back to host, pins resident hits in the layer's
+//!   LRU cache and copies them D2D (`layer_cache -> staging`), uploads ONLY miss experts H2D
+//!   over PCIe into `staging`, then D2D-promotes up to `C - hits` misses (`staging -> cache`)
+//!   into disjoint unpinned LRU victim slots, keeping the cache warm across overflow steps.
+//! - **Uncached Sparse Active-Expert Path (`batch <= 32`, cache disabled)**:
 //!   reads `router_ids[0..batch * top_k]` back to host, compacts the `u` active experts into
 //!   slots `0..u-1` of a single reusable GPU staging buffer (`432 MiB` on Qwen4-35B-A3B),
 //!   builds bit-exact block alignment using compacted local expert IDs `0..u-1`, and runs the
@@ -712,7 +717,9 @@ impl LayerLruState {
                 }
                 out.push((Some(slot), orig, None));
             } else {
-                self.misses += 1;
+                if !out.iter().any(|e| e.0.is_none() && e.1 == orig) {
+                    self.misses += 1;
+                }
                 out.push((None, orig, None));
             }
         }
@@ -1270,9 +1277,12 @@ impl<'ctx> MarlinOffloadState<'ctx> {
     /// - `batch <= SPARSE_BATCH_THRESHOLD`, cache enabled, and `active_experts.len() <= C`:
     ///   resolves hits/misses in the layer's GPU LRU cache, uploads ONLY miss experts into
     ///   `&layer_cache.buffers`, uploads mapped alignment arrays, and returns `&layer_cache.buffers`.
-    /// - `batch <= SPARSE_BATCH_THRESHOLD`, cache disabled or `active_experts.len() > C`:
-    ///   compacts active experts into `0..u-1` of `&self.staging` (leaving the LRU cache
-    ///   undisturbed on overflow) and returns `&self.staging`.
+    /// - `batch <= SPARSE_BATCH_THRESHOLD`, cache enabled, and `active_experts.len() > C`:
+    ///   copies resident cache hits D2D into `&self.staging`, uploads ONLY miss experts H2D
+    ///   over PCIe into `&self.staging`, D2D-promotes up to `C - hits` misses into unpinned
+    ///   LRU victim slots of `&layer_cache.buffers`, and returns `&self.staging`.
+    /// - `batch <= SPARSE_BATCH_THRESHOLD` and cache disabled:
+    ///   compacts active experts into `0..u-1` of `&self.staging` and returns `&self.staging`.
     /// - `batch > SPARSE_BATCH_THRESHOLD` (prefill):
     ///   streams the full layer into `&self.staging` (leaving the LRU cache undisturbed) and
     ///   returns `&self.staging` with `cpu_aligned = false`.

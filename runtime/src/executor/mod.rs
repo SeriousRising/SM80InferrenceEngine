@@ -6019,7 +6019,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (
                         staging_bytes + expert_cache_bytes + gpu_dual_scale_bytes,
                         staging_bytes + expert_cache_bytes,
-                        w13_repack_bytes,
+                        staging_bytes + w13_repack_bytes,
                     )
                 }
                 MoeBackend::Marlin => (
@@ -6066,13 +6066,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let (marlin_dense_repack, marlin_dense_repack_transient) = if marlin_w8 {
             let gdn_layers = layers.iter().filter(|&&layer| !is_qsa(layer)).count();
-            let per_layer_repacked =
-                marlin_dense::repacked_bytes(model.gdn_qkvz_width(), model.hidden_size);
-            let per_layer_triton = model.gdn_qkvz_width() * (model.hidden_size + 2);
+            let qkvz_n = model.gdn_qkvz_width();
+            let per_layer_repacked = marlin_dense::repacked_bytes(qkvz_n, model.hidden_size);
+            let per_layer_packed_tmp = marlin_dense::padded_n(qkvz_n) * model.hidden_size;
+            let per_layer_triton = qkvz_n * (model.hidden_size + 4);
             let (mut resident_bytes, transient_bytes) = if drop_triton_qkvz {
                 (
                     gdn_layers * per_layer_repacked.saturating_sub(per_layer_triton),
-                    if gdn_layers > 0 { per_layer_repacked } else { 0 },
+                    if gdn_layers > 0 {
+                        per_layer_repacked + per_layer_packed_tmp
+                    } else {
+                        0
+                    },
                 )
             } else {
                 (gdn_layers * per_layer_repacked, 0)
@@ -6475,18 +6480,21 @@ impl<'ctx> Layer0Executor<'ctx> {
         options
             .validate_qsa_score_options()
             .map_err(ExecutorError::Manifest)?;
-        // The grouped head is installed after the executor has finished repacking its layers,
-        // and offloaded MoE staging + LRU expert caches are allocated after BF16 projections
-        // have been quantized and replaced.
+        // Peak weights across the three sequential load phases:
+        // 1. Offloaded MoE repack: raw layer `tmp_tensors` (~staging_bytes) + `w13_out`.
+        // 2. Dense repack / projection replacement (before offload staging + LRU cache allocate).
+        // 3. Post-replace resident weights (including offload staging + LRU cache) + draft head.
         let before_draft = raw_weights_bytes - if w4_draft { draft_head_bytes } else { 0 };
-        let peak_before_offload = before_draft.saturating_sub(offload_post_replace_bytes)
+        let base_before_offload = before_draft.saturating_sub(offload_post_replace_bytes);
+        let peak_moe_offload_repack = base_before_offload + marlin_offload_repack_transient;
+        let peak_dense_replace = base_before_offload
             + projection_peak
             + marlin_dense_repack_transient
             + hc_up_repack_transient
-            + mtp_fc_repack
-            + marlin_offload_repack_transient;
-        let peak_weights_bytes =
-            peak_before_offload.max(resident_weights_bytes + draft_staging);
+            + mtp_fc_repack;
+        let peak_weights_bytes = peak_moe_offload_repack
+            .max(peak_dense_replace)
+            .max(resident_weights_bytes + draft_staging);
         if options.qsa_cuda_select_split && !options.qsa_cuda_select {
             return Err(ExecutorError::Manifest(
                 "--qsa-cuda-select-split requires --qsa-cuda-select".to_owned(),
