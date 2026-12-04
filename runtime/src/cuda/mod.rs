@@ -1656,6 +1656,53 @@ impl<'ctx> Stream<'ctx> {
         Ok(())
     }
 
+    /// Uploads a nonempty host slice `source` into `destination` starting at element offset
+    /// `destination_offset`. Works for both pageable and host-resident slices without intermediate
+    /// staging allocations; CUDA stages pageable H2D synchronously before returning.
+    pub fn copy_from_host_slice_at_async<T: Element>(
+        &self,
+        source: &[T],
+        destination: &DeviceBuffer<'ctx, T>,
+        destination_offset: usize,
+    ) -> Result<()> {
+        self.inner.context.make_current()?;
+        let len = source.len();
+        let destination_end = destination_offset.checked_add(len);
+        if len == 0 || destination_end.is_none_or(|end| end > destination.len) {
+            return Err(CudaError::InvalidLength {
+                what: "device destination slice range",
+                expected: destination.len,
+                actual: destination_end.unwrap_or(usize::MAX),
+            });
+        }
+        let width = std::mem::size_of::<T>();
+        let bytes = len
+            .checked_mul(width)
+            .ok_or(CudaError::SizeOverflow("host slice copy"))?;
+        let destination_byte_offset = destination_offset
+            .checked_mul(width)
+            .ok_or(CudaError::SizeOverflow("device destination slice offset"))?;
+        let destination_pointer = destination
+            .raw_address()
+            .checked_add(destination_byte_offset as u64)
+            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::H2d),
+            bytes,
+            || {
+                self.inner.context.driver.copy_host_to_device(
+                    destination_pointer,
+                    source.as_ptr() as *mut std::ffi::c_void,
+                    bytes,
+                    self.inner.handle.get(),
+                )
+            },
+        )?;
+        self.inner
+            .submit([Resource::Device(Rc::clone(&destination.allocation))]);
+        Ok(())
+    }
+
     pub fn copy_to_host<T: Element>(
         &self,
         source: &DeviceBuffer<'ctx, T>,
@@ -1739,6 +1786,53 @@ impl<'ctx> Stream<'ctx> {
             Resource::Device(Rc::clone(&source.allocation)),
             Resource::Host(Rc::clone(&destination.allocation)),
         ]);
+        Ok(())
+    }
+
+    /// Enqueues a device-to-host copy of `destination.len()` elements starting at `source_offset`
+    /// in `source` into a host slice `destination`. The caller must keep `destination` pinned in
+    /// place and synchronize the stream before reading or releasing it.
+    pub fn copy_to_host_slice_async<T: Element>(
+        &self,
+        source: &DeviceBuffer<'ctx, T>,
+        source_offset: usize,
+        destination: &mut [T],
+    ) -> Result<()> {
+        self.inner.context.make_current()?;
+        let len = destination.len();
+        let source_end = source_offset.checked_add(len);
+        if len == 0 || source_end.is_none_or(|end| end > source.len) {
+            return Err(CudaError::InvalidLength {
+                what: "device source slice range",
+                expected: source.len,
+                actual: source_end.unwrap_or(usize::MAX),
+            });
+        }
+        let width = std::mem::size_of::<T>();
+        let bytes = len
+            .checked_mul(width)
+            .ok_or(CudaError::SizeOverflow("device slice download"))?;
+        let source_byte_offset = source_offset
+            .checked_mul(width)
+            .ok_or(CudaError::SizeOverflow("device source slice offset"))?;
+        let source_pointer = source
+            .raw_address()
+            .checked_add(source_byte_offset as u64)
+            .ok_or(CudaError::SizeOverflow("device source pointer"))?;
+        self.inner.profile_dispatch(
+            || Dispatch::Copy(CopyKind::D2h),
+            bytes,
+            || {
+                self.inner.context.driver.copy_device_to_host(
+                    destination.as_mut_ptr() as *mut std::ffi::c_void,
+                    source_pointer,
+                    bytes,
+                    self.inner.handle.get(),
+                )
+            },
+        )?;
+        self.inner
+            .submit([Resource::Device(Rc::clone(&source.allocation))]);
         Ok(())
     }
 

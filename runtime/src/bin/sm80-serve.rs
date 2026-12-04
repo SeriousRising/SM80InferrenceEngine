@@ -421,10 +421,15 @@ fn format_dry_run_summary(arguments: &Arguments) -> String {
         .as_deref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "-".to_owned());
+    let moe_gpu_layers = arguments
+        .engine
+        .options
+        .moe_gpu_layers
+        .map_or_else(|| "all".to_owned(), |n| n.to_string());
     format!(
         "sm80-serve dry-run: mode={mode} single_gpu={single_gpu} dp={} devices={devices} \
          listen={} model={} max_batch={} slots={} max_context={} prefill_chunk={} mtp={} \
-         prefix_cache={} package={package}",
+         prefix_cache={} moe_gpu_layers={moe_gpu_layers} package={package}",
         arguments.dp,
         arguments.listen,
         arguments.serve.model,
@@ -1396,5 +1401,43 @@ mod tests {
             "2",
         ];
         assert!(parse(&pp_dp2).is_err());
+
+        // 6. --moe-gpu-layers CLI parse, dry-run summary, and backend validation.
+        let mut offload_ok = base.to_vec();
+        offload_ok.extend_from_slice(&[
+            "--moe-backend",
+            "marlin",
+            "--marlin-moe-fast",
+            "--qwen-moe-fused-swiglu",
+            "--cuda-graph",
+            "--moe-gpu-layers",
+            "8",
+        ]);
+        let args = parse(&offload_ok).unwrap().unwrap();
+        assert_eq!(args.engine.options.moe_gpu_layers, Some(8));
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("moe_gpu_layers=8"), "{summary}");
+
+        let mut offload_zero = base.to_vec();
+        offload_zero.extend_from_slice(&["--moe-backend", "marlin", "--moe-gpu-layers", "0"]);
+        let args = parse(&offload_zero).unwrap().unwrap();
+        assert_eq!(args.engine.options.moe_gpu_layers, Some(0));
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("moe_gpu_layers=0"), "{summary}");
+
+        for bad_offload in [
+            vec!["--moe-gpu-layers", "8"],
+            vec!["--moe-backend", "triton", "--moe-gpu-layers", "8"],
+            vec!["--moe-backend", "marlin-hybrid", "--moe-gpu-layers", "8"],
+            vec!["--moe-backend", "marlin", "--moe-gpu-layers", "-1"],
+            vec!["--moe-backend", "marlin", "--moe-gpu-layers", "abc"],
+        ] {
+            let mut argv = base.to_vec();
+            argv.extend(bad_offload.iter().copied());
+            assert!(
+                parse(&argv).is_err(),
+                "expected --moe-gpu-layers error for {bad_offload:?}"
+            );
+        }
     }
 }

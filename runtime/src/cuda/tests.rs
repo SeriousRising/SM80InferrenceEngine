@@ -118,6 +118,62 @@ fn peer_access_probe_and_prefix_copy_go_through_the_driver() {
     ));
 }
 
+#[test]
+fn host_slice_offset_copies_validate_bounds_and_transfer_bytes() {
+    mock::reset();
+    let context = Context::with_driver(mock::driver(), 0).unwrap();
+    let stream = context.stream().unwrap();
+
+    // H2D slice at element offset for f32.
+    let device_f32 = context.allocate::<f32>(8).unwrap();
+    mock::clear_uploads();
+    mock::enable_upload_contents();
+    let payload = [1.5f32, -2.25f32, 3.0f32];
+    stream
+        .copy_from_host_slice_at_async(&payload, &device_f32, 4)
+        .unwrap();
+    let uploads = mock::uploads();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].destination, device_f32.address() + 4 * 4);
+    assert_eq!(uploads[0].bytes, 3 * 4);
+    let expected_bytes: Vec<u8> = payload.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(mock::upload_contents(), vec![expected_bytes]);
+
+    // Empty and out-of-bounds H2D slices are rejected.
+    assert!(matches!(
+        stream.copy_from_host_slice_at_async(&[], &device_f32, 0),
+        Err(CudaError::InvalidLength { .. })
+    ));
+    assert!(matches!(
+        stream.copy_from_host_slice_at_async(&payload, &device_f32, 6),
+        Err(CudaError::InvalidLength { .. })
+    ));
+
+    // DtoH slice at element offset for i32.
+    let device_i32 = context.allocate::<i32>(8).unwrap();
+    let expected = [42i32, 99, 7];
+    let queued: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+    mock::clear_uploads();
+    mock::queue_download_contents(device_i32.address() + 2 * 4, queued);
+    let mut dst = [0i32; 3];
+    stream
+        .copy_to_host_slice_async(&device_i32, 2, &mut dst)
+        .unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(dst, expected);
+
+    // Empty and out-of-bounds DtoH slices are rejected.
+    let mut empty = [0i32; 0];
+    assert!(matches!(
+        stream.copy_to_host_slice_async(&device_i32, 0, &mut empty),
+        Err(CudaError::InvalidLength { .. })
+    ));
+    assert!(matches!(
+        stream.copy_to_host_slice_async(&device_i32, 6, &mut dst),
+        Err(CudaError::InvalidLength { .. })
+    ));
+}
+
 fn expect_driver_error<T>(result: Result<T>, expected: &'static str) {
     match result {
         Err(CudaError::Driver {

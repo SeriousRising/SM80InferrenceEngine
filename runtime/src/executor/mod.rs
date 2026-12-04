@@ -18,6 +18,7 @@ mod marlin_fast;
 pub use marlin_dense::{
     MarlinDenseTiles, validate_decode_config as validate_marlin_dense_decode_config,
 };
+mod moe_offload;
 pub mod mtp;
 pub mod npz;
 pub mod perf;
@@ -1333,6 +1334,12 @@ pub struct ExecutorOptions {
     pub gdn_chunk_cuda_kernels: Option<PathBuf>,
     /// Routed NVFP4 expert implementation; the default remains the existing Triton kernels.
     pub moe_backend: MoeBackend,
+    /// Hybrid GPU+RAM MoE expert offload (`--moe-gpu-layers N`): keep layers `< N` GPU-resident
+    /// and store Marlin-repacked routed experts for layers `>= N` in host RAM (pinned when
+    /// available, pageable fallback otherwise), streaming active experts (`batch <= 32`) or full
+    /// layers (`batch > 32`) into one reusable GPU staging slot. Requires `--moe-backend marlin`;
+    /// 100% bit-exact. Default `None` (all layers GPU-resident).
+    pub moe_gpu_layers: Option<usize>,
     /// Stable warp-histogram alignment for Marlin only. Default keeps Unit RR.
     pub moe_align: MoeAlign,
     /// `tools/build_kernels.py --set marlin_moe` output. Defaults to the sibling of `--kernels`.
@@ -1875,6 +1882,7 @@ impl Default for ExecutorOptions {
             gdn_cuda_kernels: None,
             gdn_chunk_cuda_kernels: None,
             moe_backend: MoeBackend::default(),
+            moe_gpu_layers: None,
             moe_align: MoeAlign::default(),
             marlin_kernels: None,
             marlin_moe_fast: false,
@@ -4661,6 +4669,9 @@ pub struct Layer0Executor<'ctx> {
     moe_backend: MoeBackend,
     marlin: Option<marlin::MarlinBackend<'ctx>>,
     marlin_fast: Option<marlin_fast::MarlinFastBackend<'ctx>>,
+    /// Host-resident Marlin routed experts + reusable GPU staging slot (`--moe-gpu-layers`).
+    /// Declared after `stream` and `graphs` so streams synchronize and graphs destroy first.
+    moe_offload: Option<moe_offload::MarlinOffloadState<'ctx>>,
     w8a16_backend: W8a16Backend,
     marlin_dense: Option<marlin_dense::MarlinDenseBackend<'ctx>>,
     /// Keyed by the resident, immutable Marlin weight's device address.
@@ -5233,6 +5244,31 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (decode_slot_stride, None, 0)
             };
         let flat = options.effective_max_step_tokens()?;
+        if options.moe_gpu_layers.is_some() && !matches!(options.moe_backend, MoeBackend::Marlin) {
+            return Err(ExecutorError::Manifest(
+                "--moe-gpu-layers requires --moe-backend marlin (incompatible with triton and marlin-hybrid)"
+                    .to_owned(),
+            ));
+        }
+        let offload_from_layer: Option<u32> = options
+            .moe_gpu_layers
+            .map(|gpu_layers| u32::try_from(gpu_layers).unwrap_or(u32::MAX));
+        let is_moe_offloaded =
+            |layer: u32| offload_from_layer.is_some_and(|from_layer| layer >= from_layer);
+        let offloaded_layer_count = layers
+            .iter()
+            .filter(|&&layer| is_moe_offloaded(layer))
+            .count();
+        let has_offloaded_layers = offloaded_layer_count > 0;
+        let gpu_moe_layer_count = layers.len() - offloaded_layer_count;
+        let effective_cuda_graph = options.cuda_graph && !has_offloaded_layers;
+        if options.cuda_graph && has_offloaded_layers {
+            eprintln!(
+                "moe_offload: {offloaded_layer_count} offloaded layer(s) (layers >= {}); \
+                 disabling whole-step CUDA graph capture",
+                offload_from_layer.unwrap()
+            );
+        }
         let selected = |name: &str| {
             layers
                 .iter()
@@ -5242,6 +5278,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 || (options.mtp_head
                     && matches!(name, "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight"))
         };
+        let is_offloaded_routed_expert = |name: &str| {
+            moe_offload::parse_routed_expert_tensor_layer(name).is_some_and(is_moe_offloaded)
+        };
+        let bulk_upload_selected =
+            |name: &str| selected(name) && !is_offloaded_routed_expert(name);
         let uploaded_host_tensor = |name: &str| {
             (is_device_host_tensor(name) && selected(name))
                 || (options.mtp_head
@@ -5793,6 +5834,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let mtp_single_graph_enabled = options.mtp_head && options.mtp_single_graph;
         if mtp_single_graph_enabled {
+            if has_offloaded_layers {
+                return Err(ExecutorError::Manifest(
+                    "--mtp-single-graph is incompatible with offloaded MoE layers".to_owned(),
+                ));
+            }
             if !options.cuda_graph {
                 return Err(ExecutorError::Manifest(
                     "--mtp-single-graph requires --cuda-graph".to_owned(),
@@ -5906,19 +5952,39 @@ impl<'ctx> Layer0Executor<'ctx> {
         });
         let marlin_dual_global_scale = options.moe_backend.uses_marlin()
             && marlin::MarlinBackend::peek_dual_w13_global_scale(&marlin_dir);
-        let marlin_repack = match options.moe_backend {
-            MoeBackend::Marlin => {
+        let (marlin_repack, marlin_offload_peak_extra) = match options.moe_backend {
+            MoeBackend::Marlin if has_offloaded_layers => {
+                // One reusable full-layer GPU staging buffer stays resident (`staging_bytes`),
+                // allocated after per-layer offloaded repacking finishes. During repacking of
+                // one offloaded layer, `tmp_tensors` (raw w13 + w2) coexists with `w13_out`,
+                // adding `w13_repack_bytes` of transient peak VRAM above `staging_bytes`.
+                let staging_bytes =
+                    model.marlin_hybrid_layer_extra_bytes(marlin_dual_global_scale);
+                let w13_repack_bytes = model.experts
+                    * (model.moe_gate_up_n() * (model.hidden_size / 2)
+                        + model.moe_gate_up_n() * (model.hidden_size / 16)
+                        + if marlin_dual_global_scale { 8 } else { 4 });
+                let gpu_dual_scale_bytes = if marlin_dual_global_scale {
+                    gpu_moe_layer_count * model.experts * 4
+                } else {
+                    0
+                };
+                (staging_bytes + gpu_dual_scale_bytes, w13_repack_bytes)
+            }
+            MoeBackend::Marlin => (
                 model.marlin_repack_peak_bytes()
                     + if marlin_dual_global_scale {
                         layers.len() * model.experts * 4
                     } else {
                         0
-                    }
-            }
-            MoeBackend::MarlinHybrid => {
-                layers.len() * model.marlin_hybrid_layer_extra_bytes(marlin_dual_global_scale)
-            }
-            MoeBackend::Triton => 0,
+                    },
+                0,
+            ),
+            MoeBackend::MarlinHybrid => (
+                layers.len() * model.marlin_hybrid_layer_extra_bytes(marlin_dual_global_scale),
+                0,
+            ),
+            MoeBackend::Triton => (0, 0),
         };
         let marlin_scratch = marlin_sms
             .map(|sms| {
@@ -6252,7 +6318,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             .manifest()
             .tensors
             .iter()
-            .filter(|descriptor| selected(&descriptor.name))
+            .filter(|descriptor| bulk_upload_selected(&descriptor.name))
             .map(|descriptor| descriptor.byte_length as usize)
             .sum::<usize>()
             + package
@@ -6266,7 +6332,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .manifest()
                 .device_tensors
                 .iter()
-                .filter(|descriptor| selected(&descriptor.name))
+                .filter(|descriptor| bulk_upload_selected(&descriptor.name))
                 .map(|descriptor| {
                     descriptor.zero_tail_bytes as usize
                         + descriptor
@@ -6345,9 +6411,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             .map_err(ExecutorError::Manifest)?;
         // The grouped head is installed after the executor has finished repacking its layers.
         let before_draft = raw_weights_bytes - if w4_draft { draft_head_bytes } else { 0 };
-        let peak_weights_bytes =
-            (before_draft + projection_peak + hc_up_repack_transient + mtp_fc_repack)
-                .max(resident_weights_bytes + draft_staging);
+        let peak_weights_bytes = (before_draft
+            + projection_peak
+            + hc_up_repack_transient
+            + mtp_fc_repack
+            + marlin_offload_peak_extra)
+            .max(resident_weights_bytes + draft_staging);
         if options.qsa_cuda_select_split && !options.qsa_cuda_select {
             return Err(ExecutorError::Manifest(
                 "--qsa-cuda-select-split requires --qsa-cuda-select".to_owned(),
@@ -6592,7 +6661,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .manifest()
                 .tensors
                 .iter()
-                .filter(|descriptor| selected(&descriptor.name))
+                .filter(|descriptor| bulk_upload_selected(&descriptor.name))
                 .fold((0_u64, 0_u64), |(total, largest), descriptor| {
                     (
                         total + descriptor.byte_length,
@@ -6606,7 +6675,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             .manifest()
             .device_tensors
             .iter()
-            .filter(|descriptor| selected(&descriptor.name))
+            .filter(|descriptor| bulk_upload_selected(&descriptor.name))
             .fold((0_u64, 0_u64), |(total, largest), descriptor| {
                 let bytes = descriptor.zero_tail_bytes
                     + descriptor
@@ -6641,7 +6710,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let mut pending_inline_bytes = 0usize;
                 let mut pending_inline = Vec::new();
                 for (inline_idx, descriptor) in structural.manifest().tensors.iter().enumerate() {
-                    if !selected(&descriptor.name) {
+                    if !bulk_upload_selected(&descriptor.name) {
                         continue;
                     }
                     let byte_length = descriptor.byte_length as usize;
@@ -6702,7 +6771,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .manifest()
                     .tensors
                     .iter()
-                    .filter(|descriptor| selected(&descriptor.name))
+                    .filter(|descriptor| bulk_upload_selected(&descriptor.name))
                     .map(|descriptor| {
                         (
                             descriptor.name.clone(),
@@ -6733,7 +6802,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .manifest()
                         .device_tensors
                         .iter()
-                        .filter(|descriptor| selected(&descriptor.name))
+                        .filter(|descriptor| bulk_upload_selected(&descriptor.name))
                         .map(|descriptor| {
                             (
                                 descriptor.name.clone(),
@@ -7441,7 +7510,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
         }
-        let marlin = if options.moe_backend.uses_marlin() {
+        let (marlin, moe_offload) = if options.moe_backend.uses_marlin() {
             let directory = options.marlin_kernels.clone().unwrap_or_else(|| {
                 kernels_dir
                     .parent()
@@ -7489,18 +7558,108 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 None
             };
+            let mut offloaded_layers: HashMap<u32, moe_offload::HostMarlinLayer<'ctx>> =
+                HashMap::with_capacity(offloaded_layer_count);
+            let mut offload_uploader = if has_offloaded_layers {
+                let (offload_dev_total, offload_dev_largest) = package
+                    .manifest()
+                    .device_tensors
+                    .iter()
+                    .filter(|descriptor| {
+                        selected(&descriptor.name) && is_offloaded_routed_expert(&descriptor.name)
+                    })
+                    .fold((0_u64, 0_u64), |(total, largest), descriptor| {
+                        let bytes = descriptor.zero_tail_bytes
+                            + descriptor
+                                .ranges
+                                .iter()
+                                .map(|range| range.byte_length)
+                                .sum::<u64>();
+                        (total + bytes, largest.max(bytes))
+                    });
+                if offload_dev_total > 0 {
+                    // Use a single reusable pinned staging buffer for offloaded device-ref layers;
+                    // fall back cleanly to verified pageable reads if `cuMemAllocHost` fails.
+                    DeviceGroupUploader::new_with_options(
+                        ctx,
+                        offload_dev_largest,
+                        offload_dev_largest,
+                        staging_cap.max(offload_dev_largest as usize),
+                        options.fast_startup_single_pass,
+                        options.startup_hash_workers,
+                    )
+                    .ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             for &layer in &layers {
-                backend.preprocess_layer(
-                    &stream,
-                    &mut tensors,
-                    layer,
-                    keep_original,
-                    interleaved_w13,
-                )?;
+                if !is_moe_offloaded(layer) {
+                    backend.preprocess_layer(
+                        &stream,
+                        &mut tensors,
+                        layer,
+                        keep_original,
+                        interleaved_w13,
+                    )?;
+                } else {
+                    let mut tmp_tensors = HashMap::with_capacity(6);
+                    load_offloaded_layer_raw_tensors(
+                        ctx,
+                        &stream,
+                        &package,
+                        options.host_tensors.as_deref(),
+                        layer,
+                        offload_uploader.as_mut(),
+                        &mut tmp_tensors,
+                        &mut timing,
+                    )?;
+                    backend.preprocess_layer(
+                        &stream,
+                        &mut tmp_tensors,
+                        layer,
+                        false,
+                        interleaved_w13,
+                    )?;
+                    let host_layer = moe_offload::HostMarlinLayer::from_repacked_device_tensors(
+                        ctx,
+                        &stream,
+                        &tmp_tensors,
+                        layer,
+                        model.experts,
+                        backend.has_dual_w13_global_scale(),
+                    )?;
+                    // Release this layer's temporary GPU buffers before processing the next layer.
+                    drop(tmp_tensors);
+                    offloaded_layers.insert(layer, host_layer);
+                }
             }
-            Some(backend)
+            drop(offload_uploader);
+            let offload_state = if !offloaded_layers.is_empty() {
+                let state = moe_offload::MarlinOffloadState::new(
+                    ctx,
+                    offloaded_layers,
+                    model,
+                    marlin_max_block as usize,
+                )?;
+                let pinned = state.pinned_layer_count();
+                let pageable = state.offloaded_layer_count() - pinned;
+                eprintln!(
+                    "moe_offload: {gpu_moe_layer_count} GPU layer(s), {} host-offloaded layer(s) \
+                     ({pinned} pinned, {pageable} pageable, {:.1} MiB host), staging {:.1} MiB",
+                    state.offloaded_layer_count(),
+                    state.host_total_bytes() as f64 / (1024.0 * 1024.0),
+                    state.staging.total_bytes() as f64 / (1024.0 * 1024.0),
+                );
+                Some(state)
+            } else {
+                None
+            };
+            (Some(backend), offload_state)
         } else {
-            None
+            (None, None)
         };
         let mut prefill_dequant_cache = HashMap::new();
         let marlin_dense = if marlin_dense_sms.is_some() {
@@ -8615,7 +8774,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 mtp_chain_graphs: HashMap::new(),
                 mtp_chain_eager_only: HashSet::new(),
                 graph_steps: BTreeMap::new(),
-                cuda_graph: options.cuda_graph,
+                cuda_graph: effective_cuda_graph,
                 hc_kernels: options.hc_kernels,
                 gdn_kernels: options.gdn_kernels,
                 gdn_decode_fast: options.gdn_decode_fast,
@@ -8722,6 +8881,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 moe_backend: options.moe_backend,
                 marlin,
                 marlin_fast,
+                moe_offload,
                 w8a16_backend: options.w8a16_backend,
                 marlin_dense,
                 prefill_dequant_cache,
@@ -8838,6 +8998,24 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// Executed layer indices, in order.
     pub fn layers(&self) -> &[u32] {
         &self.layers
+    }
+
+    /// Number of executed layers whose routed MoE experts are offloaded to host RAM.
+    pub fn moe_offloaded_layers(&self) -> usize {
+        self.moe_offload
+            .as_ref()
+            .map_or(0, moe_offload::MarlinOffloadState::offloaded_layer_count)
+    }
+
+    /// Whether whole-step CUDA graph capture is active on this executor.
+    pub fn cuda_graph_enabled(&self) -> bool {
+        self.cuda_graph
+    }
+
+    fn is_moe_offloaded(&self, layer: u32) -> bool {
+        self.moe_offload
+            .as_ref()
+            .is_some_and(|offload| offload.contains_layer(layer))
     }
 
     /// Per executed layer, in range order: whether it is a QSA layer.
@@ -19661,10 +19839,12 @@ impl<'ctx> Layer0Executor<'ctx> {
 
         // SmallGemm::Triton borrows `moe_splitk_partials` inside `gemm`, so skip the
         // concurrent stream fork in that mode to guarantee zero scratch aliasing.
+        // Offloaded MoE layers synchronize `self.stream` for router_ids DtoH readback and
+        // staging H2D copies, so skip the concurrent `moe_aux` stream fork on those layers.
         let overlap_aux = self
             .moe_aux
             .as_ref()
-            .filter(|_| self.small_gemm != SmallGemm::Triton);
+            .filter(|_| self.small_gemm != SmallGemm::Triton && !self.is_moe_offloaded(layer));
 
         if let Some(aux) = overlap_aux {
             self.stream.record_sync_event(&aux.fork_event)?;
@@ -19816,7 +19996,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .model
                 .marlin_max_m_blocks(MAX_STEP_TOKENS, 8)
                 .min(self.scratch.expert_block_ids.len()) as u32;
+            let skip_fused_align =
+                self.is_moe_offloaded(layer) && batch <= moe_offload::SPARSE_BATCH_THRESHOLD;
             if self.qwen_router_align_v2
+                && !skip_fused_align
                 && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)
                 && block_size == 8
                 && !self.scratch.diagnostics
@@ -19843,6 +20026,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
                 already_aligned = true;
             } else if self.qwen_router_align_v2_batch
+                && !skip_fused_align
                 // Empirical CMP 170HX cap: fused single-CTA m64_v2 wins 1.69x at M=16 and
                 // 1.17x at M=40, while M=64 regresses 0.88x vs unfused router+align8.
                 && (1..=48).contains(&batch)
@@ -19871,6 +20055,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
                 already_aligned = true;
             } else if self.qwen_fused_router_align
+                && !skip_fused_align
                 && batch <= router_cuda::FUSED_ROUTER_ALIGN8_MAX_TOKENS
                 && block_size == 8
                 && !self.scratch.diagnostics
@@ -20441,6 +20626,49 @@ impl<'ctx> Layer0Executor<'ctx> {
         input: &DeviceBuffer<'ctx, u16>,
         already_aligned: bool,
     ) -> Result<(), ExecutorError> {
+        let block_size = self.qwen_moe_block_size.select_for_batch(batch);
+        if let Some((offload, host_layer)) = self
+            .moe_offload
+            .as_ref()
+            .and_then(|o| o.layer(layer).map(|h| (o, h)))
+        {
+            if batch <= moe_offload::SPARSE_BATCH_THRESHOLD {
+                // Sparse Active-Expert Path: always rebuild compacted alignment (`0..u-1`)
+                // regardless of `already_aligned`, and H2D-copy only active experts.
+                offload.prepare_sparse_layer(
+                    &self.stream,
+                    host_layer,
+                    &self.scratch.router_ids,
+                    &self.scratch.sorted_expert_pairs,
+                    &self.scratch.expert_block_ids,
+                    &self.scratch.expert_block_count,
+                    batch as usize,
+                    self.model.top_k,
+                    self.model.experts,
+                    block_size as usize,
+                )?;
+            } else {
+                // Full-Layer Stream Path: stream all experts into reusable GPU staging
+                // and run normal GPU alignment if not already aligned.
+                offload.stream_full_layer(&self.stream, host_layer)?;
+                if !already_aligned {
+                    self.launch_marlin_align(marlin, batch, block_size)?;
+                }
+            }
+            return self.launch_marlin_gemms_with_weights(
+                marlin,
+                input,
+                &offload.staging.w13_weight,
+                &offload.staging.w13_scale,
+                &offload.staging.w13_global,
+                &offload.staging.w2_weight,
+                &offload.staging.w2_scale,
+                &offload.staging.w2_global,
+                batch,
+                block_size,
+            );
+        }
+
         // Pure Marlin replaced the package tensors in place; the hybrid
         // keeps the ModelOpt originals for its Triton M == 1 path and
         // stores the repacked copies under a `.marlin` suffix.
@@ -20450,124 +20678,160 @@ impl<'ctx> Layer0Executor<'ctx> {
             ""
         };
         let name = |tensor: &str| format!("layers.{layer}.mlp.experts.{tensor}{suffix}");
-        let block_size = self.qwen_moe_block_size.select_for_batch(batch);
+        if !already_aligned {
+            self.launch_marlin_align(marlin, batch, block_size)?;
+        }
+        self.launch_marlin_gemms_with_weights(
+            marlin,
+            input,
+            self.tensor(&name("w13_weight"))?,
+            self.tensor(&name("w13_weight_scale"))?,
+            self.tensor(&name("w13_weight_scale_2"))?,
+            self.tensor(&name("w2_weight"))?,
+            self.tensor(&name("w2_weight_scale"))?,
+            self.tensor(&name("w2_weight_scale_2"))?,
+            batch,
+            block_size,
+        )
+    }
+
+    fn launch_marlin_align(
+        &self,
+        marlin: &marlin::MarlinBackend<'ctx>,
+        batch: u32,
+        block_size: u32,
+    ) -> Result<(), ExecutorError> {
         let use_fast_align = batch as usize > 256
             || block_size > 8
             || (self.qwen_fast_moe_align && batch as usize > MAX_STEP_TOKENS)
             || (self.qwen_fast_moe_align_decode
                 && batch > router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS
                 && batch as usize <= MAX_STEP_TOKENS);
-        if !already_aligned {
-            if use_fast_align {
-                let max_padded = self
-                    .model
-                    .marlin_max_tokens_padded(self.max_flat_rows, block_size as usize)
-                    .min(self.scratch.sorted_expert_pairs.len());
-                let max_blocks = self
-                    .model
-                    .marlin_max_m_blocks(self.max_flat_rows, block_size as usize)
-                    .min(self.scratch.expert_block_ids.len());
-                let use_align32_fast3072 = block_size == 32
-                    && batch > 2048
-                    && batch <= 3072
-                    && self
-                        .router_cuda
-                        .as_ref()
-                        .is_some_and(router_cuda::RouterCudaBackend::has_fast_align32_3072);
-                let kname = if use_align32_fast3072 {
-                    router_cuda::ALIGN_FAST3072_32_KERNEL
-                } else {
-                    router_cuda::RouterCudaBackend::fast_align_kernel_name(block_size)?
-                };
-                self.timed(
-                    || kname.to_owned(),
-                    || {
-                        if let Some(rc) = &self.router_cuda {
-                            if use_align32_fast3072 {
-                                rc.launch_fast_align32_3072(
-                                    &self.stream,
-                                    &self.scratch.router_ids,
-                                    &self.scratch.sorted_expert_pairs,
-                                    &self.scratch.expert_block_ids,
-                                    &self.scratch.expert_block_count,
-                                    batch,
-                                    max_padded as u32,
-                                    max_blocks as u32,
-                                )
-                            } else {
-                                rc.launch_fast_align(
-                                    &self.stream,
-                                    block_size,
-                                    &self.scratch.router_ids,
-                                    &self.scratch.sorted_expert_pairs,
-                                    &self.scratch.expert_block_ids,
-                                    &self.scratch.expert_block_count,
-                                    batch,
-                                    max_padded as u32,
-                                    max_blocks as u32,
-                                )
-                            }
-                        } else {
-                            Err(ExecutorError::Manifest(format!(
-                                "batch={batch} block_size={block_size} requires `{kname}` in router_cuda"
-                            )))
-                        }
-                    },
-                )?;
-            } else if batch as usize > MAX_STEP_TOKENS {
-                let align_args = [
-                    self.scratch.router_ids.as_arg(),
-                    self.scratch.sorted_expert_pairs.as_arg(),
-                    self.scratch.expert_block_ids.as_arg(),
-                    self.scratch.expert_block_count.as_arg(),
-                    (batch as i32).into(),
-                    (marlin.max_tokens_padded() as i32).into(),
-                    (marlin.max_m_blocks() as i32).into(),
-                ];
-                self.timed(
-                    || marlin::ALIGN_CHUNK256_KERNEL.to_owned(),
-                    || {
-                        if marlin.has_align_chunk256() {
-                            marlin.launch_align_chunk256(&self.stream, &align_args)
-                        } else if let Some(rc) = &self.router_cuda {
-                            rc.launch_marlin_align_chunk256(&self.stream, &align_args)
-                        } else {
-                            Err(ExecutorError::Manifest(format!(
-                                "batch={batch} (> {MAX_STEP_TOKENS}) requires `{}` in marlin_moe or router_cuda",
-                                marlin::ALIGN_CHUNK256_KERNEL
-                            )))
-                        }
-                    },
-                )?;
+        if use_fast_align {
+            let max_padded = self
+                .model
+                .marlin_max_tokens_padded(self.max_flat_rows, block_size as usize)
+                .min(self.scratch.sorted_expert_pairs.len());
+            let max_blocks = self
+                .model
+                .marlin_max_m_blocks(self.max_flat_rows, block_size as usize)
+                .min(self.scratch.expert_block_ids.len());
+            let use_align32_fast3072 = block_size == 32
+                && batch > 2048
+                && batch <= 3072
+                && self
+                    .router_cuda
+                    .as_ref()
+                    .is_some_and(router_cuda::RouterCudaBackend::has_fast_align32_3072);
+            let kname = if use_align32_fast3072 {
+                router_cuda::ALIGN_FAST3072_32_KERNEL
             } else {
-                let max_padded_8 = self
-                    .model
-                    .marlin_max_tokens_padded(MAX_STEP_TOKENS, 8)
-                    .min(self.scratch.sorted_expert_pairs.len());
-                let max_blocks_8 = self
-                    .model
-                    .marlin_max_m_blocks(MAX_STEP_TOKENS, 8)
-                    .min(self.scratch.expert_block_ids.len());
-                self.timed(
-                    || self.moe_align.kernel().to_owned(),
-                    || {
-                        marlin.launch_align(
-                            &self.stream,
-                            self.moe_align,
-                            &[
-                                self.scratch.router_ids.as_arg(),
-                                self.scratch.sorted_expert_pairs.as_arg(),
-                                self.scratch.expert_block_ids.as_arg(),
-                                self.scratch.expert_block_count.as_arg(),
-                                (batch as i32).into(),
-                                (max_padded_8 as i32).into(),
-                                (max_blocks_8 as i32).into(),
-                            ],
-                        )
-                    },
-                )?;
-            }
+                router_cuda::RouterCudaBackend::fast_align_kernel_name(block_size)?
+            };
+            self.timed(
+                || kname.to_owned(),
+                || {
+                    if let Some(rc) = &self.router_cuda {
+                        if use_align32_fast3072 {
+                            rc.launch_fast_align32_3072(
+                                &self.stream,
+                                &self.scratch.router_ids,
+                                &self.scratch.sorted_expert_pairs,
+                                &self.scratch.expert_block_ids,
+                                &self.scratch.expert_block_count,
+                                batch,
+                                max_padded as u32,
+                                max_blocks as u32,
+                            )
+                        } else {
+                            rc.launch_fast_align(
+                                &self.stream,
+                                block_size,
+                                &self.scratch.router_ids,
+                                &self.scratch.sorted_expert_pairs,
+                                &self.scratch.expert_block_ids,
+                                &self.scratch.expert_block_count,
+                                batch,
+                                max_padded as u32,
+                                max_blocks as u32,
+                            )
+                        }
+                    } else {
+                        Err(ExecutorError::Manifest(format!(
+                            "batch={batch} block_size={block_size} requires `{kname}` in router_cuda"
+                        )))
+                    }
+                },
+            )
+        } else if batch as usize > MAX_STEP_TOKENS {
+            let align_args = [
+                self.scratch.router_ids.as_arg(),
+                self.scratch.sorted_expert_pairs.as_arg(),
+                self.scratch.expert_block_ids.as_arg(),
+                self.scratch.expert_block_count.as_arg(),
+                (batch as i32).into(),
+                (marlin.max_tokens_padded() as i32).into(),
+                (marlin.max_m_blocks() as i32).into(),
+            ];
+            self.timed(
+                || marlin::ALIGN_CHUNK256_KERNEL.to_owned(),
+                || {
+                    if marlin.has_align_chunk256() {
+                        marlin.launch_align_chunk256(&self.stream, &align_args)
+                    } else if let Some(rc) = &self.router_cuda {
+                        rc.launch_marlin_align_chunk256(&self.stream, &align_args)
+                    } else {
+                        Err(ExecutorError::Manifest(format!(
+                            "batch={batch} (> {MAX_STEP_TOKENS}) requires `{}` in marlin_moe or router_cuda",
+                            marlin::ALIGN_CHUNK256_KERNEL
+                        )))
+                    }
+                },
+            )
+        } else {
+            let max_padded_8 = self
+                .model
+                .marlin_max_tokens_padded(MAX_STEP_TOKENS, 8)
+                .min(self.scratch.sorted_expert_pairs.len());
+            let max_blocks_8 = self
+                .model
+                .marlin_max_m_blocks(MAX_STEP_TOKENS, 8)
+                .min(self.scratch.expert_block_ids.len());
+            self.timed(
+                || self.moe_align.kernel().to_owned(),
+                || {
+                    marlin.launch_align(
+                        &self.stream,
+                        self.moe_align,
+                        &[
+                            self.scratch.router_ids.as_arg(),
+                            self.scratch.sorted_expert_pairs.as_arg(),
+                            self.scratch.expert_block_ids.as_arg(),
+                            self.scratch.expert_block_count.as_arg(),
+                            (batch as i32).into(),
+                            (max_padded_8 as i32).into(),
+                            (max_blocks_8 as i32).into(),
+                        ],
+                    )
+                },
+            )
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_marlin_gemms_with_weights(
+        &self,
+        marlin: &marlin::MarlinBackend<'ctx>,
+        input: &DeviceBuffer<'ctx, u16>,
+        w13_weight: &TensorBuffer<'ctx>,
+        w13_scale: &TensorBuffer<'ctx>,
+        w13_global: &TensorBuffer<'ctx>,
+        w2_weight: &TensorBuffer<'ctx>,
+        w2_scale: &TensorBuffer<'ctx>,
+        w2_global: &TensorBuffer<'ctx>,
+        batch: u32,
+        block_size: u32,
+    ) -> Result<(), ExecutorError> {
         let top_k = self.model.top_k as u32;
         let moe_gate_up_n = self.model.moe_gate_up_n() as u32;
         let moe_inter = self.model.moe_intermediate as u32;
@@ -20576,10 +20840,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.launch_marlin_gemm(
                 marlin,
                 input,
-                self.tensor(&name("w13_weight"))?,
+                w13_weight,
                 &self.scratch.expert_act,
-                self.tensor(&name("w13_weight_scale"))?,
-                self.tensor(&name("w13_weight_scale_2"))?,
+                w13_scale,
+                w13_global,
                 &self.scratch.router_weights,
                 top_k,
                 0,
@@ -20598,10 +20862,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             self.launch_marlin_gemm(
                 marlin,
                 input,
-                self.tensor(&name("w13_weight"))?,
+                w13_weight,
                 gate_up,
-                self.tensor(&name("w13_weight_scale"))?,
-                self.tensor(&name("w13_weight_scale_2"))?,
+                w13_scale,
+                w13_global,
                 &self.scratch.router_weights,
                 top_k,
                 0,
@@ -20622,10 +20886,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.launch_marlin_gemm(
             marlin,
             &self.scratch.expert_act,
-            self.tensor(&name("w2_weight"))?,
+            w2_weight,
             &self.scratch.expert_partial,
-            self.tensor(&name("w2_weight_scale"))?,
-            self.tensor(&name("w2_weight_scale_2"))?,
+            w2_scale,
+            w2_global,
             &self.scratch.router_weights,
             1,
             1,
@@ -25213,6 +25477,179 @@ fn upload_tensor<'ctx>(
         )),
     }
     Ok((staged, uploaded))
+}
+
+/// Uploads one raw tensor to GPU, trying pinned staging first and falling back to a pageable
+/// host slice upload if `cuMemAllocHost` fails (e.g., tight `ulimit -l`).
+fn upload_tensor_allow_pageable<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    name: &str,
+    dtype: DType,
+    bytes: &[u8],
+    tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+) -> Result<(Duration, Duration), ExecutorError> {
+    match upload_tensor(ctx, stream, name, dtype, bytes, tensors) {
+        Ok(times) => Ok(times),
+        Err(ExecutorError::Cuda(CudaError::Driver { .. })) => {
+            let elements = bytes.len() / dtype.byte_width() as usize;
+            let mut staged = Duration::ZERO;
+            let mut uploaded = Duration::ZERO;
+            macro_rules! upload_pageable {
+                ($type:ty, $variant:ident, $convert:expr) => {{
+                    let started = Instant::now();
+                    let host: Vec<$type> = bytes
+                        .chunks_exact(std::mem::size_of::<$type>())
+                        .map($convert)
+                        .collect();
+                    staged += started.elapsed();
+                    let started = Instant::now();
+                    let device = ctx.allocate::<$type>(elements)?;
+                    stream.copy_from_host_slice_at_async(&host, &device, 0)?;
+                    stream.synchronize()?;
+                    tensors.insert(name.to_owned(), TensorBuffer::$variant(device));
+                    uploaded += started.elapsed();
+                }};
+            }
+            match dtype {
+                DType::U8 | DType::Fp8E4m3 => {
+                    let started = Instant::now();
+                    let device = ctx.allocate::<u8>(elements)?;
+                    stream.copy_from_host_slice_at_async(bytes, &device, 0)?;
+                    stream.synchronize()?;
+                    tensors.insert(name.to_owned(), TensorBuffer::U8(device));
+                    uploaded += started.elapsed();
+                }
+                DType::I8 => upload_pageable!(i8, I8, |s: &[u8]| s[0] as i8),
+                DType::I32 => {
+                    upload_pageable!(i32, I32, |s: &[u8]| i32::from_le_bytes(s.try_into().unwrap()))
+                }
+                DType::I64 => {
+                    upload_pageable!(i64, I64, |s: &[u8]| i64::from_le_bytes(s.try_into().unwrap()))
+                }
+                DType::Bf16 | DType::F16 => upload_pageable!(u16, Bf16, |s: &[u8]| {
+                    u16::from_le_bytes(s.try_into().unwrap())
+                }),
+                DType::F32 => upload_pageable!(f32, F32, |s: &[u8]| {
+                    f32::from_bits(u32::from_le_bytes(s.try_into().unwrap()))
+                }),
+            }
+            Ok((staged, uploaded))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Loads and SHA-256-verifies one offloaded layer's 6 raw routed NVFP4 expert tensors into
+/// `tmp_tensors` so `MarlinBackend::preprocess_layer` can repack them one layer at a time
+/// without ever holding all layers' raw weights in VRAM simultaneously.
+#[allow(clippy::too_many_arguments)]
+fn load_offloaded_layer_raw_tensors<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    package: &ValidatedPackage<'_>,
+    host_tensors: Option<&HostTensors>,
+    layer: u32,
+    mut offload_uploader: Option<&mut DeviceGroupUploader<'ctx>>,
+    tmp_tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+    timing: &mut LoadTiming,
+) -> Result<(), ExecutorError> {
+    let mut pending = Vec::new();
+    let mut pending_bytes = 0usize;
+    for suffix in moe_offload::EXPERT_TENSOR_SUFFIXES {
+        let name = format!("layers.{layer}.mlp.experts.{suffix}");
+        if let Some((descriptor, ranges)) = host_tensors.and_then(|host| host.device(&name)) {
+            let range_bytes: usize = ranges.iter().map(|r| r.byte_length).sum();
+            let zero_tail = usize::try_from(descriptor.zero_tail_bytes).map_err(|_| {
+                ExecutorError::InvalidPackage(format!(
+                    "device zero tail byte length overflow for {name}"
+                ))
+            })?;
+            let byte_length = range_bytes.checked_add(zero_tail).ok_or_else(|| {
+                ExecutorError::InvalidPackage(format!(
+                    "device tensor byte length overflow for {name}"
+                ))
+            })?;
+            if let Some(uploader) = offload_uploader.as_deref_mut()
+                && byte_length <= uploader.staging_capacity()
+            {
+                if !pending.is_empty() && pending_bytes + byte_length > uploader.staging_capacity()
+                {
+                    let (staged, hashed, uploaded) = uploader.enqueue_group(
+                        ctx,
+                        stream,
+                        std::mem::take(&mut pending),
+                        tmp_tensors,
+                    )?;
+                    timing.pinned_staging_seconds += staged.as_secs_f64();
+                    timing.device_range_hash_seconds += hashed.as_secs_f64();
+                    timing.h2d_upload_seconds += uploaded.as_secs_f64();
+                    pending_bytes = 0;
+                }
+                pending.push((descriptor.clone(), ranges));
+                pending_bytes += byte_length;
+            } else {
+                // Pageable verified fallback when pinned staging is unavailable or smaller.
+                if ranges.len() != descriptor.ranges.len() {
+                    return Err(ExecutorError::InvalidPackage(format!(
+                        "device range count mismatch for {name}"
+                    )));
+                }
+                let mut raw = vec![0u8; byte_length];
+                let mut offset = 0usize;
+                let read_started = Instant::now();
+                for (source, expected) in ranges.iter().zip(&descriptor.ranges) {
+                    let end = offset + source.byte_length;
+                    source
+                        .file
+                        .read_exact_at(&mut raw[offset..end], source.offset)
+                        .map_err(|io_err| ExecutorError::Io {
+                            path: source.path.to_owned(),
+                            source: io_err,
+                        })?;
+                    let hash_started = Instant::now();
+                    if crate::execution_package::sha256(&raw[offset..end]) != expected.sha256 {
+                        return Err(ExecutorError::Package(PackageError::HashMismatch(name)));
+                    }
+                    timing.device_range_hash_seconds += hash_started.elapsed().as_secs_f64();
+                    offset = end;
+                }
+                timing.pinned_staging_seconds += read_started.elapsed().as_secs_f64();
+                let (staged, uploaded) = upload_tensor_allow_pageable(
+                    ctx,
+                    stream,
+                    &name,
+                    descriptor.dtype,
+                    &raw,
+                    tmp_tensors,
+                )?;
+                timing.pinned_staging_seconds += staged.as_secs_f64();
+                timing.h2d_upload_seconds += uploaded.as_secs_f64();
+            }
+            continue;
+        }
+        // Inline tensor in `ValidatedPackage` (already SHA-256 verified during validation or
+        // `SinglePass::verify_remaining_and_finalize`) or verified host tensor.
+        let (dtype, _, _, bytes) = package
+            .tensor_with_host(&name, host_tensors)
+            .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
+        let (staged, uploaded) =
+            upload_tensor_allow_pageable(ctx, stream, &name, dtype, &bytes, tmp_tensors)?;
+        timing.pinned_staging_seconds += staged.as_secs_f64();
+        timing.h2d_upload_seconds += uploaded.as_secs_f64();
+    }
+    if let Some(uploader) = offload_uploader {
+        if !pending.is_empty() {
+            let (staged, hashed, uploaded) =
+                uploader.enqueue_group(ctx, stream, pending, tmp_tensors)?;
+            timing.pinned_staging_seconds += staged.as_secs_f64();
+            timing.device_range_hash_seconds += hashed.as_secs_f64();
+            timing.h2d_upload_seconds += uploaded.as_secs_f64();
+        }
+        let drain_wait = uploader.finish(stream)?;
+        timing.h2d_upload_seconds += drain_wait.as_secs_f64();
+    }
+    Ok(())
 }
 
 fn split_parallel_load_wall(

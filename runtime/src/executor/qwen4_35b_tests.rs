@@ -1495,3 +1495,405 @@ dump("topk_cuda", topk_cuda.manifest_for_digest(sha, arch="qwen4_35b"))
     topk_cuda::TopkCudaBackend::load_with_spec(&ctx, &dir.0.join("topk_cuda"), q4)
         .expect("topk_cuda Python manifest must pass Rust Q4 ABI");
 }
+
+fn mock_marlin_pack_q4(dual_w13_global_scale: bool) -> TempDir {
+    let dir = TempDir::new("marlin_moe_q4");
+    let gemm_arguments = json!([
+        {"name":"A","type":"*bf16"}, {"name":"B","type":"*u8"},
+        {"name":"C","type":"*bf16"}, {"name":"C_tmp","type":"*fp32"},
+        {"name":"b_bias","type":"*bf16"}, {"name":"a_scales","type":"*fp32"},
+        {"name":"scales","type":"*u8"}, {"name":"global_scale","type":"*fp32"},
+        {"name":"zp","type":"*u8"}, {"name":"sorted_token_ids","type":"*i32"},
+        {"name":"expert_ids","type":"*i32"}, {"name":"num_tokens_past_padded","type":"*i32"},
+        {"name":"topk_weights","type":"*fp32"}, {"name":"top_k","type":"i32"},
+        {"name":"mul_topk_weights","type":"i32"}, {"name":"prob_m","type":"i32"},
+        {"name":"prob_n","type":"i32"}, {"name":"prob_k","type":"i32"},
+        {"name":"locks","type":"*i32"}, {"name":"has_bias","type":"i32"},
+        {"name":"use_atomic_add","type":"i32"}, {"name":"use_fp32_reduce","type":"i32"}
+    ]);
+    let mut entries = Vec::new();
+    let marlin_digest = digest_hex(sha256(b"marlin q4 mock cubin").as_bytes());
+    for (name, k, n, threads, shared) in [
+        ("marlin_nvfp4_m8_k128_n128_t256", 128, 128, 256, 57_600),
+        ("marlin_nvfp4_m8_k64_n128_t128", 64, 128, 128, 28_928),
+        ("marlin_nvfp4_m8_k128_n64_t128", 128, 64, 128, 37_120),
+    ] {
+        let mut constexprs = json!({
+            "MOE_BLOCK_SIZE": 8, "THREAD_K": k, "THREAD_N": n,
+            "THREADS": threads, "STAGES": 4, "GROUP_BLOCKS": 1
+        });
+        if dual_w13_global_scale {
+            constexprs["dual_w13_global_scale"] = json!(1);
+        }
+        entries.push(json!({
+            "name": name, "entry_symbol": name, "arguments": gemm_arguments.clone(),
+            "hidden_arguments": [], "constexprs": constexprs,
+            "num_warps": threads / 32, "num_stages": 4,
+            "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
+            "cubin": "marlin_moe.cubin", "sha256": marlin_digest.clone()
+        }));
+    }
+    let repack_digest = digest_hex(sha256(b"repack q4 mock cubin").as_bytes());
+    for (name, arguments, warps, shared, constexprs) in [
+        (
+            "marlin_repack_nvfp4",
+            json!([
+                {"name":"input","type":"*u8"}, {"name":"output","type":"*u8"},
+                {"name":"size_k","type":"i32"}, {"name":"size_n","type":"i32"},
+                {"name":"input_expert_stride","type":"i32"},
+                {"name":"output_expert_stride","type":"i32"}
+            ]),
+            8,
+            4096,
+            json!({}),
+        ),
+        (
+            "marlin_zero_i32",
+            json!([{"name":"values","type":"*i32"}, {"name":"count","type":"i32"}]),
+            4,
+            0,
+            json!({}),
+        ),
+        (
+            "marlin_nvfp4_scale_reduce",
+            json!([
+                {"name":"scales","type":"*u8"}, {"name":"max_scaled","type":"*u32"},
+                {"name":"count","type":"i32"}
+            ]),
+            4,
+            0,
+            json!({}),
+        ),
+        (
+            "marlin_nvfp4_process_scales",
+            json!([
+                {"name":"input","type":"*u8"}, {"name":"output","type":"*u8"},
+                {"name":"max_scaled","type":"*u32"}, {"name":"groups","type":"i32"},
+                {"name":"size_n","type":"i32"}
+            ]),
+            4,
+            0,
+            json!({}),
+        ),
+        (
+            "marlin_nvfp4_process_global_scales",
+            json!([
+                {"name":"input","type":"*fp32"}, {"name":"output","type":"*fp32"},
+                {"name":"max_scaled","type":"*u32"}, {"name":"experts","type":"i32"},
+                {"name":"input_stride","type":"i32"}
+            ]),
+            4,
+            0,
+            if dual_w13_global_scale {
+                json!({"dual_w13_global_scale": 1})
+            } else {
+                json!({})
+            },
+        ),
+        (
+            "marlin_moe_align8",
+            json!([
+                {"name":"topk_ids","type":"*i32"}, {"name":"sorted_token_ids","type":"*i32"},
+                {"name":"expert_ids","type":"*i32"}, {"name":"total_tokens_post_pad","type":"*i32"},
+                {"name":"tokens","type":"i32"}, {"name":"max_num_tokens_padded","type":"*i32"},
+                {"name":"max_num_m_blocks","type":"i32"}
+            ]),
+            8,
+            0,
+            json!({"EXPERTS": 256, "TOPK": 8}),
+        ),
+    ] {
+        // Fix max_num_tokens_padded type on align8:
+        let mut args_val = arguments;
+        if name == "marlin_moe_align8" {
+            args_val[5]["type"] = json!("i32");
+        }
+        entries.push(json!({
+            "name": name, "entry_symbol": name, "arguments": args_val,
+            "hidden_arguments": [], "constexprs": constexprs, "num_warps": warps,
+            "num_stages": 4, "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
+            "cubin": "repack.cubin", "sha256": repack_digest.clone()
+        }));
+    }
+    std::fs::write(dir.0.join("marlin_moe.cubin"), b"marlin q4 mock cubin").unwrap();
+    std::fs::write(dir.0.join("repack.cubin"), b"repack q4 mock cubin").unwrap();
+    let manifest = json!({
+        "format": "sm80-cuda-kernels/v1",
+        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
+        "kernels": entries
+    });
+    std::fs::write(
+        dir.0.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+fn synthetic_qwen4_two_layer_marlin_package() -> Vec<u8> {
+    let spec = QwenModelSpec::QWEN4_35B_A3B;
+    let layer_specs = tensor_specs_for(spec);
+    let mut tensors: Vec<(String, DType, Vec<u64>, Layout, Vec<u8>)> = Vec::new();
+    for layer in 0..2u32 {
+        for ts in &layer_specs {
+            let (shape, payload) = match ts.name {
+                "mlp.experts.w13_weight" => (
+                    vec![spec.experts as u64, 16],
+                    vec![0x11u8; spec.experts * 16],
+                ),
+                "mlp.experts.w13_weight_scale" => (
+                    vec![spec.experts as u64, 8],
+                    vec![0x22u8; spec.experts * 8],
+                ),
+                "mlp.experts.w13_weight_scale_2" => (
+                    vec![spec.experts as u64, 2],
+                    vec![0u8; spec.experts * 2 * 4],
+                ),
+                "mlp.experts.w2_weight" => (
+                    vec![spec.experts as u64, 12],
+                    vec![0x33u8; spec.experts * 12],
+                ),
+                "mlp.experts.w2_weight_scale" => (
+                    vec![spec.experts as u64, 6],
+                    vec![0x44u8; spec.experts * 6],
+                ),
+                "mlp.experts.w2_weight_scale_2" => (
+                    vec![spec.experts as u64],
+                    vec![0u8; spec.experts * 4],
+                ),
+                _ => {
+                    let width = ts.dtype.byte_width() as usize;
+                    (vec![1], vec![0u8; width])
+                }
+            };
+            tensors.push((
+                format!("layers.{layer}.{}", ts.name),
+                ts.dtype,
+                shape,
+                ts.layout,
+                payload,
+            ));
+        }
+    }
+    let extra = vec!["shape gdn_decode 0-1 1 16 4".to_owned()];
+    build_model_package("qwen4_moe", spec, false, false, &tensors, &extra)
+}
+
+#[test]
+fn moe_offload_rejects_triton_and_marlin_hybrid_backends() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let kernels = mock_layer_kernel_pack_q4();
+    let marlin_dir = mock_marlin_pack_q4(true);
+    let pkg = synthetic_qwen4_two_layer_marlin_package();
+
+    for bad_backend in [MoeBackend::Triton, MoeBackend::MarlinHybrid] {
+        let opts = ExecutorOptions {
+            moe_backend: bad_backend,
+            moe_gpu_layers: Some(1),
+            marlin_kernels: Some(marlin_dir.0.clone()),
+            ..ExecutorOptions::default()
+        };
+        let err = Layer0Executor::load_timed_impl(
+            &ctx,
+            ExecutionPackage::parse(&pkg).unwrap(),
+            &kernels.0,
+            false,
+            &opts,
+        )
+        .err()
+        .expect("non-Marlin backend with moe_gpu_layers must be rejected");
+        assert!(
+            err.to_string().contains("--moe-gpu-layers requires --moe-backend marlin"),
+            "unexpected error for {bad_backend:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn moe_offload_gpu_layers_0_and_1_skip_bulk_upload_and_run_sparse_and_full_stream() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let kernels = mock_layer_kernel_pack_q4();
+    let marlin_dir = mock_marlin_pack_q4(true);
+    let marlin_fast_dir = TempDir::new("marlin_fast_q4");
+    marlin_fast::write_mock_qwen_swiglu_pack(&marlin_fast_dir.0);
+    let pkg = synthetic_qwen4_two_layer_marlin_package();
+
+    // 1. `--moe-gpu-layers 1` with MarlinFast + FusedSwiGLU + SinglePass + requested CudaGraph:
+    //    layer 0 stays GPU-resident, layer 1 is offloaded, and whole-step CUDA graph auto-disables.
+    let opts_g1 = ExecutorOptions {
+        pipeline_payload: true,
+        moe_backend: MoeBackend::Marlin,
+        moe_gpu_layers: Some(1),
+        marlin_kernels: Some(marlin_dir.0.clone()),
+        marlin_moe_fast: true,
+        marlin_moe_fast_kernels: Some(marlin_fast_dir.0.clone()),
+        qwen_moe_fused_swiglu: true,
+        gdn_kernels: GdnKernels::ChunkPrefill,
+        cuda_graph: true,
+        fast_startup_single_pass: true,
+        slots: Some(2),
+        ..ExecutorOptions::default()
+    };
+    let (mut exec_g1, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&pkg).unwrap(),
+        &kernels.0,
+        false,
+        &opts_g1,
+    )
+    .unwrap();
+    assert_eq!(exec_g1.moe_offloaded_layers(), 1);
+    assert!(
+        !exec_g1.cuda_graph_enabled(),
+        "whole-step CUDA graph capture must auto-disable when layers are offloaded"
+    );
+    for suffix in moe_offload::EXPERT_TENSOR_SUFFIXES {
+        assert!(
+            exec_g1
+                .tensors
+                .contains_key(&format!("layers.0.mlp.experts.{suffix}")),
+            "layer 0 GPU-resident tensor {suffix} must remain in GPU tensors"
+        );
+        assert!(
+            !exec_g1
+                .tensors
+                .contains_key(&format!("layers.1.mlp.experts.{suffix}")),
+            "layer 1 offloaded tensor {suffix} must NOT be retained in GPU tensors"
+        );
+    }
+
+    // Run sparse decode (M=1 and M=5) and full-layer prefill (M=64) cleanly.
+    let req = exec_g1.acquire().unwrap();
+    let hidden_dim = QwenModelSpec::QWEN4_35B_A3B.hc_width();
+
+    for batch in [1usize, 5, 64] {
+        mock::clear_launches();
+        mock::clear_uploads();
+        let req_item = DecodeRequest {
+            request: req,
+            tokens_bf16: vec![0u16; batch * hidden_dim],
+            token_ids: (0..batch as i64).collect(),
+            entry_pending: None,
+            layer_inputs: Vec::new(),
+            mtp_glue: None,
+            device_inputs: false,
+        };
+        if batch <= MAX_TOKENS {
+            exec_g1.step(&[req_item]).unwrap();
+        } else {
+            exec_g1.step_generation_prefill_timed(&[req_item]).unwrap();
+        }
+        exec_g1.commit(req, batch - 1).unwrap();
+        let launches = mock::launches();
+        // Both GPU-resident layer 0 and offloaded layer 1 must dispatch Marlin GEMMs.
+        let marlin_gemm_launches = launches
+            .iter()
+            .filter(|l| l.name.contains("marlin_nvfp4_fast_"))
+            .count();
+        assert_eq!(
+            marlin_gemm_launches, 4,
+            "batch={batch}: expected 2 layers * 2 Marlin GEMMs (w13_swiglu + w2)"
+        );
+        let align_launches = launches
+            .iter()
+            .filter(|l| l.name == "marlin_moe_align8")
+            .count();
+        if batch <= moe_offload::SPARSE_BATCH_THRESHOLD as usize {
+            // Layer 0 uses GPU align8; layer 1 uses CPU sparse alignment (no GPU align8).
+            assert_eq!(
+                align_launches, 1,
+                "batch={batch}: sparse offloaded layer 1 should skip GPU align8"
+            );
+        } else {
+            // Both layer 0 and full-stream layer 1 use GPU align8.
+            assert_eq!(
+                align_launches, 2,
+                "batch={batch}: full-layer stream should run GPU align8 on both layers"
+            );
+        }
+    }
+    exec_g1.release(req).unwrap();
+
+    // 2. `--moe-gpu-layers 0`: all layers offloaded, zero routed experts retained in GPU tensors.
+    let opts_g0 = ExecutorOptions {
+        pipeline_payload: true,
+        moe_backend: MoeBackend::Marlin,
+        moe_gpu_layers: Some(0),
+        marlin_kernels: Some(marlin_dir.0.clone()),
+        gdn_kernels: GdnKernels::ChunkPrefill,
+        slots: Some(2),
+        ..ExecutorOptions::default()
+    };
+    let (mut exec_g0, _) = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&pkg).unwrap(),
+        &kernels.0,
+        false,
+        &opts_g0,
+    )
+    .unwrap();
+    assert_eq!(exec_g0.moe_offloaded_layers(), 2);
+    for layer in 0..2u32 {
+        for suffix in moe_offload::EXPERT_TENSOR_SUFFIXES {
+            assert!(
+                !exec_g0
+                    .tensors
+                    .contains_key(&format!("layers.{layer}.mlp.experts.{suffix}")),
+                "layer {layer} offloaded tensor {suffix} must NOT be retained in GPU tensors"
+            );
+        }
+    }
+    let req0 = exec_g0.acquire().unwrap();
+    for batch in [1usize, 64] {
+        mock::clear_launches();
+        let req_item = DecodeRequest {
+            request: req0,
+            tokens_bf16: vec![0u16; batch * hidden_dim],
+            token_ids: (0..batch as i64).collect(),
+            entry_pending: None,
+            layer_inputs: Vec::new(),
+            mtp_glue: None,
+            device_inputs: false,
+        };
+        if batch <= MAX_TOKENS {
+            exec_g0.step(&[req_item]).unwrap();
+        } else {
+            exec_g0.step_generation_prefill_timed(&[req_item]).unwrap();
+        }
+        exec_g0.commit(req0, batch - 1).unwrap();
+        let align_launches = mock::launches()
+            .iter()
+            .filter(|l| l.name == "marlin_moe_align8")
+            .count();
+        assert_eq!(
+            align_launches,
+            if batch <= moe_offload::SPARSE_BATCH_THRESHOLD as usize {
+                0
+            } else {
+                2
+            }
+        );
+    }
+    exec_g0.release(req0).unwrap();
+
+    // 3. SinglePass still detects SHA-256 corruption in a skipped offloaded inline expert tensor.
+    let mut corrupt = pkg.clone();
+    // Flip a byte inside the inline tensor payload near the end of the package (layer 1 experts).
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0xff;
+    let corrupt_err = Layer0Executor::load_timed_impl(
+        &ctx,
+        ExecutionPackage::parse(&corrupt).unwrap(),
+        &kernels.0,
+        false,
+        &opts_g1,
+    )
+    .err()
+    .expect("SinglePass must reject corrupted offloaded inline expert tensor");
+    assert!(
+        matches!(corrupt_err, ExecutorError::Package(PackageError::HashMismatch(_))),
+        "expected HashMismatch, got {corrupt_err:?}"
+    );
+}

@@ -263,6 +263,7 @@ pub const ENGINE_USAGE: &str = "\
  --slots S                    request slots per executor, 1..=16 (default 16); the per-slot device pools scale with S and with --max-context, so fewer slots fit a larger context (docs/slots.md)\n\
  --moe-align legacy|warp  stable Marlin alignment (default legacy)\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
+ --moe-gpu-layers N           keep routed MoE experts for layers 0..N on GPU and offload layers N..num_layers to host RAM (requires --moe-backend marlin; 100% bit-exact)\n\
  --marlin-moe-fast            Unit P11 opt-in SM80 Marlin NVFP4 MoE fast kernel set (zero extra VRAM; default off)\n\
  --marlin-moe-fast-kernels DIR  build_kernels.py --set marlin_moe_fast output (defaults to sibling marlin_moe_fast)\n\
  --marlin-moe-fast-config NAME  optional variant override for --marlin-moe-fast (auto or fast kernel symbol name)\n\
@@ -579,6 +580,7 @@ impl EngineConfig {
             | "--w8a16-tuning"
             | "--moe-tuning"
             | "--moe-backend"
+            | "--moe-gpu-layers"
             | "--moe-align"
             | "--marlin-kernels"
             | "--marlin-moe-fast-kernels"
@@ -842,6 +844,11 @@ impl EngineConfig {
                     }
                 }
             }
+            "--moe-gpu-layers" => {
+                self.options.moe_gpu_layers = Some(value.parse::<usize>().map_err(|_| {
+                    "--moe-gpu-layers must be a nonnegative integer".to_owned()
+                })?);
+            }
             "--moe-align" => self.options.moe_align = MoeAlign::parse(&value)?,
             "--marlin-kernels" => self.options.marlin_kernels = Some(PathBuf::from(value)),
             "--marlin-moe-fast-kernels" => {
@@ -1091,6 +1098,14 @@ impl EngineConfig {
         {
             return Err(
                 "--cublaslt-tuning requires --gemm cublas (cannot combine with --gemm triton)"
+                    .to_owned(),
+            );
+        }
+        if self.options.moe_gpu_layers.is_some()
+            && !matches!(self.options.moe_backend, MoeBackend::Marlin)
+        {
+            return Err(
+                "--moe-gpu-layers requires --moe-backend marlin (incompatible with triton and marlin-hybrid)"
                     .to_owned(),
             );
         }
@@ -2323,6 +2338,7 @@ fn mtp_drafter_options(
     ExecutorOptions {
         mtp_head: true,
         external_lm_head: true,
+        moe_gpu_layers: None,
         int4_projections: Vec::new(),
         int4_projections_replace: false,
         draft_vocab,
