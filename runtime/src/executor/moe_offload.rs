@@ -670,6 +670,92 @@ impl LayerLruState {
         Ok(())
     }
 
+    /// Overflow resolution when `active_experts.len() > self.capacity()`:
+    /// - Pins every currently resident active expert to `self.clock` (`self.hits += 1`) and
+    ///   emits `(Some(cache_slot), orig_expert, None)` so the caller can copy it D2D from
+    ///   `layer_cache` into `staging` (avoiding PCIe H2D).
+    /// - Records each miss (`self.misses += 1`) as `(None, orig_expert, promote_slot)`.
+    ///   Up to `capacity - num_hits` misses are assigned LRU victim slots whose
+    ///   `slot_last_used < self.clock` so the caller can D2D-promote them from `staging`
+    ///   into `layer_cache` after all hit D2D reads and miss H2D writes complete in FIFO
+    ///   stream order.
+    /// - Preserves exact `active_experts` order (`local_idx` = position in `out`).
+    pub fn resolve_overflow_into(
+        &mut self,
+        active_experts: &[i32],
+        out: &mut Vec<(Option<u16>, i32, Option<u16>)>,
+    ) -> Result<(), ExecutorError> {
+        out.clear();
+        if active_experts.is_empty() {
+            return Ok(());
+        }
+        let num_experts = self.expert_to_slot.len();
+        for &orig in active_experts {
+            if orig < 0 || (orig as usize) >= num_experts {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "routed expert id {orig} outside 0..{num_experts}"
+                )));
+            }
+        }
+
+        self.clock += 1;
+
+        // Pass 1 (hits first): pin all currently resident active experts to `self.clock`
+        // so Pass 2 can never select an active hit slot as a promotion victim.
+        for &orig in active_experts {
+            let orig_usize = orig as usize;
+            if let Some(slot) = self.expert_to_slot[orig_usize] {
+                let slot_usize = slot as usize;
+                if self.slot_last_used[slot_usize] < self.clock {
+                    self.slot_last_used[slot_usize] = self.clock;
+                    self.hits += 1;
+                }
+                out.push((Some(slot), orig, None));
+            } else {
+                self.misses += 1;
+                out.push((None, orig, None));
+            }
+        }
+
+        // Pass 2 (optional promotion of misses into unpinned LRU victim slots):
+        for entry in out.iter_mut() {
+            if entry.0.is_some() {
+                continue;
+            }
+            let orig_usize = entry.1 as usize;
+            if self.expert_to_slot[orig_usize].is_some() {
+                continue;
+            }
+            let victim_slot = if let Some(empty) =
+                self.slot_to_expert.iter().position(Option::is_none)
+            {
+                Some(empty)
+            } else {
+                let mut best_slot: Option<usize> = None;
+                let mut best_tick = u64::MAX;
+                for (s, &last_used) in self.slot_last_used.iter().enumerate() {
+                    if last_used < self.clock && last_used < best_tick {
+                        best_tick = last_used;
+                        best_slot = Some(s);
+                    }
+                }
+                best_slot
+            };
+            let Some(victim_slot) = victim_slot else {
+                break;
+            };
+            if let Some(old_expert) = self.slot_to_expert[victim_slot] {
+                self.expert_to_slot[old_expert as usize] = None;
+            }
+            let slot_u16 = victim_slot as u16;
+            self.expert_to_slot[orig_usize] = Some(slot_u16);
+            self.slot_to_expert[victim_slot] = Some(orig_usize as u16);
+            self.slot_last_used[victim_slot] = self.clock;
+            entry.2 = Some(slot_u16);
+        }
+        Ok(())
+    }
+
     /// Allocating convenience wrapper around [`Self::resolve_step_into`].
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn resolve_step(
@@ -980,6 +1066,59 @@ fn upload_expert_to_slot<'ctx>(
     Ok(())
 }
 
+fn copy_expert_slot_d2d<'ctx>(
+    stream: &Stream<'ctx>,
+    host_layer: &HostMarlinLayer<'ctx>,
+    src: &MarlinOffloadStaging<'ctx>,
+    src_slot: usize,
+    dst: &MarlinOffloadStaging<'ctx>,
+    dst_slot: usize,
+) -> Result<(), CudaError> {
+    stream.copy_device_range(
+        src.w13_weight_buf(),
+        src_slot * host_layer.w13_weight_expert_elems,
+        dst.w13_weight_buf(),
+        dst_slot * host_layer.w13_weight_expert_elems,
+        host_layer.w13_weight_expert_elems,
+    )?;
+    stream.copy_device_range(
+        src.w13_scale_buf(),
+        src_slot * host_layer.w13_scale_expert_elems,
+        dst.w13_scale_buf(),
+        dst_slot * host_layer.w13_scale_expert_elems,
+        host_layer.w13_scale_expert_elems,
+    )?;
+    stream.copy_device_range(
+        src.w13_global_buf(),
+        src_slot * host_layer.w13_global_expert_elems,
+        dst.w13_global_buf(),
+        dst_slot * host_layer.w13_global_expert_elems,
+        host_layer.w13_global_expert_elems,
+    )?;
+    stream.copy_device_range(
+        src.w2_weight_buf(),
+        src_slot * host_layer.w2_weight_expert_elems,
+        dst.w2_weight_buf(),
+        dst_slot * host_layer.w2_weight_expert_elems,
+        host_layer.w2_weight_expert_elems,
+    )?;
+    stream.copy_device_range(
+        src.w2_scale_buf(),
+        src_slot * host_layer.w2_scale_expert_elems,
+        dst.w2_scale_buf(),
+        dst_slot * host_layer.w2_scale_expert_elems,
+        host_layer.w2_scale_expert_elems,
+    )?;
+    stream.copy_device_range(
+        src.w2_global_buf(),
+        src_slot * host_layer.w2_global_expert_elems,
+        dst.w2_global_buf(),
+        dst_slot * host_layer.w2_global_expert_elems,
+        host_layer.w2_global_expert_elems,
+    )?;
+    Ok(())
+}
+
 /// Output of [`MarlinOffloadState::prepare_layer_for_step`] telling `launch_marlin_experts`
 /// which GPU weight buffers to read and whether alignment was already uploaded from CPU.
 pub struct PreparedOffloadLayer<'a, 'ctx> {
@@ -997,6 +1136,7 @@ struct OffloadHostScratch<'ctx> {
     cursors: Vec<usize>,
     slot_of_expert: Vec<i32>,
     resolved_slots: Vec<(u16, i32, bool)>,
+    overflow_slots: Vec<(Option<u16>, i32, Option<u16>)>,
     layer_lrus: HashMap<u32, LayerLruState>,
 }
 
@@ -1069,6 +1209,7 @@ impl<'ctx> MarlinOffloadState<'ctx> {
             cursors: vec![0usize; model.experts],
             slot_of_expert: vec![-1i32; model.experts],
             resolved_slots: Vec::with_capacity(expert_cache_slots.unwrap_or(0)),
+            overflow_slots: Vec::with_capacity(max_active),
             layer_lrus,
         };
         Ok(Self {
@@ -1172,6 +1313,7 @@ impl<'ctx> MarlinOffloadState<'ctx> {
             cursors,
             slot_of_expert,
             resolved_slots,
+            overflow_slots,
             layer_lrus,
         } = &mut *scratch;
 
@@ -1187,14 +1329,17 @@ impl<'ctx> MarlinOffloadState<'ctx> {
         let router_slice = &router_ids.as_slice()?[..pairs];
         collect_active_experts(router_slice, num_experts, counts, active_experts)?;
 
-        // Step 3: Choose cached LRU path (when enabled and active_experts <= C) or fallback
-        // to uncached sparse compaction on `self.staging`.
-        let use_cache = self
-            .expert_caches
-            .get(&layer)
-            .filter(|cache| active_experts.len() <= cache.capacity);
+        // Step 3: Choose:
+        // (a) Direct zero-D2D cached LRU path when `active_experts.len() <= cache.capacity`.
+        // (b) Hybrid D2D-hit + H2D-miss + D2D-promote overflow staging when a cache is present
+        //     but `active_experts.len() > cache.capacity` (serves all cache hits at GDDR6X
+        //     D2D speed instead of re-streaming them over PCIe).
+        // (c) Uncached sparse compaction on `self.staging` when no cache is configured.
+        let layer_cache = self.expert_caches.get(&layer);
+        let direct_cache = layer_cache.filter(|cache| active_experts.len() <= cache.capacity);
+        let overflow_cache = layer_cache.filter(|cache| active_experts.len() > cache.capacity);
 
-        let target_weights: &'a MarlinOffloadStaging<'ctx> = if let Some(layer_cache) = use_cache {
+        let target_weights: &'a MarlinOffloadStaging<'ctx> = if let Some(cache) = direct_cache {
             let lru = layer_lrus.get_mut(&layer).ok_or_else(|| {
                 ExecutorError::InvalidBatch(format!("missing LRU state for layer {layer}"))
             })?;
@@ -1202,7 +1347,16 @@ impl<'ctx> MarlinOffloadState<'ctx> {
             for &(slot, orig_expert, _) in resolved_slots.iter() {
                 slot_of_expert[orig_expert as usize] = i32::from(slot);
             }
-            &layer_cache.buffers
+            &cache.buffers
+        } else if overflow_cache.is_some() {
+            let lru = layer_lrus.get_mut(&layer).ok_or_else(|| {
+                ExecutorError::InvalidBatch(format!("missing LRU state for layer {layer}"))
+            })?;
+            lru.resolve_overflow_into(active_experts, overflow_slots)?;
+            for (local_idx, &orig_expert) in active_experts.iter().enumerate() {
+                slot_of_expert[orig_expert as usize] = local_idx as i32;
+            }
+            &self.staging
         } else {
             for (local_idx, &orig_expert) in active_experts.iter().enumerate() {
                 slot_of_expert[orig_expert as usize] = local_idx as i32;
@@ -1242,10 +1396,15 @@ impl<'ctx> MarlinOffloadState<'ctx> {
         expert_block_ids.copy_prefix_to_device_async(stream, expert_block_ids_dev, num_blocks)?;
         expert_block_count.copy_prefix_to_device_async(stream, expert_block_count_dev, 1)?;
 
-        // Step 5: Async H2D of weights:
-        // - Cached path: ONLY miss experts into their assigned cache slots (0 weight H2Ds on all-hit).
-        // - Uncached/overflow fallback: all active experts into `0..u-1` of `self.staging`.
-        if use_cache.is_some() {
+        // Step 5: Async weight staging:
+        // - Direct cached path: ONLY miss experts H2D into their assigned cache slots.
+        // - Overflow cached path:
+        //   Pass A: D2D hits (`layer_cache -> staging`, full VRAM bandwidth).
+        //   Pass B: H2D misses (`host_layer -> staging`, PCIe only for real misses).
+        //   Pass C: D2D promote up to `capacity - hits` misses (`staging -> layer_cache`)
+        //           into LRU victim slots disjoint from Pass A's pinned hit slots.
+        // - Uncached path: all active experts H2D into `0..u-1` of `self.staging`.
+        if direct_cache.is_some() {
             for &(slot, orig_expert, is_miss) in resolved_slots.iter() {
                 if is_miss {
                     upload_expert_to_slot(
@@ -1254,6 +1413,44 @@ impl<'ctx> MarlinOffloadState<'ctx> {
                         target_weights,
                         orig_expert as usize,
                         usize::from(slot),
+                    )?;
+                }
+            }
+        } else if let Some(cache) = overflow_cache {
+            for (local_idx, &(hit_slot, _, _)) in overflow_slots.iter().enumerate() {
+                if let Some(cache_slot) = hit_slot {
+                    copy_expert_slot_d2d(
+                        stream,
+                        host_layer,
+                        &cache.buffers,
+                        usize::from(cache_slot),
+                        &self.staging,
+                        local_idx,
+                    )?;
+                }
+            }
+            for (local_idx, &(hit_slot, orig_expert, _)) in overflow_slots.iter().enumerate() {
+                if hit_slot.is_none() {
+                    upload_expert_to_slot(
+                        stream,
+                        host_layer,
+                        &self.staging,
+                        orig_expert as usize,
+                        local_idx,
+                    )?;
+                }
+            }
+            for (local_idx, &(hit_slot, _, promote_slot)) in overflow_slots.iter().enumerate() {
+                if hit_slot.is_none()
+                    && let Some(dst_slot) = promote_slot
+                {
+                    copy_expert_slot_d2d(
+                        stream,
+                        host_layer,
+                        &self.staging,
+                        local_idx,
+                        &cache.buffers,
+                        usize::from(dst_slot),
                     )?;
                 }
             }
@@ -1989,8 +2186,11 @@ mod tests {
         // Miss payload must be expert 6 (`0x16`).
         assert_eq!(uploads3[3], vec![0x16u8; w13_w_stride]);
 
-        // Step 4 (overflow fallback: batch=2, 6 unique experts > C=4):
-        // Must fall back cleanly to `&self.staging` without disturbing LRU stats!
+        // Step 4 (hybrid overflow: batch=2, 6 unique experts [0,1,2,3,4,5] > C=4):
+        // Cache holds {2: slot 0, 5: slot 1, 7: slot 2, 6: slot 3}; experts {2, 5} are
+        // served via D2D from layer_cache, ONLY the 4 misses {0, 1, 3, 4} are uploaded H2D
+        // over PCIe into `&self.staging`, and misses `0` and `1` are promoted D2D into the
+        // 2 unpinned LRU victim slots (formerly holding `7` and `6`).
         let routed_overflow: Vec<u8> = [0i32, 1, 2, 3, 4, 5, 0, 1]
             .iter()
             .flat_map(|v| v.to_le_bytes())
@@ -2016,11 +2216,45 @@ mod tests {
         assert_eq!(
             prep_ov.weights.w13_weight_buf().address(),
             staging_w13_addr,
-            "overflow must fall back to full staging buffer"
+            "hybrid overflow must stage active experts into full staging buffer"
         );
-        assert_eq!(offload.cache_stats(), (5, 4));
-        // 3 alignment arrays + 6 active experts * 6 tensors = 39 H2D uploads.
-        assert_eq!(mock::upload_contents().len(), 3 + 6 * 6);
+        assert_eq!(offload.cache_stats(), (7, 8));
+        // 3 alignment arrays + ONLY 4 miss experts * 6 tensors = 27 H2D uploads (down from 39!).
+        let uploads_ov = mock::upload_contents();
+        assert_eq!(uploads_ov.len(), 3 + 4 * 6);
+        assert_eq!(uploads_ov[3], vec![0x10u8; w13_w_stride]);
+        assert_eq!(uploads_ov[9], vec![0x11u8; w13_w_stride]);
+        assert_eq!(uploads_ov[15], vec![0x13u8; w13_w_stride]);
+        assert_eq!(uploads_ov[21], vec![0x14u8; w13_w_stride]);
+
+        // Step 4b: Verify promoted experts `0` and `1` (plus kept hits `2` and `5`) are now
+        // 100% zero-H2D hits on a subsequent cached step!
+        let routed_promoted: Vec<u8> = [0i32, 1, 2, 5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        mock::clear_uploads();
+        mock::enable_upload_contents();
+        mock::queue_download_contents(router_ids_dev.address(), routed_promoted);
+        let prep_prom = offload
+            .prepare_layer_for_step(
+                0,
+                &stream,
+                &router_ids_dev,
+                &sorted_pairs_dev,
+                &block_ids_dev,
+                &block_count_dev,
+                1,
+                4,
+                experts,
+                8,
+            )
+            .unwrap();
+        assert!(prep_prom.cpu_aligned);
+        assert_ne!(prep_prom.weights.w13_weight_buf().address(), staging_w13_addr);
+        assert_eq!(offload.cache_stats(), (11, 8));
+        // 3 alignment arrays + 0 expert H2D uploads!
+        assert_eq!(mock::upload_contents().len(), 3);
 
         // Step 5 (prefill batch > SPARSE_BATCH_THRESHOLD):
         // Streams full layer into staging, sets cpu_aligned=false, and leaves LRU untouched!
@@ -2042,7 +2276,7 @@ mod tests {
             .unwrap();
         assert!(!prep_pf.cpu_aligned);
         assert_eq!(prep_pf.weights.w13_weight_buf().address(), staging_w13_addr);
-        assert_eq!(offload.cache_stats(), (5, 4));
+        assert_eq!(offload.cache_stats(), (11, 8));
         assert_eq!(mock::upload_contents().len(), 6);
     }
 }

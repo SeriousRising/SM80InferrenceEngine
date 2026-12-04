@@ -6478,8 +6478,18 @@ impl<'ctx> SingleRankDFlash2Backend<'ctx> {
         let c_ms = (self.timing_commit_s / denom) * 1e3;
         let p_ms = (self.timing_project_s / denom) * 1e3;
         let d_ms = (self.timing_draft_s / denom) * 1e3;
+        let (cache_hits, cache_misses) = self.generator.executor().moe_expert_cache_stats();
+        let cache_total = cache_hits + cache_misses;
+        let cache_suffix = if cache_total > 0 {
+            format!(
+                " | moe_cache={cache_hits}/{cache_total} ({:.1}%)",
+                (cache_hits as f64 * 100.0) / cache_total as f64
+            )
+        } else {
+            String::new()
+        };
         eprintln!(
-            "single-GPU DFlash2 acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds) | ms/round: verify={v_ms:.2} accept={a_ms:.2} commit={c_ms:.2} project={p_ms:.2} draft={d_ms:.2} total={:.2} | graphs={} eager={}",
+            "single-GPU DFlash2 acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds) | ms/round: verify={v_ms:.2} accept={a_ms:.2} commit={c_ms:.2} project={p_ms:.2} draft={d_ms:.2} total={:.2} | graphs={} eager={}{cache_suffix}",
             delta.mean_drafted_per_round(),
             delta.mean_accepted_per_round(),
             delta.mean_emitted_per_round(),

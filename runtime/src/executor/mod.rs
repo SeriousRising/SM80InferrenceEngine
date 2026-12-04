@@ -6050,32 +6050,45 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )
             })
             .unwrap_or(0);
-        // Dense Marlin keeps a repacked copy of every GDN layer's qkvz
-        // weight (and of the W8A16 draft head when its rows need no
-        // padding) next to the Triton-layout originals.
+        // Dense Marlin repacks every GDN layer's `in_proj_qkvz` W8A16 weight from
+        // Triton layout into Marlin layout. When no Triton `--w8a16-tuning` table is
+        // loaded (`W8a16Backend::Marlin` dispatches 100% of calls to Marlin), the
+        // Triton-layout originals are dropped immediately after each layer's repack,
+        // so only one layer's repacked copy is transient peak overhead (`+25 MiB`)
+        // instead of holding all 30 GDN duplicates (`+755 MiB`) resident.
         let w4_draft = options.mtp_head && options.draft_head == DraftHead::W4a16;
         let marlin_w8 = options.w8a16_backend == W8a16Backend::Marlin;
+        let drop_triton_qkvz = marlin_w8 && options.w8a16_tuning.is_none();
         let marlin_dense_sms = if marlin_w8 || w4_draft {
             Some(ctx.multi_processor_count()?)
         } else {
             None
         };
-        let marlin_dense_repack = if marlin_w8 {
+        let (marlin_dense_repack, marlin_dense_repack_transient) = if marlin_w8 {
             let gdn_layers = layers.iter().filter(|&&layer| !is_qsa(layer)).count();
-            let mut bytes = gdn_layers
-                * marlin_dense::repacked_bytes(model.gdn_qkvz_width(), model.hidden_size);
+            let per_layer_repacked =
+                marlin_dense::repacked_bytes(model.gdn_qkvz_width(), model.hidden_size);
+            let per_layer_triton = model.gdn_qkvz_width() * (model.hidden_size + 2);
+            let (mut resident_bytes, transient_bytes) = if drop_triton_qkvz {
+                (
+                    gdn_layers * per_layer_repacked.saturating_sub(per_layer_triton),
+                    if gdn_layers > 0 { per_layer_repacked } else { 0 },
+                )
+            } else {
+                (gdn_layers * per_layer_repacked, 0)
+            };
             if options.mtp_head && options.draft_head == DraftHead::W8a16 {
                 let rows = match &options.draft_vocab {
                     Some(vocab) => vocab.len(),
                     None => model.vocab_size,
                 };
                 if rows == marlin_dense::padded_n(rows) {
-                    bytes += marlin_dense::repacked_bytes(rows, model.hidden_size);
+                    resident_bytes += marlin_dense::repacked_bytes(rows, model.hidden_size);
                 }
             }
-            bytes
+            (resident_bytes, transient_bytes)
         } else {
-            0
+            (0, 0)
         };
         let (projection_peak, projection_added, projection_dropped) =
             projection_memory(&projection_plan, defer_lm_head);
@@ -6468,6 +6481,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let before_draft = raw_weights_bytes - if w4_draft { draft_head_bytes } else { 0 };
         let peak_before_offload = before_draft.saturating_sub(offload_post_replace_bytes)
             + projection_peak
+            + marlin_dense_repack_transient
             + hc_up_repack_transient
             + mtp_fc_repack
             + marlin_offload_repack_transient;
@@ -7730,6 +7744,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     continue;
                 }
                 let weight_name = format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_q");
+                let scale_name =
+                    format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_scale");
                 if !tensors.contains_key(&weight_name) {
                     continue;
                 }
@@ -7737,10 +7753,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &stream,
                     &mut tensors,
                     &weight_name,
-                    &format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_scale"),
+                    &scale_name,
                     model.gdn_qkvz_width(),
                     model.hidden_size,
                 )?;
+                if drop_triton_qkvz {
+                    tensors.remove(&weight_name);
+                    tensors.remove(&scale_name);
+                }
             }
             // Wave Q3b: quantize and repack selected BF16 dense projections onto Marlin W8A16.
             // Uses GPU quantizer (<3 ms, zero host round-trip) when the 20-entry marlin_dense
