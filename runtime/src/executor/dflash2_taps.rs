@@ -21,6 +21,9 @@ pub(super) struct DFlash2QsaSidecarTaps<'ctx> {
     /// Captured target final hidden (`head_sample`) `[row_cap, 2048]` BF16 for DFly2 MTPFusion.
     final_hidden_buf: DeviceBuffer<'ctx, u16>,
     row_cap: usize,
+    /// Minimum slot context length at which the QSA sidecar activates; target tap copies
+    /// are gated on `max_pos + 16 >= min_ctx` so short-context verify pays 0 D2D overhead.
+    min_ctx: usize,
 }
 
 pub(super) struct DFlash2Taps<'ctx> {
@@ -34,6 +37,7 @@ pub(super) struct DFlash2Taps<'ctx> {
     combine_mean_smem: u32,
     use_stream_mean: bool,
     skip_capture: std::cell::Cell<bool>,
+    qsa_taps_active: std::cell::Cell<bool>,
     ready_rows: Option<usize>,
     qsa_sidecar: Option<DFlash2QsaSidecarTaps<'ctx>>,
 }
@@ -105,6 +109,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             combine_mean_smem: shared_memory_bytes,
             use_stream_mean: false,
             skip_capture: std::cell::Cell::new(false),
+            qsa_taps_active: std::cell::Cell::new(false),
             ready_rows: None,
             qsa_sidecar: None,
         });
@@ -116,6 +121,13 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// Allocates ~3.6 MiB (`[5, row_cap, 2052]` i32 + `[row_cap, 2048]` BF16) and clears any
     /// previously captured CUDA graphs so subsequent captures include the D2D tap copies.
     pub fn enable_dflash2_qsa_sidecar_taps(&mut self) -> Result<(), ExecutorError> {
+        self.enable_dflash2_qsa_sidecar_taps_with_min_ctx(0)
+    }
+
+    pub fn enable_dflash2_qsa_sidecar_taps_with_min_ctx(
+        &mut self,
+        min_ctx: usize,
+    ) -> Result<(), ExecutorError> {
         let target_layers = self
             .dflash2_taps
             .as_ref()
@@ -160,13 +172,33 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.graphs.clear();
         self.graph_nodes.clear();
         if let Some(taps) = self.dflash2_taps.as_mut() {
+            taps.qsa_taps_active.set(min_ctx == 0);
             taps.qsa_sidecar = Some(DFlash2QsaSidecarTaps {
                 qsa_sel_buf,
                 final_hidden_buf,
                 row_cap,
+                min_ctx,
             });
         }
         Ok(())
+    }
+
+    pub(super) fn update_dflash2_qsa_taps_active(&self, max_position: usize) -> bool {
+        let Some(taps) = self.dflash2_taps.as_ref() else {
+            return false;
+        };
+        let active = taps
+            .qsa_sidecar
+            .as_ref()
+            .is_some_and(|sc| max_position.saturating_add(32) >= sc.min_ctx);
+        taps.qsa_taps_active.set(active);
+        active
+    }
+
+    pub(super) fn dflash2_qsa_taps_active(&self) -> bool {
+        self.dflash2_taps
+            .as_ref()
+            .is_some_and(|taps| taps.qsa_sidecar.is_some() && taps.qsa_taps_active.get())
     }
 
     pub fn dflash2_qsa_sidecar_taps_enabled(&self) -> bool {
@@ -224,6 +256,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         let Some(taps) = self.dflash2_taps.as_ref() else {
             return Ok(());
         };
+        if !taps.qsa_taps_active.get() {
+            return Ok(());
+        }
         let Some(sc) = taps.qsa_sidecar.as_ref() else {
             return Ok(());
         };
@@ -271,11 +306,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         src_row: usize,
         dst_row: usize,
     ) -> Result<(), ExecutorError> {
-        let Some(sc) = self
-            .dflash2_taps
-            .as_ref()
-            .and_then(|taps| taps.qsa_sidecar.as_ref())
-        else {
+        let Some(taps) = self.dflash2_taps.as_ref() else {
+            return Ok(());
+        };
+        if !taps.qsa_taps_active.get() {
+            return Ok(());
+        }
+        let Some(sc) = taps.qsa_sidecar.as_ref() else {
             return Ok(());
         };
         if dst_row < sc.row_cap {
@@ -297,11 +334,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         is_prefill: bool,
         already_compacted_last_rows: bool,
     ) -> Result<(), ExecutorError> {
-        let Some(sc) = self
-            .dflash2_taps
-            .as_ref()
-            .and_then(|taps| taps.qsa_sidecar.as_ref())
-        else {
+        let Some(taps) = self.dflash2_taps.as_ref() else {
+            return Ok(());
+        };
+        if !taps.qsa_taps_active.get() {
+            return Ok(());
+        }
+        let Some(sc) = taps.qsa_sidecar.as_ref() else {
             return Ok(());
         };
         if is_prefill && !already_compacted_last_rows {

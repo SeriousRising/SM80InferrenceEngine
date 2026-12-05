@@ -417,7 +417,8 @@ pub const ENGINE_USAGE: &str = "\
  --fast-native-tokenizer      encode supported Qwen3.8 ASCII prompts in-process (default off; 0 B extra VRAM)\n\
  --fast-native-detokenizer    Wave V5C opt-in in-process Rust ByteLevel detokenizer parsed once from checkpoint tokenizer.json (0 B extra VRAM; falls back cleanly to helper if unsupported; default off)\n\
  --fast-startup-parallel      Wave V5C opt-in multi-threaded single-pass startup: overlaps parallel PLE shard hashing with concurrent Rank 0 & Rank 1 single-pass upload+SHA-256 (100% verified; default off)\n\
- --fast-startup-single-pass   Wave V5C opt-in single-pass hash-during-upload for inline .qep tensors and 8-wide AVX2 batched 256 MiB ping-pong device upload (100% verified; default off)";
+ --fast-startup-single-pass   Wave V5C opt-in single-pass hash-during-upload for inline .qep tensors and 8-wide AVX2 batched 256 MiB ping-pong device upload (100% verified; default off)\n\
+ --keep-startup-page-cache    keep verified external checkpoint pages in the OS page cache across restarts instead of advising POSIX_FADV_DONTNEED (default off)";
 
 impl EngineConfig {
     /// Consumes one engine flag (and its value, if any) from `args`.
@@ -460,6 +461,7 @@ impl EngineConfig {
                 self.options.fast_startup_single_pass = true;
             }
             "--fast-startup-single-pass" => self.options.fast_startup_single_pass = true,
+            "--keep-startup-page-cache" => self.options.keep_startup_page_cache = true,
             "--gdn-decode-fast" => self.options.gdn_decode_fast = true,
             "--gdn-fused-norm" => {
                 return Err("--gdn-fused-norm was retired in v18; use --gdn-decode-fast".to_owned());
@@ -2714,6 +2716,9 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     *contexts = EngineContexts::default();
     let context = contexts.rank0.insert(Context::new(device_ordinal)?);
     require_supported_ampere_sm(context)?;
+    let qsa_min_ctx = config
+        .dflash2_qsa_min_ctx
+        .unwrap_or(DFLASH2_QSA_DEFAULT_MIN_CTX);
     let cubins = crate::executor::StartupCubins::default();
     let (mut executor, target_timing, shared_cublaslt_tuning, dflash2_mapped) = cubins.during(
         || -> Result<
@@ -2732,7 +2737,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                     Some(Arc::clone(&host_cache)),
                 )?;
                 let (load_res, ple_res, df_res) = std::thread::scope(|scope| {
-                    let ple_handle = deferred_ple.map(|d| scope.spawn(move || d.verify(4)));
+                    let ple_handle = deferred_ple.map(|d| scope.spawn(move || d.verify(12)));
                     let df_handle = scope.spawn(|| {
                         DFlash2Weights::verify_file(&dflash2_manifest, &dflash2_checkpoint_dir)
                     });
@@ -2791,7 +2796,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                 dflash2_manifest.config.target_layers_array()?,
             )?;
             if dflash2_manifest.has_qsa_sidecar {
-                executor.enable_dflash2_qsa_sidecar_taps()?;
+                executor.enable_dflash2_qsa_sidecar_taps_with_min_ctx(qsa_min_ctx)?;
             }
             let shared_cublaslt_tuning = executor
                 .export_cublaslt_tuning()
@@ -2814,33 +2819,50 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     let host_embed = executor
         .host_embedding()
         .ok_or("single-GPU executor has no host embed_tokens.weight for DFlash2 drafter")?;
-    let kernel_pack = DFlash2KernelPack::load(context, &dflash2_kernels_dir)?;
     let drafter_stream = context.stream()?;
-
     let need_drafter_marlin_dense =
         config.dflash2_w8a16 || config.options.draft_head != DraftHead::Bf16;
-    let drafter_marlin_dense = if need_drafter_marlin_dense {
-        Some(
-            crate::executor::marlin_dense::MarlinDenseBackend::load_with_p1_options(
+    let (kernel_pack, drafter_marlin_dense, topk, small_gemm) = cubins.during(
+        || -> Result<_, Box<dyn Error>> {
+            let kernel_pack = DFlash2KernelPack::load(context, &dflash2_kernels_dir)?;
+            let drafter_marlin_dense = if need_drafter_marlin_dense {
+                Some(
+                    crate::executor::marlin_dense::MarlinDenseBackend::load_with_p1_options(
+                        context,
+                        &drafter_stream,
+                        &marlin_dense_kernels_dir,
+                        config.options.marlin_dense_tiles,
+                        config.options.marlin_dense_fast_decode,
+                        config.options.marlin_dense_decode_config.as_deref(),
+                        config.options.marlin_dense_n32_decode,
+                        config.options.marlin_dense_sk4_decode,
+                        false,
+                        config.options.marlin_dense_batch_decode,
+                        false,
+                        0,
+                        None,
+                        config.options.draft_head == DraftHead::W4a16,
+                    )?,
+                )
+            } else {
+                None
+            };
+            let topk = crate::executor::topk_cuda::TopkCudaBackend::load_with_spec(
                 context,
-                &drafter_stream,
-                &marlin_dense_kernels_dir,
-                config.options.marlin_dense_tiles,
-                config.options.marlin_dense_fast_decode,
-                config.options.marlin_dense_decode_config.as_deref(),
-                config.options.marlin_dense_n32_decode,
-                config.options.marlin_dense_sk4_decode,
-                false,
-                config.options.marlin_dense_batch_decode,
-                false,
-                0,
-                None,
-                config.options.draft_head == DraftHead::W4a16,
-            )?,
-        )
-    } else {
-        None
-    };
+                &topk_kernels_dir,
+                model,
+            )?;
+            let small_gemm = if small_gemm_kernels_dir.join("manifest.json").exists() {
+                Some(crate::executor::small_gemm_cuda::SmallGemmCudaBackend::load(
+                    context,
+                    &small_gemm_kernels_dir,
+                )?)
+            } else {
+                None
+            };
+            Ok((kernel_pack, drafter_marlin_dense, topk, small_gemm))
+        },
+    )?;
 
     let dflash2_lm_head = match config.options.draft_head {
         DraftHead::Bf16 => {
@@ -2952,19 +2974,6 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
             crate::qwen_dflash2::DFLASH2_BLAS_WORKSPACE_BYTES,
         );
     }
-    let topk = crate::executor::topk_cuda::TopkCudaBackend::load_with_spec(
-        context,
-        &topk_kernels_dir,
-        model,
-    )?;
-    let small_gemm = if small_gemm_kernels_dir.join("manifest.json").exists() {
-        Some(crate::executor::small_gemm_cuda::SmallGemmCudaBackend::load(
-            context,
-            &small_gemm_kernels_dir,
-        )?)
-    } else {
-        None
-    };
     let slots = executor.slot_count();
     let max_project_rows = executor.max_step_tokens();
     let qsa_target_kv = if dflash2_manifest.has_qsa_sidecar {
@@ -2972,9 +2981,6 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     } else {
         None
     };
-    let qsa_min_ctx = config
-        .dflash2_qsa_min_ctx
-        .unwrap_or(DFLASH2_QSA_DEFAULT_MIN_CTX);
     let drafter = Qwen4DFlash2Drafter::new_with_qsa_sidecar(
         context,
         drafter_stream,
@@ -6512,7 +6518,7 @@ impl<'ctx> SingleRankDFlash2Backend<'ctx> {
 
         let out = self
             .drafter
-            .draft_block_with_candidates(
+            .draft_block_for_serving(
                 &slot_indices,
                 anchors,
                 anchor_positions,

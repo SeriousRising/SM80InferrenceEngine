@@ -4143,6 +4143,7 @@ fn fast_startup_single_pass_matches_two_pass_and_rejects_single_flipped_byte() {
         FAST_STARTUP_STAGED_BYTES,
         true,
         Some(2),
+        false,
     )
     .unwrap();
     let mut gpu_tensors = HashMap::new();

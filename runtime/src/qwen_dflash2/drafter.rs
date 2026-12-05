@@ -1120,6 +1120,9 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     "update_qsa_slot_state_async src_row {src_row} >= cap {sel_row_cap}"
                 )));
             }
+            if self.slot_ctx_lens[s].saturating_add(16) < sc.min_ctx as usize {
+                continue;
+            }
             for tap_idx in 0..DFLASH2_NUM_LAYERS {
                 let src_off = (tap_idx * sel_row_cap + src_row) * QSA_SELECTION_STRIDE;
                 let dst_off = (s * DFLASH2_NUM_LAYERS + tap_idx) * QSA_SELECTION_STRIDE;
@@ -1707,6 +1710,51 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         temperatures: &[f32],
         uniforms: &[[f64; DFLASH2_STEPS]],
     ) -> Result<DFlash2DraftOutput, ExecutorError> {
+        self.draft_block_inner(
+            slots,
+            anchors,
+            anchor_positions,
+            greedy_mask,
+            temperatures,
+            uniforms,
+            true,
+        )
+    }
+
+    /// Fast-path variant that skips `q_rows` and `cand_ids` D2H copies when all batch
+    /// items are greedy (returns zeroed `q_rows`/`cand_ids` for greedy-only batches).
+    pub fn draft_block_for_serving(
+        &mut self,
+        slots: &[u32],
+        anchors: &[u32],
+        anchor_positions: &[u32],
+        greedy_mask: &[bool],
+        temperatures: &[f32],
+        uniforms: &[[f64; DFLASH2_STEPS]],
+    ) -> Result<DFlash2DraftOutput, ExecutorError> {
+        let need_candidates = greedy_mask.iter().any(|&g| !g);
+        self.draft_block_inner(
+            slots,
+            anchors,
+            anchor_positions,
+            greedy_mask,
+            temperatures,
+            uniforms,
+            need_candidates,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_block_inner(
+        &mut self,
+        slots: &[u32],
+        anchors: &[u32],
+        anchor_positions: &[u32],
+        greedy_mask: &[bool],
+        temperatures: &[f32],
+        uniforms: &[[f64; DFLASH2_STEPS]],
+        need_candidates: bool,
+    ) -> Result<DFlash2DraftOutput, ExecutorError> {
         let batch = slots.len();
         if batch == 0 || batch > self.max_batch {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -1877,50 +1925,63 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             self.eager_drafts += 1;
         }
 
-        // Single coalesced D2H readback of draft tokens, proposal q_rows, and top-16 cand_ids.
+        // Single coalesced D2H readback of draft tokens (plus q_rows & cand_ids only when sampled).
         self.stream.copy_to_host_range_len_async(
             &self.draft_tokens_out_dev,
             0,
             &self.draft_tokens_host,
             step_rows,
         )?;
-        self.stream.copy_to_host_range_len_async(
-            &self.q_rows_out_dev,
-            0,
-            &self.q_rows_host,
-            step_rows * DFLASH2_SELECTOR_TOP_K,
-        )?;
-        self.stream.copy_to_host_range_len_async(
-            &self.cand_ids_dev,
-            0,
-            &self.cand_ids_host,
-            step_rows * DFLASH2_SELECTOR_TOP_K,
-        )?;
+        if need_candidates {
+            self.stream.copy_to_host_range_len_async(
+                &self.q_rows_out_dev,
+                0,
+                &self.q_rows_host,
+                step_rows * DFLASH2_SELECTOR_TOP_K,
+            )?;
+            self.stream.copy_to_host_range_len_async(
+                &self.cand_ids_dev,
+                0,
+                &self.cand_ids_host,
+                step_rows * DFLASH2_SELECTOR_TOP_K,
+            )?;
+        }
         self.stream.synchronize()?;
 
         let tokens_slice = self.draft_tokens_host.as_slice()?;
-        let q_slice = self.q_rows_host.as_slice()?;
-        let cand_slice = self.cand_ids_host.as_slice()?;
-
         let mut draft_tokens = Vec::with_capacity(batch);
         let mut q_rows = Vec::with_capacity(batch);
         let mut cand_ids = Vec::with_capacity(batch);
-        for b in 0..batch {
-            let mut toks = [0u32; DFLASH2_STEPS];
-            let mut qs = [[0.0f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS];
-            let mut cands = [[0u32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS];
-            for s in 0..DFLASH2_STEPS {
-                let step_idx = b * DFLASH2_STEPS + s;
-                toks[s] = tokens_slice[step_idx];
-                let base = step_idx * DFLASH2_SELECTOR_TOP_K;
-                qs[s].copy_from_slice(&q_slice[base..base + DFLASH2_SELECTOR_TOP_K]);
-                for k in 0..DFLASH2_SELECTOR_TOP_K {
-                    cands[s][k] = cand_slice[base + k] as u32;
+        if need_candidates {
+            let q_slice = self.q_rows_host.as_slice()?;
+            let cand_slice = self.cand_ids_host.as_slice()?;
+            for b in 0..batch {
+                let mut toks = [0u32; DFLASH2_STEPS];
+                let mut qs = [[0.0f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS];
+                let mut cands = [[0u32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS];
+                for s in 0..DFLASH2_STEPS {
+                    let step_idx = b * DFLASH2_STEPS + s;
+                    toks[s] = tokens_slice[step_idx];
+                    let base = step_idx * DFLASH2_SELECTOR_TOP_K;
+                    qs[s].copy_from_slice(&q_slice[base..base + DFLASH2_SELECTOR_TOP_K]);
+                    for k in 0..DFLASH2_SELECTOR_TOP_K {
+                        cands[s][k] = cand_slice[base + k] as u32;
+                    }
                 }
+                draft_tokens.push(toks);
+                q_rows.push(qs);
+                cand_ids.push(cands);
             }
-            draft_tokens.push(toks);
-            q_rows.push(qs);
-            cand_ids.push(cands);
+        } else {
+            for b in 0..batch {
+                let mut toks = [0u32; DFLASH2_STEPS];
+                for s in 0..DFLASH2_STEPS {
+                    toks[s] = tokens_slice[b * DFLASH2_STEPS + s];
+                }
+                draft_tokens.push(toks);
+                q_rows.push([[0.0f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]);
+                cand_ids.push([[0u32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]);
+            }
         }
 
         Ok(DFlash2DraftOutput {
@@ -2140,6 +2201,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
 
     fn launch_lm_head_chunk(
         &self,
+        hid_steps: &DeviceBuffer<'ctx, u16>,
         row_start: usize,
         chunk_u32: u32,
         h: u32,
@@ -2149,7 +2211,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 self.blas.gemm_bf16_with_offsets(
                     &self.stream,
                     &self.blas_workspace,
-                    &self.hid_steps_buf,
+                    hid_steps,
                     head.buffer(),
                     &self.logits_buf,
                     [row_start * DFLASH2_HIDDEN_SIZE, 0],
@@ -2168,7 +2230,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 ..
             } => {
                 self.launch_marlin_dense_gemm(
-                    &self.hid_steps_buf,
+                    hid_steps,
                     row_start * DFLASH2_HIDDEN_SIZE,
                     weight,
                     scales,
@@ -2595,21 +2657,30 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             }
         }
 
-        // 4. Compact mask-token hidden rows `x_buf[:, 1..8, :]` -> `hid_steps_buf [B*7, 2048]`.
-        self.stream.copy_device_strided(
-            &self.x_buf,
-            DFLASH2_HIDDEN_SIZE,
-            DFLASH2_BLOCK_SIZE * DFLASH2_HIDDEN_SIZE,
-            &self.hid_steps_buf,
-            0,
-            DFLASH2_STEPS * DFLASH2_HIDDEN_SIZE,
-            DFLASH2_STEPS * DFLASH2_HIDDEN_SIZE,
-            batch,
-        )?;
+        // 4. Mask-token hidden rows `x_buf[:, 1..8, :]`: zero-copy view for B=1, strided D2D for B>1.
+        let zero_copy_steps = if batch == 1 {
+            Some(
+                self.x_buf
+                    .view(DFLASH2_HIDDEN_SIZE, DFLASH2_STEPS * DFLASH2_HIDDEN_SIZE)?,
+            )
+        } else {
+            self.stream.copy_device_strided(
+                &self.x_buf,
+                DFLASH2_HIDDEN_SIZE,
+                DFLASH2_BLOCK_SIZE * DFLASH2_HIDDEN_SIZE,
+                &self.hid_steps_buf,
+                0,
+                DFLASH2_STEPS * DFLASH2_HIDDEN_SIZE,
+                DFLASH2_STEPS * DFLASH2_HIDDEN_SIZE,
+                batch,
+            )?;
+            None
+        };
+        let hid_steps = zero_copy_steps.as_ref().unwrap_or(&self.hid_steps_buf);
 
         // 5. Selector hidden projection: [B*7, 2048] @ sel_proj [256, 2048]^T -> hp_buf [B*7, 256].
         self.run_dense_gemm_opt(
-            &self.hid_steps_buf,
+            hid_steps,
             0,
             &self.weights.sel_proj,
             None,
@@ -2628,7 +2699,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         while row_start < m_steps as usize {
             let chunk = (m_steps as usize - row_start).min(MAX_TOPK_CHUNK_ROWS);
             let chunk_u32 = chunk as u32;
-            self.launch_lm_head_chunk(row_start, chunk_u32, h)?;
+            self.launch_lm_head_chunk(hid_steps, row_start, chunk_u32, h)?;
 
             let (split_fn, split_cfg, merge_fn, merge_cfg) = if use_topk20 {
                 (

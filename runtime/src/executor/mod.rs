@@ -1864,6 +1864,10 @@ pub struct ExecutorOptions {
     /// Optional worker cap for parallel startup hashing/staging so concurrent rank loaders
     /// and deferred PLE shard verification do not oversubscribe CPU cores.
     pub startup_hash_workers: Option<usize>,
+    /// Keep verified external checkpoint pages in the OS page cache instead of calling
+    /// `POSIX_FADV_DONTNEED` after upload. Opt-in for high-RAM hosts to accelerate restarts
+    /// (default false).
+    pub keep_startup_page_cache: bool,
 }
 
 impl Default for ExecutorOptions {
@@ -2029,6 +2033,7 @@ impl Default for ExecutorOptions {
             mtp_tree: MtpTreeConfig::default(),
             fast_startup_single_pass: false,
             startup_hash_workers: None,
+            keep_startup_page_cache: false,
         }
     }
 }
@@ -3570,6 +3575,8 @@ struct GraphKey {
     gdn_skip_conv_snapshot: bool,
     /// Wave P1b (`--marlin-dense-batch-decode`): M=9..64 multi-CTA + SK4 batch decode mode.
     marlin_dense_batch_decode: bool,
+    /// Wave L3a: whether DFlash2 QSA-Sparse sidecar tap copies are active in this step.
+    dflash2_qsa_taps_active: bool,
 }
 
 /// Wave Q24 + Q29 (`--mtp-single-graph`): bucket key for a captured single-request chained
@@ -6775,6 +6782,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             staging_cap,
             options.fast_startup_single_pass,
             options.startup_hash_workers,
+            options.keep_startup_page_cache,
         )?;
         let mut tensors = HashMap::new();
         let mut verified_inline = if single_pass_inline {
@@ -7665,6 +7673,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         staging_cap.max(offload_dev_largest as usize),
                         options.fast_startup_single_pass,
                         options.startup_hash_workers,
+                        options.keep_startup_page_cache,
                     )
                     .ok()
                 } else {
@@ -13028,6 +13037,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.stage_batch_presence_topk(batch)?;
             }
             let stage_inputs_seconds = host_started.elapsed().as_secs_f64();
+            let qsa_max_pos = self.qsa.as_ref().map_or(0, |q| q.max_position as usize);
+            self.update_dflash2_qsa_taps_active(qsa_max_pos);
             // Recorded after staging, so gpu_seconds is launch work only and
             // never the host PLE gather/dequant or the metadata sync inside staging.
             let start = self.stream.record_event()?;
@@ -13528,6 +13539,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .marlin_dense
                 .as_ref()
                 .is_some_and(|dense| dense.batch_decode_enabled()),
+            dflash2_qsa_taps_active: self.dflash2_qsa_taps_active(),
         })
     }
 
@@ -25955,6 +25967,7 @@ struct DeviceGroupUploader<'ctx> {
     staging_bytes: usize,
     fast_startup: bool,
     max_workers: Option<usize>,
+    keep_page_cache: bool,
 }
 
 impl<'ctx> DeviceGroupUploader<'ctx> {
@@ -25965,6 +25978,7 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
         max_staged_bytes: usize,
         fast_startup: bool,
         max_workers: Option<usize>,
+        keep_page_cache: bool,
     ) -> Result<Self, ExecutorError> {
         if device_total == 0 {
             return Ok(Self {
@@ -25974,6 +25988,7 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
                 staging_bytes: 0,
                 fast_startup,
                 max_workers,
+                keep_page_cache,
             });
         }
         let staging_bytes = device_total
@@ -25994,6 +26009,7 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
             staging_bytes,
             fast_startup,
             max_workers,
+            keep_page_cache,
         })
     }
 
@@ -26078,6 +26094,7 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
             tensors,
             self.fast_startup,
             self.max_workers,
+            self.keep_page_cache,
         ) {
             Ok(timings) => timings,
             Err(error) => {
@@ -26314,6 +26331,7 @@ fn enqueue_device_group<'ctx>(
     tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
     fast_startup: bool,
     max_workers: Option<usize>,
+    keep_page_cache: bool,
 ) -> Result<(Duration, Duration, Duration), ExecutorError> {
     if group.is_empty() {
         return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
@@ -26575,8 +26593,10 @@ fn enqueue_device_group<'ctx>(
                                 }
                                 continue;
                             }
-                            for task in to_hash {
-                                drop_device_range_page_cache(&task.source);
+                            if !keep_page_cache {
+                                for task in to_hash {
+                                    drop_device_range_page_cache(&task.source);
+                                }
                             }
                         }
                         (read_ns, hash_ns, error)
@@ -26656,7 +26676,7 @@ fn upload_device_group<'ctx>(
         return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
     }
     let (staged, hashed, mut uploaded) =
-        match enqueue_device_group(ctx, stream, staging, group, tensors, false, None) {
+        match enqueue_device_group(ctx, stream, staging, group, tensors, false, None, false) {
             Ok(timings) => timings,
             Err(error) => {
                 let _ = stream.synchronize();
