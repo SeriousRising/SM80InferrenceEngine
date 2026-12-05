@@ -68,7 +68,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 println!(
                     "usage: sm80-serve [OPTIONS] --package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
                      --listen ADDR                bind address (default 127.0.0.1:18431)\n\
-                     --model ID                   served model id for /v1/models and responses (default qwen4-35b-a3b)\n\
+                     --model ID                   served model id for /v1/models and responses (default qwen3.8-flash-next)\n\
                      --dp N                       data-parallel independent replicas (1 or 2, default 1)\n\
                      --default-max-tokens N       completion cap when the request sets none (default 256)\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\

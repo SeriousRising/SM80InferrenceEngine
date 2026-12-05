@@ -835,4 +835,25 @@ mod tests {
         let err = QsaCudaBackend::load(&ctx, &tampered.0).err().unwrap();
         assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
     }
+
+    #[test]
+    fn ignores_legacy_tree_kernels_in_staged_manifests() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let dir = TempDir::new("staged-tree-compat");
+        write_mock_pack(&dir.0);
+        let manifest_path = dir.0.join("manifest.json");
+        let text = std::fs::read_to_string(&manifest_path).unwrap();
+        let mut extra = String::new();
+        for name in IGNORED_TREE_KERNELS {
+            extra.push_str(&format!(
+                ",\n    {{\"name\": \"{name}\", \"entry_symbol\": \"{name}\", \"arguments\": [], \"hidden_arguments\": [], \"constexprs\": {{}}, \"num_warps\": 8, \"num_stages\": 1, \"shared_memory_bytes\": 0, \"grid\": \"(M, 1, 1)\", \"cubin\": \"{name}.cubin\", \"sha256\": \"{}\"}}",
+                "a".repeat(64)
+            ));
+        }
+        let patched = text.replacen("\n  ]\n}", &format!("{extra}\n  ]\n}}"), 1);
+        std::fs::write(&manifest_path, patched).unwrap();
+        let backend = QsaCudaBackend::load(&ctx, &dir.0).unwrap();
+        assert!(backend.has_split());
+    }
 }

@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Export a contiguous range of Qwen4Exp GDN and QSA decoder layers into an sm80-exec/v2 package.
 
-Select `--kind hy4_flash --reference-weights` for the pinned Hy4 rank and DFly2 packages.
-
 The Qwen PLE n-gram table (~51 GB of FP8 rows) is not copied: each checkpoint shard tensor becomes a
 `host_tensor` record naming its original safetensors file, byte range and SHA-256. The executor
 maps those files read-only and checks every hash before use. `--embedding` (ranges starting at
