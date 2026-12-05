@@ -296,8 +296,6 @@ pub const ENGINE_USAGE: &str = "\
  --slots S                    request slots per executor, 1..=16 (default 16); the per-slot device pools scale with S and with --max-context, so fewer slots fit a larger context (docs/slots.md)\n\
  --moe-align legacy|warp  stable Marlin alignment (default legacy)\n\
  --moe-backend triton|marlin|marlin-hybrid --marlin-kernels DIR  routed experts (default triton; hybrid: Marlin M>=2, Triton M==1, both layouts resident)\n\
- --moe-gpu-layers N           keep routed MoE experts for layers 0..N on GPU and offload layers N..num_layers to host RAM (requires --moe-backend marlin; 100% bit-exact)\n\
- --moe-expert-cache-slots C   dynamic per-layer GPU LRU cache holding C hot offloaded MoE experts per offloaded layer (requires --moe-gpu-layers; top_k <= C < experts; 100% bit-exact)\n\
  --marlin-moe-fast            Unit P11 opt-in SM80 Marlin NVFP4 MoE fast kernel set (zero extra VRAM; default off)\n\
  --marlin-moe-fast-kernels DIR  build_kernels.py --set marlin_moe_fast output (defaults to sibling marlin_moe_fast)\n\
  --marlin-moe-fast-config NAME  optional variant override for --marlin-moe-fast (auto or fast kernel symbol name)\n\
@@ -916,21 +914,6 @@ impl EngineConfig {
                     }
                 }
             }
-            "--moe-gpu-layers" => {
-                self.options.moe_gpu_layers = Some(value.parse::<usize>().map_err(|_| {
-                    "--moe-gpu-layers must be a nonnegative integer".to_owned()
-                })?);
-            }
-            "--moe-expert-cache-slots" => {
-                let slots = value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&c| c > 0)
-                    .ok_or_else(|| {
-                        "--moe-expert-cache-slots must be a positive integer".to_owned()
-                    })?;
-                self.options.moe_expert_cache_slots = Some(slots);
-            }
             "--moe-align" => self.options.moe_align = MoeAlign::parse(&value)?,
             "--marlin-kernels" => self.options.marlin_kernels = Some(PathBuf::from(value)),
             "--marlin-moe-fast-kernels" => {
@@ -1219,17 +1202,6 @@ impl EngineConfig {
                 "--cublaslt-tuning requires --gemm cublas (cannot combine with --gemm triton)"
                     .to_owned(),
             );
-        }
-        if self.options.moe_gpu_layers.is_some()
-            && !matches!(self.options.moe_backend, MoeBackend::Marlin)
-        {
-            return Err(
-                "--moe-gpu-layers requires --moe-backend marlin (incompatible with triton and marlin-hybrid)"
-                    .to_owned(),
-            );
-        }
-        if self.options.moe_expert_cache_slots.is_some() && self.options.moe_gpu_layers.is_none() {
-            return Err("--moe-expert-cache-slots requires --moe-gpu-layers".to_owned());
         }
         if matches!(self.options.moe_backend, MoeBackend::Triton)
             && self.options.marlin_kernels.is_some()
@@ -2469,8 +2441,6 @@ fn mtp_drafter_options(
     ExecutorOptions {
         mtp_head: true,
         external_lm_head: true,
-        moe_gpu_layers: None,
-        moe_expert_cache_slots: None,
         int4_projections: Vec::new(),
         int4_projections_replace: false,
         draft_vocab,
@@ -6537,18 +6507,8 @@ impl<'ctx> SingleRankDFlash2Backend<'ctx> {
         let c_ms = (self.timing_commit_s / denom) * 1e3;
         let p_ms = (self.timing_project_s / denom) * 1e3;
         let d_ms = (self.timing_draft_s / denom) * 1e3;
-        let (cache_hits, cache_misses) = self.generator.executor().moe_expert_cache_stats();
-        let cache_total = cache_hits + cache_misses;
-        let cache_suffix = if cache_total > 0 {
-            format!(
-                " | moe_cache={cache_hits}/{cache_total} ({:.1}%)",
-                (cache_hits as f64 * 100.0) / cache_total as f64
-            )
-        } else {
-            String::new()
-        };
         eprintln!(
-            "single-GPU DFlash2 acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds) | ms/round: verify={v_ms:.2} accept={a_ms:.2} commit={c_ms:.2} project={p_ms:.2} draft={d_ms:.2} total={:.2} | graphs={} eager={}{cache_suffix}",
+            "single-GPU DFlash2 acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds) | ms/round: verify={v_ms:.2} accept={a_ms:.2} commit={c_ms:.2} project={p_ms:.2} draft={d_ms:.2} total={:.2} | graphs={} eager={}",
             delta.mean_drafted_per_round(),
             delta.mean_accepted_per_round(),
             delta.mean_emitted_per_round(),
