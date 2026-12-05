@@ -41,8 +41,8 @@ use crate::executor::{
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
 use crate::qwen_dflash2::{
-    DFLASH2_SELECTOR_TOP_K, DFLASH2_STEPS, DFlash2KernelPack, DFlash2Manifest, DFlash2Weights,
-    Qwen4DFlash2Drafter,
+    DFLASH2_QSA_DEFAULT_MIN_CTX, DFLASH2_SELECTOR_TOP_K, DFLASH2_STEPS, DFlash2KernelPack,
+    DFlash2Manifest, DFlash2Weights, Qwen4DFlash2Drafter,
 };
 
 use super::lookup_shadow::{LookupShadow, LookupTotals};
@@ -85,6 +85,9 @@ pub struct EngineConfig {
     /// Keep `embed_tokens` in host RAM instead of uploading 0.95 GiB to GPU 0 for DFlash2
     /// (`--dflash2-host-embed`, stages 4 KiB anchor rows per round). Default off.
     pub dflash2_host_embed: bool,
+    /// Minimum slot context length at which the optional DFly2 QSA-Sparse + MTPFusion sidecar
+    /// activates (`--dflash2-qsa-min-ctx N`, default 8192 when manifest has QSA sidecar; 0 = always on).
+    pub dflash2_qsa_min_ctx: Option<usize>,
     /// Optional single-request (`c1`) Qwen 3.8 MTP draft width (`--mtp-c1-drafts N`, `1..=7`,
     /// Wave Q27). When set, solo requests draft `N` tokens while batched (`c2+`) requests draft
     /// `--mtp` tokens. Default `None` keeps fixed `--mtp` at all concurrencies.
@@ -214,6 +217,7 @@ impl Default for EngineConfig {
             dflash2_draft_steps: None,
             dflash2_w8a16: false,
             dflash2_host_embed: false,
+            dflash2_qsa_min_ctx: None,
             mtp_c1_drafts: None,
             mtp_c1_adaptive_ema: false,
             mtp_c1_deep_drafts: None,
@@ -323,6 +327,7 @@ pub const ENGINE_USAGE: &str = "\
  --dflash2-draft-steps N      DFlash2 speculative draft steps per verify round, 1..=7 (default 7)\n\
  --dflash2-w8a16              quantize DFlash2 5-layer dense backbone weights to Marlin W8A16 on GPU at load (requires --dflash2-package; saves ~722 MiB VRAM and speeds up drafting; default off)\n\
  --dflash2-host-embed         keep DFlash2 embed_tokens on host RAM and stage anchor rows per round (requires --dflash2-package; saves ~0.95 GiB VRAM for 12 GiB GPUs; default off)\n\
+ --dflash2-qsa-min-ctx N      minimum slot context length to activate the DFly2 QSA-Sparse + MTPFusion sidecar when present in --dflash2-package (default 8192; 0 = always on)\n\
  --mtp-c1-drafts N            batch-aware Qwen 3.8 c1 MTP draft width (1..=7; requires --mtp; drafts N at c1 and --mtp at c2+, default off)\n\
  --mtp-c1-adaptive-ema        Wave D10d/D11c opt-in host-EMA adaptive c1 draft length (alpha=0.25, init=4.0, 2-bucket 2.45/2.65 -> 4/c1_drafts; requires --mtp-c1-drafts >= 6; 0 B VRAM; default off)\n\
  --mtp-c1-deep-drafts N       Wave D13b opt-in deterministic deep-context solo c1 draft width once slot position >= --mtp-c1-deep-context (1..=--mtp-c1-drafts; requires --mtp and --mtp-c1-drafts; incompatible with --mtp-c1-adaptive-ema; 0 B VRAM; default off)\n\
@@ -583,6 +588,7 @@ impl EngineConfig {
             | "--dflash2-checkpoint-dir"
             | "--dflash2-kernels"
             | "--dflash2-draft-steps"
+            | "--dflash2-qsa-min-ctx"
             | "--pp-peer"
             | "--pp-split"
             | "--prefill-dequant-cache-mib"
@@ -680,6 +686,13 @@ impl EngineConfig {
                         .ok_or_else(|| {
                             format!("--dflash2-draft-steps must be in 1..={DFLASH2_STEPS}")
                         })?,
+                )
+            }
+            "--dflash2-qsa-min-ctx" => {
+                self.dflash2_qsa_min_ctx = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| "--dflash2-qsa-min-ctx must be a non-negative integer".to_owned())?,
                 )
             }
             "--pp-peer" => {
@@ -1881,10 +1894,13 @@ impl EngineConfig {
             return Err("--moe-align warp requires a Marlin MoE backend".to_owned());
         }
         if self.dflash2_package.is_none()
-            && (self.dflash2_w8a16 || self.dflash2_host_embed)
+            && (self.dflash2_w8a16
+                || self.dflash2_host_embed
+                || self.dflash2_qsa_min_ctx.is_some())
         {
             return Err(
-                "--dflash2-w8a16 and --dflash2-host-embed require --dflash2-package".to_owned(),
+                "--dflash2-w8a16, --dflash2-host-embed, and --dflash2-qsa-min-ctx require --dflash2-package"
+                    .to_owned(),
             );
         }
         if self.mtp == 0 && self.dflash2_package.is_none() && self.options.draft_head != DraftHead::Bf16 {
@@ -2765,6 +2781,9 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                 smem,
                 dflash2_manifest.config.target_layers_array()?,
             )?;
+            if dflash2_manifest.has_qsa_sidecar {
+                executor.enable_dflash2_qsa_sidecar_taps()?;
+            }
             let shared_cublaslt_tuning = executor
                 .export_cublaslt_tuning()
                 .filter(|table| !table.entries.is_empty());
@@ -2938,7 +2957,15 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     };
     let slots = executor.slot_count();
     let max_project_rows = executor.max_step_tokens();
-    let drafter = Qwen4DFlash2Drafter::new_with_options(
+    let qsa_target_kv = if dflash2_manifest.has_qsa_sidecar {
+        executor.dflash2_qsa_kv_shared()
+    } else {
+        None
+    };
+    let qsa_min_ctx = config
+        .dflash2_qsa_min_ctx
+        .unwrap_or(DFLASH2_QSA_DEFAULT_MIN_CTX);
+    let drafter = Qwen4DFlash2Drafter::new_with_qsa_sidecar(
         context,
         drafter_stream,
         blas,
@@ -2953,6 +2980,8 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         } else {
             None
         },
+        qsa_target_kv,
+        qsa_min_ctx,
         slots,
         slots,
         max_project_rows,
@@ -2961,7 +2990,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         config.dflash2_w8a16,
     )?;
     eprintln!(
-        "loaded single-GPU {} + native SM80 Qwen4 DFlash2 drafter on device {} (draft_steps={}, draft_head={}, w8a16_backbone={}, host_embed={}, prepack_b={}, {:.3} GiB drafter VRAM)",
+        "loaded single-GPU {} + native SM80 Qwen4 DFlash2 drafter on device {} (draft_steps={}, draft_head={}, w8a16_backbone={}, host_embed={}, prepack_b={}, qsa_sidecar={}, qsa_min_ctx={}, {:.3} GiB drafter VRAM)",
         model.name,
         device_ordinal,
         config.dflash2_draft_steps(),
@@ -2969,6 +2998,8 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         config.dflash2_w8a16,
         config.dflash2_host_embed,
         config.options.small_gemm_prepack_b && !config.dflash2_w8a16,
+        drafter.has_qsa_sidecar(),
+        qsa_min_ctx,
         drafter.device_bytes() as f64 / (1u64 << 30) as f64,
     );
     let generator = SingleRankGenerator::new(executor)?;
@@ -6387,6 +6418,28 @@ impl<'ctx> SingleRankDFlash2Backend<'ctx> {
         &mut self.drafter
     }
 
+    fn sync_qsa_slot_state(
+        &mut self,
+        slots: &[u32],
+        src_rows: &[usize],
+    ) -> Result<(), ApiError> {
+        if !self.drafter.has_qsa_sidecar() || slots.is_empty() {
+            return Ok(());
+        }
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        let (sel_buf, row_cap) = self
+            .generator
+            .dflash2_qsa_sel_buffer()
+            .ok_or_else(|| ApiError::internal("missing DFlash2 QSA selection tap buffer"))?;
+        let hid_buf = self
+            .generator
+            .dflash2_final_hidden_buffer()
+            .ok_or_else(|| ApiError::internal("missing DFlash2 final hidden tap buffer"))?;
+        self.drafter
+            .update_qsa_slot_state_async(sel_buf, hid_buf, row_cap, slots, src_rows)
+            .map_err(internal)
+    }
+
     fn draft_for_slots(
         &mut self,
         slots: &[Request],
@@ -6588,6 +6641,11 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
         self.drafter
             .project_contiguous_rows(taps_buf, 0, &proj_slots, &start_positions)
             .map_err(internal)?;
+        if self.drafter.has_qsa_sidecar() {
+            let src_rows: Vec<usize> = (0..inputs.len()).collect();
+            self.sync_qsa_slot_state(&proj_slots, &src_rows)?;
+            self.drafter.sync_stream().map_err(internal)?;
+        }
         settle_decoded(next, forced)
     }
 
@@ -6635,11 +6693,27 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
             .map_err(internal)?;
 
         let drafts = if want_drafts {
+            self.sync_qsa_slot_state(&[slot_idx], &[0])?;
             let anchor_pos = start_pos + n as u32;
-            let mut drafted =
-                self.draft_for_slots(&[slot], &[next_token as u32], &[anchor_pos])?;
+            let mut drafted = match self.draft_for_slots(
+                &[slot],
+                &[next_token as u32],
+                &[anchor_pos],
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    if self.drafter.has_qsa_sidecar() {
+                        let _ = self.drafter.sync_stream();
+                    }
+                    return Err(e);
+                }
+            };
             drafted.pop().unwrap_or_default()
         } else {
+            if next_first.is_none() && self.drafter.has_qsa_sidecar() {
+                self.sync_qsa_slot_state(&[slot_idx], &[0])?;
+                self.drafter.sync_stream().map_err(internal)?;
+            }
             self.pending_proposals[slot.slot_index()].clear();
             Vec::new()
         };
@@ -6693,7 +6767,10 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
             .project_contiguous_rows(taps_buf, 0, &proj_slots, &proj_positions)
             .map_err(internal)?;
 
-        // Batched GPU-0 draft for all requests whose prompt finished on this chunk.
+        // Sync QSA-Sparse slot state for every request whose final chunk ran FinalHC
+        // (even when want_drafts is false, so retained/forked or later-drafted slots are fresh).
+        let mut qsa_sync_slots = Vec::new();
+        let mut qsa_sync_rows = Vec::new();
         let mut draft_req_indices = Vec::new();
         let mut draft_slots = Vec::new();
         let mut draft_anchors = Vec::new();
@@ -6704,6 +6781,10 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
             .zip(&start_positions)
             .enumerate()
         {
+            if input.next_first.is_none() {
+                qsa_sync_slots.push(input.slot.slot_index() as u32);
+                qsa_sync_rows.push(idx);
+            }
             if input.want_drafts {
                 draft_req_indices.push(idx);
                 draft_slots.push(input.slot);
@@ -6714,12 +6795,28 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
             }
         }
         let mut all_drafts = vec![Vec::new(); inputs.len()];
+        if !qsa_sync_slots.is_empty() && self.drafter.has_qsa_sidecar() {
+            self.sync_qsa_slot_state(&qsa_sync_slots, &qsa_sync_rows)?;
+        }
         if !draft_slots.is_empty() {
-            let drafted =
-                self.draft_for_slots(&draft_slots, &draft_anchors, &draft_anchor_positions)?;
+            let drafted = match self.draft_for_slots(
+                &draft_slots,
+                &draft_anchors,
+                &draft_anchor_positions,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    if self.drafter.has_qsa_sidecar() {
+                        let _ = self.drafter.sync_stream();
+                    }
+                    return Err(e);
+                }
+            };
             for (req_idx, drafts) in draft_req_indices.into_iter().zip(drafted) {
                 all_drafts[req_idx] = drafts;
             }
+        } else if !qsa_sync_slots.is_empty() && self.drafter.has_qsa_sidecar() {
+            self.drafter.sync_stream().map_err(internal)?;
         }
 
         Ok(next_tokens
@@ -6802,10 +6899,29 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
             self.drafter
                 .project_committed_rows(taps_buf, &row_ranges, &proj_slots, &proj_positions)
                 .map_err(internal)?;
+            if self.drafter.has_qsa_sidecar() {
+                let qsa_slots: Vec<u32> =
+                    inputs.iter().map(|(slot, _, _)| slot.slot_index() as u32).collect();
+                let qsa_rows: Vec<usize> = verified
+                    .iter()
+                    .map(|o| o.first_tap_row + o.accepted.count)
+                    .collect();
+                self.sync_qsa_slot_state(&qsa_slots, &qsa_rows)?;
+                self.drafter.sync_stream().map_err(internal)?;
+            }
         } else {
             self.drafter
                 .project_committed_rows_async(taps_buf, &row_ranges, &proj_slots, &proj_positions)
                 .map_err(internal)?;
+            if self.drafter.has_qsa_sidecar() {
+                let qsa_slots: Vec<u32> =
+                    inputs.iter().map(|(slot, _, _)| slot.slot_index() as u32).collect();
+                let qsa_rows: Vec<usize> = verified
+                    .iter()
+                    .map(|o| o.first_tap_row + o.accepted.count)
+                    .collect();
+                self.sync_qsa_slot_state(&qsa_slots, &qsa_rows)?;
+            }
         }
         let project_s = proj_started.elapsed().as_secs_f64();
 

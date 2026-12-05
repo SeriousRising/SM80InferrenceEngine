@@ -5652,6 +5652,18 @@ impl<'ctx> SingleRankGenerator<'ctx> {
         self.executor.dflash2_taps_ready_rows()
     }
 
+    pub fn dflash2_qsa_sidecar_taps_enabled(&self) -> bool {
+        self.executor.dflash2_qsa_sidecar_taps_enabled()
+    }
+
+    pub fn dflash2_qsa_sel_buffer(&self) -> Option<(&crate::cuda::DeviceBuffer<'ctx, i32>, usize)> {
+        self.executor.dflash2_qsa_sel_buffer()
+    }
+
+    pub fn dflash2_final_hidden_buffer(&self) -> Option<&crate::cuda::DeviceBuffer<'ctx, u16>> {
+        self.executor.dflash2_final_hidden_buffer()
+    }
+
     pub fn set_skip_prefill_lm_head(&self, skip: bool) {
         self.executor.set_skip_prefill_lm_head(skip);
     }

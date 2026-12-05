@@ -98,13 +98,28 @@ def expected_tensor_specs(config: dict[str, Any] | None = None) -> dict[str, lis
     return specs
 
 
+_FLAT_SELF_ATTN_LEAF_NAMES = frozenset(
+    {
+        "q_proj.weight",
+        "k_proj.weight",
+        "v_proj.weight",
+        "o_proj.weight",
+        "q_norm.weight",
+        "k_norm.weight",
+    }
+)
+
+
 def _canonical_tensor_name(raw_name: str) -> str:
     if raw_name in _VENDOR_ALIASES:
         return _VENDOR_ALIASES[raw_name]
-    if raw_name.startswith("model."):
-        stripped = raw_name[len("model.") :]
-        return _VENDOR_ALIASES.get(stripped, stripped)
-    return raw_name
+    name = raw_name[len("model.") :] if raw_name.startswith("model.") else raw_name
+    if name in _VENDOR_ALIASES:
+        return _VENDOR_ALIASES[name]
+    parts = name.split(".", 2)
+    if len(parts) == 3 and parts[0] == "layers" and parts[1].isdigit() and parts[2] in _FLAT_SELF_ATTN_LEAF_NAMES:
+        return f"layers.{parts[1]}.self_attn.{parts[2]}"
+    return name
 
 
 def _lookup_field(
@@ -280,13 +295,48 @@ def parse_safetensors_header(path: Path) -> tuple[int, int, dict[str, dict[str, 
     return file_size, data_start, header
 
 
+EXPECTED_QSA_SIDECAR_NUM_HEADS = 16
+EXPECTED_QSA_SIDECAR_HEAD_DIM = 256
+
+
+def expected_qsa_sidecar_tensor_specs(config: dict[str, Any] | None = None) -> dict[str, list[int]]:
+    """Return the exact map of 24 optional DFly2 QSA-Sparse + MTP-fusion BF16 tensors."""
+    cfg = config or EXPECTED_CONFIG
+    layers = int(cfg["layers"])
+    hidden = int(cfg["hidden_size"])
+    q_dim = EXPECTED_QSA_SIDECAR_NUM_HEADS * EXPECTED_QSA_SIDECAR_HEAD_DIM  # 4096
+    specs: dict[str, list[int]] = {
+        "mtp_fusion.enorm.weight": [hidden],
+        "mtp_fusion.hnorm.weight": [hidden],
+        "mtp_fusion.eh_proj.weight": [hidden, 2 * hidden],
+        "mtp_fusion.gate": [hidden],
+    }
+    for layer in range(layers):
+        prefix = f"qsa_sidecars.{layer}"
+        specs[f"{prefix}.input_layernorm.weight"] = [hidden]
+        specs[f"{prefix}.q_proj.weight"] = [2 * q_dim, hidden]
+        specs[f"{prefix}.q_norm.weight"] = [EXPECTED_QSA_SIDECAR_HEAD_DIM]
+        specs[f"{prefix}.o_proj.weight"] = [hidden, q_dim]
+    return specs
+
+
 def inspect_tensors(
     weights_path: Path,
     config: dict[str, Any],
-) -> tuple[int, dict[str, dict[str, Any]]]:
-    """Validate all 81 BF16 tensors in model.safetensors without hashing payloads."""
+) -> tuple[int, dict[str, dict[str, Any]], bool]:
+    """Validate 81 base BF16 tensors (or 105 with DFly2 QSA-Sparse + MTP sidecar)."""
     file_size, data_start, header = parse_safetensors_header(weights_path)
-    expected = expected_tensor_specs(config)
+    base_expected = expected_tensor_specs(config)
+    sidecar_expected = expected_qsa_sidecar_tensor_specs(config)
+    raw_canonicals = {
+        _canonical_tensor_name(raw_name)
+        for raw_name in header
+        if raw_name != "__metadata__"
+    }
+    has_qsa_sidecar = any(name in sidecar_expected for name in raw_canonicals)
+    expected = dict(base_expected)
+    if has_qsa_sidecar:
+        expected.update(sidecar_expected)
     resolved: dict[str, dict[str, Any]] = {}
     ranges: list[tuple[int, int, str]] = []
 
@@ -341,8 +391,9 @@ def inspect_tensors(
         raise ExportError(
             f"missing {len(missing)} required DFlash2 tensors (first 5: {missing[:5]})"
         )
-    if len(resolved) != 81:
-        raise ExportError(f"expected exactly 81 DFlash2 tensors, got {len(resolved)}")
+    expected_count = 105 if has_qsa_sidecar else 81
+    if len(resolved) != expected_count:
+        raise ExportError(f"expected exactly {expected_count} DFlash2 tensors, got {len(resolved)}")
 
     ranges.sort()
     for idx in range(1, len(ranges)):
@@ -354,7 +405,7 @@ def inspect_tensors(
                 f"and {cur_name} starting at {cur_start}"
             )
 
-    return file_size, resolved
+    return file_size, resolved, has_qsa_sidecar
 
 
 def _sha256_file(path: Path) -> str:
@@ -372,14 +423,17 @@ def build_manifest(
     model_dir: Path,
     *,
     compute_hashes: bool = True,
+    weights_file: str = WEIGHTS_FILENAME,
 ) -> dict[str, Any]:
     """Validate checkpoint directory and build the sm80-dflash2/v1 manifest dict."""
+    if not weights_file or Path(weights_file).is_absolute() or ".." in Path(weights_file).parts:
+        raise ExportError(f"unsafe relative weights_file: {weights_file!r}")
     config_path = model_dir / CONFIG_FILENAME
-    weights_path = model_dir / WEIGHTS_FILENAME
+    weights_path = model_dir / weights_file
     if not config_path.is_file():
         raise ExportError(f"missing {CONFIG_FILENAME} in {model_dir}")
     if not weights_path.is_file():
-        raise ExportError(f"missing {WEIGHTS_FILENAME} in {model_dir}")
+        raise ExportError(f"missing {weights_file} in {model_dir}")
 
     config_bytes = config_path.read_bytes()
     try:
@@ -388,7 +442,7 @@ def build_manifest(
         raise ExportError(f"invalid JSON in {config_path}: {error}") from error
 
     config = validate_config(raw_config)
-    weights_bytes, tensors = inspect_tensors(weights_path, config)
+    weights_bytes, tensors, has_qsa_sidecar = inspect_tensors(weights_path, config)
 
     if compute_hashes:
         config_sha256 = hashlib.sha256(config_bytes).hexdigest()
@@ -409,18 +463,25 @@ def build_manifest(
         "format": MANIFEST_FORMAT,
         "model_type": MODEL_TYPE,
         "config_sha256": config_sha256,
-        "weights_file": WEIGHTS_FILENAME,
+        "weights_file": weights_file,
         "weights_sha256": weights_sha256,
         "weights_bytes": weights_bytes,
         "config": config,
         "tensors": {name: tensors[name] for name in sorted(tensors)},
     }
+    if has_qsa_sidecar:
+        manifest["has_qsa_sidecar"] = True
     return manifest
 
 
-def export_dflash2(model_dir: Path, output_path: Path) -> dict[str, Any]:
+def export_dflash2(
+    model_dir: Path,
+    output_path: Path,
+    *,
+    weights_file: str = WEIGHTS_FILENAME,
+) -> dict[str, Any]:
     """Validate, hash, and atomically write the sm80-dflash2/v1 JSON manifest."""
-    manifest = build_manifest(model_dir, compute_hashes=True)
+    manifest = build_manifest(model_dir, compute_hashes=True, weights_file=weights_file)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_name(f".{output_path.name}.tmp.{os.getpid()}")
     payload = json.dumps(manifest, indent=2, sort_keys=False) + "\n"
@@ -441,7 +502,13 @@ def main(argv: list[str] | None = None) -> int:
         dest="model",
         type=Path,
         required=True,
-        help="directory containing RadixArk/Qwen4-35B-A3B-Dflash2 config.json and model.safetensors",
+        help="directory containing RadixArk/Qwen4-35B-A3B-Dflash2 config.json and safetensors",
+    )
+    parser.add_argument(
+        "--weights-file",
+        type=str,
+        default=WEIGHTS_FILENAME,
+        help=f"relative safetensors filename inside --model (default: {WEIGHTS_FILENAME})",
     )
     parser.add_argument(
         "--output",
@@ -458,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if not args.execute:
-        plan = build_manifest(args.model, compute_hashes=False)
+        plan = build_manifest(args.model, compute_hashes=False, weights_file=args.weights_file)
         total_tensor_bytes = sum(t["nbytes"] for t in plan["tensors"].values())
         print(
             json.dumps(
@@ -471,15 +538,17 @@ def main(argv: list[str] | None = None) -> int:
                     "weights_file": plan["weights_file"],
                     "weights_bytes": plan["weights_bytes"],
                     "tensor_count": len(plan["tensors"]),
+                    "has_qsa_sidecar": bool(plan.get("has_qsa_sidecar", False)),
                     "total_tensor_bytes": total_tensor_bytes,
                     "config": plan["config"],
                 }
             )
         )
         return 0
-    manifest = export_dflash2(args.model, args.output)
+    manifest = export_dflash2(args.model, args.output, weights_file=args.weights_file)
     print(
         f"wrote {manifest['format']} manifest ({len(manifest['tensors'])} tensors, "
+        f"has_qsa_sidecar={bool(manifest.get('has_qsa_sidecar', False))}, "
         f"{manifest['weights_bytes']} B) to {args.output}"
     )
     return 0

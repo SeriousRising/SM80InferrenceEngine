@@ -13002,7 +13002,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                 Some(prepared) => self.upload_prepared_staging(prepared, batch)?,
                 None => self.stage_inputs(batch)?,
             };
-            if self.qwen_prefill_last_logits && self.step_kind.get() == StepKind::GenerationPrefill
+            let step_kind = self.step_kind.get();
+            if (self.qwen_prefill_last_logits && step_kind == StepKind::GenerationPrefill)
+                || (self.dflash2_qsa_sidecar_taps_enabled()
+                    && matches!(
+                        step_kind,
+                        StepKind::GenerationPrefill | StepKind::GenerationPrompt
+                    ))
             {
                 let mut last_rows = self.prefill_last_rows.borrow_mut();
                 last_rows.len = batch.len();
@@ -16594,6 +16600,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .streams_a
                         .as_arg_at(row * self.model.hc_width())?;
                     self.launch_final_hc_mixer_only_row(row_streams, tokens)?;
+                    self.capture_dflash2_final_hidden_row(0, i)?;
                     self.launch_lm_head_gemm(0, 1, head_rows)?;
                     self.launch_lm_head_post_at(1, head_rows, row)?;
                 }
@@ -16676,6 +16683,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 hc_r,
                 &self.scratch.head_sample,
             )?;
+            self.capture_dflash2_final_hidden_rows(
+                head_tokens,
+                matches!(
+                    self.step_kind.get(),
+                    StepKind::GenerationPrefill | StepKind::GenerationPrompt
+                ),
+                batch_gather || last_row_only,
+            )?;
             return if batch_gather {
                 let head_rows = self.head_vocab_rows();
                 self.launch_lm_head_gemm(0, batch, head_rows)?;
@@ -16747,6 +16762,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.scratch.gates.as_arg(),
                 self.scratch.head_sample.as_arg(),
             ],
+        )?;
+        self.capture_dflash2_final_hidden_rows(
+            head_tokens,
+            matches!(
+                self.step_kind.get(),
+                StepKind::GenerationPrefill | StepKind::GenerationPrompt
+            ),
+            batch_gather || last_row_only,
         )?;
         if batch_gather {
             let head_rows = self.head_vocab_rows();
@@ -19750,6 +19773,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             if cache_only && kernel == "qsa_index_ring_write" {
                 break;
             }
+        }
+        if !cache_only && self.dflash2_qsa_sidecar_taps_enabled() {
+            let caches = self.states[position].qsa().expect("a QSA layer");
+            let compact_prompt = matches!(
+                self.step_kind.get(),
+                StepKind::GenerationPrefill | StepKind::GenerationPrompt
+            );
+            self.capture_dflash2_qsa_selection(layer, &caches.selection, tokens, compact_prompt)?;
         }
         if let qsa::Selector::Parallel { leaves } = selector
             && scratch.report_parallel.replace(false)

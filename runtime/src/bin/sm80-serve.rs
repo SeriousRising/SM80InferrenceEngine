@@ -433,8 +433,12 @@ fn format_dry_run_summary(arguments: &Arguments) -> String {
         .moe_expert_cache_slots
         .map_or_else(String::new, |c| format!(" moe_expert_cache_slots={c}"));
     let dflash2 = if arguments.engine.dflash2_enabled() {
+        let qsa_min = arguments
+            .engine
+            .dflash2_qsa_min_ctx
+            .map_or_else(String::new, |v| format!(" dflash2_qsa_min_ctx={v}"));
         format!(
-            " dflash2_steps={} dflash2_package={}",
+            " dflash2_steps={} dflash2_package={}{qsa_min}",
             arguments.engine.dflash2_draft_steps(),
             arguments
                 .engine
@@ -1653,6 +1657,7 @@ mod tests {
             vec!["--dflash2-checkpoint-dir", "dflash2"],
             vec!["--dflash2-kernels", "kernels_dflash2"],
             vec!["--dflash2-draft-steps", "5"],
+            vec!["--dflash2-qsa-min-ctx", "4096"],
         ] {
             let mut argv = vec![
                 "--package",
@@ -1668,5 +1673,13 @@ mod tests {
             argv.extend(orphan.iter().copied());
             assert!(parse(&argv).is_err(), "expected error for {orphan:?}");
         }
+
+        // 7. --dflash2-qsa-min-ctx accepted with --dflash2-package and reported in dry-run summary.
+        let mut qsa_min = base.to_vec();
+        qsa_min.extend_from_slice(&["--dflash2-qsa-min-ctx", "0"]);
+        let args = parse(&qsa_min).unwrap().unwrap();
+        assert_eq!(args.engine.dflash2_qsa_min_ctx, Some(0));
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("dflash2_qsa_min_ctx=0"), "{summary}");
     }
 }

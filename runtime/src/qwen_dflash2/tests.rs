@@ -33,9 +33,10 @@ use super::kernels::{
 };
 use super::package::{
     DFLASH2_EXPECTED_TENSOR_COUNT, DFLASH2_HIDDEN_SIZE, DFLASH2_MASK_TOKEN_ID, DFLASH2_MODEL_TYPE,
-    DFLASH2_PACKAGE_FORMAT, DFLASH2_SELECTOR_TOP_K, DFLASH2_SLIDING_WINDOW, DFLASH2_STEPS,
-    DFLASH2_TARGET_LAYER_IDS, DFLASH2_VOCAB_SIZE, DFlash2Config, DFlash2Manifest, DFlash2Weights,
-    expected_tensor_shapes,
+    DFLASH2_NUM_LAYERS, DFLASH2_PACKAGE_FORMAT, DFLASH2_QSA_SIDECAR_TENSOR_COUNT,
+    DFLASH2_SELECTOR_TOP_K, DFLASH2_SLIDING_WINDOW, DFLASH2_STEPS, DFLASH2_TARGET_LAYER_IDS,
+    DFLASH2_VOCAB_SIZE, DFlash2Config, DFlash2Manifest, DFlash2Weights,
+    expected_qsa_sidecar_tensor_shapes, expected_tensor_shapes,
 };
 use super::Qwen4DFlash2Drafter;
 
@@ -1278,4 +1279,314 @@ fn single_rank_dflash2_backend_and_batched_scheduler_e2e_greedy_and_sampled() {
     assert_eq!(emitted_3.len(), 3);
     assert!(scheduler.backend().drafter().graph_bucket_count() >= 1);
     assert!(scheduler.backend().drafter().graph_replays() >= 1);
+}
+
+fn write_mock_dflash2_19_kernel_pack(dir: &Path, greedy_type: &str, uniforms_type: &str) -> String {
+    let cubin_bytes = b"MOCK_QWEN4_DFLASH2_19_SM80_CUBIN";
+    std::fs::write(dir.join(DFLASH2_CUBIN_NAME), cubin_bytes).unwrap();
+    let sha = digest_hex(sha256(cubin_bytes).as_bytes());
+    let mut manifest = build_mock_dflash2_kernel_manifest_json(&sha, greedy_type, uniforms_type);
+    let kernel = |name: &str,
+                  num_warps: u32,
+                  grid: &str,
+                  constexprs: Value,
+                  args: &[(&str, &str)]| {
+        json!({
+            "name": name,
+            "entry_symbol": name,
+            "cubin": DFLASH2_CUBIN_NAME,
+            "sha256": sha,
+            "num_warps": num_warps,
+            "shared_memory_bytes": 0,
+            "grid": grid,
+            "hidden_arguments": [],
+            "constexprs": constexprs,
+            "arguments": args.iter().map(|(n, t)| json!({"name": n, "type": t})).collect::<Vec<_>>(),
+        })
+    };
+    let arr = manifest["kernels"].as_array_mut().unwrap();
+    arr.push(kernel(
+        "dflash2_mtp_fusion_prep_2048_cuda",
+        8,
+        "(batch, 1, 1)",
+        json!({"H": 2048, "BLOCK": 8}),
+        &[
+            ("res_buf", "*bf16"),
+            ("prev_hidden", "*bf16"),
+            ("slots", "*i32"),
+            ("enorm_w", "*bf16"),
+            ("hnorm_w", "*bf16"),
+            ("out_4096", "*bf16"),
+            ("batch", "u32"),
+        ],
+    ));
+    arr.push(kernel(
+        "dflash2_mtp_fusion_apply_2048_cuda",
+        8,
+        "(batch, 1, 1)",
+        json!({"H": 2048, "BLOCK": 8}),
+        &[
+            ("fused", "*bf16"),
+            ("gate", "*bf16"),
+            ("ctx_lens", "*i32"),
+            ("min_ctx", "u32"),
+            ("res_buf", "*bf16"),
+            ("batch", "u32"),
+        ],
+    ));
+    arr.push(kernel(
+        "dflash2_gconv_finish_add_gemma_rmsnorm_2048_cuda",
+        8,
+        "(batch, 8, 1)",
+        json!({"H": 2048, "GROUP": 16, "TAPS": 2, "BLOCK": 8}),
+        &[
+            ("x", "*bf16"),
+            ("coef", "*bf16"),
+            ("base_side1", "*bf16"),
+            ("residual", "*bf16"),
+            ("w", "*bf16"),
+            ("out", "*bf16"),
+            ("batch", "u32"),
+        ],
+    ));
+    arr.push(kernel(
+        "dflash2_qsa_q_norm_rope_block_cuda",
+        8,
+        "(rows, 16, 1)",
+        json!({"Q_HEADS": 16, "QSA_D": 256, "QSA_ROTARY": 64}),
+        &[
+            ("qg_in_out", "*bf16"),
+            ("q_norm_w", "*bf16"),
+            ("positions", "*i32"),
+            ("rows", "u32"),
+        ],
+    ));
+    arr.push(kernel(
+        "dflash2_qsa_sparse_attn_split_cuda",
+        8,
+        "(batch * 2 * splits, 8, 1)",
+        json!({
+            "Q_HEADS": 16,
+            "KV_HEADS": 2,
+            "QSA_D": 256,
+            "QSA_SEL_STRIDE": 2052,
+            "BLOCK": 8,
+            "MAX_SPLITS": 16
+        }),
+        &[
+            ("qg_block", "*bf16"),
+            ("k_cache", "*bf16"),
+            ("v_cache", "*bf16"),
+            ("slot_sel", "*i32"),
+            ("slots", "*i32"),
+            ("anchor_positions", "*i32"),
+            ("ctx_lens", "*i32"),
+            ("layer_idx", "u32"),
+            ("num_layers", "u32"),
+            ("max_context", "u32"),
+            ("min_ctx", "u32"),
+            ("splits", "u32"),
+            ("partial_out", "*fp32"),
+            ("partial_lse", "*fp32"),
+            ("batch", "u32"),
+        ],
+    ));
+    arr.push(kernel(
+        "dflash2_qsa_sparse_attn_merge_gate_cuda",
+        8,
+        "(batch * 8, 16, 1)",
+        json!({"Q_HEADS": 16, "QSA_D": 256, "BLOCK": 8, "MAX_SPLITS": 16}),
+        &[
+            ("partial_out", "*fp32"),
+            ("partial_lse", "*fp32"),
+            ("qg_block", "*bf16"),
+            ("out", "*bf16"),
+            ("splits", "u32"),
+            ("batch", "u32"),
+        ],
+    ));
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    sha
+}
+
+#[test]
+fn package_manifest_validates_105_qsa_sidecar_tensors_and_rejects_partial() {
+    let mut json_doc = build_valid_dflash2_manifest_json();
+    let mut offset = json_doc["weights_bytes"].as_u64().unwrap();
+    let extra = expected_qsa_sidecar_tensor_shapes();
+    assert_eq!(extra.len(), DFLASH2_QSA_SIDECAR_TENSOR_COUNT);
+    for (name, shape) in &extra {
+        let elems: u64 = shape.iter().map(|&d| d as u64).product();
+        let nbytes = elems * 2;
+        json_doc["tensors"].as_object_mut().unwrap().insert(
+            name.clone(),
+            json!({
+                "dtype": "bf16",
+                "shape": shape,
+                "offset": offset,
+                "nbytes": nbytes,
+                "sha256": "bb".repeat(32),
+            }),
+        );
+        offset += nbytes;
+    }
+    json_doc["weights_bytes"] = json!(offset);
+    json_doc["has_qsa_sidecar"] = json!(true);
+
+    let manifest = DFlash2Manifest::parse(&json_doc.to_string()).unwrap();
+    assert!(manifest.has_qsa_sidecar);
+    assert_eq!(
+        manifest.tensors.len(),
+        DFLASH2_EXPECTED_TENSOR_COUNT + DFLASH2_QSA_SIDECAR_TENSOR_COUNT
+    );
+
+    // Partial sidecar (missing one tensor) rejected.
+    let mut bad = json_doc.clone();
+    bad["tensors"]
+        .as_object_mut()
+        .unwrap()
+        .remove("qsa_sidecars.4.o_proj.weight");
+    assert!(DFlash2Manifest::parse(&bad.to_string()).is_err());
+
+    // Flag false with 105 tensors rejected.
+    let mut bad_flag = json_doc.clone();
+    bad_flag["has_qsa_sidecar"] = json!(false);
+    assert!(DFlash2Manifest::parse(&bad_flag.to_string()).is_err());
+}
+
+#[test]
+fn qsa_sidecar_drafter_context_gating_graphs_fork_and_slot_sync() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+    // 13-kernel pack must be rejected when QSA sidecar weights are present.
+    let k13_dir = TempDir::new("dflash2_k13");
+    write_mock_dflash2_kernel_pack(&k13_dir.0, "*u8", "*fp32");
+    let k13 = DFlash2KernelPack::load(&ctx, &k13_dir.0).unwrap();
+    assert!(!k13.has_qsa_sidecar_kernels());
+
+    let k19_dir = TempDir::new("dflash2_k19");
+    write_mock_dflash2_19_kernel_pack(&k19_dir.0, "*u8", "*fp32");
+    let k19 = DFlash2KernelPack::load(&ctx, &k19_dir.0).unwrap();
+    assert!(k19.has_qsa_sidecar_kernels());
+
+    let topk_dir = TempDir::new("topk_q4_qsa");
+    write_mock_topk_pack_q4(&topk_dir.0);
+    let topk =
+        TopkCudaBackend::load_with_spec(&ctx, &topk_dir.0, QwenModelSpec::QWEN4_35B_A3B).unwrap();
+
+    let slots = 3usize;
+    let max_ctx = 64usize;
+    let make_kv = || {
+        std::array::from_fn::<_, DFLASH2_NUM_LAYERS, _>(|_| {
+            (
+                ctx.allocate::<u16>(slots * max_ctx * 512).unwrap(),
+                ctx.allocate::<u16>(slots * max_ctx * 512).unwrap(),
+            )
+        })
+    };
+
+    // Reject 13-kernel pack with QSA sidecar weights.
+    let lm_head_bad = SharedLmHead::from_buffer(
+        ctx.allocate::<u16>(DFLASH2_VOCAB_SIZE * DFLASH2_HIDDEN_SIZE)
+            .unwrap(),
+    );
+    let res_bad = Qwen4DFlash2Drafter::new_with_qsa_sidecar(
+        &ctx,
+        ctx.stream().unwrap(),
+        Blas::with_library(&ctx, blas_mock::library()).unwrap(),
+        k13,
+        DFlash2Weights::allocate_mock_with_qsa_sidecar(&ctx).unwrap(),
+        crate::qwen_dflash2::DFlash2LmHead::Bf16(lm_head_bad),
+        None,
+        TopkCudaBackend::load_with_spec(&ctx, &topk_dir.0, QwenModelSpec::QWEN4_35B_A3B).unwrap(),
+        None,
+        None,
+        Some((make_kv(), max_ctx)),
+        16,
+        slots,
+        slots,
+        64,
+        true,
+        false,
+        false,
+    );
+    assert!(res_bad.is_err());
+
+    // Valid 19-kernel QSA-sidecar drafter with min_ctx=16.
+    let lm_head = SharedLmHead::from_buffer(
+        ctx.allocate::<u16>(DFLASH2_VOCAB_SIZE * DFLASH2_HIDDEN_SIZE)
+            .unwrap(),
+    );
+    let mut drafter = Qwen4DFlash2Drafter::new_with_qsa_sidecar(
+        &ctx,
+        ctx.stream().unwrap(),
+        Blas::with_library(&ctx, blas_mock::library()).unwrap(),
+        k19,
+        DFlash2Weights::allocate_mock_with_qsa_sidecar(&ctx).unwrap(),
+        crate::qwen_dflash2::DFlash2LmHead::Bf16(lm_head),
+        None,
+        topk,
+        None,
+        None,
+        Some((make_kv(), max_ctx)),
+        16,
+        slots,
+        slots,
+        64,
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(drafter.has_qsa_sidecar());
+    assert_eq!(drafter.qsa_sidecar_min_ctx(), Some(16));
+
+    // Sync QSA selection + final hidden tap rows on slot 0.
+    let sel_buf = ctx
+        .allocate::<i32>(DFLASH2_NUM_LAYERS * 16 * crate::executor::qsa::SELECTION_STRIDE)
+        .unwrap();
+    let hid_buf = ctx.allocate::<u16>(16 * DFLASH2_HIDDEN_SIZE).unwrap();
+    drafter
+        .update_qsa_slot_state_async(&sel_buf, &hid_buf, 16, &[0], &[0])
+        .unwrap();
+
+    // Project 8 rows -> ctx_len=8 < min_ctx(16) -> captures graph bucket (1, 1, false).
+    let taps = ctx
+        .allocate::<u16>(24 * DFLASH2_NUM_LAYERS * DFLASH2_HIDDEN_SIZE)
+        .unwrap();
+    let pos_short: Vec<u32> = (0..8).collect();
+    drafter
+        .project_contiguous_rows(&taps, 0, &[0; 8], &pos_short)
+        .unwrap();
+    let _ = drafter
+        .draft_block(&[0], &[10], &[8], &[true], &[0.0], &[[0.0; DFLASH2_STEPS]])
+        .unwrap();
+    assert_eq!(drafter.graph_bucket_count(), 1);
+    let _ = drafter
+        .draft_block(&[0], &[11], &[9], &[true], &[0.0], &[[0.0; DFLASH2_STEPS]])
+        .unwrap();
+    assert_eq!(drafter.graph_replays(), 1);
+
+    // Project rows 8..20 -> ctx_len=20 >= min_ctx(16) -> captures distinct QSA-active bucket (1, 1, true).
+    let pos_long: Vec<u32> = (8..20).collect();
+    drafter
+        .project_contiguous_rows(&taps, 0, &[0; 12], &pos_long)
+        .unwrap();
+    let _ = drafter
+        .draft_block(&[0], &[12], &[20], &[true], &[0.0], &[[0.0; DFLASH2_STEPS]])
+        .unwrap();
+    assert_eq!(drafter.graph_bucket_count(), 2);
+    let _ = drafter
+        .draft_block(&[0], &[13], &[21], &[true], &[0.0], &[[0.0; DFLASH2_STEPS]])
+        .unwrap();
+    assert_eq!(drafter.graph_replays(), 2);
+
+    // Fork slot 0 -> slot 1 copies ring KV + QSA slot_sel + slot_hidden cleanly.
+    drafter.fork_slot(0, 1, 20).unwrap();
+    assert_eq!(drafter.slot_ctx_len(1).unwrap(), 20);
 }

@@ -59,13 +59,15 @@ def _write_synthetic_checkpoint(
     *,
     prefix: str = "",
     nested_dflash_config: bool = True,
+    include_qsa_sidecar: bool = False,
+    weights_filename: str = "model.safetensors",
     config_overrides: dict | None = None,
     drop_tensor: str | None = None,
     extra_tensor: str | None = None,
     wrong_dtype_tensor: str | None = None,
     wrong_shape_tensor: str | None = None,
 ) -> tuple[Path, dict[str, bytes]]:
-    """Write a full-shape sparse synthetic 81-tensor RadixArk/Qwen4-35B-A3B-Dflash2 checkpoint."""
+    """Write a full-shape sparse synthetic 81- or 105-tensor DFlash2 checkpoint."""
     model_dir.mkdir(parents=True, exist_ok=True)
     if nested_dflash_config:
         cfg: dict = {
@@ -125,6 +127,8 @@ def _write_synthetic_checkpoint(
     (model_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
     specs = export_qwen4_dflash2.expected_tensor_specs()
+    if include_qsa_sidecar:
+        specs.update(export_qwen4_dflash2.expected_qsa_sidecar_tensor_specs())
     header: dict[str, dict] = {"__metadata__": {"format": "pt"}}
     cursor = 0
     markers: dict[str, tuple[int, int, bytes]] = {}
@@ -160,7 +164,7 @@ def _write_synthetic_checkpoint(
 
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     data_start = 8 + len(header_bytes)
-    weights_path = model_dir / "model.safetensors"
+    weights_path = model_dir / weights_filename
     with weights_path.open("wb") as fh:
         fh.write(struct.pack("<Q", len(header_bytes)))
         fh.write(header_bytes)
@@ -710,6 +714,81 @@ int main(int argc, char** argv) {
     });
     write_bin(dir + "/tokens.bin", tokens);
     write_bin(dir + "/q_rows.bin", q_rows);
+  } else if (op == "mtp_fusion_prep") {
+    auto res_buf = read_bin<uint16_t>(dir + "/res_buf.bin");
+    auto prev_hid = read_bin<uint16_t>(dir + "/prev_hid.bin");
+    auto slots = read_bin<int32_t>(dir + "/slots.bin");
+    auto enorm_w = read_bin<uint16_t>(dir + "/enorm_w.bin");
+    auto hnorm_w = read_bin<uint16_t>(dir + "/hnorm_w.bin");
+    uint32_t batch = static_cast<uint32_t>(slots.size());
+    std::vector<uint16_t> out(static_cast<size_t>(batch) * 4096, 0);
+    cuda_sim::launch(dim3{batch, 1, 1}, dim3{256, 1, 1}, [&]() {
+      dflash2_mtp_fusion_prep_2048_cuda(
+          res_buf.data(), prev_hid.data(), slots.data(),
+          enorm_w.data(), hnorm_w.data(), out.data(), batch);
+    });
+    write_bin(dir + "/out.bin", out);
+  } else if (op == "mtp_fusion_apply") {
+    auto fused = read_bin<uint16_t>(dir + "/fused.bin");
+    auto gate = read_bin<uint16_t>(dir + "/gate.bin");
+    auto ctx_lens = read_bin<int32_t>(dir + "/ctx_lens.bin");
+    auto params = read_bin<uint32_t>(dir + "/params.bin");
+    auto res_buf = read_bin<uint16_t>(dir + "/res_buf.bin");
+    const uint32_t min_ctx = params[0], batch = params[1];
+    cuda_sim::launch(dim3{batch, 1, 1}, dim3{256, 1, 1}, [&]() {
+      dflash2_mtp_fusion_apply_2048_cuda(
+          fused.data(), gate.data(), ctx_lens.data(), min_ctx, res_buf.data(), batch);
+    });
+    write_bin(dir + "/res_out.bin", res_buf);
+  } else if (op == "gconv_finish_add_gemma_rmsnorm") {
+    auto x = read_bin<uint16_t>(dir + "/x.bin");
+    auto coef = read_bin<uint16_t>(dir + "/coef.bin");
+    auto base = read_bin<uint16_t>(dir + "/base.bin");
+    auto res = read_bin<uint16_t>(dir + "/res.bin");
+    auto w = read_bin<uint16_t>(dir + "/w.bin");
+    uint32_t batch = static_cast<uint32_t>(x.size() / (8 * 2048));
+    std::vector<uint16_t> out(x.size(), 0);
+    cuda_sim::launch(dim3{batch, 8, 1}, dim3{256, 1, 1}, [&]() {
+      dflash2_gconv_finish_add_gemma_rmsnorm_2048_cuda(
+          x.data(), coef.data(), base.data(), res.data(), w.data(), out.data(), batch);
+    });
+    write_bin(dir + "/res_out.bin", res);
+    write_bin(dir + "/out.bin", out);
+  } else if (op == "qsa_q_norm_rope") {
+    auto qg = read_bin<uint16_t>(dir + "/qg.bin");
+    auto q_norm_w = read_bin<uint16_t>(dir + "/q_norm_w.bin");
+    auto positions = read_bin<int32_t>(dir + "/positions.bin");
+    uint32_t rows = static_cast<uint32_t>(positions.size());
+    cuda_sim::launch(dim3{rows, 16, 1}, dim3{256, 1, 1}, [&]() {
+      dflash2_qsa_q_norm_rope_block_cuda(qg.data(), q_norm_w.data(), positions.data(), rows);
+    });
+    write_bin(dir + "/qg_out.bin", qg);
+  } else if (op == "qsa_sparse_attn") {
+    auto qg = read_bin<uint16_t>(dir + "/qg.bin");
+    auto k_cache = read_bin<uint16_t>(dir + "/k_cache.bin");
+    auto v_cache = read_bin<uint16_t>(dir + "/v_cache.bin");
+    auto slot_sel = read_bin<int32_t>(dir + "/slot_sel.bin");
+    auto slots = read_bin<int32_t>(dir + "/slots.bin");
+    auto anchors = read_bin<int32_t>(dir + "/anchors.bin");
+    auto ctx_lens = read_bin<int32_t>(dir + "/ctx_lens.bin");
+    auto params = read_bin<uint32_t>(dir + "/params.bin");
+    const uint32_t layer_idx = params[0], num_layers = params[1], max_ctx = params[2];
+    const uint32_t min_ctx = params[3], splits = params[4], batch = params[5];
+    std::vector<float> p_out(static_cast<size_t>(batch) * 8 * 16 * splits * 256, 0.0f);
+    std::vector<float> p_lse(static_cast<size_t>(batch) * 8 * 16 * splits, -INFINITY);
+    std::vector<uint16_t> out(static_cast<size_t>(batch) * 8 * 16 * 256, 0);
+    cuda_sim::launch(dim3{batch * 2 * splits, 8, 1}, dim3{256, 1, 1}, [&]() {
+      dflash2_qsa_sparse_attn_split_cuda(
+          qg.data(), k_cache.data(), v_cache.data(), slot_sel.data(),
+          slots.data(), anchors.data(), ctx_lens.data(),
+          layer_idx, num_layers, max_ctx, min_ctx, splits,
+          p_out.data(), p_lse.data(), batch);
+    });
+    cuda_sim::launch(dim3{batch * 8, 16, 1}, dim3{256, 1, 1}, [&]() {
+      dflash2_qsa_sparse_attn_merge_gate_cuda(
+          p_out.data(), p_lse.data(), qg.data(), out.data(), splits, batch);
+    });
+    write_bin(dir + "/out.bin", out);
   } else {
     std::fprintf(stderr, "unknown op %s\n", op.c_str());
     return 4;
@@ -732,7 +811,7 @@ class Qwen4DFlash2PackAndBuildTest(unittest.TestCase):
             self.assertTrue(payload["dry_run"])
             self.assertEqual(payload["format"], "sm80-cuda-kernels/v1")
             self.assertEqual(payload["cubin"], "qwen4_dflash2.cubin")
-            self.assertEqual(len(payload["kernels"]), 13)
+            self.assertEqual(len(payload["kernels"]), 19)
 
     def test_execute_builds_manifest_verifies_abi_and_ptxas(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -754,8 +833,8 @@ class Qwen4DFlash2PackAndBuildTest(unittest.TestCase):
                 {"backend": "cuda", "architecture": 80, "warp_size": 32},
             )
             cubin_sha = hashlib.sha256((out_dir / "qwen4_dflash2.cubin").read_bytes()).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 13)
-            self.assertEqual(len(manifest["ptxas"]), 13)
+            self.assertEqual(len(manifest["kernels"]), 19)
+            self.assertEqual(len(manifest["ptxas"]), 19)
 
             expected_names = [
                 "dflash2_hc_combine_mean_2048_cuda",
@@ -771,6 +850,12 @@ class Qwen4DFlash2PackAndBuildTest(unittest.TestCase):
                 "dflash2_silu_mul_6144_cuda",
                 "dflash2_embed_block_2048_cuda",
                 "dflash2_selector_walk_cuda",
+                "dflash2_mtp_fusion_prep_2048_cuda",
+                "dflash2_mtp_fusion_apply_2048_cuda",
+                "dflash2_gconv_finish_add_gemma_rmsnorm_2048_cuda",
+                "dflash2_qsa_q_norm_rope_block_cuda",
+                "dflash2_qsa_sparse_attn_split_cuda",
+                "dflash2_qsa_sparse_attn_merge_gate_cuda",
             ]
             self.assertEqual([k["name"] for k in manifest["kernels"]], expected_names)
             for k in manifest["kernels"]:
@@ -806,7 +891,7 @@ class Qwen4DFlash2PackAndBuildTest(unittest.TestCase):
                 tmp_path / "dispatched",
                 fake_nvcc,
                 expected,
-                13,
+                19,
             )
 
 
@@ -877,6 +962,70 @@ class Qwen4DFlash2ExporterTest(unittest.TestCase):
             self.assertEqual(len(plan["tensors"]), 81)
             self.assertIn("fc.weight", plan["tensors"])
             self.assertIn("layers.0.self_attn.q_proj.weight", plan["tensors"])
+
+    def test_dry_run_and_execute_full_105_qsa_sidecar_tensors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            model_dir = tmp_path / "Dflash2-QSA-Frozen"
+            _write_synthetic_checkpoint(
+                model_dir,
+                include_qsa_sidecar=True,
+                weights_filename="qwen4_dflash2_qsa_frozen.safetensors",
+            )
+            out_manifest = tmp_path / "out" / "dflash2_qsa.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = export_qwen4_dflash2.main(
+                    [
+                        "--model",
+                        str(model_dir),
+                        "--weights-file",
+                        "qwen4_dflash2_qsa_frozen.safetensors",
+                        "--output",
+                        str(out_manifest),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            dry = json.loads(buf.getvalue())
+            self.assertEqual(dry["tensor_count"], 105)
+            self.assertTrue(dry["has_qsa_sidecar"])
+            self.assertEqual(dry["weights_file"], "qwen4_dflash2_qsa_frozen.safetensors")
+
+            # Flat train_v2.py self-attn naming (layers.{l}.{q,k,v,o}_proj.weight, {q,k}_norm.weight)
+            # must canonicalize cleanly to layers.{l}.self_attn.* on 105-tensor QSA checkpoints.
+            flat_dir = tmp_path / "Dflash2-QSA-FlatAttn"
+            flat_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy(model_dir / "config.json", flat_dir / "config.json")
+            src_weights = model_dir / "qwen4_dflash2_qsa_frozen.safetensors"
+            with src_weights.open("rb") as fh:
+                hdr_len = struct.unpack("<Q", fh.read(8))[0]
+                hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+                payload_size = src_weights.stat().st_size - (8 + hdr_len)
+            flat_hdr = {
+                (k.replace(".self_attn.", ".") if ".self_attn." in k else k): v
+                for k, v in hdr.items()
+            }
+            flat_hdr_bytes = json.dumps(flat_hdr, separators=(",", ":")).encode("utf-8")
+            flat_weights = flat_dir / "model.safetensors"
+            with flat_weights.open("wb") as fh:
+                fh.write(struct.pack("<Q", len(flat_hdr_bytes)))
+                fh.write(flat_hdr_bytes)
+                fh.truncate(8 + len(flat_hdr_bytes) + payload_size)
+            flat_manifest = export_qwen4_dflash2.build_manifest(flat_dir, compute_hashes=False)
+            self.assertEqual(len(flat_manifest["tensors"]), 105)
+            self.assertTrue(flat_manifest["has_qsa_sidecar"])
+            self.assertIn("layers.0.self_attn.q_proj.weight", flat_manifest["tensors"])
+            self.assertIn("layers.4.self_attn.k_norm.weight", flat_manifest["tensors"])
+
+            # Partial QSA sidecar (missing one sidecar tensor) must be rejected.
+            bad_dir = tmp_path / "Dflash2-QSA-Partial"
+            _write_synthetic_checkpoint(
+                bad_dir,
+                include_qsa_sidecar=True,
+                drop_tensor="qsa_sidecars.3.o_proj.weight",
+            )
+            with self.assertRaisesRegex(export_qwen4_dflash2.ExportError, "missing 1"):
+                export_qwen4_dflash2.build_manifest(bad_dir, compute_hashes=False)
 
     def test_rejects_invalid_config_and_weights(self) -> None:
         cases = [
@@ -1223,6 +1372,155 @@ class Qwen4DFlash2CudaParityTest(unittest.TestCase):
             self.assertEqual(float(got_q[1, 0, 3]), 1.0)
             self.assertEqual(float(got_q[1, 0, 7]), 0.0)
             np.testing.assert_allclose(got_q, ref_q, rtol=1e-5, atol=1e-5)
+
+    def test_kernels_14_to_19_qsa_sidecar_and_mtp_fusion_parity(self) -> None:
+        rng = np.random.default_rng(208)
+        batch = 2
+        slots = np.array([1, 0], dtype=np.int32)
+        res_buf = f32_to_bf16_bits_np(rng.normal(0.0, 0.7, size=(batch, 8, 2048)).astype(np.float32))
+        prev_hid = f32_to_bf16_bits_np(rng.normal(0.0, 0.7, size=(2, 2048)).astype(np.float32))
+        enorm_w = f32_to_bf16_bits_np(rng.normal(1.0, 0.2, size=(2048,)).astype(np.float32))
+        hnorm_w = f32_to_bf16_bits_np(rng.normal(1.0, 0.2, size=(2048,)).astype(np.float32))
+        fused = f32_to_bf16_bits_np(rng.normal(0.0, 0.5, size=(batch, 2048)).astype(np.float32))
+        gate = f32_to_bf16_bits_np(rng.normal(0.0, 0.2, size=(2048,)).astype(np.float32))
+        ctx_lens = np.array([100, 10], dtype=np.int32)  # b=0 >= 50 (active), b=1 < 50 (gated off)
+
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            # 14. mtp_fusion_prep
+            res_buf.tofile(work / "res_buf.bin")
+            prev_hid.tofile(work / "prev_hid.bin")
+            slots.tofile(work / "slots.bin")
+            enorm_w.tofile(work / "enorm_w.bin")
+            hnorm_w.tofile(work / "hnorm_w.bin")
+            self._run_op("mtp_fusion_prep", work)
+            got_prep = np.fromfile(work / "out.bin", dtype=np.uint16).reshape(batch, 4096)
+            for b in range(batch):
+                e = bf16_bits_to_f32_np(res_buf[b, 0]).astype(np.float64)
+                h = bf16_bits_to_f32_np(prev_hid[slots[b]]).astype(np.float64)
+                ew = bf16_bits_to_f32_np(enorm_w).astype(np.float64)
+                hw = bf16_bits_to_f32_np(hnorm_w).astype(np.float64)
+                re = f32_to_bf16_bits_np((e / np.sqrt(np.mean(e * e) + 1e-6) * ew).astype(np.float32))
+                rh = f32_to_bf16_bits_np((h / np.sqrt(np.mean(h * h) + 1e-6) * hw).astype(np.float32))
+                self.assertLessEqual(_max_bf16_ulp(got_prep[b, :2048], re), 1)
+                self.assertLessEqual(_max_bf16_ulp(got_prep[b, 2048:], rh), 1)
+
+            # 15. mtp_fusion_apply (context gating: b=0 active, b=1 untouched)
+            fused.tofile(work / "fused.bin")
+            gate.tofile(work / "gate.bin")
+            ctx_lens.tofile(work / "ctx_lens.bin")
+            np.array([50, batch], dtype=np.uint32).tofile(work / "params.bin")
+            self._run_op("mtp_fusion_apply", work)
+            got_res = np.fromfile(work / "res_out.bin", dtype=np.uint16).reshape(batch, 8, 2048)
+            self.assertTrue(np.array_equal(got_res[1], res_buf[1]))  # ctx_len=10 < 50 -> exact no-op
+            self.assertTrue(np.array_equal(got_res[0, 1:], res_buf[0, 1:]))  # slots 1..7 untouched
+            ref_b0 = f32_to_bf16_bits_np(
+                (
+                    bf16_bits_to_f32_np(res_buf[0, 0]).astype(np.float64)
+                    + bf16_bits_to_f32_np(gate).astype(np.float64)
+                    * bf16_bits_to_f32_np(fused[0]).astype(np.float64)
+                ).astype(np.float32)
+            )
+            self.assertLessEqual(_max_bf16_ulp(got_res[0, 0], ref_b0), 1)
+
+            # 16. gconv_finish_add_gemma_rmsnorm (verifies 1 + w Gemma unit offset)
+            x = f32_to_bf16_bits_np(rng.normal(0.0, 0.5, size=(batch, 8, 2048)).astype(np.float32))
+            coef = f32_to_bf16_bits_np(rng.normal(0.0, 0.1, size=(batch, 8, 512)).astype(np.float32))
+            base = f32_to_bf16_bits_np(rng.normal(0.0, 0.3, size=(2, 2048)).astype(np.float32))
+            res_in = f32_to_bf16_bits_np(rng.normal(0.0, 0.5, size=(batch, 8, 2048)).astype(np.float32))
+            w_gemma = f32_to_bf16_bits_np(rng.normal(0.0, 0.2, size=(2048,)).astype(np.float32))
+            x.tofile(work / "x.bin")
+            coef.tofile(work / "coef.bin")
+            base.tofile(work / "base.bin")
+            res_in.tofile(work / "res.bin")
+            w_gemma.tofile(work / "w.bin")
+            self._run_op("gconv_finish_add_gemma_rmsnorm", work)
+            got_res_out = np.fromfile(work / "res_out.bin", dtype=np.uint16).reshape(batch, 8, 2048)
+            got_norm = np.fromfile(work / "out.bin", dtype=np.uint16).reshape(batch, 8, 2048)
+            wf = 1.0 + bf16_bits_to_f32_np(w_gemma).astype(np.float64)
+            rf = bf16_bits_to_f32_np(got_res_out).astype(np.float64)
+            ref_norm = f32_to_bf16_bits_np(
+                (rf / np.sqrt(np.mean(rf * rf, axis=-1, keepdims=True) + 1e-6) * wf).astype(np.float32)
+            )
+            self.assertLessEqual(_max_bf16_ulp(got_norm, ref_norm), 1)
+
+            # 17. qsa_q_norm_rope_block (Gemma Q-norm D=256 + partial NeoX RoPE rotary_dim=64, gate untouched)
+            rows = 4
+            qg = f32_to_bf16_bits_np(rng.normal(0.0, 0.6, size=(rows, 16, 2, 256)).astype(np.float32))
+            q_norm_w = f32_to_bf16_bits_np(rng.normal(0.0, 0.2, size=(256,)).astype(np.float32))
+            positions = np.array([0, 17, 4095, 64128], dtype=np.int32)
+            qg.tofile(work / "qg.bin")
+            q_norm_w.tofile(work / "q_norm_w.bin")
+            positions.tofile(work / "positions.bin")
+            self._run_op("qsa_q_norm_rope", work)
+            got_qg = np.fromfile(work / "qg_out.bin", dtype=np.uint16).reshape(rows, 16, 2, 256)
+            self.assertTrue(np.array_equal(got_qg[:, :, 1, :], qg[:, :, 1, :]))  # gate untouched
+            inv_freq = 1.0 / (10_000_000.0 ** (np.arange(0, 64, 2, dtype=np.float64) / 64.0))
+            qw = 1.0 + bf16_bits_to_f32_np(q_norm_w).astype(np.float64)
+            qf = bf16_bits_to_f32_np(qg[:, :, 0, :]).astype(np.float64)
+            qy = qf / np.sqrt(np.mean(qf * qf, axis=-1, keepdims=True) + 1e-6) * qw
+            ang = positions[:, None].astype(np.float64) * inv_freq[None, :]
+            cos, sin = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
+            lo, hi = qy[:, :, :32], qy[:, :, 32:64]
+            ref_q = np.concatenate([lo * cos - hi * sin, hi * cos + lo * sin, qy[:, :, 64:]], axis=-1)
+            self.assertLessEqual(_max_bf16_ulp(got_qg[:, :, 0, :], f32_to_bf16_bits_np(ref_q.astype(np.float32))), 1)
+
+            # 18+19. qsa_sparse_attn_split + merge_gate (splits=4, context gating b=0 active / b=1 gated off)
+            max_ctx = 48
+            num_layers = 5
+            layer_idx = 2
+            splits = 4
+            qg_a = f32_to_bf16_bits_np(rng.normal(0.0, 0.4, size=(batch, 8, 16, 2, 256)).astype(np.float32))
+            k_cache = f32_to_bf16_bits_np(rng.normal(0.0, 0.4, size=(2, max_ctx, 2, 256)).astype(np.float32))
+            v_cache = f32_to_bf16_bits_np(rng.normal(0.0, 0.4, size=(2, max_ctx, 2, 256)).astype(np.float32))
+            slot_sel = np.full((2, num_layers, 2052), -1, dtype=np.int32)
+            # Populate sparse picks (including out-of-range >= anchor and -1 padding) for slot 1 (b=0).
+            # Target QSA selector stores valid entry count in sel_row[2051] (index 2051).
+            picks = np.array([0, 3, 7, 15, 22, 31, 40, 45], dtype=np.int32)
+            slot_sel[1, layer_idx, : len(picks)] = picks
+            slot_sel[1, layer_idx, 12] = 5  # exercise split 3 when sel_count=16, splits=4
+            slot_sel[1, layer_idx, 16] = 2  # index >= sel_count -> MUST be ignored!
+            slot_sel[1, layer_idx, 2051] = 16  # valid count = 16 (NEVER a key position!)
+            # Poison positions 2 (>= sel_count) and 16 (== sel_row[2051] count scalar) so any bug explodes!
+            v_cache[1, 2, :, :] = f32_to_bf16_bits_np(np.full((2, 256), 1000.0, dtype=np.float32))
+            v_cache[1, 16, :, :] = f32_to_bf16_bits_np(np.full((2, 256), 1000.0, dtype=np.float32))
+            anchors = np.array([35, 10], dtype=np.int32)  # picks 40 & 45 must be masked (>= 35)
+            qg_a.tofile(work / "qg.bin")
+            k_cache.tofile(work / "k_cache.bin")
+            v_cache.tofile(work / "v_cache.bin")
+            slot_sel.tofile(work / "slot_sel.bin")
+            slots.tofile(work / "slots.bin")
+            anchors.tofile(work / "anchors.bin")
+            ctx_lens.tofile(work / "ctx_lens.bin")
+            np.array([layer_idx, num_layers, max_ctx, 50, splits, batch], dtype=np.uint32).tofile(
+                work / "params.bin"
+            )
+            self._run_op("qsa_sparse_attn", work)
+            got_out = np.fromfile(work / "out.bin", dtype=np.uint16).reshape(batch, 8, 16, 256)
+            # b=1 has ctx_len=10 < min_ctx=50 -> must be exact 0.0!
+            self.assertTrue(np.all(got_out[1] == 0))
+            # b=0 exact reference over valid picks [0, 3, 7, 15, 22, 31, 5]
+            valid_picks = [0, 3, 7, 15, 22, 31, 5]
+            for s in range(8):
+                for h in range(16):
+                    kvh = h // 8
+                    qv = bf16_bits_to_f32_np(qg_a[0, s, h, 0]).astype(np.float64)
+                    gv = bf16_bits_to_f32_np(qg_a[0, s, h, 1]).astype(np.float64)
+                    ks = bf16_bits_to_f32_np(k_cache[1, valid_picks, kvh]).astype(np.float64)
+                    vs = bf16_bits_to_f32_np(v_cache[1, valid_picks, kvh]).astype(np.float64)
+                    sc = (ks @ qv) / np.sqrt(256.0)
+                    sc = sc - np.max(sc)
+                    w_att = np.exp(sc)
+                    w_att = w_att / np.sum(w_att)
+                    o = (w_att @ vs) * (1.0 / (1.0 + np.exp(-gv)))
+                    ref_o = f32_to_bf16_bits_np(o.astype(np.float32))
+                    got_f = bf16_bits_to_f32_np(got_out[0, s, h])
+                    self.assertTrue(np.allclose(got_f, o, rtol=1e-2, atol=1e-5))
+                    non_tiny = np.abs(o) >= 1e-4
+                    if np.any(non_tiny):
+                        self.assertLessEqual(
+                            _max_bf16_ulp(got_out[0, s, h][non_tiny], ref_o[non_tiny]), 1
+                        )
 
 
 if __name__ == "__main__":

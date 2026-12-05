@@ -27,6 +27,21 @@ pub const K_ATTN_CAUSAL_SWA_MERGE: &str = "dflash2_attn_causal_swa_merge_cuda";
 pub const K_SILU_MUL: &str = "dflash2_silu_mul_6144_cuda";
 pub const K_EMBED_BLOCK: &str = "dflash2_embed_block_2048_cuda";
 pub const K_SELECTOR_WALK: &str = "dflash2_selector_walk_cuda";
+pub const K_MTP_FUSION_PREP: &str = "dflash2_mtp_fusion_prep_2048_cuda";
+pub const K_MTP_FUSION_APPLY: &str = "dflash2_mtp_fusion_apply_2048_cuda";
+pub const K_GCONV_FINISH_ADD_GEMMA_RMSNORM: &str = "dflash2_gconv_finish_add_gemma_rmsnorm_2048_cuda";
+pub const K_QSA_Q_NORM_ROPE_BLOCK: &str = "dflash2_qsa_q_norm_rope_block_cuda";
+pub const K_QSA_SPARSE_ATTN_SPLIT: &str = "dflash2_qsa_sparse_attn_split_cuda";
+pub const K_QSA_SPARSE_ATTN_MERGE_GATE: &str = "dflash2_qsa_sparse_attn_merge_gate_cuda";
+
+pub const DFLASH2_QSA_SIDECAR_KERNEL_NAMES: [&str; 6] = [
+    K_MTP_FUSION_PREP,
+    K_MTP_FUSION_APPLY,
+    K_GCONV_FINISH_ADD_GEMMA_RMSNORM,
+    K_QSA_Q_NORM_ROPE_BLOCK,
+    K_QSA_SPARSE_ATTN_SPLIT,
+    K_QSA_SPARSE_ATTN_MERGE_GATE,
+];
 
 pub const DFLASH2_KERNEL_NAMES: [&str; 13] = [
     K_HC_COMBINE_MEAN,
@@ -63,7 +78,7 @@ struct KernelContract {
     args: &'static [ArgKind],
 }
 
-const CONTRACTS: [KernelContract; 13] = [
+const CONTRACTS: [KernelContract; 19] = [
     KernelContract {
         name: K_HC_COMBINE_MEAN,
         num_warps: 8,
@@ -257,6 +272,106 @@ const CONTRACTS: [KernelContract; 13] = [
             ArgKind::PtrBoolMask,
             ArgKind::PtrInt32,
             ArgKind::PtrFp32,
+            ArgKind::ScalarU32,
+        ],
+    },
+    KernelContract {
+        name: K_MTP_FUSION_PREP,
+        num_warps: 8,
+        grid: "(batch, 1, 1)",
+        constexprs: &[("H", 2048), ("BLOCK", 8)],
+        args: &[
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::PtrInt32,
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::ScalarU32,
+        ],
+    },
+    KernelContract {
+        name: K_MTP_FUSION_APPLY,
+        num_warps: 8,
+        grid: "(batch, 1, 1)",
+        constexprs: &[("H", 2048), ("BLOCK", 8)],
+        args: &[
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::PtrInt32,
+            ArgKind::ScalarU32,
+            ArgKind::PtrBf16,
+            ArgKind::ScalarU32,
+        ],
+    },
+    KernelContract {
+        name: K_GCONV_FINISH_ADD_GEMMA_RMSNORM,
+        num_warps: 8,
+        grid: "(batch, 8, 1)",
+        constexprs: &[("H", 2048), ("GROUP", 16), ("TAPS", 2), ("BLOCK", 8)],
+        args: &[
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::ScalarU32,
+        ],
+    },
+    KernelContract {
+        name: K_QSA_Q_NORM_ROPE_BLOCK,
+        num_warps: 8,
+        grid: "(rows, 16, 1)",
+        constexprs: &[("Q_HEADS", 16), ("QSA_D", 256), ("QSA_ROTARY", 64)],
+        args: &[
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::PtrInt32,
+            ArgKind::ScalarU32,
+        ],
+    },
+    KernelContract {
+        name: K_QSA_SPARSE_ATTN_SPLIT,
+        num_warps: 8,
+        grid: "(batch * 2 * splits, 8, 1)",
+        constexprs: &[
+            ("Q_HEADS", 16),
+            ("KV_HEADS", 2),
+            ("QSA_D", 256),
+            ("QSA_SEL_STRIDE", 2052),
+            ("BLOCK", 8),
+            ("MAX_SPLITS", 16),
+        ],
+        args: &[
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::PtrInt32,
+            ArgKind::PtrInt32,
+            ArgKind::PtrInt32,
+            ArgKind::PtrInt32,
+            ArgKind::ScalarU32,
+            ArgKind::ScalarU32,
+            ArgKind::ScalarU32,
+            ArgKind::ScalarU32,
+            ArgKind::ScalarU32,
+            ArgKind::PtrFp32,
+            ArgKind::PtrFp32,
+            ArgKind::ScalarU32,
+        ],
+    },
+    KernelContract {
+        name: K_QSA_SPARSE_ATTN_MERGE_GATE,
+        num_warps: 8,
+        grid: "(batch * 8, 16, 1)",
+        constexprs: &[("Q_HEADS", 16), ("QSA_D", 256), ("BLOCK", 8), ("MAX_SPLITS", 16)],
+        args: &[
+            ArgKind::PtrFp32,
+            ArgKind::PtrFp32,
+            ArgKind::PtrBf16,
+            ArgKind::PtrBf16,
+            ArgKind::ScalarU32,
             ArgKind::ScalarU32,
         ],
     },
@@ -601,6 +716,12 @@ impl<'ctx> DFlash2KernelPack<'ctx> {
 
     pub fn uniforms_abi(&self) -> UniformsAbi {
         self.manifest.uniforms_abi
+    }
+
+    pub fn has_qsa_sidecar_kernels(&self) -> bool {
+        DFLASH2_QSA_SIDECAR_KERNEL_NAMES
+            .iter()
+            .all(|name| self.functions.contains_key(*name))
     }
 
     pub fn function(&self, name: &str) -> &Function<'ctx> {

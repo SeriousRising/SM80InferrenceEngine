@@ -30,6 +30,10 @@ pub const DFLASH2_SELECTOR_RANK: usize = 256;
 pub const DFLASH2_SELECTOR_TOP_K: usize = 16;
 pub const DFLASH2_VOCAB_SIZE: usize = 248_320;
 pub const DFLASH2_EXPECTED_TENSOR_COUNT: usize = 81;
+pub const DFLASH2_QSA_SIDECAR_TENSOR_COUNT: usize = 24;
+pub const DFLASH2_QSA_SIDECAR_HEAD_DIM: usize = 256;
+pub const DFLASH2_QSA_SIDECAR_Q_DIM: usize = DFLASH2_NUM_Q_HEADS * DFLASH2_QSA_SIDECAR_HEAD_DIM;
+pub const DFLASH2_QSA_DEFAULT_MIN_CTX: usize = 8192;
 pub const DFLASH2_ROPE_THETA: f64 = 10_000_000.0;
 pub const DFLASH2_RMS_NORM_EPS: f64 = 1e-6;
 
@@ -252,7 +256,29 @@ pub struct DFlash2Manifest {
     pub weights_sha256: String,
     pub weights_bytes: u64,
     pub config: DFlash2Config,
+    #[serde(default)]
+    pub has_qsa_sidecar: bool,
     pub tensors: BTreeMap<String, DFlash2TensorEntry>,
+}
+
+/// Returns the 24 optional DFly2 QSA-Sparse + MTP-fusion BF16 tensor names and shapes.
+pub fn expected_qsa_sidecar_tensor_shapes() -> BTreeMap<String, Vec<usize>> {
+    let h = DFLASH2_HIDDEN_SIZE;
+    let q_dim = DFLASH2_QSA_SIDECAR_Q_DIM;
+    let hd = DFLASH2_QSA_SIDECAR_HEAD_DIM;
+    let mut shapes = BTreeMap::new();
+    shapes.insert("mtp_fusion.enorm.weight".to_owned(), vec![h]);
+    shapes.insert("mtp_fusion.hnorm.weight".to_owned(), vec![h]);
+    shapes.insert("mtp_fusion.eh_proj.weight".to_owned(), vec![h, 2 * h]);
+    shapes.insert("mtp_fusion.gate".to_owned(), vec![h]);
+    for l in 0..DFLASH2_NUM_LAYERS {
+        shapes.insert(format!("qsa_sidecars.{l}.input_layernorm.weight"), vec![h]);
+        shapes.insert(format!("qsa_sidecars.{l}.q_proj.weight"), vec![2 * q_dim, h]);
+        shapes.insert(format!("qsa_sidecars.{l}.q_norm.weight"), vec![hd]);
+        shapes.insert(format!("qsa_sidecars.{l}.o_proj.weight"), vec![h, q_dim]);
+    }
+    debug_assert_eq!(shapes.len(), DFLASH2_QSA_SIDECAR_TENSOR_COUNT);
+    shapes
 }
 
 /// Returns the canonical 81 BF16 tensor names and shapes for `Qwen4-35B-A3B-Dflash2`.
@@ -406,11 +432,15 @@ impl DFlash2Manifest {
         }
         self.config.validate()?;
 
-        let expected = expected_tensor_shapes();
+        let mut expected = expected_tensor_shapes();
+        if self.has_qsa_sidecar {
+            expected.extend(expected_qsa_sidecar_tensor_shapes());
+        }
         if self.tensors.len() != expected.len() {
             return Err(ExecutorError::InvalidPackage(format!(
-                "dflash2 package expected {} tensors, found {}",
+                "dflash2 package expected {} tensors (has_qsa_sidecar={}), found {}",
                 expected.len(),
+                self.has_qsa_sidecar,
                 self.tensors.len()
             )));
         }
@@ -516,6 +546,26 @@ pub struct DFlash2LayerWeights<'ctx> {
     pub down_proj: DeviceBuffer<'ctx, u16>,
 }
 
+/// Per-layer device-resident BF16 weights for the optional DFly2 QSA-Sparse cross-attention sidecar.
+pub struct DFlash2QsaSidecarLayerWeights<'ctx> {
+    pub input_layernorm: DeviceBuffer<'ctx, u16>,
+    /// `[8192, 2048]` BF16 (`16 heads * 2 [Q, gate] * 256 head_dim`).
+    pub q_proj: DeviceBuffer<'ctx, u16>,
+    /// `[256]` BF16 Gemma unit-offset Q RMSNorm.
+    pub q_norm: DeviceBuffer<'ctx, u16>,
+    /// `[2048, 4096]` BF16 output projection.
+    pub o_proj: DeviceBuffer<'ctx, u16>,
+}
+
+/// Optional GPU-0 resident BF16 weights for the DFly2 QSA-Sparse + MTP-fusion sidecar (`24` tensors).
+pub struct DFlash2QsaSidecarWeights<'ctx> {
+    pub mtp_enorm: DeviceBuffer<'ctx, u16>,
+    pub mtp_hnorm: DeviceBuffer<'ctx, u16>,
+    pub mtp_eh_proj: DeviceBuffer<'ctx, u16>,
+    pub mtp_gate: DeviceBuffer<'ctx, u16>,
+    pub layers: Vec<DFlash2QsaSidecarLayerWeights<'ctx>>,
+}
+
 /// Complete GPU-0 resident BF16 weights for `Qwen4-35B-A3B-Dflash2`, including the
 /// target's uploaded `embed_tokens [248320, 2048]` for zero-host-copy block embedding.
 pub struct DFlash2Weights<'ctx> {
@@ -528,6 +578,7 @@ pub struct DFlash2Weights<'ctx> {
     pub succ_cb: DeviceBuffer<'ctx, u16>,
     pub embed_tokens: Option<DeviceBuffer<'ctx, u16>>,
     pub layers: Vec<DFlash2LayerWeights<'ctx>>,
+    pub qsa_sidecar: Option<DFlash2QsaSidecarWeights<'ctx>>,
     pub device_bytes: usize,
 }
 
@@ -893,6 +944,48 @@ impl<'ctx> DFlash2Weights<'ctx> {
             });
         }
 
+        let qsa_sidecar = if manifest.has_qsa_sidecar {
+            let mtp_enorm = load_one("mtp_fusion.enorm.weight", &mut staging, &mut total_bytes)?;
+            let mtp_hnorm = load_one("mtp_fusion.hnorm.weight", &mut staging, &mut total_bytes)?;
+            let mtp_eh_proj =
+                load_one("mtp_fusion.eh_proj.weight", &mut staging, &mut total_bytes)?;
+            let mtp_gate = load_one("mtp_fusion.gate", &mut staging, &mut total_bytes)?;
+            let mut sidecar_layers = Vec::with_capacity(DFLASH2_NUM_LAYERS);
+            for l in 0..DFLASH2_NUM_LAYERS {
+                sidecar_layers.push(DFlash2QsaSidecarLayerWeights {
+                    input_layernorm: load_one(
+                        &format!("qsa_sidecars.{l}.input_layernorm.weight"),
+                        &mut staging,
+                        &mut total_bytes,
+                    )?,
+                    q_proj: load_one(
+                        &format!("qsa_sidecars.{l}.q_proj.weight"),
+                        &mut staging,
+                        &mut total_bytes,
+                    )?,
+                    q_norm: load_one(
+                        &format!("qsa_sidecars.{l}.q_norm.weight"),
+                        &mut staging,
+                        &mut total_bytes,
+                    )?,
+                    o_proj: load_one(
+                        &format!("qsa_sidecars.{l}.o_proj.weight"),
+                        &mut staging,
+                        &mut total_bytes,
+                    )?,
+                });
+            }
+            Some(DFlash2QsaSidecarWeights {
+                mtp_enorm,
+                mtp_hnorm,
+                mtp_eh_proj,
+                mtp_gate,
+                layers: sidecar_layers,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             config: manifest.config.clone(),
             fc,
@@ -903,14 +996,15 @@ impl<'ctx> DFlash2Weights<'ctx> {
             succ_cb,
             embed_tokens,
             layers,
+            qsa_sidecar,
             device_bytes: total_bytes,
         })
     }
 
     /// Replaces the 5-layer dense BF16 matrices (`fc`, `qkv_proj`, `o_proj`,
-    /// `gate_up_proj`, `down_proj`) with 1-element placeholders after `--dflash2-w8a16`
-    /// has quantized them to Marlin W8A16, preserving each layer's 2 MiB `kv_proj`
-    /// in a standalone buffer so the 10 MiB `qkv_proj` storage is truly freed.
+    /// `gate_up_proj`, `down_proj`, plus optional QSA-sidecar `eh_proj`/`q_proj`/`o_proj`)
+    /// with 1-element placeholders after `--dflash2-w8a16` has quantized them to Marlin W8A16,
+    /// preserving each layer's 2 MiB `kv_proj` in a standalone buffer.
     pub(crate) fn drop_quantized_bf16(
         &mut self,
         ctx: &'ctx Context,
@@ -933,6 +1027,16 @@ impl<'ctx> DFlash2Weights<'ctx> {
             layer.gate_up_proj = dummy()?;
             freed += layer.down_proj.byte_len();
             layer.down_proj = dummy()?;
+        }
+        if let Some(sidecar) = &mut self.qsa_sidecar {
+            freed += sidecar.mtp_eh_proj.byte_len();
+            sidecar.mtp_eh_proj = dummy()?;
+            for sl in &mut sidecar.layers {
+                freed += sl.q_proj.byte_len();
+                sl.q_proj = dummy()?;
+                freed += sl.o_proj.byte_len();
+                sl.o_proj = dummy()?;
+            }
         }
         stream.synchronize()?;
         self.device_bytes = self.device_bytes.saturating_sub(freed);
@@ -1013,7 +1117,44 @@ impl<'ctx> DFlash2Weights<'ctx> {
             succ_cb,
             embed_tokens: Some(embed_tokens),
             layers,
+            qsa_sidecar: None,
             device_bytes: total_bytes,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocate_mock_with_qsa_sidecar(ctx: &'ctx Context) -> Result<Self, ExecutorError> {
+        let mut base = Self::allocate_mock(ctx)?;
+        let h = DFLASH2_HIDDEN_SIZE;
+        let q_dim = DFLASH2_QSA_SIDECAR_Q_DIM;
+        let hd = DFLASH2_QSA_SIDECAR_HEAD_DIM;
+        let mut extra = 0usize;
+        let mut alloc = |elems: usize| -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
+            let buf = ctx.allocate::<u16>(elems)?;
+            extra += buf.byte_len();
+            Ok(buf)
+        };
+        let mtp_enorm = alloc(h)?;
+        let mtp_hnorm = alloc(h)?;
+        let mtp_eh_proj = alloc(h * 2 * h)?;
+        let mtp_gate = alloc(h)?;
+        let mut layers = Vec::with_capacity(DFLASH2_NUM_LAYERS);
+        for _ in 0..DFLASH2_NUM_LAYERS {
+            layers.push(DFlash2QsaSidecarLayerWeights {
+                input_layernorm: alloc(h)?,
+                q_proj: alloc(2 * q_dim * h)?,
+                q_norm: alloc(hd)?,
+                o_proj: alloc(h * q_dim)?,
+            });
+        }
+        base.qsa_sidecar = Some(DFlash2QsaSidecarWeights {
+            mtp_enorm,
+            mtp_hnorm,
+            mtp_eh_proj,
+            mtp_gate,
+            layers,
+        });
+        base.device_bytes += extra;
+        Ok(base)
     }
 }

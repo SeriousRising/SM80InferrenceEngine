@@ -158,6 +158,38 @@ __device__ __forceinline__ uint4 add_vec_bf16(uint4 a_vec, uint4 b_vec) {
       add_pair_bf16(a_vec.w, b_vec.w));
 }
 
+__device__ __forceinline__ uint32_t blend_pair_bf16(
+    uint32_t r_p, uint32_t g_p, uint32_t f_p) {
+  const float r0 = __uint_as_float(r_p << 16);
+  const float r1 = __uint_as_float(r_p & 0xffff0000u);
+  const float g0 = __uint_as_float(g_p << 16);
+  const float g1 = __uint_as_float(g_p & 0xffff0000u);
+  const float f0 = __uint_as_float(f_p << 16);
+  const float f1 = __uint_as_float(f_p & 0xffff0000u);
+  return pack_bf16x2_rn(__fadd_rn(r0, __fmul_rn(g0, f0)), __fadd_rn(r1, __fmul_rn(g1, f1)));
+}
+
+// Gemma unit-offset RMSNorm pair multiply: bf16_rn((x * scale) * (1.0f + w)).
+__device__ __forceinline__ uint32_t gemma_norm_pair_bf16(
+    uint32_t x_pair, uint32_t w_pair, float scale) {
+  const float x0 = __uint_as_float(x_pair << 16);
+  const float x1 = __uint_as_float(x_pair & 0xffff0000u);
+  const float w0 = __fadd_rn(1.0f, __uint_as_float(w_pair << 16));
+  const float w1 = __fadd_rn(1.0f, __uint_as_float(w_pair & 0xffff0000u));
+  return pack_bf16x2_rn(
+      __fmul_rn(__fmul_rn(x0, scale), w0),
+      __fmul_rn(__fmul_rn(x1, scale), w1));
+}
+
+__device__ __forceinline__ uint4 gemma_norm_vec_bf16(
+    uint4 x_vec, uint4 w_vec, float scale) {
+  return make_uint4(
+      gemma_norm_pair_bf16(x_vec.x, w_vec.x, scale),
+      gemma_norm_pair_bf16(x_vec.y, w_vec.y, scale),
+      gemma_norm_pair_bf16(x_vec.z, w_vec.z, scale),
+      gemma_norm_pair_bf16(x_vec.w, w_vec.w, scale));
+}
+
 // Plain RMSNorm pair multiply: bf16_rn((x * scale) * w).
 __device__ __forceinline__ uint32_t plain_norm_pair_bf16(
     uint32_t x_pair, uint32_t w_pair, float scale) {
@@ -1060,4 +1092,443 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_selector_walk_cuda(
     }
     __syncthreads();
   }
+}
+
+// ---------------------------------------------------------------------------
+// 14. dflash2_mtp_fusion_prep_2048_cuda
+//     Grid: (batch, 1, 1), Block: (256, 1, 1) [num_warps = 8]
+//     Prepares [batch, 4096] BF16 = concat(RMSNorm(res_buf[b*8], enorm),
+//     RMSNorm(prev_hidden[slots[b]], hnorm)) for DFly2 slot-0 MTPFusion.
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void dflash2_mtp_fusion_prep_2048_cuda(
+    const uint16_t* __restrict__ res_buf,
+    const uint16_t* __restrict__ prev_hidden,
+    const int32_t* __restrict__ slots,
+    const uint16_t* __restrict__ enorm_w,
+    const uint16_t* __restrict__ hnorm_w,
+    uint16_t* __restrict__ out_4096,
+    uint32_t batch) {
+  const uint32_t b = blockIdx.x;
+  if (b >= batch) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  constexpr int VEC_PER_ROW = DFLASH2_H / 8;  // 256
+  uint4* out4 = reinterpret_cast<uint4*>(out_4096);
+  const int64_t out_base = static_cast<int64_t>(b) * (2 * VEC_PER_ROW);
+  const int32_t slot = slots[b];
+  if (slot < 0) {
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    out4[out_base + tid] = zero4;
+    out4[out_base + VEC_PER_ROW + tid] = zero4;
+    return;
+  }
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const uint4* res4 = reinterpret_cast<const uint4*>(res_buf);
+  const uint4* hid4 = reinterpret_cast<const uint4*>(prev_hidden);
+
+  const uint4 e_vec = res4[static_cast<int64_t>(b) * DFLASH2_BLOCK * VEC_PER_ROW + tid];
+  const uint4 ew_vec = reinterpret_cast<const uint4*>(enorm_w)[tid];
+  __shared__ float s_warp[8];
+  const float e_sq = block_reduce_sum_8warps(vec_sum_sq(e_vec), s_warp, warp, lane);
+  const float e_scale =
+      rsqrtf(__fadd_rn(__fmul_rn(e_sq, 1.0f / static_cast<float>(DFLASH2_H)), DFLASH2_RMS_EPS));
+
+  out4[out_base + tid] = plain_norm_vec_bf16(e_vec, ew_vec, e_scale);
+
+  const uint4 h_vec = hid4[static_cast<int64_t>(slot) * VEC_PER_ROW + tid];
+  const uint4 hw_vec = reinterpret_cast<const uint4*>(hnorm_w)[tid];
+  __syncthreads();
+  const float h_sq = block_reduce_sum_8warps(vec_sum_sq(h_vec), s_warp, warp, lane);
+  const float h_scale =
+      rsqrtf(__fadd_rn(__fmul_rn(h_sq, 1.0f / static_cast<float>(DFLASH2_H)), DFLASH2_RMS_EPS));
+  out4[out_base + VEC_PER_ROW + tid] = plain_norm_vec_bf16(h_vec, hw_vec, h_scale);
+}
+
+// ---------------------------------------------------------------------------
+// 15. dflash2_mtp_fusion_apply_2048_cuda
+//     Grid: (batch, 1, 1), Block: (256, 1, 1) [num_warps = 8]
+//     In-place res_buf[b*8] += gate * fused[b] when ctx_lens[b] >= min_ctx.
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void dflash2_mtp_fusion_apply_2048_cuda(
+    const uint16_t* __restrict__ fused,
+    const uint16_t* __restrict__ gate,
+    const int32_t* __restrict__ ctx_lens,
+    uint32_t min_ctx,
+    uint16_t* __restrict__ res_buf,
+    uint32_t batch) {
+  const uint32_t b = blockIdx.x;
+  if (b >= batch) {
+    return;
+  }
+  const int32_t ctx_len = ctx_lens[b];
+  if (ctx_len < 0 || static_cast<uint32_t>(ctx_len) < min_ctx) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  constexpr int VEC_PER_ROW = DFLASH2_H / 8;
+
+  const uint4 f_vec = reinterpret_cast<const uint4*>(fused)[static_cast<int64_t>(b) * VEC_PER_ROW + tid];
+  const uint4 g_vec = reinterpret_cast<const uint4*>(gate)[tid];
+  uint4* res4 = reinterpret_cast<uint4*>(res_buf);
+  const int64_t r_off = static_cast<int64_t>(b) * DFLASH2_BLOCK * VEC_PER_ROW + tid;
+  const uint4 r_vec = res4[r_off];
+
+  res4[r_off] = make_uint4(
+      blend_pair_bf16(r_vec.x, g_vec.x, f_vec.x),
+      blend_pair_bf16(r_vec.y, g_vec.y, f_vec.y),
+      blend_pair_bf16(r_vec.z, g_vec.z, f_vec.z),
+      blend_pair_bf16(r_vec.w, g_vec.w, f_vec.w));
+}
+
+// ---------------------------------------------------------------------------
+// 16. dflash2_gconv_finish_add_gemma_rmsnorm_2048_cuda
+//     Grid: (batch, 8, 1), Block: (256, 1, 1) [num_warps = 8]
+//     Fuses gconv_finish(side=1) + in-place residual add + Gemma RMSNorm(1 + w).
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void dflash2_gconv_finish_add_gemma_rmsnorm_2048_cuda(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ coef,
+    const uint16_t* __restrict__ base_side1,
+    uint16_t* __restrict__ residual,
+    const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ out,
+    uint32_t batch) {
+  const uint32_t b = blockIdx.x;
+  const uint32_t s = blockIdx.y;
+  if (b >= batch || s >= DFLASH2_BLOCK) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int grp = tid >> 1;
+  constexpr int VEC_PER_ROW = DFLASH2_H / 8;
+
+  const int64_t row = static_cast<int64_t>(b) * DFLASH2_BLOCK + s;
+  const int64_t coef_base =
+      row * (2 * DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS) +
+      (DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS);
+  const float d0 = bf16_bits_to_f32(coef[coef_base + grp]);
+  const float d1 = bf16_bits_to_f32(coef[coef_base + DFLASH2_CONV_NUM_GROUPS + grp]);
+
+  const uint4* x4 = reinterpret_cast<const uint4*>(x);
+  const uint4* base4 = reinterpret_cast<const uint4*>(base_side1);
+  const uint4 x0_vec = x4[row * VEC_PER_ROW + tid];
+  const uint4 b0_vec = base4[tid];
+  const bool has_prev = (s > 0u);
+  const uint4 x1_vec = has_prev ? x4[(row - 1) * VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
+  const uint4 b1_vec = has_prev ? base4[VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
+
+  const uint4 conv_vec = gconv_vec_bf16(x0_vec, b0_vec, d0, has_prev, x1_vec, b1_vec, d1);
+
+  const int64_t off = row * VEC_PER_ROW + tid;
+  uint4* res4 = reinterpret_cast<uint4*>(residual);
+  const uint4 res_new = add_vec_bf16(res4[off], conv_vec);
+  res4[off] = res_new;
+
+  const uint4 w_vec = reinterpret_cast<const uint4*>(w)[tid];
+  __shared__ float s_warp[8];
+  const float total_sq = block_reduce_sum_8warps(vec_sum_sq(res_new), s_warp, warp, lane);
+  const float scale =
+      rsqrtf(__fadd_rn(__fmul_rn(total_sq, 1.0f / static_cast<float>(DFLASH2_H)), DFLASH2_RMS_EPS));
+
+  reinterpret_cast<uint4*>(out)[off] = gemma_norm_vec_bf16(res_new, w_vec, scale);
+}
+
+// ---------------------------------------------------------------------------
+// 17. dflash2_qsa_q_norm_rope_block_cuda
+//     Grid: (rows, 16, 1), Block: (256, 1, 1) [num_warps = 8]
+//     In-place Gemma Q RMSNorm (D=256) + partial NeoX RoPE (rotary_dim=64) on
+//     qg_in_out[rows, 16, 2, 256] BF16 (sub=0 is Q, sub=1 is gate untouched).
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void dflash2_qsa_q_norm_rope_block_cuda(
+    uint16_t* __restrict__ qg_in_out,
+    const uint16_t* __restrict__ q_norm_w,
+    const int32_t* __restrict__ positions,
+    uint32_t rows) {
+  constexpr int QSA_D = 256;
+  constexpr int QSA_ROTARY = 64;
+  constexpr int QSA_ROPE_HALF = QSA_ROTARY / 2;  // 32
+
+  const uint32_t r = blockIdx.x;
+  const uint32_t head = blockIdx.y;
+  if (r >= rows || head >= DFLASH2_Q_HEADS) {
+    return;
+  }
+  const int32_t pos = positions[r];
+  if (pos < 0) {
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const int64_t q_base =
+      (static_cast<int64_t>(r) * DFLASH2_Q_HEADS + head) * (2 * QSA_D);
+  uint16_t* q_ptr = qg_in_out + q_base;
+
+  const float x = bf16_bits_to_f32(q_ptr[tid]);
+  __shared__ float s_warp[8];
+  __shared__ float s_rot[QSA_ROTARY];
+  const float total_sq = block_reduce_sum_8warps(x * x, s_warp, warp, lane);
+  const float inv =
+      rsqrtf(__fadd_rn(__fmul_rn(total_sq, 1.0f / static_cast<float>(QSA_D)), DFLASH2_RMS_EPS));
+  const float y = __fmul_rn(__fmul_rn(x, inv), __fadd_rn(1.0f, bf16_bits_to_f32(q_norm_w[tid])));
+
+  if (tid < QSA_ROTARY) {
+    s_rot[tid] = y;
+  }
+  __syncthreads();
+
+  if (tid < QSA_ROTARY) {
+    const int pair = tid & (QSA_ROPE_HALF - 1);
+    const bool is_hi = (tid >= QSA_ROPE_HALF);
+    const float lo = s_rot[pair];
+    const float hi = s_rot[pair + QSA_ROPE_HALF];
+    float c, s;
+    // rotary_dim=64 inv_freq[pair] = theta^(-2*pair/64) = theta^(-2*(2*pair)/128) = kRopeInvFreq[2*pair].
+    rope_cos_sin(pos, 2 * pair, c, s);
+    const float rotated = is_hi
+                              ? __fadd_rn(__fmul_rn(hi, c), __fmul_rn(lo, s))
+                              : __fadd_rn(__fmul_rn(lo, c), __fmul_rn(-hi, s));
+    q_ptr[tid] = f32_to_bf16_bits_rn(rotated);
+  } else {
+    q_ptr[tid] = f32_to_bf16_bits_rn(y);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 18. dflash2_qsa_sparse_attn_split_cuda
+//     Grid: (batch * 2 * splits, 8, 1), Block: (256, 1, 1) [num_warps = 8]
+//     Zero-KV-cache DFly2 sparse cross-attention reading target QSA K/V caches
+//     ([slots, max_context, 2, 256] BF16) at top-2052 indexer picks.
+//     1 warp per Q head (8 Q heads per KV head), 32 lanes x 8 D-elems = 256.
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256, 2) void dflash2_qsa_sparse_attn_split_cuda(
+    const uint16_t* __restrict__ qg_block,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    const int32_t* __restrict__ slot_sel,
+    const int32_t* __restrict__ slots,
+    const int32_t* __restrict__ anchor_positions,
+    const int32_t* __restrict__ ctx_lens,
+    uint32_t layer_idx,
+    uint32_t num_layers,
+    uint32_t max_context,
+    uint32_t min_ctx,
+    uint32_t splits,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_lse,
+    uint32_t batch) {
+  constexpr int QSA_D = 256;
+  constexpr int QSA_SEL_STRIDE = 2052;
+  constexpr float QSA_ATTN_SCALE = 0.0625f;  // 1.0f / sqrtf(256.0f)
+
+  if (splits == 0u || splits > DFLASH2_MAX_SPLITS || layer_idx >= num_layers) {
+    return;
+  }
+  const uint32_t s = blockIdx.y;
+  if (s >= DFLASH2_BLOCK) {
+    return;
+  }
+  const uint32_t bx = blockIdx.x;
+  const uint32_t split = bx % splits;
+  const uint32_t bk = bx / splits;
+  const uint32_t kv_head = bk & 1u;
+  const uint32_t b = bk >> 1;
+  if (b >= batch) {
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const uint32_t q_head = kv_head * DFLASH2_GQA_GROUP + static_cast<uint32_t>(warp);
+
+  const int64_t lse_idx =
+      ((static_cast<int64_t>(b) * DFLASH2_BLOCK + s) * DFLASH2_Q_HEADS + q_head) *
+          static_cast<int64_t>(splits) +
+      split;
+  float* out_ptr = partial_out + lse_idx * QSA_D + lane * 8;
+
+  const int32_t slot = slots[b];
+  const int32_t anchor_pos = anchor_positions[b];
+  const int32_t ctx_len = ctx_lens[b];
+
+  const int32_t* sel_row =
+      (slot >= 0)
+          ? (slot_sel +
+             (static_cast<int64_t>(slot) * static_cast<int64_t>(num_layers) + layer_idx) *
+                 QSA_SEL_STRIDE)
+          : nullptr;
+  // Target QSA selectors write valid token indices into sel_row[0..QSA_SEL_STRIDE-1)
+  // and store the valid entry count in sel_row[QSA_SEL_STRIDE - 1] (index 2051).
+  const int32_t raw_count = (sel_row != nullptr) ? __ldg(sel_row + (QSA_SEL_STRIDE - 1)) : 0;
+  const int32_t sel_count =
+      (raw_count <= 0) ? 0
+                       : ((raw_count >= QSA_SEL_STRIDE) ? (QSA_SEL_STRIDE - 1) : raw_count);
+
+  if (slot < 0 || anchor_pos <= 0 || ctx_len < 0 || static_cast<uint32_t>(ctx_len) < min_ctx ||
+      sel_count == 0) {
+    if (lane == 0) {
+      partial_lse[lse_idx] = -INFINITY;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      out_ptr[i] = 0.0f;
+    }
+    return;
+  }
+
+  const int32_t chunk = (sel_count + static_cast<int32_t>(splits) - 1) / static_cast<int32_t>(splits);
+  const int32_t idx_start = static_cast<int32_t>(split) * chunk;
+  const int32_t idx_end = (idx_start + chunk < sel_count) ? (idx_start + chunk) : sel_count;
+
+  const int64_t q_row = static_cast<int64_t>(b) * DFLASH2_BLOCK + s;
+  const int64_t q_off = (q_row * DFLASH2_Q_HEADS + q_head) * (2 * QSA_D);
+  const uint4 q_raw = reinterpret_cast<const uint4*>(qg_block + q_off)[lane];
+
+  const int64_t slot_kv_base = static_cast<int64_t>(slot) * static_cast<int64_t>(max_context);
+
+  float m_i = -INFINITY;
+  float l_i = 0.0f;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+  for (int32_t idx = idx_start; idx < idx_end; ++idx) {
+    const int32_t k_pos = __ldg(sel_row + idx);
+    if (k_pos < 0 || k_pos >= anchor_pos || static_cast<uint32_t>(k_pos) >= max_context) {
+      continue;
+    }
+    const int64_t kv_off =
+        ((slot_kv_base + static_cast<int64_t>(k_pos)) * DFLASH2_KV_HEADS + kv_head) * QSA_D;
+    const uint4 k_raw = __ldg(reinterpret_cast<const uint4*>(k_cache + kv_off) + lane);
+
+    float dot = __fmaf_rn(__uint_as_float(q_raw.x << 16), __uint_as_float(k_raw.x << 16), 0.0f);
+    dot = __fmaf_rn(__uint_as_float(q_raw.x & 0xffff0000u), __uint_as_float(k_raw.x & 0xffff0000u), dot);
+    dot = __fmaf_rn(__uint_as_float(q_raw.y << 16), __uint_as_float(k_raw.y << 16), dot);
+    dot = __fmaf_rn(__uint_as_float(q_raw.y & 0xffff0000u), __uint_as_float(k_raw.y & 0xffff0000u), dot);
+    dot = __fmaf_rn(__uint_as_float(q_raw.z << 16), __uint_as_float(k_raw.z << 16), dot);
+    dot = __fmaf_rn(__uint_as_float(q_raw.z & 0xffff0000u), __uint_as_float(k_raw.z & 0xffff0000u), dot);
+    dot = __fmaf_rn(__uint_as_float(q_raw.w << 16), __uint_as_float(k_raw.w << 16), dot);
+    dot = __fmaf_rn(__uint_as_float(q_raw.w & 0xffff0000u), __uint_as_float(k_raw.w & 0xffff0000u), dot);
+    const float score = warp_reduce_sum(dot) * QSA_ATTN_SCALE;
+
+    const float m_new = fmaxf(m_i, score);
+    const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
+    const float p = expf(score - m_new);
+
+    const uint4 v_raw = __ldg(reinterpret_cast<const uint4*>(v_cache + kv_off) + lane);
+    l_i = __fmaf_rn(l_i, alpha, p);
+    a0 = __fmaf_rn(a0, alpha, p * __uint_as_float(v_raw.x << 16));
+    a1 = __fmaf_rn(a1, alpha, p * __uint_as_float(v_raw.x & 0xffff0000u));
+    a2 = __fmaf_rn(a2, alpha, p * __uint_as_float(v_raw.y << 16));
+    a3 = __fmaf_rn(a3, alpha, p * __uint_as_float(v_raw.y & 0xffff0000u));
+    a4 = __fmaf_rn(a4, alpha, p * __uint_as_float(v_raw.z << 16));
+    a5 = __fmaf_rn(a5, alpha, p * __uint_as_float(v_raw.z & 0xffff0000u));
+    a6 = __fmaf_rn(a6, alpha, p * __uint_as_float(v_raw.w << 16));
+    a7 = __fmaf_rn(a7, alpha, p * __uint_as_float(v_raw.w & 0xffff0000u));
+    m_i = m_new;
+  }
+
+  if (l_i == 0.0f) {
+    if (lane == 0) {
+      partial_lse[lse_idx] = -INFINITY;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      out_ptr[i] = 0.0f;
+    }
+    return;
+  }
+
+  const float inv_l = __fdiv_rn(1.0f, l_i);
+  if (lane == 0) {
+    partial_lse[lse_idx] = m_i + logf(l_i);
+  }
+  out_ptr[0] = a0 * inv_l;
+  out_ptr[1] = a1 * inv_l;
+  out_ptr[2] = a2 * inv_l;
+  out_ptr[3] = a3 * inv_l;
+  out_ptr[4] = a4 * inv_l;
+  out_ptr[5] = a5 * inv_l;
+  out_ptr[6] = a6 * inv_l;
+  out_ptr[7] = a7 * inv_l;
+}
+
+// ---------------------------------------------------------------------------
+// 19. dflash2_qsa_sparse_attn_merge_gate_cuda
+//     Grid: (batch * 8, 16, 1), Block: (256, 1, 1) [num_warps = 8]
+//     Merges split partial outputs [batch*8, 16, splits, 256] and multiplies
+//     by sigmoid(qg_block[row, q_head, 1, d]) into out[batch*8, 16*256] BF16.
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256) void dflash2_qsa_sparse_attn_merge_gate_cuda(
+    const float* __restrict__ partial_out,
+    const float* __restrict__ partial_lse,
+    const uint16_t* __restrict__ qg_block,
+    uint16_t* __restrict__ out,
+    uint32_t splits,
+    uint32_t batch) {
+  constexpr int QSA_D = 256;
+
+  const uint32_t row = blockIdx.x;
+  const uint32_t q_head = blockIdx.y;
+  if (row >= batch * DFLASH2_BLOCK || q_head >= DFLASH2_Q_HEADS ||
+      splits == 0u || splits > DFLASH2_MAX_SPLITS) {
+    return;
+  }
+
+  const int d = static_cast<int>(threadIdx.x);
+  const int64_t lse_base =
+      (static_cast<int64_t>(row) * DFLASH2_Q_HEADS + q_head) * static_cast<int64_t>(splits);
+
+  __shared__ float s_lse[DFLASH2_MAX_SPLITS];
+  __shared__ float s_w[DFLASH2_MAX_SPLITS];
+  __shared__ float s_inv_sum;
+
+  if (d < static_cast<int>(splits)) {
+    s_lse[d] = partial_lse[lse_base + d];
+  }
+  __syncthreads();
+
+  if (d == 0) {
+    float m_global = -INFINITY;
+    for (uint32_t p = 0; p < splits; ++p) {
+      m_global = fmaxf(m_global, s_lse[p]);
+    }
+    if (m_global == -INFINITY) {
+      for (uint32_t p = 0; p < splits; ++p) {
+        s_w[p] = 0.0f;
+      }
+      s_inv_sum = 0.0f;
+    } else {
+      float sum_w = 0.0f;
+      for (uint32_t p = 0; p < splits; ++p) {
+        const float w = (s_lse[p] == -INFINITY) ? 0.0f : expf(s_lse[p] - m_global);
+        s_w[p] = w;
+        sum_w += w;
+      }
+      s_inv_sum = (sum_w > 0.0f) ? __fdiv_rn(1.0f, sum_w) : 0.0f;
+    }
+  }
+  __syncthreads();
+
+  float acc = 0.0f;
+  for (uint32_t p = 0; p < splits; ++p) {
+    const float w = s_w[p];
+    if (w != 0.0f) {
+      acc = __fmaf_rn(w, partial_out[(lse_base + p) * QSA_D + d], acc);
+    }
+  }
+  const int64_t gate_idx =
+      (static_cast<int64_t>(row) * DFLASH2_Q_HEADS + q_head) * (2 * QSA_D) + QSA_D + d;
+  const float gate = sigmoid_f32(bf16_bits_to_f32(qg_block[gate_idx]));
+  const int64_t out_idx =
+      static_cast<int64_t>(row) * (DFLASH2_Q_HEADS * QSA_D) +
+      static_cast<int64_t>(q_head) * QSA_D + d;
+  out[out_idx] = f32_to_bf16_bits_rn(__fmul_rn(__fmul_rn(acc, s_inv_sum), gate));
 }

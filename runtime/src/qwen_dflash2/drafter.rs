@@ -26,17 +26,21 @@ use crate::executor::{DenseFormat, ExecutorError, SharedLmHead, TensorBuffer};
 use crate::host_tensors::HostTensors;
 
 use super::kernels::{
-    DFLASH2_MAX_SPLITS, DFlash2KernelPack, GreedyMaskAbi, K_ATTN_CAUSAL_SWA_MERGE,
-    K_ATTN_CAUSAL_SWA_SPLIT, K_EMBED_BLOCK, K_GCONV_FINISH_ADD_RMSNORM, K_GCONV_PREPARE,
-    K_K_NORM_ROPE_RING_WRITE, K_QK_NORM_ROPE_BLOCK, K_RMSNORM, K_SELECTOR_WALK, K_SILU_MUL,
+    DFLASH2_MAX_SPLITS, DFlash2KernelPack, GreedyMaskAbi, K_ADD_RMSNORM, K_ATTN_CAUSAL_SWA_MERGE,
+    K_ATTN_CAUSAL_SWA_SPLIT, K_EMBED_BLOCK, K_GCONV_FINISH_ADD_GEMMA_RMSNORM,
+    K_GCONV_FINISH_ADD_RMSNORM, K_GCONV_PREPARE, K_K_NORM_ROPE_RING_WRITE, K_MTP_FUSION_APPLY,
+    K_MTP_FUSION_PREP, K_QK_NORM_ROPE_BLOCK, K_QSA_Q_NORM_ROPE_BLOCK,
+    K_QSA_SPARSE_ATTN_MERGE_GATE, K_QSA_SPARSE_ATTN_SPLIT, K_RMSNORM, K_SELECTOR_WALK, K_SILU_MUL,
     UniformsAbi,
 };
 use super::package::{
     DFLASH2_BLOCK_SIZE, DFLASH2_HEAD_DIM, DFLASH2_HIDDEN_SIZE, DFLASH2_INTERMEDIATE_SIZE,
-    DFLASH2_NUM_KV_HEADS, DFLASH2_NUM_LAYERS, DFLASH2_NUM_Q_HEADS, DFLASH2_SELECTOR_RANK,
+    DFLASH2_NUM_KV_HEADS, DFLASH2_NUM_LAYERS, DFLASH2_NUM_Q_HEADS,
+    DFLASH2_QSA_SIDECAR_HEAD_DIM, DFLASH2_QSA_SIDECAR_Q_DIM, DFLASH2_SELECTOR_RANK,
     DFLASH2_SELECTOR_TOP_K, DFLASH2_SLIDING_WINDOW, DFLASH2_STEPS, DFLASH2_VOCAB_SIZE,
     DFlash2Weights,
 };
+use crate::executor::qsa::SELECTION_STRIDE as QSA_SELECTION_STRIDE;
 
 /// cuBLASLt workspace size on GPU 0 for DFlash2 GEMMs (32 MiB).
 pub const DFLASH2_BLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
@@ -114,9 +118,20 @@ struct DFlash2W8a16Layer<'ctx> {
     down_proj: DFlash2W8a16Matrix<'ctx>,
 }
 
+struct DFlash2W8a16QsaSidecarLayer<'ctx> {
+    q_proj: DFlash2W8a16Matrix<'ctx>,
+    o_proj: DFlash2W8a16Matrix<'ctx>,
+}
+
+struct DFlash2W8a16QsaSidecar<'ctx> {
+    mtp_eh_proj: DFlash2W8a16Matrix<'ctx>,
+    layers: Vec<DFlash2W8a16QsaSidecarLayer<'ctx>>,
+}
+
 struct DFlash2W8a16Backbone<'ctx> {
     fc: DFlash2W8a16Matrix<'ctx>,
     layers: Vec<DFlash2W8a16Layer<'ctx>>,
+    qsa_sidecar: Option<DFlash2W8a16QsaSidecar<'ctx>>,
     device_bytes: usize,
 }
 
@@ -212,10 +227,52 @@ impl<'ctx> DFlash2W8a16Backbone<'ctx> {
                 )?,
             });
         }
+        let qsa_sidecar = if let Some(sc) = &weights.qsa_sidecar {
+            let q_dim = DFLASH2_QSA_SIDECAR_Q_DIM;
+            let mtp_eh_proj = Self::quantize_one(
+                dense,
+                stream,
+                &sc.mtp_eh_proj,
+                "dflash2.mtp_fusion.eh",
+                h,
+                2 * h,
+                &mut device_bytes,
+            )?;
+            let mut sc_layers = Vec::with_capacity(sc.layers.len());
+            for (l, sl) in sc.layers.iter().enumerate() {
+                sc_layers.push(DFlash2W8a16QsaSidecarLayer {
+                    q_proj: Self::quantize_one(
+                        dense,
+                        stream,
+                        &sl.q_proj,
+                        &format!("dflash2.qsa_sc{l}.q"),
+                        2 * q_dim,
+                        h,
+                        &mut device_bytes,
+                    )?,
+                    o_proj: Self::quantize_one(
+                        dense,
+                        stream,
+                        &sl.o_proj,
+                        &format!("dflash2.qsa_sc{l}.o"),
+                        h,
+                        q_dim,
+                        &mut device_bytes,
+                    )?,
+                });
+            }
+            Some(DFlash2W8a16QsaSidecar {
+                mtp_eh_proj,
+                layers: sc_layers,
+            })
+        } else {
+            None
+        };
         stream.synchronize()?;
         Ok(Self {
             fc,
             layers,
+            qsa_sidecar,
             device_bytes,
         })
     }
@@ -390,13 +447,86 @@ impl<'ctx> DFlash2PrepackedWeights<'ctx> {
     }
 }
 
+/// Runtime state & scratch for the optional DFly2 QSA-Sparse + MTPFusion sidecar.
+struct DFlash2QsaSidecarRuntime<'ctx> {
+    /// Zero-copy shared handles to target QSA `[slots * max_context, 2, 256]` BF16 K/V caches
+    /// for target layers `[19, 23, 27, 31, 35]`.
+    target_kv: [(DeviceBuffer<'ctx, u16>, DeviceBuffer<'ctx, u16>); DFLASH2_NUM_LAYERS],
+    target_max_context: u32,
+    min_ctx: u32,
+    /// Per-slot retained top-2052 QSA selection indices: `[slots, 5, 2052]` i32.
+    slot_sel: DeviceBuffer<'ctx, i32>,
+    /// Per-slot retained target final hidden state (`head_sample`): `[slots, 2048]` BF16.
+    slot_hidden: DeviceBuffer<'ctx, u16>,
+    /// Scratch `[max_batch, 4096]` BF16 for `concat(RMSNorm(e), RMSNorm(h))`.
+    mtp_prep_buf: DeviceBuffer<'ctx, u16>,
+    /// Scratch `[max_batch, 2048]` BF16 for `eh_proj @ mtp_prep_buf^T`.
+    mtp_fused_buf: DeviceBuffer<'ctx, u16>,
+    /// Scratch `[max_blk_rows, 8192]` BF16 for `q_proj` (`16 * 2 * 256`).
+    qg_buf: DeviceBuffer<'ctx, u16>,
+    /// Scratch `[max_blk_rows, 4096]` BF16 for gated sparse attention output (`16 * 256`).
+    attn_out_buf: DeviceBuffer<'ctx, u16>,
+    /// Scratch `[max_blk_rows, 16, MAX_SPLITS, 256]` FP32 for split-K sparse attention.
+    partial_out_buf: DeviceBuffer<'ctx, f32>,
+    device_bytes: usize,
+}
+
+impl<'ctx> DFlash2QsaSidecarRuntime<'ctx> {
+    fn new(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        target_kv: [(DeviceBuffer<'ctx, u16>, DeviceBuffer<'ctx, u16>); DFLASH2_NUM_LAYERS],
+        target_max_context: usize,
+        min_ctx: usize,
+        slots: usize,
+        max_batch: usize,
+    ) -> Result<Self, ExecutorError> {
+        let max_blk_rows = max_batch * DFLASH2_BLOCK_SIZE;
+        let slot_sel = ctx.allocate::<i32>(slots * DFLASH2_NUM_LAYERS * QSA_SELECTION_STRIDE)?;
+        let slot_hidden = ctx.allocate::<u16>(slots * DFLASH2_HIDDEN_SIZE)?;
+        stream.memset_zero(&slot_sel)?;
+        stream.memset_zero(&slot_hidden)?;
+        stream.synchronize()?;
+        let mtp_prep_buf = ctx.allocate::<u16>(max_batch * (2 * DFLASH2_HIDDEN_SIZE))?;
+        let mtp_fused_buf = ctx.allocate::<u16>(max_batch * DFLASH2_HIDDEN_SIZE)?;
+        let qg_buf = ctx.allocate::<u16>(max_blk_rows * (2 * DFLASH2_QSA_SIDECAR_Q_DIM))?;
+        let attn_out_buf = ctx.allocate::<u16>(max_blk_rows * DFLASH2_QSA_SIDECAR_Q_DIM)?;
+        let partial_out_buf = ctx.allocate::<f32>(
+            max_blk_rows
+                * DFLASH2_NUM_Q_HEADS
+                * (DFLASH2_MAX_SPLITS as usize)
+                * DFLASH2_QSA_SIDECAR_HEAD_DIM,
+        )?;
+        let device_bytes = slot_sel.byte_len()
+            + slot_hidden.byte_len()
+            + mtp_prep_buf.byte_len()
+            + mtp_fused_buf.byte_len()
+            + qg_buf.byte_len()
+            + attn_out_buf.byte_len()
+            + partial_out_buf.byte_len();
+        Ok(Self {
+            target_kv,
+            target_max_context: target_max_context as u32,
+            min_ctx: min_ctx.min(u32::MAX as usize) as u32,
+            slot_sel,
+            slot_hidden,
+            mtp_prep_buf,
+            mtp_fused_buf,
+            qg_buf,
+            attn_out_buf,
+            partial_out_buf,
+            device_bytes,
+        })
+    }
+}
+
 /// Pure native Rust + SM80 CUDA `Qwen4-35B-A3B-Dflash2` drafter residing on GPU 0.
 pub struct Qwen4DFlash2Drafter<'ctx> {
     // Field declaration order enforces CUDA drop safety:
     // stream -> graph execs -> blas/workspaces -> kernels/weights/buffers.
     stream: Stream<'ctx>,
-    draft_graphs: HashMap<(usize, u32), GraphExec<'ctx>>,
-    draft_eager_only: HashSet<(usize, u32)>,
+    draft_graphs: HashMap<(usize, u32, bool), GraphExec<'ctx>>,
+    draft_eager_only: HashSet<(usize, u32, bool)>,
     project_graphs: HashMap<usize, GraphExec<'ctx>>,
     project_eager_only: HashSet<usize>,
     project_taps_addr: Option<u64>,
@@ -409,6 +539,7 @@ pub struct Qwen4DFlash2Drafter<'ctx> {
     marlin_dense: Option<MarlinDenseBackend<'ctx>>,
     w8a16_backbone: Option<DFlash2W8a16Backbone<'ctx>>,
     host_embed: Option<DFlash2HostEmbed<'ctx>>,
+    qsa_sidecar: Option<DFlash2QsaSidecarRuntime<'ctx>>,
     topk: TopkCudaBackend<'ctx>,
     kernels: DFlash2KernelPack<'ctx>,
     weights: DFlash2Weights<'ctx>,
@@ -523,8 +654,50 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_options(
+        ctx: &'ctx Context,
+        stream: Stream<'ctx>,
+        blas: Blas<'ctx>,
+        kernels: DFlash2KernelPack<'ctx>,
+        weights: DFlash2Weights<'ctx>,
+        lm_head: DFlash2LmHead<'ctx>,
+        marlin_dense: Option<MarlinDenseBackend<'ctx>>,
+        topk: TopkCudaBackend<'ctx>,
+        small_gemm: Option<SmallGemmCudaBackend<'ctx>>,
+        host_embed_tensors: Option<Arc<HostTensors>>,
+        slots: usize,
+        max_batch: usize,
+        max_project_rows: usize,
+        cuda_graph: bool,
+        prepack_b: bool,
+        w8a16_backbone_enabled: bool,
+    ) -> Result<Self, ExecutorError> {
+        Self::new_with_qsa_sidecar(
+            ctx,
+            stream,
+            blas,
+            kernels,
+            weights,
+            lm_head,
+            marlin_dense,
+            topk,
+            small_gemm,
+            host_embed_tensors,
+            None,
+            super::package::DFLASH2_QSA_DEFAULT_MIN_CTX,
+            slots,
+            max_batch,
+            max_project_rows,
+            cuda_graph,
+            prepack_b,
+            w8a16_backbone_enabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn new_with_qsa_sidecar(
         ctx: &'ctx Context,
         stream: Stream<'ctx>,
         blas: Blas<'ctx>,
@@ -535,6 +708,11 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         topk: TopkCudaBackend<'ctx>,
         small_gemm: Option<SmallGemmCudaBackend<'ctx>>,
         host_embed_tensors: Option<Arc<HostTensors>>,
+        qsa_target_kv: Option<(
+            [(DeviceBuffer<'ctx, u16>, DeviceBuffer<'ctx, u16>); DFLASH2_NUM_LAYERS],
+            usize,
+        )>,
+        qsa_min_ctx: usize,
         slots: usize,
         max_batch: usize,
         max_project_rows: usize,
@@ -588,10 +766,35 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             }
         };
 
+        let qsa_sidecar = if weights.qsa_sidecar.is_some() {
+            if !kernels.has_qsa_sidecar_kernels() {
+                return Err(ExecutorError::Manifest(
+                    "DFlash2 QSA-Sparse checkpoint requires qwen4_dflash2.cubin built with all 19 kernels (rebuild with tools/qwen4_dflash2_cuda.py --execute)".to_owned(),
+                ));
+            }
+            let (target_kv, target_max_context) = qsa_target_kv.ok_or_else(|| {
+                ExecutorError::InvalidPackage(
+                    "DFlash2 QSA-Sparse checkpoint requires target QSA K/V cache buffers".to_owned(),
+                )
+            })?;
+            Some(DFlash2QsaSidecarRuntime::new(
+                ctx,
+                &stream,
+                target_kv,
+                target_max_context,
+                qsa_min_ctx,
+                slots,
+                max_batch,
+            )?)
+        } else {
+            None
+        };
+
         let mut device_bytes = weights.device_bytes
             + lm_head.extra_device_bytes()
             + w8a16_backbone.as_ref().map_or(0, |b| b.device_bytes)
-            + host_embed.as_ref().map_or(0, |e| e.device_bytes);
+            + host_embed.as_ref().map_or(0, |e| e.device_bytes)
+            + qsa_sidecar.as_ref().map_or(0, |s| s.device_bytes);
         let blas_workspace = ctx.allocate::<u8>(DFLASH2_BLAS_WORKSPACE_BYTES)?;
         device_bytes += blas_workspace.byte_len();
 
@@ -759,6 +962,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             marlin_dense,
             w8a16_backbone,
             host_embed,
+            qsa_sidecar,
             topk,
             kernels,
             weights,
@@ -874,6 +1078,70 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         self.weights.config.mask_token_id
     }
 
+    pub fn has_qsa_sidecar(&self) -> bool {
+        self.qsa_sidecar.is_some()
+    }
+
+    pub fn qsa_sidecar_min_ctx(&self) -> Option<usize> {
+        self.qsa_sidecar.as_ref().map(|s| s.min_ctx as usize)
+    }
+
+    /// Updates each slot's retained target QSA selection (`[5, 2052]` i32) and final hidden
+    /// state (`[2048]` BF16) on the drafter stream directly from the target executor's GPU-0
+    /// capture buffers (zero host sync, zero PCIe).
+    pub fn update_qsa_slot_state_async(
+        &mut self,
+        sel_buf: &DeviceBuffer<'ctx, i32>,
+        final_hidden_buf: &DeviceBuffer<'ctx, u16>,
+        sel_row_cap: usize,
+        slots: &[u32],
+        src_rows: &[usize],
+    ) -> Result<(), ExecutorError> {
+        let Some(sc) = &self.qsa_sidecar else {
+            return Ok(());
+        };
+        if slots.len() != src_rows.len() {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "update_qsa_slot_state_async slots len {} != src_rows len {}",
+                slots.len(),
+                src_rows.len()
+            )));
+        }
+        for (&slot, &src_row) in slots.iter().zip(src_rows.iter()) {
+            let s = slot as usize;
+            if s >= self.slots {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "update_qsa_slot_state_async slot {s} out of range 0..{}",
+                    self.slots
+                )));
+            }
+            if src_row >= sel_row_cap {
+                return Err(ExecutorError::InvalidBatch(format!(
+                    "update_qsa_slot_state_async src_row {src_row} >= cap {sel_row_cap}"
+                )));
+            }
+            for tap_idx in 0..DFLASH2_NUM_LAYERS {
+                let src_off = (tap_idx * sel_row_cap + src_row) * QSA_SELECTION_STRIDE;
+                let dst_off = (s * DFLASH2_NUM_LAYERS + tap_idx) * QSA_SELECTION_STRIDE;
+                self.stream.copy_device_range(
+                    sel_buf,
+                    src_off,
+                    &sc.slot_sel,
+                    dst_off,
+                    QSA_SELECTION_STRIDE,
+                )?;
+            }
+            self.stream.copy_device_range(
+                final_hidden_buf,
+                src_row * DFLASH2_HIDDEN_SIZE,
+                &sc.slot_hidden,
+                s * DFLASH2_HIDDEN_SIZE,
+                DFLASH2_HIDDEN_SIZE,
+            )?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn draft_output_addresses(&self) -> (u64, u64, u64) {
         (
@@ -969,6 +1237,23 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     DFLASH2_NUM_LAYERS,
                 )?;
             }
+            if let Some(sc) = &self.qsa_sidecar {
+                let sel_elems = DFLASH2_NUM_LAYERS * QSA_SELECTION_STRIDE;
+                self.stream.copy_device_range(
+                    &sc.slot_sel,
+                    src * sel_elems,
+                    &sc.slot_sel,
+                    dst * sel_elems,
+                    sel_elems,
+                )?;
+                self.stream.copy_device_range(
+                    &sc.slot_hidden,
+                    src * DFLASH2_HIDDEN_SIZE,
+                    &sc.slot_hidden,
+                    dst * DFLASH2_HIDDEN_SIZE,
+                    DFLASH2_HIDDEN_SIZE,
+                )?;
+            }
             self.stream.synchronize()?;
         }
         self.slot_ctx_lens[dst] = prefix_len;
@@ -984,6 +1269,27 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             )));
         }
         self.slot_ctx_lens[slot] = 0;
+        if let Some(qsa) = self.qsa_sidecar.as_ref() {
+            // Clear sel_row[2051] (count=0) for all 5 layers and zero slot_hidden so a reused
+            // slot can never read stale QSA indices or stale previous hidden state.
+            let zero_count = [0i32];
+            for layer in 0..DFLASH2_NUM_LAYERS {
+                let count_off = (slot * DFLASH2_NUM_LAYERS + layer) * QSA_SELECTION_STRIDE
+                    + (QSA_SELECTION_STRIDE - 1);
+                self.stream.copy_from_host_slice_at_async(
+                    &zero_count,
+                    &qsa.slot_sel,
+                    count_off,
+                )?;
+            }
+            let zero_hidden = [0u16; DFLASH2_HIDDEN_SIZE];
+            self.stream.copy_from_host_slice_at_async(
+                &zero_hidden,
+                &qsa.slot_hidden,
+                slot * DFLASH2_HIDDEN_SIZE,
+            )?;
+            self.stream.synchronize()?;
+        }
         Ok(())
     }
 
@@ -1521,7 +1827,11 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         }
 
         let splits = Self::select_attn_splits(batch, max_ctx_len);
-        let key = (batch, splits);
+        let qsa_active = self
+            .qsa_sidecar
+            .as_ref()
+            .is_some_and(|sc| max_ctx_len >= sc.min_ctx as usize);
+        let key = (batch, splits, qsa_active);
         if self.cuda_graph && !self.draft_eager_only.contains(&key) {
             if let Some(exec) = self.draft_graphs.get(&key) {
                 self.stream.launch_graph(exec)?;
@@ -1531,24 +1841,24 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 // capture (cuBLASLt lazily loads cubins on first execution, which
                 // fails under cuStreamBeginCapture). This eager run also produces
                 // the current step's exact outputs so we do not execute twice.
-                self.preplan_draft_block(batch)?;
-                self.launch_draft_block_body(batch, splits)?;
+                self.preplan_draft_block(batch, qsa_active)?;
+                self.launch_draft_block_body(batch, splits, qsa_active)?;
                 self.stream.synchronize()?;
                 self.eager_drafts += 1;
-                match self.capture_draft_block(batch, splits) {
+                match self.capture_draft_block(batch, splits, qsa_active) {
                     Ok(exec) => {
                         self.draft_graphs.insert(key, exec);
                     }
                     Err(err) => {
                         eprintln!(
-                            "warning: DFlash2 CUDA graph capture failed for batch={batch} splits={splits}: {err}; using eager execution"
+                            "warning: DFlash2 CUDA graph capture failed for batch={batch} splits={splits} qsa={qsa_active}: {err}; using eager execution"
                         );
                         self.draft_eager_only.insert(key);
                     }
                 }
             }
         } else {
-            self.launch_draft_block_body(batch, splits)?;
+            self.launch_draft_block_body(batch, splits, qsa_active)?;
             self.eager_drafts += 1;
         }
 
@@ -1605,12 +1915,14 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         })
     }
 
-    fn preplan_draft_block(&self, batch: usize) -> Result<(), ExecutorError> {
+    fn preplan_draft_block(&self, batch: usize, qsa_active: bool) -> Result<(), ExecutorError> {
         let ws = self.blas_workspace.byte_len();
+        let b = batch as u32;
         let m_blk = (batch * DFLASH2_BLOCK_SIZE) as u32;
         let m_steps = (batch * DFLASH2_STEPS) as u32;
         let h = DFLASH2_HIDDEN_SIZE as u32;
         let inter = DFLASH2_INTERMEDIATE_SIZE as u32;
+        let qsa_q_dim = DFLASH2_QSA_SIDECAR_Q_DIM as u32;
 
         // Preplan every BF16 cuBLASLt shape that may execute during capture.
         let use_small = self.small_gemm.is_some();
@@ -1634,6 +1946,11 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             maybe_preplan(m_blk, h, h)?;
             maybe_preplan(m_blk, 2 * inter, h)?;
             maybe_preplan(m_blk, h, inter)?;
+            if qsa_active {
+                maybe_preplan(b, h, 2 * h)?;
+                maybe_preplan(m_blk, 2 * qsa_q_dim, h)?;
+                maybe_preplan(m_blk, h, qsa_q_dim)?;
+            }
         }
         maybe_preplan(m_steps, DFLASH2_SELECTOR_RANK as u32, h)?;
 
@@ -1654,9 +1971,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         &self,
         batch: usize,
         splits: u32,
+        qsa_active: bool,
     ) -> Result<GraphExec<'ctx>, ExecutorError> {
         self.stream.begin_capture(CaptureMode::ThreadLocal)?;
-        let body_res = self.launch_draft_block_body(batch, splits);
+        let body_res = self.launch_draft_block_body(batch, splits, qsa_active);
         let graph_res = self.stream.end_capture();
         body_res?;
         let graph = graph_res?;
@@ -1850,12 +2168,26 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         Ok(())
     }
 
-    fn launch_draft_block_body(&self, batch: usize, splits: u32) -> Result<(), ExecutorError> {
+    fn launch_draft_block_body(
+        &self,
+        batch: usize,
+        splits: u32,
+        qsa_active: bool,
+    ) -> Result<(), ExecutorError> {
         let b = batch as u32;
         let m_blk = (batch * DFLASH2_BLOCK_SIZE) as u32;
         let m_steps = (batch * DFLASH2_STEPS) as u32;
         let h = DFLASH2_HIDDEN_SIZE as u32;
         let inter = DFLASH2_INTERMEDIATE_SIZE as u32;
+        let qsa_q_dim = DFLASH2_QSA_SIDECAR_Q_DIM as u32;
+        let qsa_pair = if qsa_active {
+            match (self.qsa_sidecar.as_ref(), self.weights.qsa_sidecar.as_ref()) {
+                (Some(rt), Some(w)) => Some((rt, w)),
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         // 1. Embed [anchor, MASK x 7] on GPU 0 (or copy staged host rows for --dflash2-host-embed).
         if let Some(host_embed) = &self.host_embed {
@@ -1892,6 +2224,51 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     self.anchors_dev.as_arg(),
                     self.res_buf.as_arg(),
                     self.weights.config.mask_token_id.into(),
+                    b.into(),
+                ],
+            )?;
+        }
+
+        // 1b. Optional DFly2 slot-0 MTPFusion: res[:, 0] += gate * eh_proj([enorm(e), hnorm(prev_h)]).
+        if let Some((sc_rt, sc_w)) = qsa_pair {
+            let w8_eh = self
+                .w8a16_backbone
+                .as_ref()
+                .and_then(|bb| bb.qsa_sidecar.as_ref())
+                .map(|sc| &sc.mtp_eh_proj);
+            self.stream.launch(
+                self.kernels.function(K_MTP_FUSION_PREP),
+                self.kernels.launch_config(K_MTP_FUSION_PREP, [b, 1, 1]),
+                &[
+                    self.res_buf.as_arg(),
+                    sc_rt.slot_hidden.as_arg(),
+                    self.slots_dev.as_arg(),
+                    sc_w.mtp_enorm.as_arg(),
+                    sc_w.mtp_hnorm.as_arg(),
+                    sc_rt.mtp_prep_buf.as_arg(),
+                    b.into(),
+                ],
+            )?;
+            self.run_dense_gemm_opt(
+                &sc_rt.mtp_prep_buf,
+                0,
+                &sc_w.mtp_eh_proj,
+                None,
+                w8_eh,
+                &sc_rt.mtp_fused_buf,
+                b,
+                h,
+                2 * h,
+            )?;
+            self.stream.launch(
+                self.kernels.function(K_MTP_FUSION_APPLY),
+                self.kernels.launch_config(K_MTP_FUSION_APPLY, [b, 1, 1]),
+                &[
+                    sc_rt.mtp_fused_buf.as_arg(),
+                    sc_w.mtp_gate.as_arg(),
+                    self.ctx_lens_dev.as_arg(),
+                    sc_rt.min_ctx.into(),
+                    self.res_buf.as_arg(),
                     b.into(),
                 ],
             )?;
@@ -2079,26 +2456,128 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 inter,
             )?;
 
-            // Fused MLP gconv finish + residual add + next layer's input_layernorm (or final norm).
+            // Fused MLP gconv finish + residual add + optional DFly2 QSA-Sparse sidecar + next norm.
             let next_norm_arg = if l + 1 < DFLASH2_NUM_LAYERS {
                 self.weights.layers[l + 1].input_layernorm.as_arg()
             } else {
                 self.weights.norm.as_arg()
             };
-            self.stream.launch(
-                self.kernels.function(K_GCONV_FINISH_ADD_RMSNORM),
-                self.kernels
-                    .launch_config(K_GCONV_FINISH_ADD_RMSNORM, [b, 8, 1]),
-                &[
-                    self.proj_out_buf.as_arg(),
-                    self.conv_coef_buf.as_arg(),
-                    self.weights.layers[l].mlp_conv_base_side1.as_arg(),
-                    self.res_buf.as_arg(),
-                    next_norm_arg,
-                    self.x_buf.as_arg(),
-                    b.into(),
-                ],
-            )?;
+            if let Some((sc_rt, sc_w)) = qsa_pair {
+                let sc_w_l = &sc_w.layers[l];
+                let w8_sc_l = self
+                    .w8a16_backbone
+                    .as_ref()
+                    .and_then(|bb| bb.qsa_sidecar.as_ref())
+                    .map(|sc| &sc.layers[l]);
+                self.stream.launch(
+                    self.kernels.function(K_GCONV_FINISH_ADD_GEMMA_RMSNORM),
+                    self.kernels
+                        .launch_config(K_GCONV_FINISH_ADD_GEMMA_RMSNORM, [b, 8, 1]),
+                    &[
+                        self.proj_out_buf.as_arg(),
+                        self.conv_coef_buf.as_arg(),
+                        self.weights.layers[l].mlp_conv_base_side1.as_arg(),
+                        self.res_buf.as_arg(),
+                        sc_w_l.input_layernorm.as_arg(),
+                        self.x_buf.as_arg(),
+                        b.into(),
+                    ],
+                )?;
+                self.run_dense_gemm_opt(
+                    &self.x_buf,
+                    0,
+                    &sc_w_l.q_proj,
+                    None,
+                    w8_sc_l.map(|w| &w.q_proj),
+                    &sc_rt.qg_buf,
+                    m_blk,
+                    2 * qsa_q_dim,
+                    h,
+                )?;
+                self.stream.launch(
+                    self.kernels.function(K_QSA_Q_NORM_ROPE_BLOCK),
+                    self.kernels
+                        .launch_config(K_QSA_Q_NORM_ROPE_BLOCK, [m_blk, 16, 1]),
+                    &[
+                        sc_rt.qg_buf.as_arg(),
+                        sc_w_l.q_norm.as_arg(),
+                        self.block_positions_dev.as_arg(),
+                        m_blk.into(),
+                    ],
+                )?;
+                self.stream.launch(
+                    self.kernels.function(K_QSA_SPARSE_ATTN_SPLIT),
+                    self.kernels
+                        .launch_config(K_QSA_SPARSE_ATTN_SPLIT, [b * 2 * splits, 8, 1]),
+                    &[
+                        sc_rt.qg_buf.as_arg(),
+                        sc_rt.target_kv[l].0.as_arg(),
+                        sc_rt.target_kv[l].1.as_arg(),
+                        sc_rt.slot_sel.as_arg(),
+                        self.slots_dev.as_arg(),
+                        self.anchor_positions_dev.as_arg(),
+                        self.ctx_lens_dev.as_arg(),
+                        (l as u32).into(),
+                        (DFLASH2_NUM_LAYERS as u32).into(),
+                        sc_rt.target_max_context.into(),
+                        sc_rt.min_ctx.into(),
+                        splits.into(),
+                        sc_rt.partial_out_buf.as_arg(),
+                        self.partial_lse_buf.as_arg(),
+                        b.into(),
+                    ],
+                )?;
+                self.stream.launch(
+                    self.kernels.function(K_QSA_SPARSE_ATTN_MERGE_GATE),
+                    self.kernels
+                        .launch_config(K_QSA_SPARSE_ATTN_MERGE_GATE, [b * 8, 16, 1]),
+                    &[
+                        sc_rt.partial_out_buf.as_arg(),
+                        self.partial_lse_buf.as_arg(),
+                        sc_rt.qg_buf.as_arg(),
+                        sc_rt.attn_out_buf.as_arg(),
+                        splits.into(),
+                        b.into(),
+                    ],
+                )?;
+                self.run_dense_gemm_opt(
+                    &sc_rt.attn_out_buf,
+                    0,
+                    &sc_w_l.o_proj,
+                    None,
+                    w8_sc_l.map(|w| &w.o_proj),
+                    &self.proj_out_buf,
+                    m_blk,
+                    h,
+                    qsa_q_dim,
+                )?;
+                self.stream.launch(
+                    self.kernels.function(K_ADD_RMSNORM),
+                    self.kernels.launch_config(K_ADD_RMSNORM, [m_blk, 1, 1]),
+                    &[
+                        self.proj_out_buf.as_arg(),
+                        self.res_buf.as_arg(),
+                        next_norm_arg,
+                        self.x_buf.as_arg(),
+                        m_blk.into(),
+                    ],
+                )?;
+            } else {
+                self.stream.launch(
+                    self.kernels.function(K_GCONV_FINISH_ADD_RMSNORM),
+                    self.kernels
+                        .launch_config(K_GCONV_FINISH_ADD_RMSNORM, [b, 8, 1]),
+                    &[
+                        self.proj_out_buf.as_arg(),
+                        self.conv_coef_buf.as_arg(),
+                        self.weights.layers[l].mlp_conv_base_side1.as_arg(),
+                        self.res_buf.as_arg(),
+                        next_norm_arg,
+                        self.x_buf.as_arg(),
+                        b.into(),
+                    ],
+                )?;
+            }
         }
 
         // 4. Compact mask-token hidden rows `x_buf[:, 1..8, :]` -> `hid_steps_buf [B*7, 2048]`.
