@@ -72,9 +72,6 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--help" => {
                 println!(
                     "usage: sm80-serve [OPTIONS] --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
-                     sm80-serve hy4 --help            resident two-rank Hy4 text server and dry run\n\
-                     sm80-serve hy4-forward --help    pinned Hy4 layer-range diagnostic\n\
-                     sm80-serve hy4-replay --help     native two-rank Hy4 short-prefix replay server\n\
                      --listen ADDR                bind address (default 127.0.0.1:18431)\n\
                      --model ID                   served model id for /v1/models and responses (default qwen3.8-flash-next)\n\
                      --dp N                       data-parallel independent replicas (1 or 2, default 1; --dp 2 requires --package single-GPU mode or --mock-engine)\n\
@@ -545,22 +542,7 @@ where
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args().skip(1).peekable();
-    if args.peek().map(String::as_str) == Some("hy4") {
-        args.next();
-        return sm80_runtime::serve::hy4_native::run(args.collect())
-            .await
-            .map_err(Into::into);
-    }
-    if matches!(
-        args.peek().map(String::as_str),
-        Some("hy4-forward" | "hy4-replay")
-    ) {
-        let forward = args.next().as_deref() == Some("hy4-forward");
-        return sm80_runtime::serve::engine_hy4::run(forward, args.collect())
-            .await
-            .map_err(Into::into);
-    }
+    let args = std::env::args().skip(1);
     let Some(arguments) =
         arguments_from(args).map_err(|message| format!("{message}\nuse --help for usage"))?
     else {

@@ -2272,14 +2272,6 @@ pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
     Ok(ids)
 }
 
-fn require_sm80(context: &Context) -> Result<(), String> {
-    let info = context.device_info();
-    if (info.compute_capability_major, info.compute_capability_minor) != (8, 0) {
-        return Err(format!("device {} is not SM80", info.ordinal));
-    }
-    Ok(())
-}
-
 fn require_supported_ampere_sm(context: &Context) -> Result<(), String> {
     let info = context.device_info();
     if !matches!(
@@ -3387,35 +3379,6 @@ fn load_single_gpu_engine_with<'ctx>(
 pub struct EngineContexts {
     rank0: Option<Context>,
     rank1: Option<Context>,
-}
-
-impl EngineContexts {
-    #[cfg(test)]
-    pub(super) fn mock_sm80_pair(&mut self) -> Result<[&Context; 2], String> {
-        use crate::cuda::{cublaslt, ffi::mock};
-        mock::reset();
-        cublaslt::mock::reset();
-        let a = self.rank0.insert(Context::with_driver(mock::driver(), 0).map_err(|e| e.to_string())?);
-        let b = self.rank1.insert(Context::with_driver(mock::driver(), 1).map_err(|e| e.to_string())?);
-        Ok([a, b])
-    }
-
-    pub(super) fn slots_mut(&mut self) -> [&mut Option<Context>; 2] {
-        [&mut self.rank0, &mut self.rank1]
-    }
-
-    pub(super) fn sm80_pair(&mut self, ordinals: [i32; 2]) -> Result<[&Context; 2], String> {
-        let [left, right] = ordinals;
-        let rank0 = self
-            .rank0
-            .insert(Context::new(left).map_err(|e| e.to_string())?);
-        require_sm80(rank0)?;
-        let rank1 = self
-            .rank1
-            .insert(Context::new(right).map_err(|e| e.to_string())?);
-        require_sm80(rank1)?;
-        Ok([rank0, rank1])
-    }
 }
 
 struct EmptyRank0<'ctx>(&'ctx mut Option<Context>);
@@ -10419,14 +10382,6 @@ impl<B: BatchBackend> BatchedScheduler<B> {
 
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
-    }
-
-    /// Interleave prefill chunks across the resident slots. At most `max_batch` of
-    /// those slots advance in each decode step, even when more KV banks are live.
-    pub(super) fn with_resident_slots(mut self, slots: usize) -> Self {
-        self.resident_slots = Some(slots);
-        self.batched_prefill = true;
-        self
     }
 
     fn rotate_after(&mut self, id: Option<u64>) {

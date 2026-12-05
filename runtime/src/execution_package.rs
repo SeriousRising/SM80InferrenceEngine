@@ -5,9 +5,6 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::os::unix::fs::FileExt;
 
-#[path = "package/hy4.rs"]
-pub mod hy4;
-
 pub const FORMAT_VERSION: &str = "sm80-exec/v2";
 pub const FORMAT_VERSION_V3: &str = "sm80-exec/v3";
 pub const TENSOR_ALIGNMENT: u64 = 256;
@@ -22,6 +19,7 @@ impl Sha256 {
         Self(bytes)
     }
 
+    #[cfg(test)]
     pub(crate) fn hex(self) -> String {
         self.0.iter().map(|byte| format!("{byte:02x}")).collect()
     }
@@ -237,7 +235,6 @@ pub enum ExecutionShape {
     QsaDecode(QsaDecodeShape),
     /// A layer range mixing GDN and QSA layers; each layer's kind follows from its tensors.
     HybridDecode(GdnDecodeShape),
-    Hy4Flash(hy4::Shape),
 }
 
 impl ExecutionShape {
@@ -245,13 +242,12 @@ impl ExecutionShape {
     pub fn layer_range(self) -> Option<GdnDecodeShape> {
         match self {
             Self::GdnDecode(shape) | Self::HybridDecode(shape) => Some(shape),
-            Self::QsaDecode(_) | Self::Hy4Flash(_) => None,
+            Self::QsaDecode(_) => None,
         }
     }
 
     fn required_states(self) -> &'static [&'static str] {
         match self {
-            Self::Hy4Flash(_) => &[],
             Self::GdnDecode(_) => &["gdn_conv", "gdn_recurrent", "hc_streams", "position"],
             Self::QsaDecode(_) => &[
                 "qsa_key",
@@ -276,7 +272,6 @@ impl ExecutionShape {
 
     fn required_tolerances(self) -> &'static [&'static str] {
         match self {
-            Self::Hy4Flash(_) => &[],
             Self::GdnDecode(_) => &[
                 "layer_output",
                 "gdn_recurrent",
@@ -570,12 +565,6 @@ impl<'a> ExecutionPackage<'a> {
                     }
                     let kind = fields[1];
                     match kind {
-                        "hy4_flash" if !is_v3 => {
-                            expect_fields(&fields, 5, line_number)?;
-                            shape = Some(ExecutionShape::Hy4Flash(hy4::Shape::parse(
-                                fields[2], fields[3], fields[4],
-                            )?));
-                        }
                         "gdn_decode" | "qsa_decode" | "hybrid_decode" => {
                             expect_fields(&fields, 6, line_number)?;
                             let (first_layer, last_layer) = match fields[2].split_once('-') {
@@ -780,23 +769,14 @@ impl<'a> ExecutionPackage<'a> {
             declared_tensor_count: declared_tensor_count
                 .ok_or(PackageError::MissingRecord("tensor_count"))?,
         };
-        match manifest.shape {
-            ExecutionShape::Hy4Flash(_) if expected.is_none() => {
-                return Err(PackageError::MissingRecord(
-                    "independent Hy4 manifest SHA-256",
-                ));
-            }
-            ExecutionShape::Hy4Flash(_) => {}
-            _ if manifest
-                .device_tensors
-                .iter()
-                .any(|tensor| tensor.shape.is_empty()) =>
-            {
-                return Err(PackageError::InvalidShape(
-                    "scalar outside hy4_flash".to_owned(),
-                ));
-            }
-            _ => {}
+        if manifest
+            .device_tensors
+            .iter()
+            .any(|tensor| tensor.shape.is_empty())
+        {
+            return Err(PackageError::InvalidShape(
+                "scalar device tensor".to_owned(),
+            ));
         }
         if alignment.is_none() {
             return Err(PackageError::MissingRecord("alignment"));
@@ -973,9 +953,7 @@ impl<'a> ExecutionPackage<'a> {
         if self.manifest.model.checkpoint_shards.is_empty() {
             return Err(PackageError::MissingRecord("checkpoint"));
         }
-        if self.manifest.kernels.is_empty()
-            && !matches!(self.manifest.shape, ExecutionShape::Hy4Flash(_))
-        {
+        if self.manifest.kernels.is_empty() {
             return Err(PackageError::MissingRecord("kernel"));
         }
         ensure_unique(
@@ -1187,9 +1165,6 @@ impl<'a> ExecutionPackage<'a> {
                 });
             }
         }
-        if let ExecutionShape::Hy4Flash(shape) = self.manifest.shape {
-            hy4::validate_manifest(&self.manifest, shape, self.header_bytes)?;
-        }
         Ok(())
     }
 }
@@ -1262,13 +1237,7 @@ impl<'a> ValidatedPackage<'a> {
             )));
         }
         let Some(host) = host else { return Ok(None) };
-        let hy4 = matches!(self.manifest.shape, ExecutionShape::Hy4Flash(_));
         if let Some((descriptor, bytes)) = host.get(name) {
-            if hy4 && !self.manifest.host_tensors.contains(descriptor) {
-                return Err(HostTensorError::Package(PackageError::InvalidShape(
-                    name.to_owned(),
-                )));
-            }
             return Ok(Some((
                 descriptor.dtype,
                 descriptor.shape.as_slice(),
@@ -1279,16 +1248,11 @@ impl<'a> ValidatedPackage<'a> {
         let Some((descriptor, ranges)) = host.device(name) else {
             return Ok(None);
         };
-        if hy4 && !self.manifest.device_tensors.contains(descriptor) {
-            return Err(HostTensorError::Package(PackageError::InvalidShape(
-                name.to_owned(),
-            )));
-        }
         let mut bytes = Vec::with_capacity(
             ranges.iter().map(|range| range.byte_length).sum::<usize>()
                 + descriptor.zero_tail_bytes as usize,
         );
-        for (range, expected) in ranges.into_iter().zip(&descriptor.ranges) {
+        for range in ranges {
             let start = bytes.len();
             bytes.resize(start + range.byte_length, 0);
             range
@@ -1298,11 +1262,6 @@ impl<'a> ValidatedPackage<'a> {
                     path: range.path.to_owned(),
                     source,
                 })?;
-            if hy4 && sha256(&bytes[start..]) != expected.sha256 {
-                return Err(HostTensorError::Package(PackageError::HashMismatch(
-                    name.to_owned(),
-                )));
-            }
         }
         bytes.resize(bytes.len() + descriptor.zero_tail_bytes as usize, 0);
         Ok(Some((

@@ -1,4 +1,3 @@
-use super::profile::Dispatch;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -521,21 +520,15 @@ impl<'ctx> Blas<'ctx> {
                 actual: workspace.byte_len(),
             });
         }
-        stream.inner.profile_dispatch(
-            || Dispatch::Blas("bf16_to_f32", [m, n, k], 1),
-            0,
-            || {
-                self.library.matmul(
-                    self.handle,
-                    plan,
-                    w.raw_address(),
-                    x.raw_address(),
-                    y.raw_address(),
-                    workspace.raw_address(),
-                    workspace.byte_len(),
-                    stream.inner.handle.get(),
-                )
-            },
+        self.library.matmul(
+            self.handle,
+            plan,
+            w.raw_address(),
+            x.raw_address(),
+            y.raw_address(),
+            workspace.raw_address(),
+            workspace.byte_len(),
+            stream.inner.handle.get(),
         )?;
         stream.inner.submit([
             Resource::Device(Rc::clone(&x.allocation)),
@@ -978,31 +971,15 @@ impl<'ctx> Blas<'ctx> {
             }
             address
         };
-        stream.inner.profile_dispatch(
-            || {
-                Dispatch::Blas(
-                    if f32_output {
-                        "bf16_to_f32_strided"
-                    } else {
-                        "bf16_strided"
-                    },
-                    [shape.m, shape.n, shape.k],
-                    count,
-                )
-            },
-            0,
-            || {
-                self.library.matmul(
-                    self.handle,
-                    plan,
-                    w_bytes.base,
-                    x_bytes.base,
-                    y_bytes.base,
-                    workspace_addr,
-                    active_ws_bytes,
-                    stream.inner.handle.get(),
-                )
-            },
+        self.library.matmul(
+            self.handle,
+            plan,
+            w_bytes.base,
+            x_bytes.base,
+            y_bytes.base,
+            workspace_addr,
+            active_ws_bytes,
+            stream.inner.handle.get(),
         )?;
         stream.inner.submit([
             Resource::Device(Rc::clone(&x.allocation)),
@@ -1163,21 +1140,15 @@ impl<'ctx> Blas<'ctx> {
                 actual: workspace.byte_len(),
             });
         }
-        stream.inner.profile_dispatch(
-            || Dispatch::Blas("bf16", [m, n, k], 1),
-            0,
-            || {
-                self.library.matmul(
-                    self.handle,
-                    plan,
-                    w_addr,
-                    x_addr,
-                    y.raw_address(),
-                    workspace.raw_address(),
-                    workspace.byte_len(),
-                    stream.inner.handle.get(),
-                )
-            },
+        self.library.matmul(
+            self.handle,
+            plan,
+            w_addr,
+            x_addr,
+            y.raw_address(),
+            workspace.raw_address(),
+            workspace.byte_len(),
+            stream.inner.handle.get(),
         )?;
         stream.inner.submit([
             Resource::Device(Rc::clone(&x.allocation)),
@@ -1434,21 +1405,15 @@ impl<'ctx> Blas<'ctx> {
             }
             address
         };
-        stream.inner.profile_dispatch(
-            || Dispatch::Blas("s8_to_s32", [m, n, k], 1),
-            0,
-            || {
-                self.library.matmul_s8_s32(
-                    self.handle,
-                    plan,
-                    w_bytes.base,
-                    x_bytes.base,
-                    y_bytes.base,
-                    workspace_addr,
-                    active_ws_bytes,
-                    stream.inner.handle.get(),
-                )
-            },
+        self.library.matmul_s8_s32(
+            self.handle,
+            plan,
+            w_bytes.base,
+            x_bytes.base,
+            y_bytes.base,
+            workspace_addr,
+            active_ws_bytes,
+            stream.inner.handle.get(),
         )?;
         stream.inner.submit([
             Resource::Device(Rc::clone(&x.allocation)),

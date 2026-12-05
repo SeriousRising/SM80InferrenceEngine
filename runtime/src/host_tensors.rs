@@ -208,42 +208,6 @@ impl MappedFile {
     pub fn bytes(&self) -> &[u8] {
         self.0.bytes()
     }
-
-    pub(crate) fn open_tracked(path: &Path) -> std::io::Result<(Self, OpenedFileIdentity)> {
-        let (mapping, file) = Mapping::open(path)?;
-        let identity = FileIdentity::from_open_file(path, &file)?;
-        if mapping.length as u64 != identity.len {
-            return Err(std::io::Error::other("package size changed while mapping"));
-        }
-        mapping.advise(MADV_SEQUENTIAL);
-        Ok((
-            Self(mapping),
-            OpenedFileIdentity {
-                path: path.to_owned(),
-                file,
-                identity,
-            },
-        ))
-    }
-}
-
-pub(crate) struct OpenedFileIdentity {
-    path: PathBuf,
-    file: File,
-    identity: FileIdentity,
-}
-
-impl OpenedFileIdentity {
-    pub(crate) fn verify(&self) -> std::io::Result<()> {
-        if self.identity.matches_open_path(&self.path, &self.file)? {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(format!(
-                "{}: package file changed during startup",
-                self.path.display()
-            )))
-        }
-    }
 }
 
 pub struct DeviceRangeSource<'a> {
@@ -981,14 +945,6 @@ impl HostTensors {
         Self::open_with_device_inner(descriptors, device_descriptors, directory, cache, false)
     }
 
-    pub(crate) fn open_with_startup_identities(
-        descriptors: &[HostTensorDescriptor],
-        device_descriptors: &[DeviceTensorDescriptor],
-        directory: &Path,
-    ) -> Result<Self, HostTensorError> {
-        Self::open_with_device_inner(descriptors, device_descriptors, directory, None, true)
-    }
-
     fn open_with_device_inner(
         descriptors: &[HostTensorDescriptor],
         device_descriptors: &[DeviceTensorDescriptor],
@@ -1233,6 +1189,7 @@ impl HostTensors {
     /// Opens host/device checkpoint files with startup identity tracking and defers ALL
     /// host-tensor SHA-256 verification into [`DeferredHostHash`] so Rank 0 and Rank 1
     /// Engram/embedding hashes can overlap with GPU weight uploads before readiness.
+    #[cfg(test)]
     pub(crate) fn open_deferred_all_with_startup_identities(
         descriptors: &[HostTensorDescriptor],
         device_descriptors: &[DeviceTensorDescriptor],
@@ -1603,15 +1560,6 @@ impl HostTensors {
         self.preverify_device_ranges_inner(verified, |_| true, || {})
     }
 
-    pub(crate) fn preverify_selected_device_ranges(
-        &self,
-        include: impl Fn(&DeviceTensorDescriptor) -> bool,
-    ) -> Result<VerifiedDeviceRanges, HostTensorError> {
-        let mut verified = VerifiedDeviceRanges::default();
-        self.preverify_device_ranges_inner(&mut verified, include, || {})?;
-        Ok(verified)
-    }
-
     fn preverify_device_ranges_inner(
         &self,
         verified: &mut VerifiedDeviceRanges,
@@ -1795,30 +1743,6 @@ mod tests {
     use super::*;
     use crate::execution_package::{DType, Layout, sha256};
     use std::num::NonZeroU64;
-
-    #[test]
-    fn startup_identity_rejects_in_place_write_and_path_replacement() {
-        let dir = std::env::temp_dir().join(format!("sm80-startup-identity-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("weights");
-        let original = b"verified checkpoint bytes";
-        std::fs::write(&path, original).unwrap();
-        let ranges = [descriptor("weight", "weights", 0, original)];
-        let open = || HostTensors::open_with_startup_identities(&ranges, &[], &dir).unwrap();
-        let host = open();
-        let before = path.metadata().unwrap().modified().unwrap();
-        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.write_all_at(b"changed!", 0).unwrap();
-        file.write_all_at(original, 0).unwrap();
-        file.set_modified(before).unwrap();
-        assert!(host.verify_startup_identities().is_err());
-        let host = open();
-        std::fs::rename(&path, dir.join("old")).unwrap();
-        std::fs::write(&path, original).unwrap();
-        assert!(host.verify_startup_identities().is_err());
-        open().verify_startup_identities().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
     fn descriptor(name: &str, file: &str, offset: u64, bytes: &[u8]) -> HostTensorDescriptor {
         HostTensorDescriptor {

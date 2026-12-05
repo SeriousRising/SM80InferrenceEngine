@@ -1456,14 +1456,7 @@ def export_package(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kind", choices=("qwen", "hy4_flash"), default="qwen",
-                        help="Hy4 export writes rank0.ref.qep, rank1.ref.qep and dfly2.ref.qep to --output")
-    parser.add_argument("--hy4-part", choices=("rank0", "rank1", "dfly2"),
-                        help="write one Hy4 reference package to the --output file")
-    parser.add_argument("--pp-split", type=int,
-                        help="first target layer on Hy4 rank 1 (resident serving supports 21, 22, and 23; default 22)")
-    parser.add_argument("--w8-head", action="store_true",
-                        help="also embed derived per-row W8A16 lm_head weights on Hy4 rank 1")
+    parser.add_argument("--kind", choices=("qwen",), default="qwen")
     parser.add_argument("--layer", type=int, help="one layer (same as --layers N)")
     parser.add_argument("--layers", help="inclusive layer range such as 0-2")
     parser.add_argument("--checkpoint", required=True)
@@ -1478,23 +1471,6 @@ def main():
         help="export the executable MTP drafter package (layer num_hidden_layers; no --layer/--layers)",
     )
     args = parser.parse_args()
-    if args.kind == "hy4_flash":
-        from hy4_package import ExportError as Hy4ExportError, export_hy4
-
-        if not args.reference_weights:
-            parser.error("--kind hy4_flash requires --reference-weights")
-        if (args.layer is not None or args.layers is not None or args.embedding or args.head
-                or args.mtp or args.mtp_package):
-            parser.error("Hy4 selects its tensors by --hy4-part and --pp-split")
-        try:
-            result = export_hy4(args.checkpoint, args.output, args.hy4_part,
-                                22 if args.pp_split is None else args.pp_split, args.w8_head)
-        except (Hy4ExportError, ValueError, OSError) as error:
-            parser.exit(1, f"export failed: {error}\n")
-        print(json.dumps(result, sort_keys=True))
-        return
-    if args.hy4_part or args.pp_split is not None or args.w8_head:
-        parser.error("--hy4-part, --pp-split and --w8-head require --kind hy4_flash")
     standalone_mtp = (
         args.mtp
         and not args.mtp_package

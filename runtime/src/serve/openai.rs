@@ -9,7 +9,6 @@ use serde_json::{Map, Value, json};
 
 use super::thinking::ReplyFormat;
 use super::tool_calls::ToolCall;
-use crate::executor::hy4::VOCAB as HY4_VOCAB;
 use crate::executor::sample::{Sampling, TOP_K_MAX};
 
 /// What the server does with a request's sampling fields.
@@ -45,26 +44,6 @@ pub const MODEL_CARD_NON_THINKING: Sampling = Sampling {
     presence_penalty: 1.5,
     ..Sampling::GREEDY
 };
-
-/// Tencent Hy4-flash `generation_config.json` at d88c9df. Both reply modes
-/// use temperature 0.9, top_p 1 and disabled top-k over all 120832 logits.
-pub const HY4_MODEL_CARD: Sampling = Sampling {
-    temperature: 0.9,
-    top_k: HY4_VOCAB as u32,
-    top_p: 1.0,
-    ..Sampling::GREEDY
-};
-
-/// Resolve the Hy4 OpenAI or CLI top-k to the number of vocabulary entries.
-pub fn hy4_top_k(raw: i64) -> Result<u32, String> {
-    match raw {
-        -1 | 0 => Ok(HY4_VOCAB as u32),
-        1.. if raw <= HY4_VOCAB as i64 => Ok(raw as u32),
-        _ => Err(format!(
-            "Hy4 top_k must be -1, 0, or an integer in 1..={HY4_VOCAB}, got {raw}"
-        )),
-    }
-}
 
 impl SamplingPolicy {
     /// Qwen `--model-card-sampling`.
@@ -435,27 +414,7 @@ fn request_template(
             ));
         }
     };
-    if format == ReplyFormat::Hy4 {
-        let effort = match kwargs
-            .get("reasoning_effort")
-            .or_else(|| obj.get("reasoning_effort").filter(|v| !v.is_null()))
-        {
-            None if default_thinking => "high",
-            None => "no_think",
-            Some(Value::String(e)) if matches!(e.as_str(), "high" | "no_think" | "max") => {
-                e.as_str()
-            }
-            Some(e) => {
-                return Err(ApiError::bad_request(format!(
-                    "unsupported Hy4 reasoning_effort {e}; expected high, no_think or max"
-                )));
-            }
-        };
-        let thinking =
-            effort != "no_think" || kwargs["fallback_strategy"] == "reasoning_toolcall_retry";
-        kwargs["reasoning_effort"] = effort.to_owned().into();
-        return Ok((thinking, kwargs));
-    }
+    let _ = format;
     let thinking = decide_thinking(obj, Some(&kwargs), default_thinking)?;
     kwargs["enable_thinking"] = thinking.into();
     if thinking {
@@ -557,41 +516,9 @@ pub fn parse_chat_request_with_format(
             // An assistant turn that only calls tools has no content.
             None | Some(Value::Null) if role == "assistant" => String::new(),
             None => return Err(ApiError::bad_request("each message needs content")),
-            Some(content @ Value::Array(parts)) if reply_format == ReplyFormat::Hy4 => {
-                for part in parts {
-                    if part.is_string() {
-                        continue;
-                    }
-                    if role == "tool"
-                        && part["type"] == "tool_search_output"
-                        && part["tools"].is_array()
-                    {
-                        continue;
-                    }
-                    if role == "tool"
-                        && let Some(output) = part.get("output")
-                    {
-                        content_text(output)?;
-                        continue;
-                    }
-                    text_part(part)?;
-                }
-                extra.insert("content".into(), content.clone());
-                String::new()
-            }
             Some(content) => content_text(content)?,
         };
-        let extra_keys: &[&str] = if reply_format == ReplyFormat::Hy4 {
-            &[
-                "tool_call_id",
-                "id",
-                "name",
-                "reasoning_content",
-                "reasoning",
-            ]
-        } else {
-            &["tool_call_id", "name", "reasoning_content"]
-        };
+        let extra_keys: &[&str] = &["tool_call_id", "name", "reasoning_content"];
         for &key in extra_keys {
             match item.get(key) {
                 None | Some(Value::Null) => {}
@@ -717,13 +644,7 @@ pub fn parse_chat_request_with_format(
         }
     };
 
-    let return_token_ids = match (reply_format, obj.get("return_token_ids")) {
-        (ReplyFormat::Hy4, Some(Value::Bool(value))) => *value,
-        (ReplyFormat::Hy4, Some(value)) if !value.is_null() => {
-            return Err(ApiError::bad_request("return_token_ids must be a boolean"));
-        }
-        _ => false,
-    };
+    let return_token_ids = false;
     Ok(ChatRequest {
         return_token_ids,
         model,
@@ -793,15 +714,7 @@ fn request_sampling(
         |p| p > 0.0 && p <= 100.0,
         "above 0 and at most 100",
     )?;
-    if reply_format == ReplyFormat::Hy4 {
-        for (name, value) in [("top_p", top_p), ("repetition_penalty", repetition)] {
-            if value.is_some_and(|p| p as f32 == 0.0) {
-                return Err(ApiError::bad_request(format!(
-                    "{name} is too small to represent as a positive sampler value"
-                )));
-            }
-        }
-    }
+    let _ = reply_format;
     // vLLM/OpenAI conventions: -1 or 0 turns top-k off.
     let top_k = match obj.get("top_k").filter(|value| !value.is_null()) {
         None => None,
@@ -830,11 +743,10 @@ fn request_sampling(
     }
     let sampling = Sampling {
         temperature: temperature.map_or(defaults.temperature, |t| t as f32),
-        top_k: match (reply_format, top_k) {
-            (_, None) => defaults.top_k,
-            (ReplyFormat::Hy4, Some(k)) => hy4_top_k(k).map_err(ApiError::bad_request)?,
-            (ReplyFormat::Qwen, Some(-1 | 0)) => TOP_K_MAX as u32,
-            (ReplyFormat::Qwen, Some(k)) => k.min(TOP_K_MAX as i64) as u32,
+        top_k: match top_k {
+            None => defaults.top_k,
+            Some(-1 | 0) => TOP_K_MAX as u32,
+            Some(k) => k.min(TOP_K_MAX as i64) as u32,
         },
         top_p: top_p.map_or(defaults.top_p, |p| p as f32),
         repetition_penalty: repetition.map_or(defaults.repetition_penalty, |p| p as f32),
@@ -850,24 +762,14 @@ fn request_sampling(
             ("frequency_penalty", frequency.is_some_and(|p| p != 0.0)),
             ("repetition_penalty", repetition.is_some_and(|p| p != 1.0)),
         ];
-        // On the resident Hy4 path penalties can change the greedy winner.
-        // Valid top-k/top-p filters keep that winner at every cutoff.
-        let resident_hy4 =
-            reply_format == ReplyFormat::Hy4 && matches!(policy, SamplingPolicy::Sample { .. });
-        if !resident_hy4 && let Some((key, _)) = asks.iter().find(|(_, set)| *set) {
+        if let Some((key, _)) = asks.iter().find(|(_, set)| *set) {
             return Err(ApiError::bad_request(format!(
                 "{key} asks for sampling, but the request's temperature is 0, which decodes \
                  greedily and ignores it: send a temperature above 0, or leave {key} out (or \
                  {IGNORE})"
             )));
         }
-        return Ok(match reply_format {
-            ReplyFormat::Hy4 => Sampling {
-                seed: seed.unwrap_or(Sampling::GREEDY.seed),
-                ..sampling
-            },
-            ReplyFormat::Qwen => Sampling::GREEDY,
-        });
+        return Ok(Sampling::GREEDY);
     }
     if policy == SamplingPolicy::GreedyOnly {
         return Err(ApiError::bad_request(format!(

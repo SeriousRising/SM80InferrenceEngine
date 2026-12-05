@@ -39,8 +39,7 @@ use super::engine::{
     BatchEvent, BatchedEngine, Engine, EngineContexts, GenerateOutcome, GroupMember,
 };
 use super::openai::{
-    ApiError, ChatRequest, HY4_MODEL_CARD, SamplingPolicy, Usage, chunk_json, completion_json,
-    models_json, parse_chat_request_with_format, sse_done, sse_event, tokenize_json,
+    ApiError, ChatRequest, SamplingPolicy, Usage, chunk_json, completion_json, models_json, parse_chat_request_with_format, sse_done, sse_event, tokenize_json,
     tool_call_json, usage_chunk_json, with_reasoning,
 };
 use super::thinking::{self, Part, ReplyFormat, ReplyStream};
@@ -65,16 +64,12 @@ pub struct ServeConfig {
     pub max_context: usize,
     pub allow_nongreedy_as_greedy: bool,
     /// Defaults for omitted request fields on workers that support sampling.
-    /// The Hy4 CLI starts at temperature 0, top_p 1 and full vocabulary.
     pub sampling: Sampling,
     /// The worker uses the sampled batch interface even with a single available slot.
     pub single_slot_sampling: bool,
-    /// Resident Hy4 process identity used to join responses to optional per-request traces.
-    pub hy4_instance_id: Option<String>,
     /// Separate live KV banks from decode batch width on resident workers.
     pub resident_slots: Option<usize>,
     /// `--model-card-sampling` uses checkpoint defaults for omitted fields.
-    /// Hy4 uses the same settings in both modes. Qwen has separate settings.
     pub model_card_sampling: bool,
     /// Requests waiting behind the running one; beyond this, 429.
     pub max_queued: usize,
@@ -102,10 +97,7 @@ impl ServeConfig {
             SamplingPolicy::Ignore
         } else if self.max_batch > 1 || self.single_slot_sampling {
             if self.model_card_sampling {
-                match self.reply_format {
-                    ReplyFormat::Hy4 => SamplingPolicy::flags(HY4_MODEL_CARD),
-                    ReplyFormat::Qwen => SamplingPolicy::MODEL_CARD,
-                }
+                SamplingPolicy::MODEL_CARD
             } else {
                 SamplingPolicy::flags(self.sampling)
             }
@@ -124,7 +116,6 @@ impl Default for ServeConfig {
             allow_nongreedy_as_greedy: false,
             sampling: Sampling::GREEDY,
             single_slot_sampling: false,
-            hy4_instance_id: None,
             resident_slots: None,
             model_card_sampling: false,
             max_queued: 16,
@@ -894,7 +885,7 @@ struct DetokState {
 
 impl DetokState {
     fn buffered(&self, fast_detok: bool) -> bool {
-        !self.stream && (fast_detok || self.reply_format == ReplyFormat::Hy4)
+        !self.stream && fast_detok
     }
     /// Releases the in-flight admission lease before delivering a terminal
     /// event so a client that immediately sends a follow-up request after
@@ -1019,7 +1010,7 @@ impl DetokState {
         let Some(reply) = &mut self.reply else {
             return Ok(());
         };
-        if !reply.thinking || self.reply_format == ReplyFormat::Hy4 {
+        if !reply.thinking {
             return Ok(());
         }
         if !reply.stream.answering() {
@@ -1289,12 +1280,6 @@ fn run_detok_loop(
                         let completion_tokens = state.completion_tokens;
                         let prompt_tokens = state.prompt_tokens;
                         let cached_tokens = state.cached_tokens;
-                        let hy4_reasoning = (state.reply_format == ReplyFormat::Hy4).then(|| {
-                            super::hy4_reply::reasoning_tokens(
-                                &state.ids,
-                                state.reply.as_ref().is_some_and(|r| r.thinking),
-                            )
-                        });
                         let (text, reasoning, reasoning_tokens, tool_calls) =
                             match state.reply.take() {
                                 Some(reply) => (
@@ -1326,7 +1311,7 @@ fn run_detok_loop(
                             prompt_tokens,
                             completion_tokens,
                             cached_tokens,
-                            reasoning_tokens: hy4_reasoning.or(reasoning_tokens),
+                            reasoning_tokens,
                             text,
                             reasoning,
                             tool_calls,
@@ -2015,8 +2000,6 @@ fn run_batched_loop(
     group_wait: Duration,
     dead: &AtomicBool,
 ) -> bool {
-    use crate::cuda::profile::coarse;
-    let capture_handoff = coarse::enabled();
     let mut actives: Vec<ActiveJob> = Vec::new();
     let mut queue: VecDeque<Queued> = VecDeque::new();
     let mut next_id: u64 = 1;
@@ -2221,12 +2204,7 @@ fn run_batched_loop(
             let _ = detok.send(DetokMsg::Fail { id, error });
         }
         for (id, tokens) in batches {
-            let captured = capture_handoff.then(|| tokens.clone());
-            let start = capture_handoff.then(coarse::monotonic_ns);
             let sent = detok.send(DetokMsg::Tokens { id, tokens });
-            if let (Some(start), Some(tokens), Ok(())) = (start, captured, &sent) {
-                coarse::token_handoff(id, &tokens, start, coarse::monotonic_ns());
-            }
             if sent.is_err() {
                 return fail_fatal(
                     actives,
@@ -2476,20 +2454,15 @@ async fn route(
 ) -> Result<Response<ResponseBody>, Infallible> {
     let response = match (request.method(), request.uri().path()) {
         (&Method::POST, "/v1/chat/completions") => chat(request, state, false).await,
-        (&Method::POST, "/tokenize")
-            if state.config.max_batch > 1 || state.config.reply_format == ReplyFormat::Hy4 =>
-        {
+        (&Method::POST, "/tokenize") if state.config.max_batch > 1 => {
             chat(request, state, true).await
         }
         (&Method::GET, "/v1/models") => {
-            let mut listing = models_json(
+            let listing = models_json(
                 &state.config.model,
                 now_seconds(),
                 state.config.max_batch > 1,
             );
-            if let Some(instance) = &state.config.hy4_instance_id {
-                listing["data"][0]["instance_id"] = instance.as_str().into();
-            }
             json_response(StatusCode::OK, listing)
         }
         (&Method::GET, "/health") => {
@@ -2677,10 +2650,8 @@ async fn chat(
         }
     };
 
-    let id = match &state.config.hy4_instance_id {
-        Some(instance) => super::hy4_native::response_id(instance, worker_id),
-        None => format!("chatcmpl-{sequence}"),
-    };
+    let _ = worker_id;
+    let id = format!("chatcmpl-{sequence}");
     if !streaming {
         loop {
             match events_rx.recv().await {

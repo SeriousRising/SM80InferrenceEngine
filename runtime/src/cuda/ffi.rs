@@ -20,17 +20,12 @@ pub(crate) const DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub(crate) const DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub(crate) const DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub(crate) const DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
-pub(crate) const FUNCTION_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 0;
-pub(crate) const FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
-pub(crate) const FUNCTION_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
 pub(crate) const FUNCTION_ATTRIBUTE_NUM_REGS: c_int = 4;
-pub(crate) const FUNCTION_ATTRIBUTE_BINARY_VERSION: c_int = 6;
 pub(crate) const FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 type Init = unsafe extern "C" fn(c_uint) -> DriverResult;
 type DeviceGetCount = unsafe extern "C" fn(*mut c_int) -> DriverResult;
 type DeviceGet = unsafe extern "C" fn(*mut DeviceHandle, c_int) -> DriverResult;
-type DeviceGetUuid = unsafe extern "C" fn(*mut [u8; 16], DeviceHandle) -> DriverResult;
 type MemsetD8Async = unsafe extern "C" fn(DevicePointer, u8, usize, StreamHandle) -> DriverResult;
 type DeviceGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, DeviceHandle) -> DriverResult;
 type ContextCreate = unsafe extern "C" fn(*mut ContextHandle, c_uint, DeviceHandle) -> DriverResult;
@@ -174,7 +169,6 @@ pub(crate) struct DriverApi {
     device_get_count: DeviceGetCount,
     device_get: DeviceGet,
     device_get_attribute: DeviceGetAttribute,
-    device_get_uuid: Option<DeviceGetUuid>,
     memset_d8_async: Option<MemsetD8Async>,
     context_create: ContextCreate,
     context_destroy: ContextDestroy,
@@ -236,7 +230,6 @@ impl Driver {
             ($($field:ident: $type:ty = $name:literal / $v2:literal),+ $(,)?) => {
                 DriverApi {
                     $($field: library.symbol::<$type>($v2, $name)?),+,
-                    device_get_uuid: library.symbol("cuDeviceGetUuid_v2", "cuDeviceGetUuid").ok(),
                     memset_d8_async: library.symbol("cuMemsetD8Async", "cuMemsetD8Async").ok(),
                 }
             };
@@ -341,14 +334,6 @@ impl Driver {
             "cuDeviceGet",
         )?;
         Ok(device)
-    }
-
-    pub(crate) fn device_uuid(&self, device: DeviceHandle) -> Result<[u8; 16]> {
-        let get = self.api.device_get_uuid.ok_or(CudaError::MissingSymbol("cuDeviceGetUuid"))?;
-        let mut uuid = [0; 16];
-        // SAFETY: uuid is the writable 16-byte CUuuid returned for this device.
-        self.check(unsafe { get(&mut uuid, device) }, "cuDeviceGetUuid")?;
-        Ok(uuid)
     }
 
     pub(crate) fn memset_zero(
@@ -989,7 +974,6 @@ pub(crate) mod mock {
         DeviceGetCount,
         DeviceGet,
         DeviceGetAttribute,
-        DeviceGetUuid,
         MemsetD8Async,
         ContextCreate,
         ContextDestroy,
@@ -1106,7 +1090,6 @@ pub(crate) mod mock {
         uploads: Vec<Upload>,
         downloads: Vec<usize>,
         upload_contents: Vec<Vec<u8>>,
-        upload_digests: Option<Vec<crate::execution_package::Sha256>>,
         download_contents: VecDeque<(DevicePointer, Vec<u8>)>,
         record_upload_contents: bool,
         capturing: bool,
@@ -1118,8 +1101,6 @@ pub(crate) mod mock {
         node_indices: HashMap<usize, usize>,
         graph_launches: Vec<usize>,
         elapsed_times: std::collections::VecDeque<f32>,
-        timed_events: Option<HashMap<usize, (usize, usize)>>,
-        timed_operations: Vec<Vec<Operation>>,
     }
 
     impl State {
@@ -1272,14 +1253,6 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow_mut().record_upload_contents = true);
     }
 
-    pub(crate) fn enable_upload_digests() {
-        STATE.with(|state| state.borrow_mut().upload_digests = Some(Vec::new()));
-    }
-
-    pub(crate) fn take_upload_digests() -> Vec<crate::execution_package::Sha256> {
-        STATE.with(|state| state.borrow_mut().upload_digests.take().unwrap_or_default())
-    }
-
     pub(crate) fn is_capturing() -> bool {
         STATE.with(|state| state.borrow().capturing)
     }
@@ -1328,18 +1301,6 @@ pub(crate) mod mock {
 
     pub(crate) fn clear_graph_launches() {
         STATE.with(|state| state.borrow_mut().graph_launches.clear());
-    }
-
-    pub(crate) const TIMED_OPERATION_MS: f32 = 0.000_01;
-
-    pub(crate) fn calibrate_events() {
-        STATE.with(|state| {
-            state.borrow_mut().timed_events = Some(HashMap::new());
-        });
-    }
-
-    pub(crate) fn timed_operations() -> Vec<Vec<Operation>> {
-        STATE.with(|state| std::mem::take(&mut state.borrow_mut().timed_operations))
     }
 
     pub(crate) fn queue_elapsed_times(times_ms: impl IntoIterator<Item = f32>) {
@@ -1462,20 +1423,6 @@ pub(crate) mod mock {
 
     unsafe extern "C" fn context_enable_peer_access(_: ContextHandle, _: c_uint) -> DriverResult {
         record(Operation::ContextEnablePeerAccess)
-    }
-
-    unsafe extern "C" fn device_get_uuid(uuid: *mut [u8; 16], device: DeviceHandle) -> DriverResult {
-        let result = record(Operation::DeviceGetUuid);
-        if result == 0 {
-            let bytes = match device {
-                7 => 0xa8100439634227fcdd1af8dddf7e07c2u128,
-                8 => 0xf03b4a7910cd4acf47debe6a4d056cd8u128,
-                _ => 0,
-            }.to_be_bytes();
-            // SAFETY: the caller supplies the UUID output slot.
-            unsafe { uuid.write(bytes) };
-        }
-        result
     }
 
     unsafe extern "C" fn memset_d8_async(
@@ -1616,12 +1563,8 @@ pub(crate) mod mock {
         if result == 0 {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
-                let position = state.calls.len();
                 let stream = stream as usize;
                 let event = event as usize;
-                if let Some(events) = &mut state.timed_events {
-                    events.insert(event, (stream, position));
-                }
                 state.stream_log.push(StreamOp::Record { stream, event });
             });
             let event_result = check_resource(event as usize);
@@ -1661,19 +1604,7 @@ pub(crate) mod mock {
             }
             let ms = STATE.with(|state| {
                 let mut state = state.borrow_mut();
-                let Some(events) = &state.timed_events else {
-                    return state.elapsed_times.pop_front().unwrap_or(1.25);
-                };
-                let (first_stream, start) = events[&(first as usize)];
-                let (last_stream, end) = events[&(second as usize)];
-                assert_eq!(first_stream, last_stream);
-                let work: Vec<_> = state.calls[start..end].iter().copied().filter(|op| {
-                    matches!(op, Operation::LaunchKernel | Operation::CopyHostToDevice
-                        | Operation::CopyDeviceToHost | Operation::CopyDeviceToDevice | Operation::CopyPeer)
-                }).collect();
-                let ms = work.len() as f32 * TIMED_OPERATION_MS;
-                state.timed_operations.push(work);
-                ms
+                state.elapsed_times.pop_front().unwrap_or(1.25)
             });
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *elapsed = ms };
@@ -1787,11 +1718,6 @@ pub(crate) mod mock {
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.uploads.push(Upload { destination, bytes });
-                if let Some(digests) = &mut state.upload_digests {
-                    // SAFETY: mock callers pass a live host allocation of at least `bytes` bytes.
-                    let contents = unsafe { std::slice::from_raw_parts(source.cast::<u8>(), bytes) };
-                    digests.push(crate::execution_package::sha256(contents));
-                }
                 if state.record_upload_contents {
                     // SAFETY: mock callers pass a live host allocation of at least `bytes` bytes.
                     let contents =
@@ -1998,34 +1924,11 @@ pub(crate) mod mock {
             let attribute_value = STATE.with(|state| {
                 let state = state.borrow();
                 let name = state.functions.get(&(function as usize));
-                let (threads, regs, shared) = match name.map(String::as_str) {
-                    Some("hy4_ihc_terms") => (128, 48, 49152),
-                    Some("hy4_ihc_finish") => (256, 23, 16),
-                    Some("hy4_ihc_norm") => (128, 29, 768),
-                    Some("hy4_ordered_bf16_m1_v1") => (128, 31, 0),
-                    Some("hy4_ordered_bf16_m2_v1") => (128, 64, 18432),
-                    Some("hy4_ordered_bf16_m3_v1") => (128, 64, 19456),
-                    Some("hy4_ordered_bf16_m4_v1") => (128, 72, 20480),
-                    Some("hy4_ordered_bf16_small_v1") => (32, 36, 0),
-                    Some("hy4_q1_expand_kv_v1") => (128, 61, 24832),
-                    Some("hy4_reuse_project_cyclic32") => (128, 64, 12544),
-                    Some("hy4_reuse_consume_packed") => (128, 30, 29784),
-                    Some("hy4_ordered_expert_n64_v1") => (128, 32, 256),
-                    Some("hy4_singleton_expert_pack32_v1") => (128, 32, 0),
-                    Some("hy4_pp_pack") => (128, 26, 0),
-                    Some("hy4_pp_unpack") => (128, 22, 0),
-                    Some("hy4_index_scores_v1") => (128, 63, 49152),
-                    Some("hy4_ordered_fp32_head_singleton_v1") => (128, 30, 0),
-                    _ => (1024, 128, 0),
-                };
                 match attribute {
-                    FUNCTION_ATTRIBUTE_MAX_THREADS_PER_BLOCK => threads,
-                    FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES => shared,
-                    FUNCTION_ATTRIBUTE_BINARY_VERSION => 80,
                     FUNCTION_ATTRIBUTE_NUM_REGS => name
                         .and_then(|name| state.function_registers.get(name))
                         .copied()
-                        .unwrap_or(regs),
+                        .unwrap_or(128),
                     _ => 0,
                 }
             });
@@ -2593,7 +2496,6 @@ pub(crate) mod mock {
             device_get_count,
             device_get,
             device_get_attribute,
-            device_get_uuid: Some(device_get_uuid),
             memset_d8_async: Some(memset_d8_async),
             context_create,
             context_destroy,

@@ -8,8 +8,6 @@ pub mod generate;
 mod grid;
 pub(crate) mod hc_cuda;
 pub use hc_cuda::{HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, QwenHcCudaMode};
-pub mod hy4;
-pub mod hy4_resident;
 mod manifest;
 pub(crate) use manifest::StartupCubins;
 mod marlin;

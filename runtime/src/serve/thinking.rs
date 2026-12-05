@@ -19,7 +19,6 @@
 
 use serde_json::Value;
 
-use super::hy4_reply;
 use super::tokenizer::unmark;
 use super::tool_calls::{Piece, ToolCall, ToolCallStream};
 
@@ -28,7 +27,6 @@ use super::tool_calls::{Piece, ToolCall, ToolCallStream};
 pub enum ReplyFormat {
     #[default]
     Qwen,
-    Hy4,
 }
 
 /// The `</think>` token as decoded.
@@ -124,20 +122,10 @@ pub enum Part {
     Call(ToolCall),
 }
 
-enum Reasoning {
-    Qwen(ThinkSplit),
-    Hy4(hy4_reply::Reasoning),
-}
-
-enum Calls {
-    Qwen(ToolCallStream),
-    Hy4(hy4_reply::ToolStream),
-}
-
 /// Splits the selected model's reasoning and tool calls into OpenAI fields.
 pub struct ReplyStream {
-    think: Option<Reasoning>,
-    tools: Option<Calls>,
+    think: Option<ThinkSplit>,
+    tools: Option<ToolCallStream>,
 }
 
 impl ReplyStream {
@@ -145,24 +133,17 @@ impl ReplyStream {
         Self::with_format(ReplyFormat::Qwen, thinking, tools)
     }
 
-    pub fn with_format(format: ReplyFormat, thinking: bool, tools: Vec<Value>) -> Self {
+    pub fn with_format(_format: ReplyFormat, thinking: bool, tools: Vec<Value>) -> Self {
         Self {
-            think: thinking.then(|| match format {
-                ReplyFormat::Qwen => Reasoning::Qwen(ThinkSplit::default()),
-                ReplyFormat::Hy4 => Reasoning::Hy4(hy4_reply::Reasoning::default()),
-            }),
-            tools: (!tools.is_empty()).then(|| match format {
-                ReplyFormat::Qwen => Calls::Qwen(ToolCallStream::new(tools)),
-                ReplyFormat::Hy4 => Calls::Hy4(hy4_reply::ToolStream::new(tools)),
-            }),
+            think: thinking.then(ThinkSplit::default),
+            tools: (!tools.is_empty()).then(|| ToolCallStream::new(tools)),
         }
     }
 
     pub fn push(&mut self, text: &str) -> Vec<Part> {
         let Self { think, tools } = self;
         let (reasoning, answer) = match think {
-            Some(Reasoning::Qwen(think)) => think.push(text),
-            Some(Reasoning::Hy4(think)) => think.push(text),
+            Some(think) => think.push(text),
             None => (String::new(), text.to_owned()),
         };
         let mut parts = Vec::new();
@@ -171,11 +152,7 @@ impl ReplyStream {
         }
         match tools {
             Some(tools) => {
-                let pieces = match tools {
-                    Calls::Qwen(tools) => tools.push(&answer),
-                    Calls::Hy4(tools) => tools.push(&answer),
-                };
-                parts.extend(pieces.into_iter().map(Part::from));
+                parts.extend(tools.push(&answer).into_iter().map(Part::from));
             }
             None if answer.is_empty() => {}
             None => parts.push(Part::Content(unmark(answer))),
@@ -184,56 +161,28 @@ impl ReplyStream {
     }
 
     pub(super) fn complete(&mut self, text: &str) -> Vec<Part> {
-        let hy4_thinking = matches!(self.think, Some(Reasoning::Hy4(_)));
-        if !hy4_thinking && !matches!(self.tools, Some(Calls::Hy4(_))) {
-            let mut parts = self.push(text);
-            parts.extend(self.finish());
-            return parts;
-        }
-        let (thought, answer) = if hy4_thinking {
-            hy4_reply::complete_reasoning(text)
-        } else {
-            ("", text)
-        };
-        let mut out = Vec::new();
-        if !thought.is_empty() {
-            out.push(Part::Reasoning(unmark(thought.to_owned())));
-        }
-        if let Some(Calls::Hy4(tools)) = &self.tools {
-            out.extend(tools.complete(answer).into_iter().map(Part::from));
-        } else if !answer.is_empty() {
-            out.push(Part::Content(unmark(answer.to_owned())));
-        }
-        out
+        let mut parts = self.push(text);
+        parts.extend(self.finish());
+        parts
     }
 
     /// The reply ended: whatever is still held comes out.
     pub fn finish(&mut self) -> Vec<Part> {
         let Self { think, tools } = self;
         let mut parts = Vec::new();
-        let reasoning = think.as_mut().map(|think| match think {
-            Reasoning::Qwen(think) => think.finish(),
-            Reasoning::Hy4(think) => think.finish(),
-        });
+        let reasoning = think.as_mut().map(ThinkSplit::finish);
         if let Some(reasoning) = reasoning.filter(|text| !text.is_empty()) {
             parts.push(Part::Reasoning(unmark(reasoning)));
         }
         if let Some(tools) = tools {
-            let pieces = match tools {
-                Calls::Qwen(tools) => tools.finish(),
-                Calls::Hy4(tools) => tools.finish(),
-            };
-            parts.extend(pieces.into_iter().map(Part::from));
+            parts.extend(tools.finish().into_iter().map(Part::from));
         }
         parts
     }
 
     /// Whether new text is answer content.
     pub fn answering(&self) -> bool {
-        self.think.as_ref().is_none_or(|think| match think {
-            Reasoning::Qwen(think) => think.answering(),
-            Reasoning::Hy4(think) => think.answering,
-        })
+        self.think.as_ref().is_none_or(ThinkSplit::answering)
     }
 }
 
