@@ -131,11 +131,6 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | super::qsa_cuda::SELECT_SPLIT_THRESH_KERNEL
         | super::qsa_cuda::SELECT_SPLIT_COMPACT_KERNEL
         | super::qsa_cuda::SELECT_SPLIT_FINALIZE_KERNEL
-        | super::qsa_cuda::TREE_QK_NORM_ROPE_CACHE_KERNEL
-        | super::qsa_cuda::TREE_INDEX_PREP_KERNEL
-        | super::qsa_cuda::TREE_BLOCK_SCORES_KERNEL
-        | super::qsa_cuda::TREE_REMAP_SELECTION_KERNEL
-        | super::qsa_cuda::TREE_COMMIT_COMPACT_KERNEL
         | super::qsa::SELECT_TILES
         | super::qsa::SELECT_JOIN
         | super::qsa::SELECT_PACK

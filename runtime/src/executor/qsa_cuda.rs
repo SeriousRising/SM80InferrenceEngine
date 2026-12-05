@@ -27,12 +27,15 @@ pub(crate) const SELECT_SPLIT_HIST_KERNEL: &str = "qsa_select_split_hist_cuda";
 pub(crate) const SELECT_SPLIT_THRESH_KERNEL: &str = "qsa_select_split_thresh_cuda";
 pub(crate) const SELECT_SPLIT_COMPACT_KERNEL: &str = "qsa_select_split_compact_cuda";
 pub(crate) const SELECT_SPLIT_FINALIZE_KERNEL: &str = "qsa_select_split_finalize_cuda";
-pub(crate) const TREE_QK_NORM_ROPE_CACHE_KERNEL: &str = "qsa_qk_norm_rope_cache_tree_cuda";
-pub(crate) const TREE_INDEX_PREP_KERNEL: &str = "qsa_index_prep_tree_cuda";
-pub(crate) const TREE_BLOCK_SCORES_KERNEL: &str = "qsa_tree_block_scores_cuda";
-pub(crate) const TREE_REMAP_SELECTION_KERNEL: &str = "qsa_tree_remap_selection_cuda";
-pub(crate) const TREE_COMMIT_COMPACT_KERNEL: &str = "qsa_tree_commit_compact_cuda";
-pub(crate) const TREE_SHORT_SELECTION_KERNEL: &str = "qsa_tree_short_selection_cuda";
+
+const IGNORED_TREE_KERNELS: &[&str] = &[
+    "qsa_qk_norm_rope_cache_tree_cuda",
+    "qsa_index_prep_tree_cuda",
+    "qsa_tree_block_scores_cuda",
+    "qsa_tree_remap_selection_cuda",
+    "qsa_tree_commit_compact_cuda",
+    "qsa_tree_short_selection_cuda",
+];
 
 pub(crate) const LEGACY_MAX_SPLIT_ROWS: usize = 16;
 pub(crate) const MAX_SPLIT_ROWS: usize = 40;
@@ -109,83 +112,6 @@ const SPLIT_FINALIZE_ARGS: &[(&str, &str)] = &[
     ("selection_ptr", "*i32"),
 ];
 
-const TREE_QK_NORM_ROPE_CACHE_ARGS: &[(&str, &str)] = &[
-    ("qkv_ptr", "*bf16"),
-    ("q_norm_ptr", "*bf16"),
-    ("k_norm_ptr", "*bf16"),
-    ("cos_sin_ptr", "*bf16"),
-    ("rope_positions_ptr", "*i32"),
-    ("cache_positions_ptr", "*i32"),
-    ("token_request_ptr", "*i32"),
-    ("page_table_ptr", "*i32"),
-    ("page_table_stride", "i32"),
-    ("q_out_ptr", "*bf16"),
-    ("k_cache_ptr", "*bf16"),
-    ("v_cache_ptr", "*bf16"),
-    ("eps", "fp32"),
-];
-
-const TREE_INDEX_PREP_ARGS: &[(&str, &str)] = &[
-    ("qkv_ptr", "*bf16"),
-    ("q_norm_ptr", "*bf16"),
-    ("k_norm_ptr", "*bf16"),
-    ("cos_sin_ptr", "*bf16"),
-    ("rope_positions_ptr", "*i32"),
-    ("token_request_ptr", "*i32"),
-    ("query_start_ptr", "*i32"),
-    ("request_slot_ptr", "*i32"),
-    ("tree_conv_anc_ptr", "*i32"),
-    ("index_q_ptr", "*bf16"),
-    ("ring_ptr", "*bf16"),
-    ("ring_snapshots_ptr", "*bf16"),
-    ("tree_compressed_ptr", "*bf16"),
-    ("eps", "fp32"),
-    ("snapshot_tokens", "i32"),
-];
-
-const TREE_BLOCK_SCORES_ARGS: &[(&str, &str)] = &[
-    ("index_q_ptr", "*bf16"),
-    ("tree_compressed_ptr", "*bf16"),
-    ("token_request_ptr", "*i32"),
-    ("request_slot_ptr", "*i32"),
-    ("tree_closed_nodes_ptr", "*i32"),
-    ("tree_closed_blocks_ptr", "*i32"),
-    ("scores_ptr", "*fp32"),
-    ("scores_stride", "i32"),
-    ("snapshot_tokens", "i32"),
-];
-
-const TREE_REMAP_SELECTION_ARGS: &[(&str, &str)] = &[
-    ("selection_ptr", "*i32"),
-    ("tree_path_slots_ptr", "*i32"),
-    ("tree_base_len_ptr", "*i32"),
-];
-
-const TREE_SHORT_SELECTION_ARGS: &[(&str, &str)] = &[
-    ("rope_positions_ptr", "*i32"),
-    ("tree_path_slots_ptr", "*i32"),
-    ("tree_base_len_ptr", "*i32"),
-    ("selection_ptr", "*i32"),
-];
-
-const TREE_COMMIT_COMPACT_ARGS: &[(&str, &str)] = &[
-    ("k_cache_ptrs", "*u64"),
-    ("v_cache_ptrs", "*u64"),
-    ("comp_cache_ptrs", "*u64"),
-    ("tree_comp_ptrs", "*u64"),
-    ("ring_snap_ptrs", "*u64"),
-    ("ring_cache_ptrs", "*u64"),
-    ("streams_a_ptr", "*bf16"),
-    ("path_packed", "u64"),
-    ("slot", "i32"),
-    ("base_len", "i32"),
-    ("accepted_len", "i32"),
-    ("snapshot_tokens", "i32"),
-    ("page_table_stride", "i32"),
-    ("num_qsa_layers", "i32"),
-    ("compact_streams", "i32"),
-];
-
 /// Scratch buffers for Wave Q31 `--qsa-cuda-select-split` (16 rows = 753,920 B legacy;
 /// 40 rows = 1,884,800 B when `--qsa-scores-fused-hist` opts into batched split selection).
 /// Allocated ONLY when `options.qsa_cuda_select_split` is enabled (0 B when off).
@@ -246,24 +172,9 @@ struct QsaCudaSplitKernels<'ctx> {
     finalize_fn: Function<'ctx>,
 }
 
-struct QsaCudaTreeKernels<'ctx> {
-    qk_norm_rope_spec: KernelSpec,
-    qk_norm_rope_fn: Function<'ctx>,
-    index_prep_spec: KernelSpec,
-    index_prep_fn: Function<'ctx>,
-    block_scores_spec: KernelSpec,
-    block_scores_fn: Function<'ctx>,
-    remap_selection_spec: KernelSpec,
-    remap_selection_fn: Function<'ctx>,
-    commit_compact_spec: KernelSpec,
-    commit_compact_fn: Function<'ctx>,
-    short_selection: Option<(KernelSpec, Function<'ctx>)>,
-}
-
 pub(crate) struct QsaCudaBackend<'ctx> {
     select: Option<(KernelSpec, Function<'ctx>)>,
     split: Option<QsaCudaSplitKernels<'ctx>>,
-    tree: Option<QsaCudaTreeKernels<'ctx>>,
     prep: Option<(KernelSpec, Function<'ctx>)>,
 }
 
@@ -310,6 +221,9 @@ impl<'ctx> QsaCudaBackend<'ctx> {
         }
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
+            if IGNORED_TREE_KERNELS.contains(&spec.name.as_str()) {
+                continue;
+            }
             validate_spec(&spec, &model)?;
             specs.insert(spec.name.clone(), spec);
         }
@@ -339,24 +253,6 @@ impl<'ctx> QsaCudaBackend<'ctx> {
         if split_present != 0 && split_present != split_names.len() {
             return Err(ExecutorError::Manifest(
                 "qsa_cuda kernel set has an incomplete split-selector entry set (expected 0 or all 4 split kernels)"
-                    .to_owned(),
-            ));
-        }
-
-        let tree_names = [
-            TREE_QK_NORM_ROPE_CACHE_KERNEL,
-            TREE_INDEX_PREP_KERNEL,
-            TREE_BLOCK_SCORES_KERNEL,
-            TREE_REMAP_SELECTION_KERNEL,
-            TREE_COMMIT_COMPACT_KERNEL,
-        ];
-        let tree_present = tree_names
-            .iter()
-            .filter(|name| specs.contains_key(**name))
-            .count();
-        if tree_present != 0 && tree_present != tree_names.len() {
-            return Err(ExecutorError::Manifest(
-                "qsa_cuda kernel set has an incomplete tree-spec entry set (expected 0 or all 5 tree kernels)"
                     .to_owned(),
             ));
         }
@@ -397,38 +293,10 @@ impl<'ctx> QsaCudaBackend<'ctx> {
         } else {
             None
         };
-        let tree = if tree_present == tree_names.len() {
-            Some(QsaCudaTreeKernels {
-                qk_norm_rope_spec: specs
-                    .remove(TREE_QK_NORM_ROPE_CACHE_KERNEL)
-                    .expect("present"),
-                qk_norm_rope_fn: functions
-                    .remove(TREE_QK_NORM_ROPE_CACHE_KERNEL)
-                    .expect("loaded"),
-                index_prep_spec: specs.remove(TREE_INDEX_PREP_KERNEL).expect("present"),
-                index_prep_fn: functions.remove(TREE_INDEX_PREP_KERNEL).expect("loaded"),
-                block_scores_spec: specs.remove(TREE_BLOCK_SCORES_KERNEL).expect("present"),
-                block_scores_fn: functions.remove(TREE_BLOCK_SCORES_KERNEL).expect("loaded"),
-                remap_selection_spec: specs.remove(TREE_REMAP_SELECTION_KERNEL).expect("present"),
-                remap_selection_fn: functions
-                    .remove(TREE_REMAP_SELECTION_KERNEL)
-                    .expect("loaded"),
-                commit_compact_spec: specs.remove(TREE_COMMIT_COMPACT_KERNEL).expect("present"),
-                commit_compact_fn: functions
-                    .remove(TREE_COMMIT_COMPACT_KERNEL)
-                    .expect("loaded"),
-                short_selection: specs
-                    .remove(TREE_SHORT_SELECTION_KERNEL)
-                    .zip(functions.remove(TREE_SHORT_SELECTION_KERNEL)),
-            })
-        } else {
-            None
-        };
         Ok(Self {
             select,
             prep,
             split,
-            tree,
         })
     }
 
@@ -543,129 +411,6 @@ impl<'ctx> QsaCudaBackend<'ctx> {
             arguments,
         )
     }
-
-    pub fn has_tree(&self) -> bool {
-        self.tree.is_some()
-    }
-
-    pub fn has_tree_short_selection(&self) -> bool {
-        self.tree
-            .as_ref()
-            .is_some_and(|tree| tree.short_selection.is_some())
-    }
-
-    pub fn launch_tree_short_selection(
-        &self,
-        stream: &Stream<'ctx>,
-        tokens: u32,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        let (spec, func) = self
-            .tree
-            .as_ref()
-            .and_then(|tree| tree.short_selection.as_ref())
-            .ok_or_else(|| {
-                ExecutorError::Manifest(
-                    "qsa_cuda tree short-selection kernel not loaded".to_owned(),
-                )
-            })?;
-        launch_checked(stream, spec, func, tokens, 1, arguments)
-    }
-
-    pub fn launch_tree_qk_norm_rope_cache(
-        &self,
-        stream: &Stream<'ctx>,
-        tokens: u32,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        let tree = self.tree.as_ref().ok_or_else(|| {
-            ExecutorError::Manifest("qsa_cuda tree kernels not loaded".to_owned())
-        })?;
-        launch_checked(
-            stream,
-            &tree.qk_norm_rope_spec,
-            &tree.qk_norm_rope_fn,
-            tokens,
-            1,
-            arguments,
-        )
-    }
-
-    pub fn launch_tree_index_prep(
-        &self,
-        stream: &Stream<'ctx>,
-        tokens: u32,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        let tree = self.tree.as_ref().ok_or_else(|| {
-            ExecutorError::Manifest("qsa_cuda tree kernels not loaded".to_owned())
-        })?;
-        launch_checked(
-            stream,
-            &tree.index_prep_spec,
-            &tree.index_prep_fn,
-            tokens,
-            1,
-            arguments,
-        )
-    }
-
-    pub fn launch_tree_block_scores(
-        &self,
-        stream: &Stream<'ctx>,
-        tokens: u32,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        let tree = self.tree.as_ref().ok_or_else(|| {
-            ExecutorError::Manifest("qsa_cuda tree kernels not loaded".to_owned())
-        })?;
-        launch_checked(
-            stream,
-            &tree.block_scores_spec,
-            &tree.block_scores_fn,
-            tokens,
-            1,
-            arguments,
-        )
-    }
-
-    pub fn launch_tree_remap_selection(
-        &self,
-        stream: &Stream<'ctx>,
-        tokens: u32,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        let tree = self.tree.as_ref().ok_or_else(|| {
-            ExecutorError::Manifest("qsa_cuda tree kernels not loaded".to_owned())
-        })?;
-        launch_checked(
-            stream,
-            &tree.remap_selection_spec,
-            &tree.remap_selection_fn,
-            tokens,
-            1,
-            arguments,
-        )
-    }
-
-    pub fn launch_tree_commit_compact(
-        &self,
-        stream: &Stream<'ctx>,
-        blocks_y: u32,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        let tree = self.tree.as_ref().ok_or_else(|| {
-            ExecutorError::Manifest("qsa_cuda tree kernels not loaded".to_owned())
-        })?;
-        launch_checked(
-            stream,
-            &tree.commit_compact_spec,
-            &tree.commit_compact_fn,
-            1,
-            blocks_y,
-            arguments,
-        )
-    }
 }
 
 fn launch_checked<'ctx>(
@@ -703,7 +448,7 @@ fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executo
     let hist12_bins = HIST12_BINS as u32;
     let cand_cap = CAND_CAP as u32;
     let prep_grid = format!("(M, {}, 1)", model.qsa_prep_grid_y());
-    let tree_qk_grid = format!("(M, {}, 1)", model.qsa_tree_qk_grid_y());
+    let _ = model;
 
     let (expected_args, expected_grid_str, expected_consts, expected_warps): (
         &[(&str, &str)],
@@ -768,75 +513,6 @@ fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executo
             ]),
             16,
         ),
-        TREE_QK_NORM_ROPE_CACHE_KERNEL => (
-            TREE_QK_NORM_ROPE_CACHE_ARGS,
-            &tree_qk_grid,
-            expected_constexprs(&[
-                ("HEADS", model.qsa_num_heads as u32),
-                ("KV_HEADS", model.qsa_kv_heads as u32),
-                ("D", model.qsa_head_dim as u32),
-                ("ROT", 64),
-                ("PAGE", qsa::PAGE as u32),
-            ]),
-            8,
-        ),
-        TREE_INDEX_PREP_KERNEL => (
-            TREE_INDEX_PREP_ARGS,
-            "(M, 5, 1)",
-            expected_constexprs(&[
-                ("INDEX_HEADS", qsa::INDEX_HEADS as u32),
-                ("INDEX_DIM", qsa::INDEX_DIM as u32),
-                ("ROT", 64),
-                ("RATIO", ratio),
-                ("RING", qsa::RING as u32),
-            ]),
-            4,
-        ),
-        TREE_BLOCK_SCORES_KERNEL => (
-            TREE_BLOCK_SCORES_ARGS,
-            "(M, 2, 1)",
-            expected_constexprs(&[
-                ("INDEX_HEADS", qsa::INDEX_HEADS as u32),
-                ("INDEX_DIM", qsa::INDEX_DIM as u32),
-                (
-                    "MAX_CLOSED_BLOCKS",
-                    super::tree_spec::MAX_TREE_CLOSED_BLOCKS as u32,
-                ),
-            ]),
-            4,
-        ),
-        TREE_REMAP_SELECTION_KERNEL => (
-            TREE_REMAP_SELECTION_ARGS,
-            "(M, 1, 1)",
-            expected_constexprs(&[
-                ("SEL_STRIDE", sel_stride),
-                ("MAX_TREE_DEPTH", super::tree_spec::MAX_TREE_DEPTH as u32),
-            ]),
-            8,
-        ),
-        TREE_COMMIT_COMPACT_KERNEL => (
-            TREE_COMMIT_COMPACT_ARGS,
-            "(1, N, 1)",
-            expected_constexprs(&[
-                ("KV_HEADS", qsa::KV_HEADS as u32),
-                ("D", qsa::HEAD_DIM as u32),
-                ("INDEX_DIM", qsa::INDEX_DIM as u32),
-                ("RATIO", ratio),
-                ("RING", qsa::RING as u32),
-                ("PAGE", qsa::PAGE as u32),
-                ("MAX_TREE_DEPTH", super::tree_spec::MAX_TREE_DEPTH as u32),
-            ]),
-            8,
-        ),
-        TREE_SHORT_SELECTION_KERNEL => (
-            TREE_SHORT_SELECTION_ARGS,
-            "(M, 1, 1)",
-            expected_constexprs(&[
-                ("SEL_STRIDE", sel_stride),
-                ("MAX_TREE_DEPTH", super::tree_spec::MAX_TREE_DEPTH as u32),
-            ]),
-            8,
-        ),
         _ => {
             return Err(ExecutorError::Manifest(format!(
                 "unexpected qsa_cuda kernel {}",
@@ -893,21 +569,16 @@ fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executo
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack(directory: &Path) {
-    write_mock_pack_entries(directory, true, false);
-}
-
-#[cfg(test)]
-pub(crate) fn write_mock_pack_with_tree(directory: &Path) {
-    write_mock_pack_entries(directory, true, true);
+    write_mock_pack_entries(directory, true);
 }
 
 #[cfg(test)]
 pub(crate) fn write_mock_pack_legacy(directory: &Path) {
-    write_mock_pack_entries(directory, false, false);
+    write_mock_pack_entries(directory, false);
 }
 
 #[cfg(test)]
-fn write_mock_pack_entries(directory: &Path, include_split: bool, include_tree: bool) {
+fn write_mock_pack_entries(directory: &Path, include_split: bool) {
     use std::fmt::Write as _;
 
     std::fs::create_dir_all(directory).unwrap();
@@ -984,83 +655,6 @@ fn write_mock_pack_entries(directory: &Path, include_split: bool, include_tree: 
             ],
             "(M, 1, 1)",
             16,
-        ));
-    }
-    if include_tree {
-        entries.push((
-            TREE_QK_NORM_ROPE_CACHE_KERNEL,
-            TREE_QK_NORM_ROPE_CACHE_ARGS,
-            vec![
-                ("HEADS", qsa::NUM_HEADS as u32),
-                ("KV_HEADS", qsa::KV_HEADS as u32),
-                ("D", qsa::HEAD_DIM as u32),
-                ("ROT", 64),
-                ("PAGE", qsa::PAGE as u32),
-            ],
-            "(M, 28, 1)",
-            8,
-        ));
-        entries.push((
-            TREE_INDEX_PREP_KERNEL,
-            TREE_INDEX_PREP_ARGS,
-            vec![
-                ("INDEX_HEADS", qsa::INDEX_HEADS as u32),
-                ("INDEX_DIM", qsa::INDEX_DIM as u32),
-                ("ROT", 64),
-                ("RATIO", ratio),
-                ("RING", qsa::RING as u32),
-            ],
-            "(M, 5, 1)",
-            4,
-        ));
-        entries.push((
-            TREE_BLOCK_SCORES_KERNEL,
-            TREE_BLOCK_SCORES_ARGS,
-            vec![
-                ("INDEX_HEADS", qsa::INDEX_HEADS as u32),
-                ("INDEX_DIM", qsa::INDEX_DIM as u32),
-                (
-                    "MAX_CLOSED_BLOCKS",
-                    super::tree_spec::MAX_TREE_CLOSED_BLOCKS as u32,
-                ),
-            ],
-            "(M, 2, 1)",
-            4,
-        ));
-        entries.push((
-            TREE_REMAP_SELECTION_KERNEL,
-            TREE_REMAP_SELECTION_ARGS,
-            vec![
-                ("SEL_STRIDE", sel_stride),
-                ("MAX_TREE_DEPTH", super::tree_spec::MAX_TREE_DEPTH as u32),
-            ],
-            "(M, 1, 1)",
-            8,
-        ));
-        entries.push((
-            TREE_COMMIT_COMPACT_KERNEL,
-            TREE_COMMIT_COMPACT_ARGS,
-            vec![
-                ("KV_HEADS", qsa::KV_HEADS as u32),
-                ("D", qsa::HEAD_DIM as u32),
-                ("INDEX_DIM", qsa::INDEX_DIM as u32),
-                ("RATIO", ratio),
-                ("RING", qsa::RING as u32),
-                ("PAGE", qsa::PAGE as u32),
-                ("MAX_TREE_DEPTH", super::tree_spec::MAX_TREE_DEPTH as u32),
-            ],
-            "(1, N, 1)",
-            8,
-        ));
-        entries.push((
-            TREE_SHORT_SELECTION_KERNEL,
-            TREE_SHORT_SELECTION_ARGS,
-            vec![
-                ("SEL_STRIDE", sel_stride),
-                ("MAX_TREE_DEPTH", super::tree_spec::MAX_TREE_DEPTH as u32),
-            ],
-            "(M, 1, 1)",
-            8,
         ));
     }
 
@@ -1240,23 +834,5 @@ mod tests {
         std::fs::write(tampered.0.join("manifest.json"), bad).unwrap();
         let err = QsaCudaBackend::load(&ctx, &tampered.0).err().unwrap();
         assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
-    }
-
-    #[test]
-    fn loads_optional_tree_kernels_and_keeps_legacy_packs_compatible() {
-        mock::reset();
-        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
-
-        let tree_dir = TempDir::new("tree");
-        write_mock_pack_with_tree(&tree_dir.0);
-        let backend = QsaCudaBackend::load(&ctx, &tree_dir.0).unwrap();
-        assert!(backend.has_tree());
-        assert!(backend.has_split());
-
-        let legacy_dir = TempDir::new("legacy-notree");
-        write_mock_pack(&legacy_dir.0);
-        let legacy = QsaCudaBackend::load(&ctx, &legacy_dir.0).unwrap();
-        assert!(!legacy.has_tree());
-        assert!(legacy.has_split());
     }
 }

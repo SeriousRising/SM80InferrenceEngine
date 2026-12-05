@@ -805,17 +805,6 @@ impl<'a> ExecutionPackage<'a> {
             .expect("uncancellable validation cannot be cancelled")
     }
 
-    /// Same as [`Self::validate_with_max_workers`], checking `cancel` between hash
-    /// batches so background pre-validation exits promptly if the caller aborts.
-    /// Returns `None` when cancelled before completion.
-    pub(crate) fn validate_with_max_workers_cancellable(
-        self,
-        max_workers: usize,
-        cancel: &std::sync::atomic::AtomicBool,
-    ) -> Option<Result<ValidatedPackage<'a>, PackageError>> {
-        self.validate_with_max_workers_impl(max_workers, Some(cancel))
-    }
-
     /// Validates manifest structure, sizes, alignment, and non-overlap without
     /// hashing inline tensor payloads yet, for single-pass hash-during-upload.
     pub(crate) fn validate_structure_only(

@@ -17,9 +17,8 @@ use std::sync::Arc;
 
 use sm80_runtime::executor::sample::{Sampling, TOP_K_MAX};
 use sm80_runtime::serve::engine::{
-    ENGINE_USAGE, EngineConfig, MockEngine, NativeEngine, SingleRankNativeEngine, ThinkingBudget,
-    eos_ids, load_engine, load_engine_batched, load_single_gpu_dflash2_engine,
-    load_single_gpu_engine, load_single_gpu_engine_batched, native_batched_engine,
+    ENGINE_USAGE, EngineConfig, MockEngine, SingleRankNativeEngine, ThinkingBudget, eos_ids,
+    load_single_gpu_dflash2_engine, load_single_gpu_engine, load_single_gpu_engine_batched,
     native_single_gpu_batched_engine, native_single_gpu_dflash2_engine,
 };
 use sm80_runtime::serve::http::{spawn_worker_batched_with_contexts, spawn_worker_with_contexts};
@@ -39,8 +38,6 @@ struct Arguments {
     dry_run: bool,
     dp: usize,
     max_batch: usize,
-    pipeline_decode: bool,
-    pipeline_mtp: bool,
     batched_prefill: bool,
     prefix_cache: usize,
     engine: EngineConfig,
@@ -53,8 +50,6 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     let mut dry_run = false;
     let mut dp: usize = 1;
     let mut max_batch: usize = 1;
-    let mut pipeline_decode = false;
-    let mut pipeline_mtp = false;
     let mut batched_prefill = false;
     let mut prefix_cache: usize = 0;
     let mut engine = EngineConfig::default();
@@ -71,51 +66,43 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         match argument.as_str() {
             "--help" => {
                 println!(
-                    "usage: sm80-serve [OPTIONS] --rank0-package FILE.qep --rank1-package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
+                    "usage: sm80-serve [OPTIONS] --package FILE.qep --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
                      --listen ADDR                bind address (default 127.0.0.1:18431)\n\
-                     --model ID                   served model id for /v1/models and responses (default qwen3.8-flash-next)\n\
-                     --dp N                       data-parallel independent replicas (1 or 2, default 1; --dp 2 requires --package single-GPU mode or --mock-engine)\n\
-                     --default-max-tokens N       completion cap when the request sets none (default 256); a request's max_tokens above the room its prompt leaves in --max-context is lowered to that room\n\
+                     --model ID                   served model id for /v1/models and responses (default qwen4-35b-a3b)\n\
+                     --dp N                       data-parallel independent replicas (1 or 2, default 1)\n\
+                     --default-max-tokens N       completion cap when the request sets none (default 256)\n\
                      --max-queued N               requests queued behind the running ones before 429 + Retry-After: 1 (default 16)\n\
-                     --max-batch N                concurrent greedy requests decoded together, 1..=--slots (default 1 = one at a time; >1 runs continuous batching, with batched MTP when --mtp K is also given; docs/batched-serving.md)\n\
-                     --pp-pipeline-decode         overlap two decode micro-batches across the PP ranks (only with --max-batch > 1 and no --mtp; default off)\n\
-                     --pp-pipeline-mtp            pipeline two batched-MTP request groups across the devices (only with --max-batch > 1 and --mtp K; default off)\n\
-                     --overlap-mixed-turns        overlap mixed prefill and decode turns across GPUs instead of draining between turns, and keep clean prefix-cache boundaries under --batched-prefill (only with --max-batch > 1, --mtp K and --pp-overlap-prefill; default off)\n\
-                     --rebalance-groups           rebalance A/B --pp-pipeline-mtp groups at safe round boundaries whenever |len(A) - len(B)| >= 2 by moving only idle requests (only with --pp-pipeline-mtp; default off)\n\
-                     --batched-prefill            prefill waiting requests together, up to 80 flattened rows (only with --max-batch > 1; default off)\n\
-                     --prefix-cache K             keep the state of up to K prompt prefixes so a request whose prompt starts with one prefills only the rest (only with --max-batch > 1; each takes an executor slot, so K + --max-batch <= --slots; default 0 = off; docs/prefix-cache.md)\n\
-                     --group-prefix-cache         let start groups save and reuse shared prompt prefixes (requires --prefix-cache K > 0 and --max-batch > 1; default off)\n\
-                     --thinking on|off            whether a request thinks when it sends neither chat_template_kwargs.enable_thinking nor reasoning_effort (default off); a thinking reply returns its reasoning as reasoning_content, apart from content\n\
-                     --temperature T              temperature of a request that sends none (default 0 = greedy; above 0 needs --max-batch > 1; docs/sampling.md)\n\
-                     --top-p P                    top_p of a request that sends none, above 0 and at most 1 (default 1)\n\
-                     --top-k K                    top_k of a request that sends none, 1..=64; a request's top_k above 64 or off means 64 (default 64)\n\
-                     --model-card-sampling        a request that omits a sampling field takes the model card's value for its reply mode: thinking temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0; non-thinking 0.7, 0.8, 20, 1.5 (needs --max-batch > 1; not with --temperature, --top-p, --top-k or --allow-nongreedy-as-greedy; docs/sampling.md)\n\
-                     --check-topk                 on every sampled row, download its logits and stop the engine if the device's 64 candidates differ from a host sort (diagnostic, slow)\n\
-                     --lookup-shadow              per request, log how a lookup draft from its own prompt and reply would have scored at each MTP round; the draft is never used (only with --max-batch > 1 and --mtp K; default off; docs/lookup-shadow.md)\n\
-                     --draft-sampling             draw a sampled request's MTP drafts from the drafter's distribution and verify them with the speculative-sampling rule (only with --max-batch > 1 and --mtp K; default off = argmax drafts; docs/sampling.md)\n\
-                     --tool-call-header-newline   in a reply's tool call, the token after <function=NAME> is the newline whatever the model chose; each replaced token is logged (only with --max-batch > 1; default off; docs/native-serve.md)\n\
-                     --thinking-budget N          a thinking reply with N reply tokens and no </think> token among them gets </think> as its next token whatever the model chose, then answers unconstrained; each forced close is logged (N >= 1; only with --max-batch > 1; default off; docs/native-serve.md)\n\
-                     --allow-nongreedy-as-greedy  accept requests' sampling fields (temperature/top_p/top_k/penalties/seed) unchecked and decode greedily; overrides --temperature\n\
-                     --parallel-rank-load         load ranks concurrently on distinct devices unless tuning at startup (default off)\n\
-                     --fast-startup-parallel      Wave V5C opt-in multi-threaded single-pass startup: overlaps parallel PLE shard hashing with concurrent Rank 0 & Rank 1 single-pass upload+SHA-256 (default off; 100% verified)\n\
-                     --fast-startup-single-pass   Wave V5C opt-in single-pass hash-during-upload for inline .qep tensors and 8-wide AVX2 batched 256 MiB ping-pong device upload (default off; 100% verified)\n\
-                     --fast-tokenizer-ipc         enable tokenizer prefix+exact cache, pipelined prompt encoder queue, fast stream/non-stream detok, and TCP_NODELAY (default off; byte-identical)\n\
-                     --fast-host-stage            reuse decode host staging and pack GDN metadata (default off; 0 B extra VRAM)\n\
-                     --fast-packed-lookahead      gather prefill lookahead into reusable packed pinned buffers (default off)\n\
-                     --prefix-cache-fine-cut      retain and learn prefix cuts on a 64-token grid (default off; 0 B extra VRAM)\n\
-                     --fast-native-tokenizer      encode supported Qwen3.8 ASCII prompts in-process (default off; 0 B extra VRAM)\n\
-                     --fast-native-detokenizer    enable in-process Rust ByteLevel detokenizer parsed once from checkpoint tokenizer.json (default off; 0 B extra VRAM; falls back cleanly to helper if unsupported)\n\
+                     --max-batch N                concurrent requests decoded together, 1..=--slots (default 1)\n\
+                     --batched-prefill            prefill waiting requests together (only with --max-batch > 1; default off)\n\
+                     --prefix-cache K             keep the state of up to K prompt prefixes (only with --max-batch > 1; K + --max-batch <= --slots)\n\
+                     --group-prefix-cache         let start groups save and reuse shared prompt prefixes\n\
+                     --thinking on|off            default thinking mode (default off)\n\
+                     --temperature T              default temperature (default 0 = greedy; >0 needs --max-batch > 1)\n\
+                     --top-p P                    default top_p in (0, 1] (default 1)\n\
+                     --top-k K                    default top_k in 1..=64 (default 64)\n\
+                     --model-card-sampling        use model card sampling defaults by reply mode (needs --max-batch > 1)\n\
+                     --check-topk                 verify device top-64 candidates against host sort (diagnostic)\n\
+                     --lookup-shadow              log shadow lookup-draft scores (diagnostic)\n\
+                     --tool-call-header-newline   force newline after <function=NAME> in tool calls (needs --max-batch > 1)\n\
+                     --thinking-budget N          force </think> after N thinking tokens (N >= 1; needs --max-batch > 1)\n\
+                     --allow-nongreedy-as-greedy  accept sampling fields unchecked and decode greedily\n\
+                     --fast-startup-parallel      overlap parallel PLE shard hashing with single-pass upload+SHA-256\n\
+                     --fast-startup-single-pass   single-pass hash-during-upload with 8-wide AVX2 batched upload\n\
+                     --fast-tokenizer-ipc         enable tokenizer prefix+exact cache and TCP_NODELAY\n\
+                     --fast-host-stage            reuse decode host staging and pack GDN metadata\n\
+                     --fast-packed-lookahead      gather prefill lookahead into reusable packed pinned buffers\n\
+                     --prefix-cache-fine-cut      retain and learn prefix cuts on a 64-token grid\n\
+                     --fast-native-tokenizer      encode prompts in-process in Rust\n\
+                     --fast-native-detokenizer    decode tokens in-process in Rust\n\
                      --dry-run                    validate arguments and print the resolved launch configuration without loading GPUs or binding a socket\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
-                     Engine flags (same as sm80-generate):\n{ENGINE_USAGE}"
+                     Engine flags:\n{ENGINE_USAGE}"
                 );
                 return Ok(None);
             }
             "--allow-nongreedy-as-greedy" => serve.allow_nongreedy_as_greedy = true,
-            "--parallel-rank-load" => engine.mark_parallel_rank_load_cli(),
             "--fast-startup-parallel" => {
                 engine.fast_startup_parallel = true;
-                engine.parallel_rank_load = true;
                 engine.options.fast_startup_single_pass = true;
             }
             "--fast-startup-single-pass" => engine.options.fast_startup_single_pass = true,
@@ -131,14 +118,9 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--model-card-sampling" => serve.model_card_sampling = true,
             "--check-topk" => engine.check_topk = true,
             "--lookup-shadow" => engine.lookup_shadow = true,
-            "--draft-sampling" => engine.draft_sampling = true,
             "--tool-call-header-newline" => engine.tool_call_header_newline = true,
             "--mock-engine" => mock_engine = true,
             "--dry-run" => dry_run = true,
-            "--pp-pipeline-decode" => pipeline_decode = true,
-            "--pp-pipeline-mtp" => pipeline_mtp = true,
-            "--overlap-mixed-turns" => engine.overlap_mixed_turns = true,
-            "--rebalance-groups" => engine.rebalance_groups = true,
             "--batched-prefill" => batched_prefill = true,
             "--group-prefix-cache" => engine.group_prefix_cache = true,
             "--listen"
@@ -253,36 +235,13 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         }
     }
     engine.finish()?;
-    if engine.is_single_gpu() {
-        if pipeline_decode {
-            return Err(
-                "--pp-pipeline-decode cannot be used with --package (single-GPU mode)".to_owned(),
-            );
-        }
-        if pipeline_mtp {
-            return Err(
-                "--pp-pipeline-mtp cannot be used with --package (single-GPU mode)".to_owned(),
-            );
-        }
-        if dp > 1 && engine.device0 == engine.device1 {
-            return Err(
-                "--dp 2 with --package requires distinct --device0 and --device1 ordinals"
-                    .to_owned(),
-            );
-        }
+    if dp > 1 && !mock_engine && engine.device0 == engine.device1 {
+        return Err(
+            "--dp 2 with --package requires distinct --device0 and --device1 ordinals".to_owned(),
+        );
     }
     if !mock_engine {
-        if engine.is_single_gpu() {
-            engine.require_single_gpu_package()?;
-        } else {
-            if dp > 1 {
-                return Err(
-                    "--dp 2 is not supported with 2-rank Qwen pipeline parallel (already uses both GPUs); use --package (single-GPU mode) or --mock-engine"
-                        .to_owned(),
-                );
-            }
-            engine.require_packages()?;
-        }
+        engine.require_single_gpu_package()?;
     }
     let slots = engine.slots();
     if max_batch > slots {
@@ -325,24 +284,6 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 .to_owned(),
         );
     }
-    if max_batch == 1 && engine.options.mtp_batch_fast {
-        return Err(
-            "--mtp-batch-fast needs --max-batch 2 or more: only the batched path uses multi-request MTP fast replay"
-                .to_owned(),
-        );
-    }
-    if max_batch == 1 && engine.options.mtp_single_graph {
-        return Err(
-            "--mtp-single-graph needs --max-batch 2 or more: only the batched path uses single-graph MTP replay"
-                .to_owned(),
-        );
-    }
-    if max_batch == 1 && engine.mtp_tree {
-        return Err(
-            "--mtp-tree needs --max-batch 2 or more: only the batched path uses MTP tree speculation"
-                .to_owned(),
-        );
-    }
     if serve.model_card_sampling {
         if let Some(flag) = own_defaults {
             return Err(format!(
@@ -365,8 +306,6 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         dry_run,
         dp,
         max_batch,
-        pipeline_decode,
-        pipeline_mtp,
         batched_prefill,
         prefix_cache,
         engine,
@@ -439,7 +378,7 @@ fn format_dry_run_summary(arguments: &Arguments) -> String {
     };
     format!(
         "sm80-serve dry-run: mode={mode} single_gpu={single_gpu} dp={} devices={devices} \
-         listen={} model={} max_batch={} slots={} max_context={} prefill_chunk={} mtp={} \
+         listen={} model={} max_batch={} slots={} max_context={} prefill_chunk={} \
          prefix_cache={} package={package}{dflash2}",
         arguments.dp,
         arguments.listen,
@@ -448,7 +387,6 @@ fn format_dry_run_summary(arguments: &Arguments) -> String {
         arguments.engine.slots(),
         arguments.engine.max_context(),
         arguments.engine.prefill_chunk,
-        arguments.engine.mtp,
         arguments.prefix_cache,
     )
 }
@@ -549,40 +487,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let max_context = arguments.serve.max_context;
     let batched = arguments.max_batch > 1;
     let batched_prefill = arguments.batched_prefill && batched;
-    if arguments.pipeline_decode && !batched {
-        eprintln!("--pp-pipeline-decode ignored without --max-batch > 1");
-    }
-    let pipeline_mtp = arguments.pipeline_mtp && batched && arguments.engine.mtp > 0;
-    if arguments.pipeline_mtp && !pipeline_mtp {
-        eprintln!("--pp-pipeline-mtp ignored without --max-batch > 1 and --mtp K");
-    }
-    let overlap_mixed_turns = arguments.engine.overlap_mixed_turns
-        && batched
-        && arguments.engine.mtp > 0
-        && arguments.engine.pp_overlap_prefill;
-    if arguments.engine.overlap_mixed_turns && !overlap_mixed_turns {
-        eprintln!(
-            "--overlap-mixed-turns ignored without --max-batch > 1, --mtp K and --pp-overlap-prefill"
-        );
-    }
-    let rebalance_groups = arguments.engine.rebalance_groups && pipeline_mtp;
-    if arguments.engine.rebalance_groups && !rebalance_groups {
-        eprintln!("--rebalance-groups ignored without --pp-pipeline-mtp");
-    }
     if arguments.batched_prefill && !batched {
         eprintln!("--batched-prefill ignored without --max-batch > 1");
     }
-    let drafts = arguments.engine.mtp;
-    let lookup_shadow = arguments.engine.lookup_shadow && batched && drafts > 0;
-    if arguments.engine.lookup_shadow && !lookup_shadow {
-        eprintln!("--lookup-shadow ignored without --max-batch > 1 and --mtp K");
-    }
-    let draft_sampling = arguments.engine.draft_sampling && batched && drafts > 0;
-    if arguments.engine.draft_sampling && !draft_sampling {
-        eprintln!("--draft-sampling ignored without --max-batch > 1 and --mtp K");
-    } else if draft_sampling {
-        eprintln!("draft sampling: sampled requests draw their MTP drafts (docs/sampling.md)");
-    }
+    let lookup_shadow = arguments.engine.lookup_shadow && batched;
     if arguments.serve.model_card_sampling {
         let set = |s: Sampling| {
             format!(
@@ -607,15 +515,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     if arguments.engine.fast_ple_stage {
         eprintln!(
-            "fast PLE stage: on (parallel PLE+embed staging pool, 2-thread async prefetcher, parallel prefill madvise; Unit P26v2)"
-        );
-    }
-    if arguments.engine.mtp_tree {
-        eprintln!(
-            "MTP tree speculation: on (topology={}, branch_threshold={:.2}, deep_context={})",
-            arguments.engine.options.mtp_tree.topology.as_str(),
-            arguments.engine.options.mtp_tree.branch_threshold,
-            sm80_runtime::executor::tree_spec::TREE_DEEP_CONTEXT_THRESHOLD,
+            "fast PLE stage: on (parallel PLE+embed staging pool, async prefetcher, parallel prefill madvise)"
         );
     }
     let dp = arguments.dp;
@@ -625,34 +525,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         if batched {
             let max_batch = arguments.max_batch;
             let prefill_chunk = arguments.engine.prefill_chunk;
-            let mtp = drafts;
-            let mtp_c1_drafts = arguments.engine.mtp_c1_drafts;
-            let mtp_c1_adaptive_ema = arguments.engine.mtp_c1_adaptive_ema;
-            let mtp_c1_deep_drafts = arguments.engine.mtp_c1_deep_drafts;
-            let mtp_c1_deep_context = arguments.engine.effective_mtp_c1_deep_context();
-            let mtp_batch_drafts = arguments.engine.mtp_batch_drafts;
-            let adaptive_mtp = arguments.engine.adaptive_mtp_config();
-            let prefill_overlap = arguments.engine.pp_overlap_prefill;
             let slots = arguments.engine.slots();
             eprintln!(
-                "batched serving: dp {dp}, up to {max_batch} concurrent requests/replica, overlap prefill {prefill_overlap}, overlap mixed {overlap_mixed_turns}, MTP drafts {mtp}{}{}, adaptive MTP {}{}, pipeline MTP {pipeline_mtp}, rebalance groups {rebalance_groups}, prefix cache {prefix_cache}",
-                mtp_c1_drafts
-                    .map(|c1| if let Some(deep) = mtp_c1_deep_drafts {
-                        format!(" (c1={c1}, deep={deep}@{mtp_c1_deep_context})")
-                    } else if mtp_c1_adaptive_ema {
-                        format!(" (c1={c1}, ema)")
-                    } else {
-                        format!(" (c1={c1})")
-                    })
-                    .unwrap_or_default(),
-                mtp_batch_drafts
-                    .map(|batch_d| format!(" (batch4+={batch_d})"))
-                    .unwrap_or_default(),
-                adaptive_mtp.is_some(),
-                adaptive_mtp
-                    .filter(|cfg| cfg.min_batch > 1)
-                    .map(|cfg| format!(" (min_batch={})", cfg.min_batch))
-                    .unwrap_or_default(),
+                "batched serving: dp {dp}, up to {max_batch} concurrent requests/replica, prefix cache {prefix_cache}"
             );
             let header = arguments
                 .engine
@@ -673,18 +548,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             Box::new(
                                 BatchedScheduler::new(
                                     FakeBatchBackend {
-                                        mtp,
-                                        c1_draft_count: mtp_c1_drafts,
-                                        c1_adaptive_ema: mtp_c1_adaptive_ema,
-                                        c1_deep_drafts: mtp_c1_deep_drafts,
-                                        c1_deep_context: mtp_c1_deep_context,
-                                        batch_draft_count: mtp_batch_drafts,
-                                        adaptive_mtp,
-                                        draft_sampling,
-                                        mtp_pipeline: pipeline_mtp,
-                                        prefill_overlap,
-                                        overlap_mixed_turns,
-                                        rebalance_groups,
                                         slot_limit: slots,
                                         ..FakeBatchBackend::default()
                                     },
@@ -694,7 +557,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     vec![eos],
                                 )
                                 .with_batched_prefill(batched_prefill)
-                                .with_overlap_mixed_turns(overlap_mixed_turns)
                                 .with_prefix_cache_options(
                                     prefix_cache,
                                     group_prefix_cache,
@@ -746,7 +608,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             };
             (handles, mode)
         }
-    } else if arguments.engine.is_single_gpu() && arguments.engine.dflash2_enabled() {
+    } else if arguments.engine.dflash2_enabled() {
         let eos = eos_ids(&arguments.engine)?;
         eprintln!("eos token ids: {eos:?}");
         let config = arguments.engine.clone();
@@ -809,7 +671,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             "native-single-gpu-dflash2".to_owned()
         };
         (handles, mode)
-    } else if arguments.engine.is_single_gpu() && batched {
+    } else if batched {
         let eos = eos_ids(&arguments.engine)?;
         eprintln!("eos token ids: {eos:?}");
         let config = arguments.engine.clone();
@@ -820,8 +682,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
             vec![config.device0]
         };
         eprintln!(
-            "single-GPU batched serving: dp {dp}, devices {device_ordinals:?}, up to {max_batch} concurrent requests/replica, prefill chunk {}, batched prefill {batched_prefill}, MTP drafts {}, adaptive MTP {}, prefix cache {prefix_cache}",
-            config.prefill_chunk, config.mtp, config.adaptive_mtp,
+            "single-GPU batched serving: dp {dp}, devices {device_ordinals:?}, up to {max_batch} concurrent requests/replica, prefill chunk {}, batched prefill {batched_prefill}, prefix cache {prefix_cache}",
+            config.prefill_chunk,
         );
         let mut handles = Vec::with_capacity(dp);
         for device_ordinal in device_ordinals {
@@ -871,7 +733,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             "native-single-gpu-batched".to_owned()
         };
         (handles, mode)
-    } else if arguments.engine.is_single_gpu() {
+    } else {
         let eos = eos_ids(&arguments.engine)?;
         eprintln!("eos token ids: {eos:?}");
         let config = arguments.engine.clone();
@@ -895,7 +757,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     start_tokenizer,
                     start_detok,
                 )?;
-                let engine = SingleRankNativeEngine::new(loaded, &config)?;
+                let engine = SingleRankNativeEngine::new(loaded, &config);
                 Ok((
                     Box::new(engine) as Box<dyn sm80_runtime::serve::Engine>,
                     Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
@@ -911,137 +773,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
             "native-single-gpu".to_owned()
         };
         (handles, mode)
-    } else if batched {
-        let eos = eos_ids(&arguments.engine)?;
-        eprintln!("eos token ids: {eos:?}");
-        // Batched serving keeps MTP (Unit III): with `--mtp K` the
-        // drafter loads as usual and each request drafts in its own
-        // drafter slot. Pipelined decode does not apply to MTP verify
-        // rounds (Unit OOO's `--pp-pipeline-mtp` pipelines those
-        // instead).
-        let config = arguments.engine.clone();
-        if config.mtp > 0 && arguments.pipeline_decode {
-            eprintln!(
-                "--max-batch > 1 with --mtp {}: --pp-pipeline-decode ignored \
-                 (it does not apply to MTP verify rounds; see --pp-pipeline-mtp)",
-                config.mtp
-            );
-        }
-        eprintln!(
-            "batched serving: up to {} concurrent requests, prefill chunk {}, batched prefill {}, overlap prefill {}, peer double buffer {}, prefill async dma {}, overlap mixed {}, pipeline decode {}, MTP drafts {}{}{}, adaptive MTP {}{}, pipeline MTP {}, rebalance groups {}, prefix cache {}",
-            arguments.max_batch,
-            config.prefill_chunk,
-            batched_prefill,
-            config.pp_overlap_prefill,
-            config.pp_peer_double_buffer,
-            config.pp_prefill_async_dma,
-            overlap_mixed_turns,
-            arguments.pipeline_decode && config.mtp == 0,
-            config.mtp,
-            config
-                .mtp_c1_drafts
-                .map(|c1| if let Some(deep) = config.mtp_c1_deep_drafts {
-                    format!(
-                        " (c1={c1}, deep={deep}@{})",
-                        config.effective_mtp_c1_deep_context()
-                    )
-                } else if config.mtp_c1_adaptive_ema {
-                    format!(" (c1={c1}, ema)")
-                } else {
-                    format!(" (c1={c1})")
-                })
-                .unwrap_or_default(),
-            config
-                .mtp_batch_drafts
-                .map(|batch_d| format!(" (batch4+={batch_d})"))
-                .unwrap_or_default(),
-            config.adaptive_mtp,
-            config
-                .adaptive_mtp_config()
-                .filter(|cfg| cfg.min_batch > 1)
-                .map(|cfg| format!(" (min_batch={})", cfg.min_batch))
-                .unwrap_or_default(),
-            pipeline_mtp,
-            rebalance_groups,
-            prefix_cache
-        );
-        let max_batch = arguments.max_batch;
-        let pipeline_decode = arguments.pipeline_decode;
-        (
-            vec![
-                spawn_worker_batched_with_contexts(
-                    arguments.serve.fast_tokenizer_ipc,
-                    move |contexts| {
-                        // Validate tokenizer config before spawning helpers or loading the engine
-                        // so invalid `--tokenizer-command` config fails fast immediately.
-                        let (start_tokenizer, start_detok) =
-                            PersistentTokenizer::worker_startup(config.tokenizer_command()?);
-                        let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
-                            || {
-                                load_engine_batched(contexts, &config, false)
-                                    .map_err(|error| describe(&*error))
-                            },
-                            start_tokenizer,
-                            start_detok,
-                        )?;
-                        // Only the flag asks the helper for ids.
-                        let header = config
-                            .tool_call_header_newline
-                            .then(|| header_ids(&mut tokenizer))
-                            .flatten();
-                        let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
-                        let engine = native_batched_engine(
-                            loaded,
-                            &config,
-                            max_batch,
-                            pipeline_decode,
-                            pipeline_mtp,
-                            batched_prefill,
-                            prefix_cache,
-                            eos.clone(),
-                            header,
-                            budget,
-                        )?;
-                        Ok((
-                            engine,
-                            Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                            Box::new(detok_tokenizer)
-                                as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                        ))
-                    },
-                )
-                .map_err(Box::<dyn Error>::from)?,
-            ],
-            "native-batched".to_owned(),
-        )
-    } else {
-        let eos = eos_ids(&arguments.engine)?;
-        eprintln!("eos token ids: {eos:?}");
-        let config = arguments.engine.clone();
-        (
-            vec![
-                spawn_worker_with_contexts(eos, move |contexts| {
-                    // Validate tokenizer config before spawning helpers or loading the engine
-                    // so invalid `--tokenizer-command` config fails fast immediately.
-                    // Serial prompt encoding remains on the engine thread.
-                    let (start_tokenizer, start_detok) =
-                        PersistentTokenizer::worker_startup(config.tokenizer_command()?);
-                    let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
-                        || load_engine(contexts, &config, false).map_err(|error| describe(&*error)),
-                        start_tokenizer,
-                        start_detok,
-                    )?;
-                    Ok((
-                        Box::new(NativeEngine::new(loaded, &config))
-                            as Box<dyn sm80_runtime::serve::Engine>,
-                        Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
-                        Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                    ))
-                })
-                .map_err(Box::<dyn Error>::from)?,
-            ],
-            "native".to_owned(),
-        )
     };
     let server = if workers.len() == 1 {
         Server::start(arguments.listen, arguments.serve.clone(), &workers[0])
@@ -1084,169 +815,8 @@ async fn main() {
 mod tests {
     use super::arguments_from;
 
-    // Qwen 3.8 Flash Next NVFP4 v18 qualification argv with the mode settings filled in.
-    const V18_ARGV: &str = "
-        --listen 127.0.0.1:18421 --pp-peer on --pp-split 26
-        --rank0-package ../.local/packages/layers0-27.ref.qep
-        --rank1-package ../.local/packages/layers24-47.ref.qep
-        --checkpoint-dir /mnt/cmpmodel/qwen-flash-data/models/Qwen3.8-Flash-Next-NVFP4
-        --kernels ../build/kernels/layer0_k8_v2 --qsa-kernels ../build/kernels/qsa-decode-fast
-        --qsa-decode-fast --qsa-prep-overlap --qsa-cuda-select
-        --qsa-cuda-kernels ../build/kernels/qsa_cuda_v17 --qsa-cuda-select-split --qsa-prefill-fast
-        --qsa-decode-cuda --qsa-prefill-cuda-kernels ../build/kernels/qsa_prefill_cuda_v18
-        --qsa-decode-splits-v2 --qsa-coarse-graph-buckets --mtp-reuse-qsa-selection --qsa-scores-cuda
-        --qsa-scores-cuda-kernels ../build/kernels/qsa_scores_cuda_v17 --qsa-scores-cuda-decode
-        --gemm cublas --cublaslt ../.local/cublas/libcublasLt.so.13 --moe-backend marlin
-        --marlin-kernels ../build/kernels/marlin_moe_v2 --moe-align warp --marlin-moe-fast
-        --marlin-moe-fast-kernels ../build/kernels/marlin_moe_fast_v17 --qwen-moe-m8-grid4
-        --qwen-moe-w2-dp --qwen-moe-w2-dp-batch --moe-zero-copy-overlap
-        --router-cuda-kernels ../build/kernels/router_cuda_v18 --qwen-router-align-v2
-        --w8a16-backend marlin --marlin-dense-kernels ../build/kernels/marlin_dense_v17
-        --marlin-dense-tiles wide --marlin-dense-fast-decode --marlin-dense-sk4-decode
-        --marlin-dense-dequant-cublas --marlin-dense-batch-decode --small-gemm fused --qwen-fused-mlp-tc
-        --small-gemm-cuda-kernels ../build/kernels/small_gemm_cuda_v17
-        --w8a16-tuning ../.local/timing/w8a16-tuning-uu.json --hc-kernels fused-exact
-        --qwen-hc-cuda w8a16 --qwen-hc-cuda-kernels ../build/kernels/hc_cuda_v18 --qwen-hc-cuda-max-m 16
-        --qwen-hc-up-repacked --qwen-hc-cuda-v5 --qwen-hc-gated-mix-cuda --gdn-kernels cuda-chunk
-        --gdn-cuda-kernels ../build/kernels/gdn_cuda_v17 --gdn-decode-fast
-        --gdn-chunk-cuda-kernels ../build/kernels/gdn_chunk_cuda_v17 --gdn-prefill-conv-fused
-        --fast-pipeline-stage --fast-ple-stage --fast-tokenizer-ipc --fast-commit --rebalance-groups
-        --overlap-mixed-turns --qwen-moe-block-size auto --qwen-moe-m32-n256 --qwen-fast-moe-align
-        --qwen-fast-moe-align-decode --qwen-moe-fused-swiglu --qwen-prefill-last-logits
-        --qwen-slim-scratch --pp-peer-double-buffer --int8-projections gdn_out,qsa,lm_head
-        --int8-projections-replace --mtp 4 --mtp-c1-drafts 7 --mtp-c1-deep-drafts 4 --mtp-batch-drafts 3
-        --mtp-batch-fast --mtp-tree --mtp-package ../.local/packages/mtp.ref.qep --draft-head w8a16
-        --draft-vocab ../.local/draft-ids-65536.json --adaptive-mtp --adaptive-mtp-min-batch 2
-        --fast-draft-sampling --fast-argmax-cuda --fast-presence-topk20 --fast-batch-topk
-        --topk-cuda-kernels ../build/kernels/topk_cuda_v17 --mtp-fc-w8a16 --mtp-fc-overlap
-        --mtp-single-graph --cuda-graph --device0 0 --device1 1
-        --tokenizer-command /home/charrison/qwen38-v17/tools/tokenize_image.sh {profile}
-        --batched-prefill --pp-pipeline-mtp --pp-overlap-prefill --model-card-sampling --draft-sampling
-        --tool-call-header-newline --thinking off --prefill-dequant-cache-mib {dequant}
-        --gdn-delta-replay --mtp-tree-single-graph
-        --mtp-tree-implicit-short-selection --mtp-tree-deep-sampled --fast-gpu-embed-ple-upload
-        --gdn-prefill-chunk-v4 --mtp-prefill-cache-only --qwen-moe-m32-grid3 --fast-startup-parallel
-        --fast-startup-single-pass --fast-native-detokenizer --qwen-hc-down-n24-sk5 --qwen-hc-combine-160
-        --gdn-linear-conv-window-commit --qsa-scores-fused-hist --qsa-prep-fused-cuda
-        --gdn-prefill-chunk-v5 --ple-prefill-cuda --pp-prefill-lossless-pack --qwen-router-align-v2-batch
-        --fast-native-tokenizer --qsa-stable-splits --prefix-cache-fine-cut --fast-packed-lookahead
-        --fast-host-stage --qwen-hc-down-epilogue-cuda --ple-decode-cuda --qwen-moe-silu-reduce-v2
-    ";
-
-    const V18_A: &str = "
-        --prefill-chunk 3072 --max-context 262144 --slots 5 --max-batch 3 --prefix-cache 2
-        --group-prefix-cache
-    ";
-
-    const V18_B: &str = "
-        --prefill-chunk 2048 --max-context 16384 --slots 16 --max-batch 16 --prefix-cache 0
-    ";
-
     fn parse(args: &[&str]) -> Result<Option<super::Arguments>, String> {
         arguments_from(args.iter().map(|arg| (*arg).to_owned()))
-    }
-
-    #[test]
-    fn v18_qualification_profiles_parse_through_the_native_cli() {
-        for (overrides, context, slots, max_batch, chunk, cache, dequant_mib) in [
-            (V18_A, 262_144, 5, 3, 3072, 2, 1536),
-            (V18_B, 16_384, 16, 16, 2048, 0, 768),
-        ] {
-            let argv = V18_ARGV
-                .replace("{profile}", overrides)
-                .replace("{dequant}", &dequant_mib.to_string());
-            let args = arguments_from(argv.split_whitespace().map(str::to_owned))
-                .unwrap()
-                .unwrap();
-            let engine = &args.engine;
-            let options = &engine.options;
-            assert!(!args.mock_engine);
-            assert_eq!(
-                (engine.max_context(), engine.slots(), args.max_batch),
-                (context, slots, max_batch)
-            );
-            assert_eq!(
-                (
-                    engine.prefill_chunk,
-                    args.prefix_cache,
-                    options.prefill_dequant_cache_mib
-                ),
-                (chunk, cache, dequant_mib)
-            );
-            assert_eq!(engine.group_prefix_cache, cache != 0);
-            assert_eq!(
-                (
-                    engine.mtp,
-                    engine.mtp_c1_drafts,
-                    engine.mtp_c1_deep_drafts,
-                    engine.mtp_batch_drafts
-                ),
-                (4, Some(7), Some(4), Some(3))
-            );
-            assert_eq!(engine.adaptive_mtp_config().unwrap().min_batch, 2);
-            let tokenizer = engine.tokenizer_command().unwrap();
-            for (flag, enabled) in [
-                ("batched-prefill", args.batched_prefill),
-                ("pp-pipeline-mtp", args.pipeline_mtp),
-                ("pp-overlap-prefill", engine.pp_overlap_prefill),
-                ("model-card-sampling", args.serve.model_card_sampling),
-                ("draft-sampling", engine.draft_sampling),
-                ("tool-call-header-newline", engine.tool_call_header_newline),
-                ("gdn-delta-replay", options.gdn_delta_replay),
-                ("mtp-tree", options.mtp_tree.enabled),
-                ("mtp-tree-single-graph", options.mtp_tree.single_graph),
-                (
-                    "mtp-tree-implicit-short-selection",
-                    options.mtp_tree_implicit_short_selection,
-                ),
-                ("mtp-tree-deep-sampled", options.mtp_tree.deep_sampled),
-                (
-                    "fast-gpu-embed-ple-upload",
-                    options.fast_gpu_embed_ple_upload,
-                ),
-                ("gdn-prefill-chunk-v4", options.gdn_prefill_chunk_v4),
-                ("mtp-prefill-cache-only", options.mtp_prefill_cache_only),
-                ("qwen-moe-m32-grid3", options.qwen_moe_m32_grid3),
-                (
-                    "fast-startup-parallel",
-                    engine.fast_startup_parallel && engine.parallel_rank_load,
-                ),
-                ("fast-startup-single-pass", options.fast_startup_single_pass),
-                ("fast-native-detokenizer", tokenizer.native_detokenizer),
-                ("qwen-hc-down-n24-sk5", options.qwen_hc_down_n24_sk5),
-                ("qwen-hc-combine-160", options.qwen_hc_combine_160),
-                (
-                    "gdn-linear-conv-window-commit",
-                    options.gdn_linear_conv_window_commit,
-                ),
-                ("qsa-scores-fused-hist", options.qsa_scores_fused_hist),
-                ("qsa-prep-fused-cuda", options.qsa_prep_fused_cuda),
-                ("gdn-prefill-chunk-v5", options.gdn_prefill_chunk_v5),
-                ("ple-prefill-cuda", options.ple_prefill_cuda),
-                (
-                    "pp-prefill-lossless-pack",
-                    engine.pp_prefill_lossless_pack && options.pp_prefill_lossless_pack,
-                ),
-                (
-                    "qwen-router-align-v2-batch",
-                    options.qwen_router_align_v2_batch,
-                ),
-                ("fast-native-tokenizer", tokenizer.native_tokenizer),
-                ("qsa-stable-splits", options.qsa_stable_splits),
-                ("prefix-cache-fine-cut", engine.prefix_cache_fine_cut),
-                ("fast-packed-lookahead", options.fast_packed_lookahead),
-                ("fast-host-stage", options.fast_host_stage),
-                (
-                    "qwen-hc-down-epilogue-cuda",
-                    options.qwen_hc_down_epilogue_cuda,
-                ),
-                ("ple-decode-cuda", options.ple_decode_cuda),
-                ("qwen-moe-silu-reduce-v2", options.qwen_moe_silu_reduce_v2),
-            ] {
-                assert!(enabled, "--{flag}");
-            }
-            assert!(!args.serve.thinking);
-        }
     }
 
     #[test]
@@ -1259,9 +829,6 @@ mod tests {
             "--temperature 1",
             "--max-batch 2 --model-card-sampling --temperature 1",
             "--max-batch 2 --top-k 0",
-            "--mtp-tree",
-            "--mtp-tree-single-graph",
-            "--adaptive-mtp-min-batch 2",
         ] {
             let result = arguments_from(
                 std::iter::once("--mock-engine")
@@ -1294,6 +861,7 @@ mod tests {
             assert_eq!(spec.native_detokenizer, decode);
         }
     }
+
     #[test]
     fn parallel_startup_joins_helpers_and_preserves_error_precedence() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1337,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn single_gpu_package_cli_dry_run_dp2_and_pp_flag_rejection() {
+    fn single_gpu_package_cli_dry_run_and_dp2() {
         let base = [
             "--package",
             "qwen4-35b.qep",
@@ -1349,7 +917,6 @@ mod tests {
             "checkpoint",
             "--dry-run",
         ];
-        // 1. Single-GPU serial dry-run.
         let args = parse(&base).unwrap().unwrap();
         assert!(args.dry_run);
         assert!(args.engine.is_single_gpu());
@@ -1360,7 +927,6 @@ mod tests {
         assert!(summary.contains("single_gpu=true"), "{summary}");
         assert!(summary.contains("devices=[0]"), "{summary}");
 
-        // 2. Single-GPU batched + MTP + --dp 2 dry-run.
         let mut batched_dp2 = base.to_vec();
         batched_dp2.extend_from_slice(&[
             "--dp",
@@ -1375,17 +941,12 @@ mod tests {
             "4",
             "--prefix-cache",
             "2",
-            "--mtp",
-            "4",
-            "--mtp-package",
-            "qwen4-35b-mtp.qep",
             "--batched-prefill",
         ]);
         let args = parse(&batched_dp2).unwrap().unwrap();
         assert!(args.dry_run);
         assert_eq!(args.dp, 2);
         assert_eq!(args.max_batch, 4);
-        assert_eq!(args.engine.mtp, 4);
         let summary = super::format_dry_run_summary(&args);
         assert!(
             summary.contains("mode=native-single-gpu-batched-dp2 "),
@@ -1393,73 +954,9 @@ mod tests {
         );
         assert!(summary.contains("devices=[0, 1]"), "{summary}");
 
-        // 3. Mutual exclusion with --rank0-package / --rank1-package.
-        for conflict in [
-            vec!["--rank0-package", "r0.qep"],
-            vec!["--rank1-package", "r1.qep"],
-            vec!["--rank0-package", "r0.qep", "--rank1-package", "r1.qep"],
-        ] {
-            let mut argv = base.to_vec();
-            argv.extend(conflict.iter().copied());
-            assert!(parse(&argv).is_err(), "expected conflict for {conflict:?}");
-        }
-
-        // 4. PP-only flags are cleanly rejected in single-GPU mode.
-        for pp_only in [
-            vec!["--pp-split", "20"],
-            vec!["--pp-peer", "on"],
-            vec!["--pp-overlap-prefill"],
-            vec!["--pp-overlap-prefill", "--pp-peer-double-buffer"],
-            vec![
-                "--pp-overlap-prefill",
-                "--pp-peer-double-buffer",
-                "--pp-prefill-async-dma",
-            ],
-            vec!["--moe-zero-copy-overlap", "--pp-prefill-lossless-pack"],
-            vec!["--max-batch", "2", "--pp-pipeline-decode"],
-            vec![
-                "--max-batch",
-                "2",
-                "--mtp",
-                "4",
-                "--mtp-package",
-                "m.qep",
-                "--pp-pipeline-mtp",
-            ],
-            vec![
-                "--max-batch",
-                "2",
-                "--mtp",
-                "4",
-                "--mtp-package",
-                "m.qep",
-                "--overlap-mixed-turns",
-            ],
-            vec!["--rebalance-groups"],
-            vec!["--parallel-rank-load"],
-            vec!["--dp", "2", "--device0", "0", "--device1", "0"],
-        ] {
-            let mut argv = base.to_vec();
-            argv.extend(pp_only.iter().copied());
-            assert!(parse(&argv).is_err(), "expected PP flag error for {pp_only:?}");
-        }
-
-        // 5. --dp 2 is still rejected for 2-rank PP.
-        let pp_dp2 = [
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--kernels",
-            "kernels",
-            "--qsa-kernels",
-            "qsa",
-            "--checkpoint-dir",
-            "checkpoint",
-            "--dp",
-            "2",
-        ];
-        assert!(parse(&pp_dp2).is_err());
+        let mut same_dev = base.to_vec();
+        same_dev.extend_from_slice(&["--dp", "2", "--device0", "0", "--device1", "0"]);
+        assert!(parse(&same_dev).is_err());
     }
 
     #[test]
@@ -1511,30 +1008,7 @@ mod tests {
             assert!(parse(&argv).is_err(), "expected error for steps={bad}");
         }
 
-        // 4. Mutually exclusive with --mtp / --mtp-package.
-        let mut mtp_conflict = base.to_vec();
-        mtp_conflict.extend_from_slice(&["--mtp", "4", "--mtp-package", "mtp.qep"]);
-        assert!(parse(&mtp_conflict).is_err());
-
-        // 5. Requires --package single-GPU mode (rejected in 2-rank PP).
-        let pp_dflash2 = [
-            "--rank0-package",
-            "r0.qep",
-            "--rank1-package",
-            "r1.qep",
-            "--kernels",
-            "kernels",
-            "--qsa-kernels",
-            "qsa",
-            "--checkpoint-dir",
-            "checkpoint",
-            "--dflash2-package",
-            "dflash2/manifest.json",
-            "--dry-run",
-        ];
-        assert!(parse(&pp_dflash2).is_err());
-
-        // 6. Sub-flags without --dflash2-package are rejected.
+        // 4. Sub-flags without --dflash2-package are rejected.
         for orphan in [
             vec!["--dflash2-checkpoint-dir", "dflash2"],
             vec!["--dflash2-kernels", "kernels_dflash2"],
@@ -1556,7 +1030,7 @@ mod tests {
             assert!(parse(&argv).is_err(), "expected error for {orphan:?}");
         }
 
-        // 7. --dflash2-qsa-min-ctx accepted with --dflash2-package and reported in dry-run summary.
+        // 5. --dflash2-qsa-min-ctx accepted with --dflash2-package and reported in dry-run summary.
         let mut qsa_min = base.to_vec();
         qsa_min.extend_from_slice(&["--dflash2-qsa-min-ctx", "0"]);
         let args = parse(&qsa_min).unwrap().unwrap();

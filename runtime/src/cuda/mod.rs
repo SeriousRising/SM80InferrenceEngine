@@ -266,13 +266,6 @@ impl Context {
         self.inner.make_current()
     }
 
-    pub(crate) fn exclusively_owned(&self) -> bool {
-        Rc::strong_count(&self.inner) == 1
-            && Rc::weak_count(&self.inner) == 0
-            && Rc::strong_count(&self.inner.driver) == 1
-            && Rc::weak_count(&self.inner.driver) == 0
-    }
-
     pub(crate) fn is_capturing(&self) -> bool {
         self.inner.active_captures.get() != 0
     }
@@ -1012,6 +1005,7 @@ impl<'ctx> Event<'ctx> {
         self.inner.close()
     }
 
+    #[cfg(test)]
     pub(crate) fn raw_handle(&self) -> usize {
         self.inner.handle.get() as usize
     }
@@ -1026,6 +1020,7 @@ pub struct SyncEvent<'ctx> {
 }
 
 impl SyncEvent<'_> {
+    #[cfg(test)]
     pub(crate) fn raw_handle(&self) -> usize {
         self.handle.get() as usize
     }
@@ -1332,14 +1327,6 @@ impl<'ctx> Stream<'ctx> {
             self.inner.pending.borrow_mut().extend(transferred);
         }
         Ok(())
-    }
-
-    pub(crate) fn wait_event_raw(&self, event: usize) -> Result<()> {
-        self.inner.context.make_current()?;
-        self.inner
-            .context
-            .driver
-            .stream_wait_event(self.inner.handle.get(), event as ffi::EventHandle)
     }
 
     pub fn launch(
@@ -1937,46 +1924,6 @@ impl<'ctx> Stream<'ctx> {
             Resource::Device(Rc::clone(&source.allocation)),
             Resource::Device(Rc::clone(&destination.allocation)),
         ]);
-        Ok(())
-    }
-
-    /// The caller owns the source allocation and context until this copy
-    /// completes, and must order later source writes after it. Only the
-    /// destination allocation is retained by this stream.
-    pub(crate) fn copy_peer_raw<T: Element>(
-        &self,
-        source: u64,
-        source_context: usize,
-        destination: &DeviceBuffer<'ctx, T>,
-        destination_offset: usize,
-        len: usize,
-    ) -> Result<()> {
-        self.inner.context.make_current()?;
-        let destination_end = destination_offset.checked_add(len);
-        if len == 0 || destination_end.is_none_or(|end| end > destination.len) {
-            return Err(CudaError::InvalidLength {
-                what: "peer destination range",
-                expected: destination.len,
-                actual: destination_end.unwrap_or(usize::MAX),
-            });
-        }
-        let bytes = len
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or(CudaError::SizeOverflow("peer copy"))?;
-        let destination_pointer = destination
-            .raw_address()
-            .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
-            .ok_or(CudaError::SizeOverflow("peer destination pointer"))?;
-        self.inner.context.driver.copy_peer(
-                    destination_pointer,
-                    self.inner.context.handle.get(),
-                    source,
-                    source_context as ffi::ContextHandle,
-                    bytes,
-                    self.inner.handle.get(),
-                )?;
-        self.inner
-            .submit([Resource::Device(Rc::clone(&destination.allocation))]);
         Ok(())
     }
 

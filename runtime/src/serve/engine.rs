@@ -5,38 +5,23 @@
 use std::error::Error;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
 use crate::cuda::{Blas, Context, CublasLtTuning};
-use crate::execution_package::{ExecutionPackage, PackageError, ValidatedPackage};
+use crate::execution_package::{ExecutionPackage, PackageError};
 use crate::executor::generate::{
-    BatchedGenerator, BatchedRequest, BatchedVerifyTiming, DFlash2VerifyOutcome, MtpDraftStop,
-    MtpPipelineFinish, PeerAccess, PendingVerify, PpPayloadMode, PpPeerRequest, PrefillAbsorb,
-    PrefillStepInput, SingleRankGenerator, TwoRankGenerator, absorb_prefill,
-    draft_with_async_prefetch_and_post_launch,
-};
-use crate::executor::mtp::{
-    Accepted, AdaptiveMtpConfig, BatchedMtpDrafter, DEFAULT_ADAPTIVE_MTP_MIN_BATCH,
-    DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS, DEFAULT_ADAPTIVE_MTP_THRESHOLD, DraftNextInput, ForcedRows,
-    MAX_DRAFTS, MtpDrafter, draft_next_round_with_hook, forced_accept, forced_rows_of,
-    should_stop_adaptive,
-};
-use crate::executor::tree_spec::{
-    DEFAULT_TREE_BRANCH_THRESHOLD, MAX_TREE_NODES, MtpTreeConfig, MtpTreeTopology, TreeProposals,
-    TreeSpec,
+    DFlash2VerifyOutcome, ForcedRows, MAX_DRAFTS, MtpDraftStop, SingleRankGenerator, forced_accept,
+    forced_rows_of,
 };
 use crate::executor::{
-    DEFAULT_MAX_CONTEXT, DEFAULT_PP_SPLIT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions,
-    GdnKernels, GemmBackend, GemmFamily, HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, HcKernels,
-    Int8ProjectionFamily, Layer0Executor, MAX_EXTENDED_DRAFTS, MAX_LARGE_STEP_TOKENS,
-    MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles, MoeAlign, MoeBackend, QsaDecodeCudaSplits,
-    QwenHcCudaMode, QwenModelSpec, QwenMoeBlockSize, Request, SkinnyBf16Mode, SmallGemm,
-    W8a16Backend, open_host_tensors_deferred_ple_shared_cache,
-    open_host_tensors_from_manifest_cached, open_host_tensors_from_manifest_shared_cache,
-    pp_layer_ranges, validate_marlin_dense_decode_config,
+    DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions, GdnKernels,
+    GemmBackend, GemmFamily, HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, HcKernels, Int8ProjectionFamily,
+    Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles,
+    MoeAlign, MoeBackend, QsaDecodeCudaSplits, QwenHcCudaMode, QwenModelSpec, QwenMoeBlockSize,
+    Request, SkinnyBf16Mode, SmallGemm, W8a16Backend, open_host_tensors_deferred_ple_shared_cache,
+    open_host_tensors_from_manifest_cached, validate_marlin_dense_decode_config,
 };
 use crate::host_tensors::{MappedFile, VerifiedHostCache};
 use crate::ple::PrefetchRequest;
@@ -51,81 +36,30 @@ use super::tokenizer::{DEFAULT_READ_TIMEOUT, TokenizerCommand};
 use super::tool_calls::{HeaderIds, forced_next};
 use crate::executor::sample::{Proposal, Sampling, draft, verify};
 
-/// Default context position threshold for `--mtp-c1-deep-drafts` (Wave D13b):
-/// 32,768 tokens (8,192 QSA compressed blocks), where linear `M * ctx` scoring
-/// and attention cost begins to dominate solo `c1` verify latency.
-pub const DEFAULT_MTP_C1_DEEP_CONTEXT: usize = 32_768;
-
-/// Every engine flag shared by `sm80-generate` and `sm80-serve`.
+/// Every engine flag used by `sm80-serve`.
 #[derive(Clone)]
 pub struct EngineConfig {
-    /// Single-GPU full-model package (`--package FILE.qep`, mutually exclusive with
-    /// `--rank0-package` / `--rank1-package`).
+    /// Single-GPU full-model package (`--package FILE.qep`).
     pub package: Option<PathBuf>,
-    pub rank0_package: Option<PathBuf>,
-    pub rank1_package: Option<PathBuf>,
-    pub mtp_package: Option<PathBuf>,
-    pub mtp: usize,
-    /// Native SM80 `Qwen4-35B-A3B-Dflash2` drafter package manifest (`--dflash2-package FILE`,
-    /// single-GPU `--package` mode only, mutually exclusive with `--mtp-package`).
+    /// Native SM80 `Qwen4-35B-A3B-Dflash2` drafter package manifest (`--dflash2-package FILE`).
     pub dflash2_package: Option<PathBuf>,
-    /// Directory containing `model.safetensors` for `--dflash2-package`
-    /// (`--dflash2-checkpoint-dir DIR`; defaults to parent directory of `--dflash2-package`).
+    /// Directory containing safetensors for `--dflash2-package`.
     pub dflash2_checkpoint_dir: Option<PathBuf>,
-    /// Directory containing compiled `qwen4_dflash2.cubin` + `manifest.json`
-    /// (`--dflash2-kernels DIR`; defaults to sibling `qwen4_dflash2` next to `--kernels`).
+    /// Directory containing compiled `qwen4_dflash2` cubin + `manifest.json`.
     pub dflash2_kernels: Option<PathBuf>,
-    /// Number of DFlash2 draft steps verified per round (`--dflash2-draft-steps 1..=7`,
-    /// default `7`).
+    /// Number of DFlash2 draft steps verified per round (`--dflash2-draft-steps 1..=7`, default `7`).
     pub dflash2_draft_steps: Option<usize>,
-    /// Quantize the 5-layer DFlash2 drafter backbone (`fc`, `qkv`, `o`, `gate_up`, `down`)
-    /// to Marlin W8A16 on GPU at load time (`--dflash2-w8a16`, 100% lossless for target
-    /// outputs, halves drafter backbone bytes and saves VRAM). Default off.
+    /// Quantize the 5-layer DFlash2 drafter backbone to Marlin W8A16 on GPU at load time.
     pub dflash2_w8a16: bool,
-    /// Keep `embed_tokens` in host RAM instead of uploading 0.95 GiB to GPU 0 for DFlash2
-    /// (`--dflash2-host-embed`, stages 4 KiB anchor rows per round). Default off.
+    /// Keep `embed_tokens` in host RAM instead of uploading to GPU 0 for DFlash2.
     pub dflash2_host_embed: bool,
-    /// Minimum slot context length at which the optional DFly2 QSA-Sparse + MTPFusion sidecar
-    /// activates (`--dflash2-qsa-min-ctx N`, default 8192 when manifest has QSA sidecar; 0 = always on).
+    /// Minimum slot context length at which the optional DFly2 QSA-Sparse + MTPFusion sidecar activates.
     pub dflash2_qsa_min_ctx: Option<usize>,
-    /// Optional single-request (`c1`) Qwen 3.8 MTP draft width (`--mtp-c1-drafts N`, `1..=7`,
-    /// Wave Q27). When set, solo requests draft `N` tokens while batched (`c2+`) requests draft
-    /// `--mtp` tokens. Default `None` keeps fixed `--mtp` at all concurrencies.
-    pub mtp_c1_drafts: Option<usize>,
-    /// Wave D10d (Q50) / Wave D11c (`--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA of
-    /// accepted drafts (`alpha = 0.25`, initial `4.0`) mapping solo `c1` requests to 2 discrete
-    /// hysteresis buckets (`Low = 4` below `2.45`, `High = c1_drafts` above `2.65`).
-    /// Requires `--mtp-c1-drafts >= 6`; default off.
-    pub mtp_c1_adaptive_ema: bool,
-    /// Wave D13b (`--mtp-c1-deep-drafts N`): deterministic solo `c1` draft width once the solo
-    /// slot's context position reaches `mtp_c1_deep_context` (default `32_768`).
-    /// Requires `--mtp` and `--mtp-c1-drafts` with `1 <= N <= mtp_c1_drafts`; cannot combine with
-    /// `--mtp-c1-adaptive-ema`; default `None` (off).
-    pub mtp_c1_deep_drafts: Option<usize>,
-    /// Wave D13b (`--mtp-c1-deep-context POS`): context position threshold for
-    /// `--mtp-c1-deep-drafts` (default `32_768`, requires `--mtp-c1-deep-drafts`, must be `>= 1`).
-    pub mtp_c1_deep_context: Option<usize>,
-    /// Wave P4a (`--mtp-batch-drafts N`): optional batch-aware MTP draft width for high-batch
-    /// rounds (`batch.len() >= 4`, e.g. `c8` = 4 reqs/group, `c16` = 8 reqs/group), leaving
-    /// `c1` on `--mtp-c1-drafts`/`--mtp-c1-deep-drafts` and `batch 2..=3` on `--mtp`.
-    /// Requires `--mtp` and `1 <= N <= mtp`; default `None` (off).
-    pub mtp_batch_drafts: Option<usize>,
     pub draft_vocab_file: Option<PathBuf>,
     pub draft_vocab_size: Option<usize>,
-    pub pp_peer: PpPeerRequest,
-    pub pp_split: u32,
     pub phase_timing: bool,
     pub prefill_chunk: usize,
-    pub pp_overlap_prefill: bool,
-    pub pp_peer_double_buffer: bool,
-    pub pp_prefill_async_dma: bool,
-    pub pp_prefill_lossless_pack: bool,
     pub kernels: Option<PathBuf>,
-    pub parallel_rank_load: bool,
-    /// `--fast-startup-parallel` (Wave V5C): overlap Rank 0's host-only PLE shard
-    /// SHA-256 verification (parallel across up to 4 files) with concurrent Rank 0 &
-    /// Rank 1 single-pass weight uploads (`--fast-startup-single-pass` + `--parallel-rank-load`,
-    /// 100% cryptographically verified before returning; default off).
     pub fast_startup_parallel: bool,
     pub device0: i32,
     pub device1: i32,
@@ -135,70 +69,17 @@ pub struct EngineConfig {
     pub tokenizer_command: Option<PathBuf>,
     pub tokenizer_timeout: std::time::Duration,
     pub options: ExecutorOptions,
-    /// `sm80-serve --check-topk`: rank 1 checks `lm_topk` against a host
-    /// sort on every sampled row (`ExecutorOptions::head_topk_check`).
     pub check_topk: bool,
-    /// `sm80-serve --lookup-shadow` (docs/lookup-shadow.md).
     pub lookup_shadow: bool,
-    /// `sm80-serve --draft-sampling` (docs/sampling.md).
-    pub draft_sampling: bool,
-    /// `sm80-serve --group-prefix-cache` (docs/prefix-cache.md).
     pub group_prefix_cache: bool,
     pub prefix_cache_fine_cut: bool,
     pub fast_tokenizer_ipc: bool,
-    /// Encode supported Qwen3.8 ASCII prompts in-process (default off).
     pub fast_native_tokenizer: bool,
-    /// `--fast-native-detokenizer` (Wave V5C): parse `<checkpoint_dir>/tokenizer.json`
-    /// once at startup for in-process Rust `ByteLevel` detokenization (`0 B` VRAM;
-    /// falls back cleanly to the subprocess helper if unsupported; default off).
     pub fast_native_detokenizer: bool,
-    /// `sm80-serve --tool-call-header-newline` (docs/native-serve.md).
     pub tool_call_header_newline: bool,
-    /// `--thinking-budget N` (`sm80-serve` only); None is off.
     pub thinking_budget: Option<usize>,
-    /// `sm80-serve --overlap-mixed-turns`: overlap prefill and decode across
-    /// ranks instead of draining between turns (default off).
-    pub overlap_mixed_turns: bool,
-    /// `sm80-serve --rebalance-groups`: rebalance A/B MTP pipeline groups at
-    /// safe round boundaries when `|len(A) - len(B)| >= 2` (default off).
-    pub rebalance_groups: bool,
-    /// `--adaptive-mtp` (Unit P13): confidence-adaptive uniform-batch MTP
-    /// early-exit (SpecDec++ / SVIP; default off).
-    pub adaptive_mtp: bool,
-    /// `--adaptive-mtp-threshold FLOAT`: cumulative draft confidence threshold
-    /// in `(0, 1)` (default 0.35; requires `--adaptive-mtp`).
-    pub adaptive_mtp_threshold: Option<f32>,
-    /// `--adaptive-mtp-min-drafts K`: minimum drafts proposed before early-exit
-    /// may trigger, `1..=--mtp` (default 1; requires `--adaptive-mtp`).
-    pub adaptive_mtp_min_drafts: Option<usize>,
-    /// `--adaptive-mtp-min-batch N`: minimum batch size at which `--adaptive-mtp`
-    /// activates, `1..=MAX_REQUESTS` (default 1; requires `--adaptive-mtp`).
-    pub adaptive_mtp_min_batch: Option<usize>,
-    /// `--mtp-tree`: opt-in 100% lossless M<=8 MTP tree speculation for solo `c1`
-    /// decode (default off; 0 B extra VRAM when off, < 1 MiB/card when on).
-    pub mtp_tree: bool,
-    /// `--mtp-tree-topology MODE`: preset tree topology (`adaptive|deep-asym|fork2|bal2|wide3|bush|fork5|chain`;
-    /// default `adaptive`; requires `--mtp-tree`).
-    pub mtp_tree_topology: Option<MtpTreeTopology>,
-    /// `--mtp-tree-branch-threshold FLOAT`: root top-1 confidence threshold in `(0, 1]` below
-    /// which `adaptive` switches from linear chain to a branching tree at short context
-    /// (default `0.80`; requires `--mtp-tree`).
-    pub mtp_tree_branch_threshold: Option<f32>,
-    /// `--mtp-tree-single-graph` (Wave v16): draft `Fork5` via a single fused Layer-48
-    /// chain graph (`draft_count = 3`) + host root-sibling draw (requires `--mtp-tree`; default off).
-    pub mtp_tree_single_graph: bool,
-    /// `--mtp-tree-deep-sampled` (Wave v16): allow adaptive `Fork5` tree drafting on sampled
-    /// solo requests at deep context (`>= 32k`, requires `--mtp-tree`; default off).
-    pub mtp_tree_deep_sampled: bool,
-    pub mtp_tree_proposal_presence: bool,
-    /// `--fast-ple-stage` (Unit P26v2): opt-in parallel PLE+embedding staging pool
-    /// with 2-thread async speculative prefetching and parallel prefill `madvise`
-    /// on rank 0 (default off).
     pub fast_ple_stage: bool,
     qwen_hc_cuda_max_m_cli: bool,
-    pp_peer_cli: bool,
-    pp_split_cli: bool,
-    parallel_rank_load_cli: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
 }
@@ -207,10 +88,6 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             package: None,
-            rank0_package: None,
-            rank1_package: None,
-            mtp_package: None,
-            mtp: 0,
             dflash2_package: None,
             dflash2_checkpoint_dir: None,
             dflash2_kernels: None,
@@ -218,23 +95,11 @@ impl Default for EngineConfig {
             dflash2_w8a16: false,
             dflash2_host_embed: false,
             dflash2_qsa_min_ctx: None,
-            mtp_c1_drafts: None,
-            mtp_c1_adaptive_ema: false,
-            mtp_c1_deep_drafts: None,
-            mtp_c1_deep_context: None,
-            mtp_batch_drafts: None,
             draft_vocab_file: None,
             draft_vocab_size: None,
-            pp_peer: PpPeerRequest::Auto,
-            pp_split: DEFAULT_PP_SPLIT,
             phase_timing: false,
             prefill_chunk: 5,
-            pp_overlap_prefill: false,
-            pp_peer_double_buffer: false,
-            pp_prefill_async_dma: false,
-            pp_prefill_lossless_pack: false,
             kernels: None,
-            parallel_rank_load: false,
             fast_startup_parallel: false,
             device0: 0,
             device1: 1,
@@ -246,7 +111,6 @@ impl Default for EngineConfig {
             options: ExecutorOptions::default(),
             check_topk: false,
             lookup_shadow: false,
-            draft_sampling: false,
             group_prefix_cache: false,
             prefix_cache_fine_cut: false,
             fast_tokenizer_ipc: false,
@@ -254,23 +118,8 @@ impl Default for EngineConfig {
             fast_native_detokenizer: false,
             tool_call_header_newline: false,
             thinking_budget: None,
-            overlap_mixed_turns: false,
-            rebalance_groups: false,
-            adaptive_mtp: false,
-            adaptive_mtp_threshold: None,
-            adaptive_mtp_min_drafts: None,
-            adaptive_mtp_min_batch: None,
-            mtp_tree: false,
-            mtp_tree_topology: None,
-            mtp_tree_branch_threshold: None,
-            mtp_tree_single_graph: false,
-            mtp_tree_deep_sampled: false,
-            mtp_tree_proposal_presence: false,
             fast_ple_stage: false,
             qwen_hc_cuda_max_m_cli: false,
-            pp_peer_cli: false,
-            pp_split_cli: false,
-            parallel_rank_load_cli: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
         }
@@ -431,19 +280,6 @@ impl EngineConfig {
             "--cuda-graph" => self.options.cuda_graph = true,
             "--kernel-timing" => self.options.kernel_timing = true,
             "--phase-timing" => self.phase_timing = true,
-            "--pp-overlap-prefill" => self.pp_overlap_prefill = true,
-            "--pp-peer-double-buffer" => {
-                self.pp_peer_double_buffer = true;
-                self.options.pp_peer_double_buffer = true;
-            }
-            "--pp-prefill-async-dma" => {
-                self.pp_prefill_async_dma = true;
-                self.options.pp_prefill_async_dma = true;
-            }
-            "--pp-prefill-lossless-pack" => {
-                self.pp_prefill_lossless_pack = true;
-                self.options.pp_prefill_lossless_pack = true;
-            }
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
             "--qsa-prep-overlap-prefill" => self.options.qsa_prep_overlap_prefill = true,
@@ -455,7 +291,6 @@ impl EngineConfig {
             "--fast-native-detokenizer" => self.fast_native_detokenizer = true,
             "--fast-startup-parallel" => {
                 self.fast_startup_parallel = true;
-                self.parallel_rank_load = true;
                 self.options.fast_startup_single_pass = true;
             }
             "--fast-startup-single-pass" => self.options.fast_startup_single_pass = true,
@@ -512,12 +347,6 @@ impl EngineConfig {
             "--fast-argmax-cuda" => self.options.fast_argmax_cuda = true,
             "--fast-presence-topk20" => self.options.fast_presence_topk20 = true,
             "--fast-batch-topk" => self.options.fast_batch_topk = true,
-            "--mtp-fc-w8a16" => self.options.mtp_fc_w8a16 = true,
-            "--mtp-fc-overlap" => self.options.mtp_fc_overlap = true,
-            "--mtp-single-graph" => self.options.mtp_single_graph = true,
-            "--mtp-batch-fast" => self.options.mtp_batch_fast = true,
-            "--mtp-reuse-qsa-selection" => self.options.mtp_reuse_qsa_selection = true,
-            "--mtp-prefill-cache-only" => self.options.mtp_prefill_cache_only = true,
             "--cublaslt-autotune-startup" => self.options.cublaslt_autotune_startup = true,
             "--qwen-moe-m32-n256" => self.options.qwen_moe_m32_n256 = true,
             "--qwen-moe-fused-swiglu" => self.options.qwen_moe_fused_swiglu = true,
@@ -547,9 +376,6 @@ impl EngineConfig {
             "--fast-gpu-embed-ple-upload" => self.options.fast_gpu_embed_ple_upload = true,
             "--ple-prefill-cuda" => self.options.ple_prefill_cuda = true,
             "--ple-decode-cuda" => self.options.ple_decode_cuda = true,
-            "--mtp-tree-implicit-short-selection" => {
-                self.options.mtp_tree_implicit_short_selection = true
-            }
             "--qsa-merge-one-head-cta" => {
                 return Err(
                     "--qsa-merge-one-head-cta was retired in v18; use --qsa-decode-cuda".to_owned(),
@@ -574,35 +400,14 @@ impl EngineConfig {
             "--int8-projections-replace" => self.options.int8_projections_replace = true,
             "--dflash2-w8a16" => self.dflash2_w8a16 = true,
             "--dflash2-host-embed" => self.dflash2_host_embed = true,
-            "--adaptive-mtp" => self.adaptive_mtp = true,
-            "--mtp-c1-adaptive-ema" => self.mtp_c1_adaptive_ema = true,
-            "--mtp-tree" => self.mtp_tree = true,
-            "--mtp-tree-single-graph" => self.mtp_tree_single_graph = true,
-            "--mtp-tree-proposal-presence" => self.mtp_tree_proposal_presence = true,
-            "--mtp-tree-deep-sampled" => self.mtp_tree_deep_sampled = true,
             "--package"
-            | "--rank0-package"
-            | "--rank1-package"
-            | "--mtp-package"
             | "--dflash2-package"
             | "--dflash2-checkpoint-dir"
             | "--dflash2-kernels"
             | "--dflash2-draft-steps"
             | "--dflash2-qsa-min-ctx"
-            | "--pp-peer"
-            | "--pp-split"
             | "--prefill-dequant-cache-mib"
             | "--prefill-chunk"
-            | "--mtp"
-            | "--mtp-c1-drafts"
-            | "--mtp-c1-deep-drafts"
-            | "--mtp-c1-deep-context"
-            | "--mtp-batch-drafts"
-            | "--adaptive-mtp-threshold"
-            | "--adaptive-mtp-min-drafts"
-            | "--adaptive-mtp-min-batch"
-            | "--mtp-tree-topology"
-            | "--mtp-tree-branch-threshold"
             | "--batch-topk-splits"
             | "--draft-head"
             | "--draft-vocab"
@@ -671,9 +476,6 @@ impl EngineConfig {
     fn apply_value(&mut self, argument: &str, value: String) -> Result<(), String> {
         match argument {
             "--package" => self.package = Some(PathBuf::from(value)),
-            "--rank0-package" => self.rank0_package = Some(PathBuf::from(value)),
-            "--rank1-package" => self.rank1_package = Some(PathBuf::from(value)),
-            "--mtp-package" => self.mtp_package = Some(PathBuf::from(value)),
             "--dflash2-package" => self.dflash2_package = Some(PathBuf::from(value)),
             "--dflash2-checkpoint-dir" => self.dflash2_checkpoint_dir = Some(PathBuf::from(value)),
             "--dflash2-kernels" => self.dflash2_kernels = Some(PathBuf::from(value)),
@@ -695,23 +497,6 @@ impl EngineConfig {
                         .map_err(|_| "--dflash2-qsa-min-ctx must be a non-negative integer".to_owned())?,
                 )
             }
-            "--pp-peer" => {
-                self.pp_peer_cli = true;
-                self.pp_peer = match value.as_str() {
-                    "auto" => PpPeerRequest::Auto,
-                    "on" => PpPeerRequest::On,
-                    "off" => PpPeerRequest::Off,
-                    _ => return Err("--pp-peer must be auto, on or off".to_owned()),
-                }
-            }
-            "--pp-split" => {
-                self.pp_split_cli = true;
-                let split = value
-                    .parse::<u32>()
-                    .map_err(|_| "--pp-split must be an integer".to_owned())?;
-                pp_layer_ranges(split).map_err(|error| error.to_string())?;
-                self.pp_split = split;
-            }
             "--prefill-dequant-cache-mib" => {
                 self.options.prefill_dequant_cache_mib = value
                     .parse()
@@ -724,104 +509,6 @@ impl EngineConfig {
                     .ok()
                     .filter(|count| (1..=max_prefill).contains(count))
                     .ok_or_else(|| format!("--prefill-chunk must be in 1..={max_prefill}"))?
-            }
-            "--mtp" => {
-                self.mtp = value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|count| (1..=MAX_EXTENDED_DRAFTS).contains(count))
-                    .ok_or_else(|| format!("--mtp must be in 1..={MAX_EXTENDED_DRAFTS}"))?
-            }
-            "--mtp-c1-drafts" => {
-                self.mtp_c1_drafts = Some(
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|count| (1..=MAX_EXTENDED_DRAFTS).contains(count))
-                        .ok_or_else(|| {
-                            format!("--mtp-c1-drafts must be in 1..={MAX_EXTENDED_DRAFTS}")
-                        })?,
-                )
-            }
-            "--mtp-c1-deep-drafts" => {
-                self.mtp_c1_deep_drafts = Some(
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|count| (1..=MAX_EXTENDED_DRAFTS).contains(count))
-                        .ok_or_else(|| {
-                            format!("--mtp-c1-deep-drafts must be in 1..={MAX_EXTENDED_DRAFTS}")
-                        })?,
-                )
-            }
-            "--mtp-c1-deep-context" => {
-                self.mtp_c1_deep_context = Some(
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|pos| *pos >= 1)
-                        .ok_or_else(|| "--mtp-c1-deep-context must be 1 or more".to_owned())?,
-                )
-            }
-            "--mtp-batch-drafts" => {
-                self.mtp_batch_drafts = Some(
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|count| (1..=MAX_EXTENDED_DRAFTS).contains(count))
-                        .ok_or_else(|| {
-                            format!("--mtp-batch-drafts must be in 1..={MAX_EXTENDED_DRAFTS}")
-                        })?,
-                )
-            }
-            "--adaptive-mtp-threshold" => {
-                self.adaptive_mtp_threshold = Some(
-                    value
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0)
-                        .ok_or_else(|| {
-                            "--adaptive-mtp-threshold must be strictly between 0 and 1".to_owned()
-                        })?,
-                )
-            }
-            "--adaptive-mtp-min-drafts" => {
-                self.adaptive_mtp_min_drafts = Some(
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|k| (1..=MAX_EXTENDED_DRAFTS).contains(k))
-                        .ok_or_else(|| {
-                            format!(
-                                "--adaptive-mtp-min-drafts must be in 1..={MAX_EXTENDED_DRAFTS}"
-                            )
-                        })?,
-                )
-            }
-            "--adaptive-mtp-min-batch" => {
-                self.adaptive_mtp_min_batch = Some(
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|n| (1..=MAX_REQUESTS).contains(n))
-                        .ok_or_else(|| {
-                            format!("--adaptive-mtp-min-batch must be in 1..={MAX_REQUESTS}")
-                        })?,
-                )
-            }
-            "--mtp-tree-topology" => {
-                self.mtp_tree_topology = Some(MtpTreeTopology::parse(&value)?);
-            }
-            "--mtp-tree-branch-threshold" => {
-                self.mtp_tree_branch_threshold = Some(
-                    value
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|t| t.is_finite() && *t > 0.0 && *t <= 1.0)
-                        .ok_or_else(|| {
-                            "--mtp-tree-branch-threshold must be finite and in (0, 1]".to_owned()
-                        })?,
-                )
             }
             "--batch-topk-splits" => {
                 self.options.batch_topk_splits_override = Some(
@@ -1007,13 +694,6 @@ impl EngineConfig {
         Ok(())
     }
 
-    /// Marks that `--parallel-rank-load` was passed explicitly on the CLI
-    /// (distinct from `--fast-startup-parallel`, which is valid in single-GPU mode).
-    pub fn mark_parallel_rank_load_cli(&mut self) {
-        self.parallel_rank_load = true;
-        self.parallel_rank_load_cli = true;
-    }
-
     pub fn is_single_gpu(&self) -> bool {
         self.package.is_some()
     }
@@ -1037,44 +717,8 @@ impl EngineConfig {
         ))
     }
 
-    /// Cross-flag checks both binaries share; resolves `--gemm`.
+    /// Cross-flag checks; resolves `--gemm`.
     pub fn finish(&mut self) -> Result<(), String> {
-        if self.package.is_some()
-            && (self.rank0_package.is_some() || self.rank1_package.is_some())
-        {
-            return Err(
-                "--package (single-GPU mode) cannot be combined with --rank0-package or --rank1-package"
-                    .to_owned(),
-            );
-        }
-        if self.package.is_some() {
-            for (flag, enabled) in [
-                ("--pp-split", self.pp_split_cli),
-                ("--pp-peer", self.pp_peer_cli),
-                ("--pp-overlap-prefill", self.pp_overlap_prefill),
-                (
-                    "--pp-peer-double-buffer",
-                    self.pp_peer_double_buffer || self.options.pp_peer_double_buffer,
-                ),
-                (
-                    "--pp-prefill-async-dma",
-                    self.pp_prefill_async_dma || self.options.pp_prefill_async_dma,
-                ),
-                (
-                    "--pp-prefill-lossless-pack",
-                    self.pp_prefill_lossless_pack || self.options.pp_prefill_lossless_pack,
-                ),
-                ("--overlap-mixed-turns", self.overlap_mixed_turns),
-                ("--rebalance-groups", self.rebalance_groups),
-                ("--parallel-rank-load", self.parallel_rank_load_cli),
-            ] {
-                if enabled {
-                    return Err(format!(
-                        "{flag} cannot be used with --package (single-GPU mode)"
-                    ));
-                }
-            }
-        }
         self.options.validate_int4_projections()?;
         let prefill_limit = MAX_LARGE_STEP_TOKENS;
         if !(1..=prefill_limit).contains(&self.prefill_chunk) {
@@ -1084,9 +728,6 @@ impl EngineConfig {
             && slots > MAX_REQUESTS
         {
             return Err(format!("--slots must be in 1..={MAX_REQUESTS}"));
-        }
-        if self.mtp > MAX_EXTENDED_DRAFTS {
-            return Err(format!("--mtp must be in 1..={MAX_EXTENDED_DRAFTS}"));
         }
         if let Some(steps) = self.dflash2_draft_steps
             && !(1..=DFLASH2_STEPS).contains(&steps)
@@ -1105,76 +746,10 @@ impl EngineConfig {
             if self.dflash2_draft_steps.is_some() {
                 return Err("--dflash2-draft-steps requires --dflash2-package".to_owned());
             }
-        } else {
-            if self.mtp_package.is_some() || self.mtp > 0 {
-                return Err(
-                    "--dflash2-package is mutually exclusive with --mtp / --mtp-package".to_owned(),
-                );
-            }
-            if self.package.is_none() {
-                return Err(
-                    "--dflash2-package requires --package (single-GPU mode)".to_owned(),
-                );
-            }
-        }
-        if let Some(min_drafts) = self.adaptive_mtp_min_drafts
-            && min_drafts > MAX_EXTENDED_DRAFTS
-        {
-            return Err(format!(
-                "--adaptive-mtp-min-drafts must be in 1..={MAX_EXTENDED_DRAFTS}"
-            ));
-        }
-        if let Some(c1) = self.mtp_c1_drafts {
-            if self.mtp == 0 {
-                return Err("--mtp-c1-drafts requires --mtp".to_owned());
-            }
-            if !(1..=MAX_EXTENDED_DRAFTS).contains(&c1) {
-                return Err(format!(
-                    "--mtp-c1-drafts must be in 1..={MAX_EXTENDED_DRAFTS}"
-                ));
-            }
-        }
-        if self.mtp_c1_adaptive_ema {
-            if self.mtp_c1_drafts.is_none_or(|c1| c1 < 6) {
-                return Err("--mtp-c1-adaptive-ema requires --mtp-c1-drafts 6 or more".to_owned());
-            }
-        }
-        if self.mtp_c1_deep_context.is_some() && self.mtp_c1_deep_drafts.is_none() {
-            return Err("--mtp-c1-deep-context requires --mtp-c1-deep-drafts".to_owned());
-        }
-        if let Some(pos) = self.mtp_c1_deep_context
-            && pos == 0
-        {
-            return Err("--mtp-c1-deep-context must be 1 or more".to_owned());
-        }
-        if let Some(deep) = self.mtp_c1_deep_drafts {
-            if self.mtp == 0 {
-                return Err("--mtp-c1-deep-drafts requires --mtp".to_owned());
-            }
-            let Some(c1) = self.mtp_c1_drafts else {
-                return Err("--mtp-c1-deep-drafts requires --mtp-c1-drafts".to_owned());
-            };
-            if deep == 0 || deep > c1 {
-                return Err(format!(
-                    "--mtp-c1-deep-drafts must be in 1..={c1}, got {deep}"
-                ));
-            }
-            if self.mtp_c1_adaptive_ema {
-                return Err(
-                    "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
-                );
-            }
-        }
-        if let Some(batch_d) = self.mtp_batch_drafts {
-            if self.mtp == 0 {
-                return Err("--mtp-batch-drafts requires --mtp".to_owned());
-            }
-            if batch_d == 0 || batch_d > self.mtp {
-                return Err(format!(
-                    "--mtp-batch-drafts must be in 1..={}, got {batch_d}",
-                    self.mtp
-                ));
-            }
+        } else if self.package.is_none() {
+            return Err(
+                "--dflash2-package requires --package (single-GPU mode)".to_owned(),
+            );
         }
 
         self.options.gemm = match self.gemm.as_str() {
@@ -1284,11 +859,6 @@ impl EngineConfig {
                 return Err("--qwen-moe-m32-grid3 requires --marlin-moe-fast".to_owned());
             }
         }
-        if self.options.mtp_prefill_cache_only {
-            if self.mtp == 0 {
-                return Err("--mtp-prefill-cache-only requires --mtp".to_owned());
-            }
-        }
         if self.options.qwen_moe_m8_dp {
             if !self.options.marlin_moe_fast {
                 return Err("--qwen-moe-m8-dp requires --marlin-moe-fast".to_owned());
@@ -1378,14 +948,6 @@ impl EngineConfig {
         }
         if self.options.ple_prefill_cuda && !self.options.moe_zero_copy_overlap {
             return Err("--ple-prefill-cuda requires --moe-zero-copy-overlap".to_owned());
-        }
-        if self.options.mtp_tree_implicit_short_selection
-            && (!(self.mtp_tree || self.options.mtp_tree.enabled) || !self.options.qsa_cuda_select)
-        {
-            return Err(
-                "--mtp-tree-implicit-short-selection requires --mtp-tree and --qsa-cuda-select"
-                    .to_owned(),
-            );
         }
         if self.options.qsa_merge_one_head_cta
             && !(self.options.qsa_decode_cuda || self.options.qsa_prefill_fast)
@@ -1766,102 +1328,6 @@ impl EngineConfig {
         {
             return Err("--gdn-chunk-cuda-kernels requires --gdn-kernels cuda-chunk".to_owned());
         }
-        if self.mtp > 0 && self.mtp_package.is_none() {
-            return Err(
-                "--mtp needs --mtp-package (tools/export_package.py --mtp-package)".to_owned(),
-            );
-        }
-        if self.mtp == 0 && self.mtp_package.is_some() {
-            return Err("--mtp-package without --mtp would never run".to_owned());
-        }
-        if !self.adaptive_mtp && self.adaptive_mtp_threshold.is_some() {
-            return Err("--adaptive-mtp-threshold requires --adaptive-mtp".to_owned());
-        }
-        if !self.adaptive_mtp && self.adaptive_mtp_min_drafts.is_some() {
-            return Err("--adaptive-mtp-min-drafts requires --adaptive-mtp".to_owned());
-        }
-        if !self.adaptive_mtp && self.adaptive_mtp_min_batch.is_some() {
-            return Err("--adaptive-mtp-min-batch requires --adaptive-mtp".to_owned());
-        }
-        if !self.mtp_tree && self.mtp_tree_topology.is_some() {
-            return Err("--mtp-tree-topology requires --mtp-tree".to_owned());
-        }
-        if !self.mtp_tree && self.mtp_tree_branch_threshold.is_some() {
-            return Err("--mtp-tree-branch-threshold requires --mtp-tree".to_owned());
-        }
-        if !self.mtp_tree && self.mtp_tree_single_graph {
-            return Err("--mtp-tree-single-graph requires --mtp-tree".to_owned());
-        }
-        if !self.mtp_tree && self.mtp_tree_proposal_presence {
-            return Err("--mtp-tree-proposal-presence requires --mtp-tree".into());
-        }
-        if !self.mtp_tree && self.mtp_tree_deep_sampled {
-            return Err("--mtp-tree-deep-sampled requires --mtp-tree".to_owned());
-        }
-        if self.mtp_tree {
-            if self.mtp == 0 {
-                return Err("--mtp-tree requires --mtp".to_owned());
-            }
-            if !self.options.gdn_decode_fast {
-                return Err("--mtp-tree requires --gdn-decode-fast".to_owned());
-            }
-            if !self.options.qsa_cuda_select {
-                return Err("--mtp-tree requires --qsa-cuda-select".to_owned());
-            }
-            let tree_cfg = MtpTreeConfig {
-                enabled: true,
-                topology: self.mtp_tree_topology.unwrap_or_default(),
-                branch_threshold: self
-                    .mtp_tree_branch_threshold
-                    .unwrap_or(DEFAULT_TREE_BRANCH_THRESHOLD),
-                single_graph: self.mtp_tree_single_graph,
-                deep_sampled: self.mtp_tree_deep_sampled,
-                proposal_presence: self.mtp_tree_proposal_presence,
-            };
-            tree_cfg.validate().map_err(|e| e.to_string())?;
-            self.options.mtp_tree = tree_cfg;
-        }
-        if let Some(min_batch) = self.adaptive_mtp_min_batch
-            && !(1..=MAX_REQUESTS).contains(&min_batch)
-        {
-            return Err(format!(
-                "--adaptive-mtp-min-batch must be in 1..={MAX_REQUESTS}"
-            ));
-        }
-        let adaptive_min_batch = self
-            .adaptive_mtp_min_batch
-            .unwrap_or(DEFAULT_ADAPTIVE_MTP_MIN_BATCH);
-        // When `min_batch > 1`, adaptive early-exit never runs at `c1` (`batch == 1`),
-        // so `--mtp-c1-drafts` is unconstrained by `--adaptive-mtp` / `--adaptive-mtp-min-drafts`.
-        let min_active_drafts = if self.mtp == 0 {
-            0
-        } else if adaptive_min_batch > 1 {
-            self.mtp.min(self.mtp_batch_drafts.unwrap_or(self.mtp))
-        } else {
-            self.mtp
-                .min(self.mtp_c1_drafts.unwrap_or(self.mtp))
-                .min(self.mtp_c1_deep_drafts.unwrap_or(self.mtp))
-                .min(self.mtp_batch_drafts.unwrap_or(self.mtp))
-        };
-        if self.adaptive_mtp && self.mtp < 2 {
-            return Err("--adaptive-mtp requires --mtp 2 or more".to_owned());
-        }
-        if self.adaptive_mtp && min_active_drafts < 2 {
-            return Err(if self.mtp_batch_drafts.is_some_and(|d| d < 2) {
-                "--adaptive-mtp requires --mtp-batch-drafts 2 or more".to_owned()
-            } else if self.mtp_c1_deep_drafts.is_some_and(|d| d < 2) {
-                "--adaptive-mtp requires --mtp-c1-deep-drafts 2 or more".to_owned()
-            } else {
-                "--adaptive-mtp requires --mtp-c1-drafts 2 or more".to_owned()
-            });
-        }
-        if let Some(min_drafts) = self.adaptive_mtp_min_drafts
-            && min_drafts > min_active_drafts
-        {
-            return Err(format!(
-                "--adaptive-mtp-min-drafts {min_drafts} exceeds --mtp {min_active_drafts}"
-            ));
-        }
         if self.options.moe_align == MoeAlign::Warp
             && self.options.moe_backend == MoeBackend::Triton
         {
@@ -1877,9 +1343,9 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if self.mtp == 0 && self.dflash2_package.is_none() && self.options.draft_head != DraftHead::Bf16 {
+        if self.dflash2_package.is_none() && self.options.draft_head != DraftHead::Bf16 {
             return Err(format!(
-                "--draft-head {} requires --mtp or --dflash2-package",
+                "--draft-head {} requires --dflash2-package",
                 self.options.draft_head.as_str()
             ));
         }
@@ -1901,180 +1367,24 @@ impl EngineConfig {
         if self.options.fast_batch_topk && !self.options.fast_draft_sampling {
             return Err("--fast-batch-topk requires --fast-draft-sampling".to_owned());
         }
-        if self.options.mtp_batch_fast {
-            if self.mtp == 0 {
-                return Err("--mtp-batch-fast requires --mtp".to_owned());
-            }
-            if !self.options.fast_draft_sampling {
-                return Err("--mtp-batch-fast requires --fast-draft-sampling".to_owned());
-            }
-            if !self.options.mtp_single_graph {
-                return Err("--mtp-batch-fast requires --mtp-single-graph".to_owned());
-            }
-        }
-        if self.options.mtp_fc_w8a16 {
-            if self.mtp == 0 {
-                return Err("--mtp-fc-w8a16 requires --mtp".to_owned());
-            }
-            if !matches!(self.options.w8a16_backend, W8a16Backend::Marlin) {
-                return Err("--mtp-fc-w8a16 requires --w8a16-backend marlin".to_owned());
-            }
-        }
-        if self.options.mtp_fc_overlap {
-            if self.mtp == 0 {
-                return Err("--mtp-fc-overlap requires --mtp".to_owned());
-            }
-            if !self.options.mtp_fc_w8a16 {
-                return Err("--mtp-fc-overlap requires --mtp-fc-w8a16".to_owned());
-            }
-            if !self.options.moe_zero_copy_overlap {
-                return Err("--mtp-fc-overlap requires --moe-zero-copy-overlap".to_owned());
-            }
-        }
-        if self.options.mtp_reuse_qsa_selection && !self.options.mtp_single_graph {
-            return Err("--mtp-reuse-qsa-selection requires --mtp-single-graph".to_owned());
-        }
-        if self.options.mtp_single_graph {
-            if self.mtp < 2 {
-                return Err("--mtp-single-graph requires --mtp 2 or more".to_owned());
-            }
-            if !self.options.cuda_graph {
-                return Err("--mtp-single-graph requires --cuda-graph".to_owned());
-            }
-            if !self.options.fast_draft_sampling {
-                return Err("--mtp-single-graph requires --fast-draft-sampling".to_owned());
-            }
-            if self.options.draft_head == DraftHead::Bf16 || self.draft_vocab_file.is_none() {
-                return Err(
-                    "--mtp-single-graph requires --draft-head w8a16 or w4a16 and --draft-vocab"
-                        .to_owned(),
-                );
-            }
-        }
         if self.options.kernel_timing && self.options.cuda_graph {
             return Err(
                 "--kernel-timing needs eager steps; drop --cuda-graph for the timing run"
                     .to_owned(),
             );
         }
-        let pp_peer_double_buffer =
-            self.pp_peer_double_buffer || self.options.pp_peer_double_buffer;
-        if pp_peer_double_buffer {
-            if !self.pp_overlap_prefill {
-                return Err("--pp-peer-double-buffer requires --pp-overlap-prefill".to_owned());
-            }
-            if self.pp_peer == PpPeerRequest::Off {
-                return Err(
-                    "--pp-peer-double-buffer requires --pp-peer auto or on (incompatible with --pp-peer off)"
-                        .to_owned(),
-                );
-            }
-        }
-        self.pp_peer_double_buffer = pp_peer_double_buffer;
-        self.options.pp_peer_double_buffer = pp_peer_double_buffer;
-        let pp_prefill_async_dma = self.pp_prefill_async_dma || self.options.pp_prefill_async_dma;
-        if pp_prefill_async_dma {
-            if !self.pp_overlap_prefill {
-                return Err("--pp-prefill-async-dma requires --pp-overlap-prefill".to_owned());
-            }
-            if !pp_peer_double_buffer {
-                return Err("--pp-prefill-async-dma requires --pp-peer-double-buffer".to_owned());
-            }
-            if self.pp_peer == PpPeerRequest::Off {
-                return Err(
-                    "--pp-prefill-async-dma requires --pp-peer auto or on (incompatible with --pp-peer off)"
-                        .to_owned(),
-                );
-            }
-        }
-        self.pp_prefill_async_dma = pp_prefill_async_dma;
-        self.options.pp_prefill_async_dma = pp_prefill_async_dma;
-        let pp_prefill_lossless_pack =
-            self.pp_prefill_lossless_pack || self.options.pp_prefill_lossless_pack;
-        if pp_prefill_lossless_pack {
-            if !self.options.moe_zero_copy_overlap {
-                return Err(
-                    "--pp-prefill-lossless-pack requires --moe-zero-copy-overlap".to_owned(),
-                );
-            }
-            if self.pp_peer == PpPeerRequest::Off {
-                return Err(
-                    "--pp-prefill-lossless-pack requires --pp-peer auto or on (incompatible with --pp-peer off)"
-                        .to_owned(),
-                );
-            }
-        }
-        self.pp_prefill_lossless_pack = pp_prefill_lossless_pack;
-        self.options.pp_prefill_lossless_pack = pp_prefill_lossless_pack;
         let fast_ple_stage = self.fast_ple_stage || self.options.fast_ple_stage;
         self.fast_ple_stage = fast_ple_stage;
         self.options.fast_ple_stage = fast_ple_stage;
-        // Wave Q27: keep `max_decode_tokens == None` (5 tokens, 0 B extra VRAM) unless
-        // Qwen MTP explicitly asks for > 4 drafts via `--mtp 5..=7` or `--mtp-c1-drafts 5..=7`,
-        // or Qwen4 DFlash2 asks for > 4 draft steps (default 7 -> 8 verify tokens).
         let dflash2_steps = if self.dflash2_enabled() {
             self.dflash2_draft_steps()
         } else {
             0
         };
-        if (self.max_mtp_drafts() > MAX_DRAFTS || dflash2_steps > MAX_DRAFTS || self.mtp_tree)
-            && self.options.max_decode_tokens.is_none()
-        {
-            let target = self
-                .max_mtp_drafts()
-                .max(dflash2_steps)
-                .saturating_add(1)
-                .max(if self.mtp_tree { MAX_TREE_NODES } else { 0 });
-            self.options.max_decode_tokens = Some(target);
-        }
-        // Wave Q27 VRAM optimization: when `--mtp <= 4` and (`--mtp-c1-drafts > 4` or `--mtp-tree`),
-        // only solo (`batch == 1`) requests ever run `> 5` decode tokens, so share
-        // the extra `max_decode_tokens - 5` GDN recurrent rows across slots.
-        if self.mtp > 0
-            && self.mtp <= MAX_DRAFTS
-            && (self.mtp_c1_drafts.is_some_and(|d| d > MAX_DRAFTS) || self.mtp_tree)
-        {
-            self.options.c1_shared_recurrent_k8 = true;
+        if dflash2_steps > MAX_DRAFTS && self.options.max_decode_tokens.is_none() {
+            self.options.max_decode_tokens = Some(dflash2_steps.saturating_add(1));
         }
         Ok(())
-    }
-
-    /// Maximum Qwen MTP draft count across all concurrencies (`max(--mtp, --mtp-c1-drafts)`).
-    pub fn max_mtp_drafts(&self) -> usize {
-        if self.mtp == 0 {
-            0
-        } else {
-            self.mtp.max(self.mtp_c1_drafts.unwrap_or(0))
-        }
-    }
-
-    /// Single-request (`c1`) Qwen MTP draft count (`--mtp-c1-drafts` if set, else `--mtp`).
-    pub fn c1_effective_mtp(&self) -> usize {
-        if self.mtp == 0 {
-            0
-        } else {
-            self.mtp_c1_drafts.unwrap_or(self.mtp)
-        }
-    }
-
-    /// Context position threshold for `--mtp-c1-deep-drafts` (default `32_768`).
-    pub fn effective_mtp_c1_deep_context(&self) -> usize {
-        self.mtp_c1_deep_context
-            .unwrap_or(DEFAULT_MTP_C1_DEEP_CONTEXT)
-    }
-
-    pub fn require_packages(&self) -> Result<(&Path, &Path, &Path), String> {
-        Ok((
-            self.rank0_package
-                .as_deref()
-                .ok_or_else(|| "--rank0-package is required".to_owned())?,
-            self.rank1_package
-                .as_deref()
-                .ok_or_else(|| "--rank1-package is required".to_owned())?,
-            self.kernels
-                .as_deref()
-                .ok_or_else(|| "--kernels is required".to_owned())?,
-        ))
     }
 
     pub fn tokenizer_command(&self) -> Result<TokenizerCommand, String> {
@@ -2102,21 +1412,6 @@ impl EngineConfig {
     /// Request slots every executor is loaded with (`--slots`).
     pub fn slots(&self) -> usize {
         self.options.slots.unwrap_or(MAX_REQUESTS)
-    }
-
-    /// Confidence-adaptive MTP config when `--adaptive-mtp` is enabled, else `None`.
-    pub fn adaptive_mtp_config(&self) -> Option<AdaptiveMtpConfig> {
-        self.adaptive_mtp.then(|| AdaptiveMtpConfig {
-            threshold: self
-                .adaptive_mtp_threshold
-                .unwrap_or(DEFAULT_ADAPTIVE_MTP_THRESHOLD),
-            min_drafts: self
-                .adaptive_mtp_min_drafts
-                .unwrap_or(DEFAULT_ADAPTIVE_MTP_MIN_DRAFTS),
-            min_batch: self
-                .adaptive_mtp_min_batch
-                .unwrap_or(DEFAULT_ADAPTIVE_MTP_MIN_BATCH),
-        })
     }
 }
 
@@ -2258,294 +1553,9 @@ fn require_supported_ampere_sm(context: &Context) -> Result<(), String> {
     Ok(())
 }
 
-/// Gentle worker cap for background CPU pre-validation of `rank1` and `mtp`
-/// inline tensors so Rank 0's PLE verification and H2D upload keep the bulk of
-/// host cores while still finishing both packages well before Rank 0 completes.
-const PREVALIDATE_MAX_WORKERS: usize = 2;
-
-struct Prevalidator<'scope, 'files> {
-    rank1_open_err: Option<std::io::Error>,
-    rank1_rx: Option<mpsc::Receiver<Result<ValidatedPackage<'files>, PackageError>>>,
-    mtp_open_err: Option<std::io::Error>,
-    mtp_rx: Option<mpsc::Receiver<Result<ValidatedPackage<'files>, PackageError>>>,
-    cancel: Arc<AtomicBool>,
-    handle: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
-}
-
-impl<'files> Prevalidator<'_, 'files> {
-    fn take_rank1(&mut self) -> Result<ValidatedPackage<'files>, Box<dyn Error>> {
-        if let Some(error) = self.rank1_open_err.take() {
-            return Err(error.into());
-        }
-        let rx = self
-            .rank1_rx
-            .take()
-            .ok_or("rank-1 package already consumed")?;
-        let validated = rx
-            .recv()
-            .map_err(|_| "rank-1 pre-validation worker exited unexpectedly")?
-            .map_err(ExecutorError::Package)?;
-        Ok(validated)
-    }
-
-    fn take_mtp(&mut self) -> Result<Option<ValidatedPackage<'files>>, Box<dyn Error>> {
-        if let Some(error) = self.mtp_open_err.take() {
-            return Err(error.into());
-        }
-        let Some(rx) = self.mtp_rx.take() else {
-            return Ok(None);
-        };
-        let validated = rx
-            .recv()
-            .map_err(|_| "MTP pre-validation worker exited unexpectedly")?
-            .map_err(ExecutorError::Package)?;
-        Ok(Some(validated))
-    }
-}
-
-impl Drop for Prevalidator<'_, '_> {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn run_with_prevalidated_packages_opt<T, F>(
-    rank1_package: Option<&Path>,
-    mtp_package: Option<&Path>,
-    max_workers: usize,
-    body: F,
-) -> Result<T, Box<dyn Error>>
-where
-    F: FnOnce(&mut Prevalidator<'_, '_>) -> Result<T, Box<dyn Error>>,
-{
-    let (mapped1, rank1_open_err) = match rank1_package {
-        Some(path) => match MappedFile::open(path) {
-            Ok(mapped) => (Some(mapped), None),
-            Err(error) => (None, Some(error)),
-        },
-        None => (None, None),
-    };
-    let (mapped_mtp, mtp_open_err) = match mtp_package {
-        Some(path) => match MappedFile::open(path) {
-            Ok(mapped) => (Some(mapped), None),
-            Err(error) => (None, Some(error)),
-        },
-        None => (None, None),
-    };
-
-    std::thread::scope(|scope| {
-        let rank1_bytes = mapped1.as_ref().map(MappedFile::bytes);
-        let mtp_bytes = mapped_mtp.as_ref().map(MappedFile::bytes);
-        let (rank1_tx, rank1_rx) = if rank1_bytes.is_some() {
-            let (tx, rx) = mpsc::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let (mtp_tx, mtp_rx) = if mtp_bytes.is_some() {
-            let (tx, rx) = mpsc::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_bg = Arc::clone(&cancel);
-        let handle = if rank1_bytes.is_some() || mtp_bytes.is_some() {
-            Some(scope.spawn(move || {
-                if let (Some(bytes), Some(tx)) = (rank1_bytes, rank1_tx) {
-                    if cancel_bg.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let validated = match ExecutionPackage::parse(bytes) {
-                        Ok(pkg) => {
-                            let Some(res) =
-                                pkg.validate_with_max_workers_cancellable(max_workers, &cancel_bg)
-                            else {
-                                return;
-                            };
-                            res
-                        }
-                        Err(err) => Err(err),
-                    };
-                    let _ = tx.send(validated);
-                }
-                if let (Some(bytes), Some(tx)) = (mtp_bytes, mtp_tx) {
-                    if cancel_bg.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let validated = match ExecutionPackage::parse(bytes) {
-                        Ok(pkg) => {
-                            let Some(res) =
-                                pkg.validate_with_max_workers_cancellable(max_workers, &cancel_bg)
-                            else {
-                                return;
-                            };
-                            res
-                        }
-                        Err(err) => Err(err),
-                    };
-                    let _ = tx.send(validated);
-                }
-            }))
-        } else {
-            None
-        };
-        let mut prevalidator = Prevalidator {
-            rank1_open_err,
-            rank1_rx,
-            mtp_open_err,
-            mtp_rx,
-            cancel,
-            handle,
-        };
-        let result = body(&mut prevalidator);
-        prevalidator.cancel.store(true, Ordering::Release);
-        if let Some(handle) = prevalidator.handle.take() {
-            handle
-                .join()
-                .expect("package pre-validation worker panicked");
-        }
-        result
-    })
-}
-
-/// Builds the MTP drafter's [`ExecutorOptions`] from [`EngineConfig`], propagating
-/// `qwen_hc_cuda*`, `max_step_tokens` (sized to `config.prefill_chunk` up to 4096 for
-/// Wave Q9 device-side prefill absorb), and the shared cuBLASLt seed table.
-///
-/// Only the batched drafter path (`batched_drafter == true`, i.e. `sm80-serve`
-/// with `--max-batch >= 2`) enables `mtp_single_graph`; non-batched callers
-/// (`sm80-generate`, `NativeEngine`) use `MtpDrafter::draft_with_hook` and must
-/// not allocate ~321 MiB of unused `MtpSingleGraphState`.
-/// When `mtp_fc_w8a16` is enabled, the drafter forces `MarlinDenseTiles::Wide`
-/// (affecting only the MTP drafter, never Rank 0/1) so large prefill absorb
-/// chunks dispatch wide tiles instead of hundreds of 16-row launches.
-fn mtp_drafter_options(
-    config: &EngineConfig,
-    draft_vocab: Option<Arc<DraftVocab>>,
-    shared_cublaslt_tuning: Option<CublasLtTuning>,
-    batched_drafter: bool,
-) -> ExecutorOptions {
-    let max_step_tokens = config
-        .options
-        .max_step_tokens
-        .or_else(|| (config.prefill_chunk > MAX_STEP_TOKENS).then_some(config.prefill_chunk));
-    let marlin_dense_tiles = if config.options.mtp_fc_w8a16 {
-        MarlinDenseTiles::Wide
-    } else {
-        config.options.marlin_dense_tiles
-    };
-    ExecutorOptions {
-        mtp_head: true,
-        external_lm_head: true,
-        int4_projections: Vec::new(),
-        int4_projections_replace: false,
-        draft_vocab,
-        max_step_tokens,
-        marlin_dense_tiles,
-        cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
-            None
-        } else {
-            config.options.cublaslt_tuning.clone()
-        },
-        cublaslt_seed_tuning: shared_cublaslt_tuning,
-        save_cublaslt_tuning: None,
-        fast_ple_stage: false,
-        fast_gpu_embed_ple_upload: false,
-        gdn_delta_replay: false,
-        gdn_delta_replay_v2: false,
-        gdn_linear_conv_window_commit: false,
-        fast_presence_topk20: false,
-        fast_batch_topk: false,
-        pp_peer_double_buffer: false,
-        pp_prefill_async_dma: config.pp_prefill_async_dma || config.options.pp_prefill_async_dma,
-        pp_prefill_lossless_pack: false,
-        prefill_dequant_cache_mib: 0,
-        prefill_w8a8_int8_tc: false,
-        qwen_hc_cuda: config.options.qwen_hc_cuda,
-        qwen_hc_cuda_kernels: config.options.qwen_hc_cuda_kernels.clone(),
-        qwen_hc_cuda_max_m: config.options.qwen_hc_cuda_max_m,
-        qwen_hc_up_repacked: config.options.qwen_hc_up_repacked,
-        qwen_hc_cuda_v5: config.options.qwen_hc_cuda_v5,
-        qwen_hc_down_n24_sk5: config.options.qwen_hc_down_n24_sk5,
-        qwen_hc_down_epilogue_cuda: config.options.qwen_hc_down_epilogue_cuda,
-        qwen_moe_silu_reduce_v2: config.options.qwen_moe_silu_reduce_v2,
-        ple_decode_cuda: config.options.ple_decode_cuda,
-        qwen_hc_combine_160: config.options.qwen_hc_combine_160,
-        qwen_hc_gated_mix_cuda: config.options.qwen_hc_gated_mix_cuda,
-        qwen_fused_mlp_tc: config.options.qwen_fused_mlp_tc,
-        qwen_fused_shared_down: config.options.qwen_fused_shared_down,
-        qwen_fused_shared_down_n16: config.options.qwen_fused_shared_down_n16,
-        qwen_small_bf16_tc: config.options.qwen_small_bf16_tc,
-        small_gemm_prepack_b: config.options.small_gemm_prepack_b,
-        small_gemm_cuda_kernels: config.options.small_gemm_cuda_kernels.clone(),
-        mtp_fc_w8a16: config.options.mtp_fc_w8a16,
-        mtp_fc_overlap: config.options.mtp_fc_overlap,
-        mtp_single_graph: batched_drafter && config.options.mtp_single_graph,
-        mtp_batch_fast: batched_drafter && config.options.mtp_batch_fast,
-        mtp_reuse_qsa_selection: batched_drafter && config.options.mtp_reuse_qsa_selection,
-        mtp_prefill_cache_only: config.options.mtp_prefill_cache_only,
-        mtp_tree: if batched_drafter {
-            config.options.mtp_tree
-        } else {
-            MtpTreeConfig::default()
-        },
-        mtp_tree_implicit_short_selection: batched_drafter
-            && config.options.mtp_tree_implicit_short_selection,
-        fast_packed_lookahead: config.pp_overlap_prefill && config.options.fast_packed_lookahead,
-        router_cuda_kernels: if config.options.moe_zero_copy_overlap
-            || ((config.prefill_chunk > MAX_STEP_TOKENS
-                || config.options.qwen_moe_block_size.max_block_size() > 8
-                || config.options.qwen_fast_moe_align
-                || config.options.qwen_fast_moe_align_decode)
-                && config.options.moe_backend.uses_marlin())
-            || config.options.pp_prefill_lossless_pack
-            || (config.pp_overlap_prefill && config.options.fast_packed_lookahead)
-        {
-            config.options.router_cuda_kernels.clone()
-        } else {
-            None
-        },
-        ..config.options.clone()
-    }
-}
-
-/// A fully loaded two-rank engine plus its optional MTP drafter.
-pub struct LoadedEngine<'ctx> {
-    pub generator: TwoRankGenerator<'ctx, 'ctx>,
-    pub drafter: Option<MtpDrafter<'ctx>>,
-    pub draft_vocab: Option<Arc<DraftVocab>>,
-    pub draft_head_additional_device_bytes: usize,
-    pub payload_mode: PpPayloadMode,
-    pub peer_access: Option<PeerAccess>,
-}
-
-fn draft_head_additional_device_bytes(
-    model: QwenModelSpec,
-    config: &EngineConfig,
-    draft_vocab: Option<&DraftVocab>,
-) -> usize {
-    if config.mtp == 0 {
-        return 0;
-    }
-    if config.options.draft_head == DraftHead::Bf16 && config.options.replaces_target_head() {
-        return model.vocab_size * model.hidden_size * 2;
-    }
-    config
-        .options
-        .draft_head
-        .device_bytes_for(model, draft_vocab)
-}
-
-/// A fully loaded single-GPU full-model engine plus its optional same-GPU MTP drafter.
+/// A fully loaded single-GPU full-model engine.
 pub struct LoadedSingleRankEngine<'ctx> {
     pub generator: SingleRankGenerator<'ctx>,
-    pub drafter: Option<MtpDrafter<'ctx>>,
-    pub draft_vocab: Option<Arc<DraftVocab>>,
-    pub draft_head_additional_device_bytes: usize,
 }
 
 /// A fully loaded single-GPU `Qwen4-35B-A3B` target plus its co-resident GPU-0
@@ -2647,17 +1657,6 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         layers: Some((0, model.last_layer)),
         save_cublaslt_tuning: None,
         fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
-        pp_peer_double_buffer: false,
-        pp_prefill_async_dma: false,
-        pp_prefill_lossless_pack: false,
-        mtp_fc_w8a16: false,
-        mtp_fc_overlap: false,
-        mtp_single_graph: false,
-        mtp_batch_fast: false,
-        mtp_reuse_qsa_selection: false,
-        mtp_prefill_cache_only: false,
-        mtp_tree: MtpTreeConfig::default(),
-        mtp_tree_implicit_short_selection: false,
         defer_replaced_lm_head_drop: defer_lm_head_drop,
         fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
         fast_packed_lookahead: false,
@@ -2995,25 +1994,24 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
 }
 
 /// Loads one full-model package (`layers 0..=last_layer` + embedding + PLE + final_head)
-/// and optional same-GPU MTP drafter on `device_ordinal` for non-batched single-GPU serving.
+/// on `device_ordinal` for non-batched single-GPU serving.
 pub fn load_single_gpu_engine<'ctx>(
     contexts: &'ctx mut EngineContexts,
     config: &EngineConfig,
     device_ordinal: i32,
     record_margins: bool,
 ) -> Result<LoadedSingleRankEngine<'ctx>, Box<dyn Error>> {
-    load_single_gpu_engine_with(contexts, config, device_ordinal, record_margins, false)
+    load_single_gpu_engine_with(contexts, config, device_ordinal, record_margins)
 }
 
-/// Loads one full-model package and optional same-GPU MTP drafter on `device_ordinal` for
-/// batched single-GPU serving (`--max-batch >= 2` or `--dp 2` with `--package`).
+/// Loads one full-model package on `device_ordinal` for batched single-GPU serving.
 pub fn load_single_gpu_engine_batched<'ctx>(
     contexts: &'ctx mut EngineContexts,
     config: &EngineConfig,
     device_ordinal: i32,
     record_margins: bool,
 ) -> Result<LoadedSingleRankEngine<'ctx>, Box<dyn Error>> {
-    load_single_gpu_engine_with(contexts, config, device_ordinal, record_margins, true)
+    load_single_gpu_engine_with(contexts, config, device_ordinal, record_margins)
 }
 
 fn load_single_gpu_engine_with<'ctx>(
@@ -3021,7 +2019,6 @@ fn load_single_gpu_engine_with<'ctx>(
     config: &EngineConfig,
     device_ordinal: i32,
     record_margins: bool,
-    batched_drafter: bool,
 ) -> Result<LoadedSingleRankEngine<'ctx>, Box<dyn Error>> {
     let (package_path, kernels) = config
         .require_single_gpu_package()
@@ -3029,55 +2026,17 @@ fn load_single_gpu_engine_with<'ctx>(
     let mapped = MappedFile::open(package_path)?;
     let pkg = ExecutionPackage::parse(mapped.bytes())?;
     let model = QwenModelSpec::from_manifest(pkg.manifest())?;
-    let draft_vocab = match &config.draft_vocab_file {
-        Some(path) => {
-            let vocab = load_draft_vocab(path, config.draft_vocab_size)?;
-            eprintln!(
-                "draft vocabulary: {} ids from {}, {} filled to {} rows ({} device bytes)",
-                vocab.file_len(),
-                path.display(),
-                vocab.len() - vocab.file_len(),
-                vocab.len(),
-                config
-                    .options
-                    .draft_head
-                    .device_bytes_for(model, Some(&vocab))
-            );
-            Some(Arc::new(vocab))
-        }
-        None => None,
-    };
-    let draft_head_additional_device_bytes =
-        draft_head_additional_device_bytes(model, config, draft_vocab.as_deref());
     let fast_startup_parallel = config.fast_startup_parallel;
     let host_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
-    let defer_lm_head_drop = config.mtp > 0 && config.options.replaces_target_head();
     let base_options = ExecutorOptions {
         pipeline_payload: false,
         final_head: true,
-        head_multi: config.mtp > 0,
+        head_multi: false,
         head_margins: record_margins,
         head_topk_check: config.check_topk,
         layers: Some((0, model.last_layer)),
         save_cublaslt_tuning: None,
         fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
-        pp_peer_double_buffer: false,
-        pp_prefill_async_dma: false,
-        pp_prefill_lossless_pack: false,
-        mtp_fc_w8a16: false,
-        mtp_fc_overlap: false,
-        mtp_single_graph: false,
-        mtp_batch_fast: false,
-        mtp_reuse_qsa_selection: false,
-        mtp_prefill_cache_only: false,
-        mtp_tree: if batched_drafter {
-            config.options.mtp_tree
-        } else {
-            MtpTreeConfig::default()
-        },
-        mtp_tree_implicit_short_selection: batched_drafter
-            && config.options.mtp_tree_implicit_short_selection,
-        defer_replaced_lm_head_drop: defer_lm_head_drop,
         fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
         fast_packed_lookahead: false,
         router_cuda_kernels: if config.options.moe_zero_copy_overlap
@@ -3098,236 +2057,60 @@ fn load_single_gpu_engine_with<'ctx>(
     let context = contexts.rank0.insert(Context::new(device_ordinal)?);
     require_supported_ampere_sm(context)?;
     let cubins = crate::executor::StartupCubins::default();
-    let (executor, drafter, shared_cublaslt_tuning) = cubins.during(
-        || -> Result<
-            (
-                Layer0Executor<'ctx>,
-                Option<MtpDrafter<'ctx>>,
-                Option<CublasLtTuning>,
-            ),
-            Box<dyn Error>,
-        > {
-            run_with_prevalidated_packages_opt(
-                None,
-                config.mtp_package.as_deref(),
-                PREVALIDATE_MAX_WORKERS,
-                |prevalidator| {
-                    let mut executor = if fast_startup_parallel {
-                        let (options, deferred_ple, _) =
-                            open_host_tensors_deferred_ple_shared_cache(
-                                pkg.manifest(),
-                                &base_options,
-                                Some(Arc::clone(&host_cache)),
-                            )?;
-                        if let Some(deferred) = deferred_ple {
-                            let (load_res, ple_res) = std::thread::scope(|scope| {
-                                let ple_handle = scope.spawn(move || deferred.verify(4));
-                                let load_res = Layer0Executor::load_with_options(
-                                    context, pkg, kernels, &options,
-                                );
-                                let ple_res = ple_handle.join().unwrap_or_else(|_| {
-                                    Err(crate::host_tensors::HostTensorError::Package(
-                                        PackageError::HashMismatch(
-                                            "PLE shard verification worker panicked".to_owned(),
-                                        ),
-                                    ))
-                                });
-                                (load_res, ple_res)
-                            });
-                            let (executor, _) = load_res?;
-                            if let Err(err) = ple_res {
-                                drop(executor);
-                                return Err(ExecutorError::Ple(err.to_string()).into());
-                            }
-                            executor
-                        } else {
-                            let (executor, _) = Layer0Executor::load_with_options(
-                                context, pkg, kernels, &options,
-                            )?;
-                            executor
-                        }
-                    } else {
-                        let (options, _) = {
-                            let mut guard = host_cache
-                                .lock()
-                                .expect("verified host cache mutex poisoned");
-                            open_host_tensors_from_manifest_cached(
-                                pkg.manifest(),
-                                &base_options,
-                                &mut guard,
-                            )?
-                        };
-                        let (executor, _) =
-                            Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
-                        executor
-                    };
-                    if !executor.has_embedding() {
-                        return Err("single-GPU package has no embed_tokens.weight".into());
-                    }
-                    eprintln!(
-                        "loaded single-GPU {} (layers 0-{}) on device {}",
-                        model.name, model.last_layer, device_ordinal
-                    );
-                    let mut shared_cublaslt_tuning = executor
-                        .export_cublaslt_tuning()
-                        .filter(|table| !table.entries.is_empty());
-                    let shared_lm_head =
-                        if config.mtp > 0 && config.options.draft_head != DraftHead::W8a16 {
-                            Some(
-                                executor
-                                    .shared_lm_head()
-                                    .ok_or("single-GPU executor has no lm_head to share with the drafter")?,
-                            )
-                        } else {
-                            None
-                        };
-                    let pre_quantized_lm_head =
-                        if defer_lm_head_drop && config.options.draft_head == DraftHead::W8a16 {
-                            let head = match &draft_vocab {
-                                Some(vocab) => executor.quantized_lm_head_pruned(vocab)?,
-                                None => executor.quantized_lm_head()?,
-                            };
-                            Some(head)
-                        } else {
-                            None
-                        };
-                    if defer_lm_head_drop && config.options.draft_head != DraftHead::W4a16 {
-                        executor.drop_replaced_bf16_lm_head();
-                    }
-                    let drafter = match prevalidator.take_mtp()? {
-                        Some(validated_mtp) => {
-                            let options = mtp_drafter_options(
-                                config,
-                                draft_vocab.clone(),
-                                shared_cublaslt_tuning.clone(),
-                                batched_drafter,
-                            );
-                            let (options, _) = if fast_startup_parallel {
-                                open_host_tensors_from_manifest_shared_cache(
-                                    validated_mtp.manifest(),
-                                    &options,
-                                    &host_cache,
-                                )?
-                            } else {
-                                let mut guard = host_cache
-                                    .lock()
-                                    .expect("verified host cache mutex poisoned");
-                                open_host_tensors_from_manifest_cached(
-                                    validated_mtp.manifest(),
-                                    &options,
-                                    &mut guard,
-                                )?
-                            };
-                            let host = options.host_tensors.clone().ok_or(
-                                "the MTP package needs its host tensors (--checkpoint-dir)",
-                            )?;
-                            let shared_qsa_step = if options.qwen_slim_scratch {
-                                executor.shared_qsa_step_scratch().filter(|shared| {
-                                    options
-                                        .effective_max_step_tokens()
-                                        .is_ok_and(|flat| shared.max_flat_rows() == flat)
-                                        && shared.max_context()
-                                            == options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT)
-                                })
-                            } else {
-                                None
-                            };
-                            let shared_qsa_bytes = shared_qsa_step.as_ref().map(|s| s.byte_len());
-                            let shared_marlin_dequant = if options.marlin_dense_dequant_cublas
-                                || options.prefill_w8a8_int8_tc
-                            {
-                                executor.shared_marlin_dense_dequant_scratch()
-                            } else {
-                                None
-                            };
-                            let (mut mtp_exec, _) =
-                                Layer0Executor::load_validated_with_shared_scratch(
-                                    context,
-                                    validated_mtp,
-                                    kernels,
-                                    &options,
-                                    shared_qsa_step,
-                                    shared_marlin_dequant,
-                                    executor.prefill_dequant_cache_bytes(),
-                                )?;
-                            if let Some(table) = mtp_exec.export_cublaslt_tuning()
-                                && !table.entries.is_empty()
-                            {
-                                shared_cublaslt_tuning
-                                    .get_or_insert_with(CublasLtTuning::default)
-                                    .merge(table);
-                            }
-                            match config.options.draft_head {
-                                DraftHead::Bf16 => mtp_exec.install_shared_lm_head(
-                                    shared_lm_head.ok_or(
-                                        "single-GPU executor has no lm_head to share with the drafter",
-                                    )?,
-                                )?,
-                                DraftHead::W4a16 => {
-                                    mtp_exec.install_w4_lm_head(
-                                        shared_lm_head.ok_or("missing BF16 draft donor")?,
-                                    )?;
-                                    if defer_lm_head_drop {
-                                        executor.drop_replaced_bf16_lm_head();
-                                    }
-                                }
-                                DraftHead::W8a16 => {
-                                    let head = match pre_quantized_lm_head {
-                                        Some(head) => head,
-                                        None => match &draft_vocab {
-                                            Some(vocab) => {
-                                                executor.quantized_lm_head_pruned(vocab)?
-                                            }
-                                            None => executor.quantized_lm_head()?,
-                                        },
-                                    };
-                                    mtp_exec.install_quantized_lm_head(head)?;
-                                }
-                            }
-                            eprintln!(
-                                "loaded single-GPU MTP drafter (layer {}) on device {} with {} lm_head{}{}",
-                                model.mtp_layer,
-                                device_ordinal,
-                                config.options.draft_head.as_str(),
-                                draft_vocab.as_ref().map_or_else(String::new, |vocab| {
-                                    format!(
-                                        " pruned to {} ids ({} rows)",
-                                        vocab.file_len(),
-                                        vocab.len()
-                                    )
-                                }),
-                                shared_qsa_bytes.map_or_else(String::new, |bytes| {
-                                    format!(
-                                        " (shared QSA step scratch: {:.3} GiB saved)",
-                                        bytes as f64 / (1u64 << 30) as f64
-                                    )
-                                })
-                            );
-                            let mut drafter = MtpDrafter::new(mtp_exec, host)?;
-                            if let Some(adaptive) = config.adaptive_mtp_config() {
-                                drafter.set_adaptive_mtp(Some(adaptive))?;
-                                eprintln!(
-                                    "adaptive MTP: on (threshold {:.3}, min drafts {}, min batch {}, max drafts {})",
-                                    adaptive.threshold,
-                                    adaptive.min_drafts,
-                                    adaptive.min_batch,
-                                    config.max_mtp_drafts()
-                                );
-                            }
-                            Some(drafter)
-                        }
-                        None => None,
-                    };
-                    Ok((executor, drafter, shared_cublaslt_tuning))
-                },
-            )
-        },
-    )?;
-    if let Some(save_path) = config.options.save_cublaslt_tuning.as_deref() {
-        let mut merged = executor.export_cublaslt_tuning().unwrap_or_default();
-        if let Some(peers) = shared_cublaslt_tuning {
-            merged.merge(peers);
+    let executor = cubins.during(|| -> Result<Layer0Executor<'ctx>, Box<dyn Error>> {
+        let executor = if fast_startup_parallel {
+            let (options, deferred_ple, _) = open_host_tensors_deferred_ple_shared_cache(
+                pkg.manifest(),
+                &base_options,
+                Some(Arc::clone(&host_cache)),
+            )?;
+            if let Some(deferred) = deferred_ple {
+                let (load_res, ple_res) = std::thread::scope(|scope| {
+                    let ple_handle = scope.spawn(move || deferred.verify(4));
+                    let load_res =
+                        Layer0Executor::load_with_options(context, pkg, kernels, &options);
+                    let ple_res = ple_handle.join().unwrap_or_else(|_| {
+                        Err(crate::host_tensors::HostTensorError::Package(
+                            PackageError::HashMismatch(
+                                "PLE shard verification worker panicked".to_owned(),
+                            ),
+                        ))
+                    });
+                    (load_res, ple_res)
+                });
+                let (executor, _) = load_res?;
+                if let Err(err) = ple_res {
+                    drop(executor);
+                    return Err(ExecutorError::Ple(err.to_string()).into());
+                }
+                executor
+            } else {
+                let (executor, _) =
+                    Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
+                executor
+            }
+        } else {
+            let (options, _) = {
+                let mut guard = host_cache
+                    .lock()
+                    .expect("verified host cache mutex poisoned");
+                open_host_tensors_from_manifest_cached(pkg.manifest(), &base_options, &mut guard)?
+            };
+            let (executor, _) =
+                Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
+            executor
+        };
+        if !executor.has_embedding() {
+            return Err("single-GPU package has no embed_tokens.weight".into());
         }
+        eprintln!(
+            "loaded single-GPU {} (layers 0-{}) on device {}",
+            model.name, model.last_layer, device_ordinal
+        );
+        Ok(executor)
+    })?;
+    if let Some(save_path) = config.options.save_cublaslt_tuning.as_deref() {
+        let merged = executor.export_cublaslt_tuning().unwrap_or_default();
         merged.write_atomic(save_path)?;
         eprintln!(
             "cublaslt tuning saved to {} ({} entries)",
@@ -3336,612 +2119,13 @@ fn load_single_gpu_engine_with<'ctx>(
         );
     }
     let generator = SingleRankGenerator::new(executor)?;
-    Ok(LoadedSingleRankEngine {
-        generator,
-        drafter,
-        draft_vocab,
-        draft_head_additional_device_bytes,
-    })
+    Ok(LoadedSingleRankEngine { generator })
 }
 
 /// The worker drops the borrowed engine before destroying these contexts, including on unwind.
 #[derive(Default)]
 pub struct EngineContexts {
     rank0: Option<Context>,
-    rank1: Option<Context>,
-}
-
-struct EmptyRank0<'ctx>(&'ctx mut Option<Context>);
-
-// SAFETY: constructed only for an empty, exclusively borrowed slot. Its newly created context
-// is inaccessible to the owner until the scoped loader joins.
-unsafe impl Send for EmptyRank0<'_> {}
-
-impl<'ctx> EmptyRank0<'ctx> {
-    fn new(slot: &'ctx mut Option<Context>) -> Self {
-        assert!(slot.is_none());
-        Self(slot)
-    }
-
-    fn init(self, context: Context) -> &'ctx Context {
-        self.0.insert(context)
-    }
-}
-
-struct StartupRank0<'ctx> {
-    context: &'ctx Context,
-    rank: Layer0Executor<'ctx>,
-}
-
-// SAFETY: only the private startup loader constructs this aggregate, from a fresh, unaliased
-// context and its first executor. No CUDA resource escapes that loader, and all its streams
-// and host work are drained before it returns. The scope joins before the caller can use the
-// context slot. Layer0Executor::drop also binds the context on error and unwind.
-unsafe impl Send for StartupRank0<'_> {}
-
-fn load_rank_pair<'ctx, T>(
-    contexts: &'ctx mut EngineContexts,
-    config: &EngineConfig,
-    create_context: fn(i32) -> crate::cuda::Result<Context>,
-    load0: impl FnOnce(&'ctx Context) -> Result<Layer0Executor<'ctx>, Box<dyn Error + Send + Sync>>
-    + Send,
-    load1: impl FnOnce(&'ctx Context, Option<CublasLtTuning>, usize) -> Result<T, Box<dyn Error>>,
-) -> Result<(Layer0Executor<'ctx>, T), Box<dyn Error>> {
-    *contexts = EngineContexts::default();
-    let load_device1 = |seed, used| {
-        let ctx = contexts.rank1.insert(create_context(config.device1)?);
-        require_supported_ampere_sm(ctx)?;
-        load1(ctx, seed, used)
-    };
-    let cubins = crate::executor::StartupCubins::default();
-    cubins.during(|| {
-        if !config.parallel_rank_load
-            || config.device0 == config.device1
-            || config.options.cublaslt_autotune_startup
-        {
-            let ctx = contexts.rank0.insert(create_context(config.device0)?);
-            require_supported_ampere_sm(ctx)?;
-            let rank = load0(ctx).map_err(|error| -> Box<dyn Error> { error })?;
-            let seed = rank
-                .export_cublaslt_tuning()
-                .filter(|table| !table.entries.is_empty());
-            let used = if config.device0 == config.device1 {
-                rank.prefill_dequant_cache_bytes()
-            } else {
-                0
-            };
-            return Ok((rank, load_device1(seed, used)?));
-        }
-        let slot = EmptyRank0::new(&mut contexts.rank0);
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                cubins.during(
-                    || -> Result<StartupRank0<'ctx>, Box<dyn Error + Send + Sync>> {
-                        let ctx = slot.init(create_context(config.device0)?);
-                        require_supported_ampere_sm(ctx)?;
-                        assert!(ctx.exclusively_owned());
-                        let rank = load0(ctx)?;
-                        rank.drain_for_startup_transfer()?;
-                        Ok(StartupRank0 { context: ctx, rank })
-                    },
-                )
-            });
-            // Always receive the rank and bind its context before propagating a peer failure.
-            let other =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_device1(None, 0)));
-            let ready = worker
-                .join()
-                .map_err(|_| "rank-0 startup worker panicked")?
-                .map_err(|error| -> Box<dyn Error> { error })?;
-            ready.context.make_current()?;
-            let other = other.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-            Ok((ready.rank, other))
-        })
-    })
-}
-
-/// Loads both ranks, the drafter and the PP payload path for non-batched
-/// callers (`sm80-generate`, `sm80-serve --max-batch 1`). Never enables
-/// `mtp_single_graph` (which only `BatchedMtpDrafter` uses), avoiding ~321 MiB
-/// of unused `MtpSingleGraphState` allocation.
-pub fn load_engine<'ctx>(
-    contexts: &'ctx mut EngineContexts,
-    config: &EngineConfig,
-    record_margins: bool,
-) -> Result<LoadedEngine<'ctx>, Box<dyn Error>> {
-    load_engine_with(contexts, config, record_margins, false)
-}
-
-/// Loads both ranks, the drafter and the PP payload path for batched serving
-/// (`sm80-serve --max-batch >= 2` -> `native_batched_engine` / `BatchedMtpDrafter`),
-/// allowing `--mtp-single-graph` when requested in `config`.
-pub fn load_engine_batched<'ctx>(
-    contexts: &'ctx mut EngineContexts,
-    config: &EngineConfig,
-    record_margins: bool,
-) -> Result<LoadedEngine<'ctx>, Box<dyn Error>> {
-    load_engine_with(contexts, config, record_margins, true)
-}
-
-fn load_engine_with<'ctx>(
-    contexts: &'ctx mut EngineContexts,
-    config: &EngineConfig,
-    record_margins: bool,
-    batched_drafter: bool,
-) -> Result<LoadedEngine<'ctx>, Box<dyn Error>> {
-    let (rank0_package, rank1_package, kernels) =
-        config.require_packages().map_err(Box::<dyn Error>::from)?;
-    let draft_vocab = match &config.draft_vocab_file {
-        Some(path) => {
-            let vocab = load_draft_vocab(path, config.draft_vocab_size)?;
-            eprintln!(
-                "draft vocabulary: {} ids from {}, {} filled to {} rows ({} device bytes)",
-                vocab.file_len(),
-                path.display(),
-                vocab.len() - vocab.file_len(),
-                vocab.len(),
-                config.options.draft_head.device_bytes(Some(&vocab))
-            );
-            Some(Arc::new(vocab))
-        }
-        None => None,
-    };
-    let draft_head_additional_device_bytes = draft_head_additional_device_bytes(
-        QwenModelSpec::QWEN38_FLASH_NEXT,
-        config,
-        draft_vocab.as_deref(),
-    );
-
-    let fast_startup_parallel = config.fast_startup_parallel;
-    let rank_hash_workers = if fast_startup_parallel
-        && config.parallel_rank_load
-        && config.device0 != config.device1
-        && !config.options.cublaslt_autotune_startup
-    {
-        Some(
-            std::thread::available_parallelism()
-                .map_or(4, usize::from)
-                .div_euclid(2)
-                .max(2),
-        )
-    } else {
-        None
-    };
-    let host_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
-    let (rank0_layers, rank1_layers) = pp_layer_ranges(config.pp_split)?;
-    let options0 = ExecutorOptions {
-        pipeline_payload: true,
-        layers: Some(rank0_layers),
-        save_cublaslt_tuning: None,
-        fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
-        pp_peer_double_buffer: config.pp_peer_double_buffer || config.options.pp_peer_double_buffer,
-        pp_prefill_async_dma: false,
-        pp_prefill_lossless_pack: config.pp_prefill_lossless_pack
-            || config.options.pp_prefill_lossless_pack,
-        fast_batch_topk: false,
-        mtp_fc_w8a16: false,
-        mtp_fc_overlap: false,
-        mtp_single_graph: false,
-        mtp_batch_fast: false,
-        mtp_reuse_qsa_selection: false,
-        mtp_prefill_cache_only: false,
-        mtp_tree: if batched_drafter {
-            config.options.mtp_tree
-        } else {
-            MtpTreeConfig::default()
-        },
-        mtp_tree_implicit_short_selection: batched_drafter
-            && config.options.mtp_tree_implicit_short_selection,
-        fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
-        startup_hash_workers: rank_hash_workers.or(config.options.startup_hash_workers),
-        fast_packed_lookahead: config.pp_overlap_prefill && config.options.fast_packed_lookahead,
-        router_cuda_kernels: if config.options.moe_zero_copy_overlap
-            || ((config.prefill_chunk > MAX_STEP_TOKENS
-                || config.options.qwen_moe_block_size.max_block_size() > 8
-                || config.options.qwen_fast_moe_align
-                || config.options.qwen_fast_moe_align_decode)
-                && config.options.moe_backend.uses_marlin())
-            || config.options.pp_prefill_lossless_pack
-            || (config.pp_overlap_prefill && config.options.fast_packed_lookahead)
-        {
-            config.options.router_cuda_kernels.clone()
-        } else {
-            None
-        },
-        ..config.options.clone()
-    };
-    let prevalidate_rank1 = (!fast_startup_parallel).then_some(rank1_package);
-    let (rank0, (rank1, drafter, shared_cublaslt_tuning)) = run_with_prevalidated_packages_opt(
-        prevalidate_rank1,
-        config.mtp_package.as_deref(),
-        PREVALIDATE_MAX_WORKERS,
-        |prevalidator| {
-            let (eager_mapped0, eager_options0) = if fast_startup_parallel {
-                (None, None)
-            } else {
-                let mapped0 = MappedFile::open(rank0_package)?;
-                // Keep the mapping with its uploader, so its file-backed pages can be
-                // reclaimed as soon as rank 0 finishes (also on the serial path).
-                let mut guard = host_cache
-                    .lock()
-                    .expect("verified host cache mutex poisoned");
-                let (options0, _) = crate::executor::open_host_tensors_cached(
-                    mapped0.bytes(),
-                    &options0,
-                    &mut guard,
-                )?;
-                (Some(mapped0), Some(options0))
-            };
-            let host_cache_rank0 = Arc::clone(&host_cache);
-            let options0_fallback = options0.clone();
-            load_rank_pair(
-                contexts,
-                config,
-                Context::new,
-                move |context0| {
-                    let rank0 = if fast_startup_parallel {
-                        let mapped0 = MappedFile::open(rank0_package)?;
-                        let pkg0 = ExecutionPackage::parse(mapped0.bytes())?;
-                        let (options0, deferred_ple, _) =
-                            open_host_tensors_deferred_ple_shared_cache(
-                                pkg0.manifest(),
-                                &options0_fallback,
-                                Some(host_cache_rank0),
-                            )?;
-                        if let Some(deferred) = deferred_ple {
-                            let (load_res, ple_res) = std::thread::scope(|scope| {
-                                let ple_handle = scope.spawn(move || deferred.verify(4));
-                                let load_res = Layer0Executor::load_with_options(
-                                    context0, pkg0, kernels, &options0,
-                                );
-                                let ple_res = ple_handle.join().unwrap_or_else(|_| {
-                                    Err(crate::host_tensors::HostTensorError::Package(
-                                        PackageError::HashMismatch(
-                                            "PLE shard verification worker panicked".to_owned(),
-                                        ),
-                                    ))
-                                });
-                                (load_res, ple_res)
-                            });
-                            let (rank0, _) = load_res?;
-                            if let Err(err) = ple_res {
-                                drop(rank0);
-                                return Err(ExecutorError::Ple(err.to_string()).into());
-                            }
-                            rank0
-                        } else {
-                            let (rank0, _) = Layer0Executor::load_with_options(
-                                context0, pkg0, kernels, &options0,
-                            )?;
-                            rank0
-                        }
-                    } else {
-                        let mapped0 = eager_mapped0.expect("eager rank0 mapping");
-                        let options0 = eager_options0.expect("eager rank0 options");
-                        let (rank0, _) = Layer0Executor::load_with_options(
-                            context0,
-                            ExecutionPackage::parse(mapped0.bytes())?,
-                            kernels,
-                            &options0,
-                        )?;
-                        rank0
-                    };
-                    if !rank0.has_embedding() {
-                        return Err("rank-0 package has no embed_tokens.weight".into());
-                    }
-                    eprintln!(
-                        "loaded rank 0 (layers {}-{}) on device {}",
-                        rank0_layers.0, rank0_layers.1, config.device0
-                    );
-                    Ok(rank0)
-                },
-                |context1, mut shared_cublaslt_tuning, cache_used| {
-                    let defer_lm_head_drop =
-                        config.mtp > 0 && config.options.replaces_target_head();
-                    let options1 = ExecutorOptions {
-                        final_head: true,
-                        head_multi: config.mtp > 0,
-                        head_margins: record_margins,
-                        head_topk_check: config.check_topk,
-                        layers: Some(rank1_layers),
-                        cublaslt_tuning: if shared_cublaslt_tuning.is_some() {
-                            None
-                        } else {
-                            config.options.cublaslt_tuning.clone()
-                        },
-                        cublaslt_seed_tuning: shared_cublaslt_tuning
-                            .clone()
-                            .or_else(|| config.options.cublaslt_seed_tuning.clone()),
-                        save_cublaslt_tuning: None,
-                        fast_ple_stage: false,
-                        fast_gpu_embed_ple_upload: false,
-                        pp_peer_double_buffer: false,
-                        pp_prefill_async_dma: config.pp_prefill_async_dma
-                            || config.options.pp_prefill_async_dma,
-                        pp_prefill_lossless_pack: config.pp_prefill_lossless_pack
-                            || config.options.pp_prefill_lossless_pack,
-                        mtp_fc_w8a16: false,
-                        mtp_fc_overlap: false,
-                        mtp_single_graph: false,
-                        mtp_batch_fast: false,
-                        mtp_reuse_qsa_selection: false,
-                        mtp_prefill_cache_only: false,
-                        mtp_tree: if batched_drafter {
-                            config.options.mtp_tree
-                        } else {
-                            MtpTreeConfig::default()
-                        },
-                        defer_replaced_lm_head_drop: defer_lm_head_drop,
-                        fast_startup_single_pass: fast_startup_parallel
-                            || config.options.fast_startup_single_pass,
-                        startup_hash_workers: rank_hash_workers
-                            .or(config.options.startup_hash_workers),
-                        fast_packed_lookahead: false,
-                        router_cuda_kernels: if config.options.moe_zero_copy_overlap
-                            || ((config.prefill_chunk > MAX_STEP_TOKENS
-                                || config.options.qwen_moe_block_size.max_block_size() > 8
-                                || config.options.qwen_fast_moe_align
-                                || config.options.qwen_fast_moe_align_decode)
-                                && config.options.moe_backend.uses_marlin())
-                            || config.options.pp_prefill_lossless_pack
-                        {
-                            config.options.router_cuda_kernels.clone()
-                        } else {
-                            None
-                        },
-                        ..config.options.clone()
-                    };
-                    let mut rank1 = if fast_startup_parallel {
-                        let mapped1 = MappedFile::open(rank1_package)?;
-                        let pkg1 = ExecutionPackage::parse(mapped1.bytes())?;
-                        let (options1, _) = open_host_tensors_from_manifest_shared_cache(
-                            pkg1.manifest(),
-                            &options1,
-                            &host_cache,
-                        )?;
-                        let (rank1, _) = Layer0Executor::load_with_shared_scratch(
-                            context1, pkg1, kernels, &options1, None, None, cache_used,
-                        )?;
-                        rank1
-                    } else {
-                        let validated_rank1 = prevalidator.take_rank1()?;
-                        let (options1, _) = {
-                            let mut guard = host_cache
-                                .lock()
-                                .expect("verified host cache mutex poisoned");
-                            open_host_tensors_from_manifest_cached(
-                                validated_rank1.manifest(),
-                                &options1,
-                                &mut guard,
-                            )?
-                        };
-                        let (rank1, _) = Layer0Executor::load_validated_with_shared_scratch(
-                            context1,
-                            validated_rank1,
-                            kernels,
-                            &options1,
-                            None,
-                            None,
-                            cache_used,
-                        )?;
-                        rank1
-                    };
-                    eprintln!(
-                        "loaded rank 1 (layers {}-{}) on device {}",
-                        rank1_layers.0, rank1_layers.1, config.device1
-                    );
-                    if let Some(table) = rank1.export_cublaslt_tuning()
-                        && !table.entries.is_empty()
-                    {
-                        shared_cublaslt_tuning
-                            .get_or_insert_with(CublasLtTuning::default)
-                            .merge(table);
-                    }
-                    let shared_lm_head =
-                        if config.mtp > 0 && config.options.draft_head != DraftHead::W8a16 {
-                            Some(
-                                rank1
-                                    .shared_lm_head()
-                                    .ok_or("rank 1 has no lm_head to share with the drafter")?,
-                            )
-                        } else {
-                            None
-                        };
-                    // When `--int8-projections ...,lm_head --int8-projections-replace` or
-                    // `--int4-projections ...,lm_head --int4-projections-replace` is active with
-                    // MTP, extract the drafter's head while rank 1's BF16 `lm_head.weight` is still
-                    // resident, then drop rank 1's BF16 copy before the drafter allocates (or after
-                    // `install_w4_lm_head` for `DraftHead::W4a16`).
-                    let pre_quantized_lm_head =
-                        if defer_lm_head_drop && config.options.draft_head == DraftHead::W8a16 {
-                            let head = match &draft_vocab {
-                                Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
-                                None => rank1.quantized_lm_head()?,
-                            };
-                            Some(head)
-                        } else {
-                            None
-                        };
-                    if defer_lm_head_drop && config.options.draft_head != DraftHead::W4a16 {
-                        rank1.drop_replaced_bf16_lm_head();
-                    }
-                    let drafter = match prevalidator.take_mtp()? {
-                        Some(validated_mtp) => {
-                            let options = mtp_drafter_options(
-                                config,
-                                draft_vocab.clone(),
-                                shared_cublaslt_tuning.clone(),
-                                batched_drafter,
-                            );
-                            let (options, _) = if fast_startup_parallel {
-                                open_host_tensors_from_manifest_shared_cache(
-                                    validated_mtp.manifest(),
-                                    &options,
-                                    &host_cache,
-                                )?
-                            } else {
-                                let mut guard = host_cache
-                                    .lock()
-                                    .expect("verified host cache mutex poisoned");
-                                open_host_tensors_from_manifest_cached(
-                                    validated_mtp.manifest(),
-                                    &options,
-                                    &mut guard,
-                                )?
-                            };
-                            let host = options.host_tensors.clone().ok_or(
-                                "the MTP package needs its host tensors (--checkpoint-dir)",
-                            )?;
-                            let shared_qsa_step = if options.qwen_slim_scratch {
-                                rank1.shared_qsa_step_scratch().filter(|shared| {
-                                    options
-                                        .effective_max_step_tokens()
-                                        .is_ok_and(|flat| shared.max_flat_rows() == flat)
-                                        && shared.max_context()
-                                            == options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT)
-                                })
-                            } else {
-                                None
-                            };
-                            let shared_qsa_bytes = shared_qsa_step.as_ref().map(|s| s.byte_len());
-                            let shared_marlin_dequant = if options.marlin_dense_dequant_cublas
-                                || options.prefill_w8a8_int8_tc
-                            {
-                                rank1.shared_marlin_dense_dequant_scratch()
-                            } else {
-                                None
-                            };
-                            let (mut executor, _) =
-                                Layer0Executor::load_validated_with_shared_scratch(
-                                    context1,
-                                    validated_mtp,
-                                    kernels,
-                                    &options,
-                                    shared_qsa_step,
-                                    shared_marlin_dequant,
-                                    cache_used + rank1.prefill_dequant_cache_bytes(),
-                                )?;
-                            if let Some(table) = executor.export_cublaslt_tuning()
-                                && !table.entries.is_empty()
-                            {
-                                shared_cublaslt_tuning
-                                    .get_or_insert_with(CublasLtTuning::default)
-                                    .merge(table);
-                            }
-                            match config.options.draft_head {
-                                DraftHead::Bf16 => executor
-                                    .install_shared_lm_head(shared_lm_head.ok_or(
-                                        "rank 1 has no lm_head to share with the drafter",
-                                    )?)?,
-                                DraftHead::W4a16 => {
-                                    executor.install_w4_lm_head(
-                                        shared_lm_head.ok_or("missing BF16 draft donor")?,
-                                    )?;
-                                    if defer_lm_head_drop {
-                                        rank1.drop_replaced_bf16_lm_head();
-                                    }
-                                }
-                                DraftHead::W8a16 => {
-                                    let head = match pre_quantized_lm_head {
-                                        Some(head) => head,
-                                        None => match &draft_vocab {
-                                            Some(vocab) => rank1.quantized_lm_head_pruned(vocab)?,
-                                            None => rank1.quantized_lm_head()?,
-                                        },
-                                    };
-                                    executor.install_quantized_lm_head(head)?;
-                                }
-                            }
-                            eprintln!(
-                                "loaded MTP drafter on device {} with {} lm_head{}{}",
-                                config.device1,
-                                config.options.draft_head.as_str(),
-                                draft_vocab.as_ref().map_or_else(String::new, |vocab| {
-                                    format!(
-                                        " pruned to {} ids ({} rows)",
-                                        vocab.file_len(),
-                                        vocab.len()
-                                    )
-                                }),
-                                shared_qsa_bytes.map_or_else(String::new, |bytes| {
-                                    format!(
-                                        " (shared rank-1 QSA step scratch: {:.3} GiB saved)",
-                                        bytes as f64 / (1u64 << 30) as f64
-                                    )
-                                })
-                            );
-                            let mut drafter = MtpDrafter::new(executor, host)?;
-                            if let Some(adaptive) = config.adaptive_mtp_config() {
-                                drafter.set_adaptive_mtp(Some(adaptive))?;
-                                eprintln!(
-                                    "adaptive MTP: on (threshold {:.3}, min drafts {}, min batch {}, max drafts {})",
-                                    adaptive.threshold,
-                                    adaptive.min_drafts,
-                                    adaptive.min_batch,
-                                    config.max_mtp_drafts()
-                                );
-                            }
-                            Some(drafter)
-                        }
-                        None => None,
-                    };
-                    Ok((rank1, drafter, shared_cublaslt_tuning))
-                },
-            )
-        },
-    )?;
-    if let Some(save_path) = config.options.save_cublaslt_tuning.as_deref() {
-        let mut merged = rank0.export_cublaslt_tuning().unwrap_or_default();
-        if let Some(peers) = shared_cublaslt_tuning {
-            merged.merge(peers);
-        }
-        merged.write_atomic(save_path)?;
-        eprintln!(
-            "cublaslt tuning saved to {} ({} entries)",
-            save_path.display(),
-            merged.entries.len()
-        );
-    }
-    let mut generator = TwoRankGenerator::new(rank0, rank1)?;
-    generator.set_phase_timing(config.phase_timing);
-    // PP payload path (docs/perf-step.md): probe + enable peer access once,
-    // after every executor has allocated (peer mappings tax later allocs).
-    let probe = match generator.peer_access() {
-        Ok(access) => Some(access),
-        Err(error) => {
-            if config.pp_peer == PpPeerRequest::On {
-                return Err(error.into());
-            }
-            eprintln!("pp peer access probe failed: {error} (pinned-host fallback)");
-            None
-        }
-    };
-    let (payload_mode, fallback) = generator.configure_payload(config.pp_peer, probe)?;
-    if let Some(access) = &probe {
-        eprintln!(
-            "pp peer access: device{}->device{}={} device{}->device{}={}",
-            config.device0,
-            config.device1,
-            access.rank0_to_rank1,
-            config.device1,
-            config.device0,
-            access.rank1_to_rank0,
-        );
-    }
-    eprintln!(
-        "pp payload: {} (--pp-peer {}){}",
-        payload_mode.as_str(),
-        config.pp_peer.as_str(),
-        fallback.map_or_else(String::new, |reason| format!(" (fallback: {reason})")),
-    );
-    Ok(LoadedEngine {
-        generator,
-        drafter,
-        draft_vocab,
-        draft_head_additional_device_bytes,
-        payload_mode,
-        peer_access: probe,
-    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3996,319 +2180,20 @@ pub trait Engine {
     }
 }
 
-/// The native two-rank engine behind [`Engine`]: the `sm80-generate`
-/// prefill/decode/MTP loop without its report bookkeeping, reset before
-/// every request after the first.
-pub struct NativeEngine<'ctx> {
-    generator: TwoRankGenerator<'ctx, 'ctx>,
-    drafter: Option<MtpDrafter<'ctx>>,
-    mtp: usize,
-    prefill_chunk: usize,
-    pp_overlap_prefill: bool,
-    max_context: usize,
-    dirty: bool,
-}
-
-/// Executes non-overlapped serial prompt chunks, checking `should_abort`
-/// before each chunk and before drafter absorb/drafting so a disconnected
-/// client aborts cleanly between chunks without occupying the serial worker
-/// for the rest of a long prefill.
-fn run_serial_prefill_chunks<Ctx, Step, RunChunk, Absorb>(
-    ctx: &mut Ctx,
-    chunks: &[&[i64]],
-    should_abort: &mut dyn FnMut() -> bool,
-    mut run_chunk: RunChunk,
-    mut absorb: Absorb,
-) -> Result<Option<Step>, ApiError>
-where
-    RunChunk: FnMut(&mut Ctx, usize, &[i64]) -> Result<Step, ApiError>,
-    Absorb: FnMut(&mut Ctx, usize, &[i64], bool, &Step) -> Result<(), ApiError>,
-{
-    let mut last_step = None;
-    for (index, chunk) in chunks.iter().enumerate() {
-        if should_abort() {
-            return Ok(None);
-        }
-        let step = run_chunk(ctx, index, chunk)?;
-        let is_last = index + 1 == chunks.len();
-        if should_abort() {
-            return Ok(None);
-        }
-        absorb(ctx, index, chunk, is_last, &step)?;
-        if is_last {
-            last_step = Some(step);
-        }
-    }
-    Ok(last_step)
-}
-
-impl<'ctx> NativeEngine<'ctx> {
-    pub fn new(loaded: LoadedEngine<'ctx>, config: &EngineConfig) -> Self {
-        Self {
-            generator: loaded.generator,
-            drafter: loaded.drafter,
-            mtp: config.c1_effective_mtp(),
-            prefill_chunk: config.prefill_chunk,
-            pp_overlap_prefill: config.pp_overlap_prefill,
-            max_context: config.max_context(),
-            dirty: false,
-        }
-    }
-
-    fn run(
-        &mut self,
-        prompt_ids: &[i64],
-        max_tokens: usize,
-        eos_ids: &[i64],
-        emit: &mut dyn FnMut(&[i32]) -> bool,
-        should_abort: &mut dyn FnMut() -> bool,
-    ) -> Result<GenerateOutcome, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        self.validate(prompt_ids.len(), max_tokens)?;
-        if should_abort() {
-            return Ok(GenerateOutcome::Aborted);
-        }
-        if self.dirty {
-            self.generator.reset().map_err(internal)?;
-            if let Some(drafter) = self.drafter.as_mut() {
-                drafter.reset().map_err(internal)?;
-            }
-            self.dirty = false;
-        }
-        self.dirty = true;
-
-        let mut generated = 0usize;
-        let mut drafts: Vec<i32> = Vec::new();
-        let chunks: Vec<&[i64]> = prompt_ids.chunks(self.prefill_chunk).collect();
-        let (mut last_token, mut stopped) = if self.pp_overlap_prefill {
-            let Some(prefill) = self
-                .generator
-                .run_prefill_overlap_release_multi_cancellable(
-                    prompt_ids,
-                    self.prefill_chunk,
-                    self.drafter.as_mut(),
-                    self.mtp,
-                    max_tokens > 1,
-                    should_abort,
-                )
-                .map_err(internal)?
-            else {
-                return Ok(GenerateOutcome::Aborted);
-            };
-            drafts = prefill.drafts;
-            let token = prefill
-                .chunks
-                .last()
-                .ok_or_else(|| ApiError::internal("overlapped prefill returned no chunks"))?
-                .step
-                .next_token;
-            generated += 1;
-            if !emit(&[token]) {
-                return Ok(GenerateOutcome::Aborted);
-            }
-            (token, eos_ids.contains(&i64::from(token)))
-        } else {
-            let drafter = &mut self.drafter;
-            let mtp = self.mtp;
-            let Some(step) = run_serial_prefill_chunks(
-                &mut self.generator,
-                &chunks,
-                should_abort,
-                |generator, _index, chunk| {
-                    generator.run_prompt_chunk(chunk.to_vec()).map_err(internal)
-                },
-                |generator, index, chunk, is_last, step| {
-                    if let Some(drafter) = drafter.as_mut() {
-                        let mut next_ids: Vec<i64> = chunk[1..].to_vec();
-                        next_ids.push(if is_last {
-                            i64::from(step.next_token)
-                        } else {
-                            chunks[index + 1][0]
-                        });
-                        if is_last && max_tokens > 1 {
-                            let first = step.next_token;
-                            let round = drafter
-                                .draft_after_prompt_with_hook(
-                                    &next_ids,
-                                    &step.multi_bf16,
-                                    mtp,
-                                    &mut |drafts_so_far| {
-                                        generator
-                                            .prefetch_rank0_verify(i64::from(first), drafts_so_far)
-                                    },
-                                )
-                                .map_err(internal)?;
-                            drafts = round.drafts;
-                        } else {
-                            drafter
-                                .absorb(&next_ids, &step.multi_bf16)
-                                .map_err(internal)?;
-                        }
-                    }
-                    Ok(())
-                },
-            )?
-            else {
-                return Ok(GenerateOutcome::Aborted);
-            };
-            let token = step.next_token;
-            generated += 1;
-            if !emit(&[token]) {
-                return Ok(GenerateOutcome::Aborted);
-            }
-            (token, eos_ids.contains(&i64::from(token)))
-        };
-
-        if let Some(drafter) = self.drafter.as_mut() {
-            while generated < max_tokens && !stopped {
-                let current = i64::from(last_token);
-                let (accepted, step) = self
-                    .generator
-                    .verify_round(current, &drafts, Vec::new())
-                    .map_err(internal)?;
-                let remaining = max_tokens - generated;
-                // One emit per verify round, truncated at the cap and at
-                // (and including) the first EOS, as the per-token loop did.
-                let mut batch: Vec<i32> = Vec::new();
-                for token in accepted.emitted.iter().take(remaining) {
-                    batch.push(*token);
-                    last_token = *token;
-                    generated += 1;
-                    if eos_ids.contains(&i64::from(last_token)) {
-                        stopped = true;
-                        break;
-                    }
-                }
-                if !batch.is_empty() && !emit(&batch) {
-                    return Ok(GenerateOutcome::Aborted);
-                }
-                if !stopped && generated < max_tokens {
-                    self.generator
-                        .prefetch_rank0_verify(i64::from(accepted.bonus), &[]);
-                    let generator = &self.generator;
-                    let bonus = accepted.bonus;
-                    let round = draft_next_round_with_hook(
-                        drafter,
-                        &accepted,
-                        &drafts,
-                        &step.multi_bf16,
-                        self.mtp,
-                        &mut |drafts_so_far| {
-                            generator.prefetch_rank0_verify(i64::from(bonus), drafts_so_far)
-                        },
-                    )
-                    .map_err(internal)?;
-                    drafts = round.drafts;
-                }
-            }
-            return Ok(GenerateOutcome::Finished { stop: stopped });
-        }
-
-        while generated < max_tokens && !stopped {
-            let step = self
-                .generator
-                .run_chunk(vec![i64::from(last_token)], Vec::new())
-                .map_err(internal)?;
-            last_token = step.next_token;
-            generated += 1;
-            if !emit(&[last_token]) {
-                return Ok(GenerateOutcome::Aborted);
-            }
-            stopped = eos_ids.contains(&i64::from(last_token));
-        }
-        Ok(GenerateOutcome::Finished { stop: stopped })
-    }
-}
-
-/// Speculative KV positions touched past `prompt_tokens + max_tokens` by MTP.
-/// A 1-token reply skips drafting and runs zero verify rounds (`reserve = 0`);
-/// with `max_tokens >= 2` and `max_drafts = K >= 1`, the final verify round at
-/// `generated <= max_tokens - 1` steps `1 + K` tokens reaching
-/// `prompt_tokens + max_tokens + K - 1` total positions, and skips the next
-/// draft chain when completing.
-pub(crate) fn mtp_context_reserve(max_tokens: usize, max_drafts: usize) -> usize {
-    if max_tokens <= 1 || max_drafts == 0 {
-        0
-    } else {
-        max_drafts - 1
-    }
-}
-
-/// Refuses a request whose prompt, cap and `reserve` (positions MTP steps
-/// touch past the last emitted token) do not fit `max_context`. Checked:
-/// an unchecked sum wraps in release for a huge cap. The error names the
-/// limit a prompt can use: the reserved positions are not the client's,
-/// and a refused prompt is then never below the limit it is told.
-pub(super) fn check_context(
-    prompt_tokens: usize,
-    max_tokens: usize,
-    reserve: usize,
-    max_context: usize,
-) -> Result<(), ApiError> {
-    let needed = prompt_tokens
-        .checked_add(max_tokens)
-        .and_then(|sum| sum.checked_add(reserve));
-    if needed.is_none_or(|needed| needed > max_context) {
-        return Err(ApiError::context_length_exceeded(
-            max_context.saturating_sub(reserve),
-            prompt_tokens,
-        ));
-    }
-    Ok(())
-}
-
-impl Engine for NativeEngine<'_> {
-    fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
-        let reserve = mtp_context_reserve(max_tokens, self.mtp);
-        check_context(prompt_tokens, max_tokens, reserve, self.max_context)
-    }
-
-    fn generate(
-        &mut self,
-        prompt_ids: &[i64],
-        max_tokens: usize,
-        eos_ids: &[i64],
-        emit: &mut dyn FnMut(&[i32]) -> bool,
-    ) -> Result<GenerateOutcome, ApiError> {
-        self.run(prompt_ids, max_tokens, eos_ids, emit, &mut || false)
-    }
-
-    fn generate_with_cancel(
-        &mut self,
-        prompt_ids: &[i64],
-        max_tokens: usize,
-        eos_ids: &[i64],
-        emit: &mut dyn FnMut(&[i32]) -> bool,
-        should_abort: &mut dyn FnMut() -> bool,
-    ) -> Result<GenerateOutcome, ApiError> {
-        self.run(prompt_ids, max_tokens, eos_ids, emit, should_abort)
-    }
-}
-
 /// Single-GPU serial native engine (`sm80-serve --package FILE.qep --max-batch 1`).
-/// Runs all layers `0..=last_layer` + optional same-GPU MTP on one CUDA device
-/// with zero PP=2 transfer.
 pub struct SingleRankNativeEngine<'ctx> {
     generator: SingleRankGenerator<'ctx>,
-    drafter: Option<BatchedMtpDrafter<'ctx>>,
-    mtp: usize,
     prefill_chunk: usize,
     max_context: usize,
 }
 
 impl<'ctx> SingleRankNativeEngine<'ctx> {
-    pub fn new(loaded: LoadedSingleRankEngine<'ctx>, config: &EngineConfig) -> Result<Self, String> {
-        let drafter = match loaded.drafter {
-            Some(drafter) => Some(drafter.into_batched().map_err(|e| e.to_string())?),
-            None => None,
-        };
-        Ok(Self {
+    pub fn new(loaded: LoadedSingleRankEngine<'ctx>, config: &EngineConfig) -> Self {
+        Self {
             generator: loaded.generator,
-            drafter,
-            mtp: config.c1_effective_mtp(),
             prefill_chunk: config.prefill_chunk,
             max_context: config.max_context(),
-        })
+        }
     }
 
     fn run(
@@ -4325,19 +2210,8 @@ impl<'ctx> SingleRankNativeEngine<'ctx> {
             return Ok(GenerateOutcome::Aborted);
         }
         let target_slot = self.generator.admit().map_err(internal)?;
-        let drafter_slot = match self.drafter.as_mut() {
-            Some(drafter) => match drafter.admit() {
-                Ok(slot) => Some(slot),
-                Err(error) => {
-                    let _ = self.generator.release(target_slot);
-                    return Err(internal(error));
-                }
-            },
-            None => None,
-        };
         let outcome = self.run_admitted(
             target_slot,
-            drafter_slot,
             prompt_ids,
             max_tokens,
             eos_ids,
@@ -4345,24 +2219,18 @@ impl<'ctx> SingleRankNativeEngine<'ctx> {
             should_abort,
         );
         let release_target = self.generator.release(target_slot);
-        let release_drafter = match (self.drafter.as_mut(), drafter_slot) {
-            (Some(drafter), Some(slot)) => drafter.release(slot),
-            _ => Ok(()),
-        };
         match outcome {
             Ok(res) => {
-                release_target.and(release_drafter).map_err(internal)?;
+                release_target.map_err(internal)?;
                 Ok(res)
             }
             Err(error) => Err(error),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_admitted(
         &mut self,
         target_slot: Request,
-        drafter_slot: Option<Request>,
         prompt_ids: &[i64],
         max_tokens: usize,
         eos_ids: &[i64],
@@ -4371,7 +2239,6 @@ impl<'ctx> SingleRankNativeEngine<'ctx> {
     ) -> Result<GenerateOutcome, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         let mut generated = 0usize;
-        let mut drafts: Vec<i32> = Vec::new();
         let chunks: Vec<&[i64]> = prompt_ids.chunks(self.prefill_chunk).collect();
         let mut last_token = 0i32;
         for (index, chunk) in chunks.iter().enumerate() {
@@ -4380,43 +2247,12 @@ impl<'ctx> SingleRankNativeEngine<'ctx> {
             }
             let is_last = index + 1 == chunks.len();
             self.generator.set_skip_prefill_lm_head(!is_last);
-            if let (Some(drafter), Some(d_slot)) = (self.drafter.as_mut(), drafter_slot) {
-                let prefill = self
-                    .generator
-                    .prefill_chunk_mtp(target_slot, chunk)
-                    .map_err(internal)?;
-                if should_abort() {
-                    return Ok(GenerateOutcome::Aborted);
-                }
-                let next_first = (!is_last).then(|| chunks[index + 1][0]);
-                let want_drafts = is_last && max_tokens > 1;
-                let absorb = PrefillAbsorb {
-                    drafter: d_slot,
-                    next_first,
-                    want_drafts,
-                };
-                let mut drafted = absorb_prefill(
-                    drafter,
-                    false,
-                    &[(absorb, *chunk)],
-                    std::slice::from_ref(&prefill),
-                    self.mtp,
-                )
+            let tok = self
+                .generator
+                .prefill_chunk(target_slot, chunk)
                 .map_err(internal)?;
-                if want_drafts {
-                    drafts = drafted.pop().unwrap_or_default();
-                }
-                if is_last {
-                    last_token = prefill.next_token;
-                }
-            } else {
-                let tok = self
-                    .generator
-                    .prefill_chunk(target_slot, chunk)
-                    .map_err(internal)?;
-                if is_last {
-                    last_token = tok;
-                }
+            if is_last {
+                last_token = tok;
             }
         }
         generated += 1;
@@ -4424,48 +2260,6 @@ impl<'ctx> SingleRankNativeEngine<'ctx> {
             return Ok(GenerateOutcome::Aborted);
         }
         let mut stopped = eos_ids.contains(&i64::from(last_token));
-        if let (Some(drafter), Some(d_slot)) = (self.drafter.as_mut(), drafter_slot) {
-            while generated < max_tokens && !stopped {
-                if should_abort() {
-                    return Ok(GenerateOutcome::Aborted);
-                }
-                let current = i64::from(last_token);
-                let mut outcomes = self
-                    .generator
-                    .verify_step(&[(target_slot, current, drafts.as_slice())])
-                    .map_err(internal)?;
-                let outcome = outcomes.pop().expect("one verify outcome");
-                let remaining = max_tokens - generated;
-                let mut batch: Vec<i32> = Vec::new();
-                for token in outcome.accepted.emitted.iter().take(remaining) {
-                    batch.push(*token);
-                    last_token = *token;
-                    generated += 1;
-                    if eos_ids.contains(&i64::from(last_token)) {
-                        stopped = true;
-                        break;
-                    }
-                }
-                if !batch.is_empty() && !emit(&batch) {
-                    return Ok(GenerateOutcome::Aborted);
-                }
-                if !stopped && generated < max_tokens {
-                    let mut next = drafter
-                        .draft_next_round(
-                            &[DraftNextInput {
-                                request: d_slot,
-                                accepted: &outcome.accepted,
-                                drafts: &drafts,
-                                verify_multi: outcome.multi,
-                            }],
-                            self.mtp,
-                        )
-                        .map_err(internal)?;
-                    drafts = next.pop().unwrap_or_default();
-                }
-            }
-            return Ok(GenerateOutcome::Finished { stop: stopped });
-        }
         while generated < max_tokens && !stopped {
             if should_abort() {
                 return Ok(GenerateOutcome::Aborted);
@@ -4485,10 +2279,35 @@ impl<'ctx> SingleRankNativeEngine<'ctx> {
     }
 }
 
+pub(crate) fn mtp_context_reserve(max_tokens: usize, max_drafts: usize) -> usize {
+    if max_tokens <= 1 || max_drafts == 0 {
+        0
+    } else {
+        max_drafts - 1
+    }
+}
+
+pub(super) fn check_context(
+    prompt_tokens: usize,
+    max_tokens: usize,
+    reserve: usize,
+    max_context: usize,
+) -> Result<(), ApiError> {
+    let needed = prompt_tokens
+        .checked_add(max_tokens)
+        .and_then(|sum| sum.checked_add(reserve));
+    if needed.is_none_or(|needed| needed > max_context) {
+        return Err(ApiError::context_length_exceeded(
+            max_context.saturating_sub(reserve),
+            prompt_tokens,
+        ));
+    }
+    Ok(())
+}
+
 impl Engine for SingleRankNativeEngine<'_> {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError> {
-        let reserve = mtp_context_reserve(max_tokens, self.mtp);
-        check_context(prompt_tokens, max_tokens, reserve, self.max_context)
+        check_context(prompt_tokens, max_tokens, 0, self.max_context)
     }
 
     fn generate(
@@ -5128,122 +2947,6 @@ pub trait BatchBackend {
     }
 }
 
-impl BatchBackend for BatchedGenerator<'_, '_> {
-    type Slot = BatchedRequest;
-
-    fn slots(&self) -> usize {
-        self.slot_count()
-    }
-
-    fn admit(&mut self) -> Result<Self::Slot, ApiError> {
-        BatchedGenerator::admit(self).map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
-        BatchedGenerator::fork(self, source).map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn set_sampling(
-        &mut self,
-        slot: Self::Slot,
-        sampling: Sampling,
-        reply_start: usize,
-    ) -> Result<(), ApiError> {
-        BatchedGenerator::set_sampling(self, slot, sampling, reply_start)
-            .map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
-        BatchedGenerator::prefill_chunk(self, slot, token_ids)
-            .map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn prefill_chunks(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        self.set_skip_prefill_lm_head(
-            !inputs.is_empty() && inputs.iter().all(|i| i.next_first.is_some()),
-        );
-        let chunks: Vec<_> = inputs
-            .iter()
-            .map(|input| (input.slot, input.token_ids))
-            .collect();
-        let next = BatchedGenerator::prefill_chunks(self, &chunks)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        Ok(next
-            .into_iter()
-            .map(|next_token| BatchPrefillOutcome {
-                next_token,
-                drafts: Vec::new(),
-            })
-            .collect())
-    }
-
-    fn prefill_overlap_enabled(&self) -> bool {
-        self.overlap_prefill()
-    }
-
-    fn prefill_staged(&self) -> bool {
-        BatchedGenerator::prefill_staged(self)
-    }
-
-    fn prefill_overlapped(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-    ) -> Result<(), ApiError> {
-        BatchBackend::prefill_overlapped_with_hint(self, inputs, flattened, None)
-    }
-
-    fn prefill_overlapped_with_hint(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-        next_chunk_hint: Option<(Self::Slot, &[i64])>,
-    ) -> Result<(), ApiError> {
-        let steps: Vec<_> = inputs
-            .iter()
-            .map(|input| PrefillStepInput {
-                request: input.slot,
-                token_ids: input.token_ids,
-                absorb: None,
-                skip_lm_head: input.next_first.is_some(),
-            })
-            .collect();
-        BatchedGenerator::prefill_overlapped_with_hint(
-            self,
-            None,
-            &steps,
-            flattened,
-            0,
-            next_chunk_hint,
-        )
-        .map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        BatchedGenerator::prefill_drain(self, None, 0)
-            .map(prefill_outcomes)
-            .map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn decode_step(
-        &mut self,
-        inputs: &[(Self::Slot, i64)],
-        forced: &[ForcedRows],
-    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
-        // Nothing has read a decode step's tokens yet: its commit covers the inputs only.
-        BatchedGenerator::decode_step(self, inputs)
-            .map_err(|e| ApiError::internal(e.to_string()))
-            .and_then(|next| settle_decoded(next, forced))
-    }
-
-    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
-        BatchedGenerator::release(self, slot).map_err(|e| ApiError::internal(e.to_string()))
-    }
-}
-
 impl BatchBackend for SingleRankGenerator<'_> {
     type Slot = Request;
 
@@ -5308,957 +3011,6 @@ impl BatchBackend for SingleRankGenerator<'_> {
 
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
         SingleRankGenerator::release(self, slot).map_err(|e| ApiError::internal(e.to_string()))
-    }
-}
-
-/// One served request's slots under single-GPU batched MTP: its single-GPU target
-/// slot plus its same-GPU drafter slot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SingleRankMtpSlot {
-    pub target: Request,
-    pub drafter: Request,
-}
-
-/// Single-GPU batched MTP backend combining one [`SingleRankGenerator`] and one
-/// same-GPU [`BatchedMtpDrafter`]. Plugs directly into [`BatchedScheduler`],
-/// prefix caching, continuous batching, sampling, adaptive MTP, and optional
-/// solo tree speculation with zero PP=2 transfer.
-pub struct SingleRankMtpBackend<'ctx> {
-    generator: SingleRankGenerator<'ctx>,
-    drafter: BatchedMtpDrafter<'ctx>,
-    draft_count: usize,
-    c1_draft_count: Option<usize>,
-    c1_adaptive_ema: bool,
-    c1_deep_drafts: Option<usize>,
-    c1_deep_context: usize,
-    batch_draft_count: Option<usize>,
-    c1_ema: [Option<C1AdaptiveEma>; MAX_REQUESTS],
-    stats: MtpAcceptanceStats,
-    logged_stats: MtpAcceptanceStats,
-    timing: MtpRoundTiming,
-    live_slots: usize,
-    enlisted: [Option<Request>; MAX_REQUESTS],
-    draft_sampling: bool,
-    mtp_tree: MtpTreeConfig,
-    pending_slot_tree: [Option<(TreeSpec, TreeProposals)>; MAX_REQUESTS],
-    tree_ema: [Option<TreeAdaptiveEma>; MAX_REQUESTS],
-    tree_interval_rounds: u64,
-    tree_interval_branch_hits: u64,
-}
-
-impl<'ctx> SingleRankMtpBackend<'ctx> {
-    pub fn new(
-        generator: SingleRankGenerator<'ctx>,
-        drafter: BatchedMtpDrafter<'ctx>,
-        draft_count: usize,
-    ) -> Result<Self, String> {
-        if generator.model_spec() != drafter.model_spec() {
-            return Err(format!(
-                "single-GPU target model {} does not match drafter model {}",
-                generator.model_spec().name,
-                drafter.model_spec().name
-            ));
-        }
-        let max_supported = generator
-            .max_decode_tokens()
-            .min(drafter.max_decode_tokens())
-            .saturating_sub(1);
-        if draft_count == 0 || draft_count > max_supported {
-            return Err(format!(
-                "single-GPU batched MTP needs a draft count in 1..={max_supported}"
-            ));
-        }
-        Ok(Self {
-            generator,
-            drafter,
-            draft_count,
-            c1_draft_count: None,
-            c1_adaptive_ema: false,
-            c1_deep_drafts: None,
-            c1_deep_context: DEFAULT_MTP_C1_DEEP_CONTEXT,
-            batch_draft_count: None,
-            c1_ema: [None; MAX_REQUESTS],
-            stats: MtpAcceptanceStats::default(),
-            logged_stats: MtpAcceptanceStats::default(),
-            timing: MtpRoundTiming::default(),
-            live_slots: 0,
-            enlisted: [None; MAX_REQUESTS],
-            draft_sampling: false,
-            mtp_tree: MtpTreeConfig::default(),
-            pending_slot_tree: std::array::from_fn(|_| None),
-            tree_ema: [None; MAX_REQUESTS],
-            tree_interval_rounds: 0,
-            tree_interval_branch_hits: 0,
-        })
-    }
-
-    pub fn with_c1_draft_count(mut self, c1_draft_count: Option<usize>) -> Result<Self, String> {
-        if let Some(c1) = c1_draft_count {
-            let max_supported = self
-                .generator
-                .max_decode_tokens()
-                .min(self.drafter.max_decode_tokens())
-                .saturating_sub(1);
-            if c1 == 0 || c1 > max_supported {
-                return Err(format!(
-                    "single-GPU MTP c1 draft count must be in 1..={max_supported}, got {c1}"
-                ));
-            }
-            if let Some(adaptive) = self.drafter.adaptive_mtp()
-                && adaptive.applies_to_batch(1)
-            {
-                adaptive.validate(c1).map_err(|error| error.to_string())?;
-            }
-        }
-        self.c1_draft_count = c1_draft_count;
-        Ok(self)
-    }
-
-    pub fn with_c1_adaptive_ema(mut self, enabled: bool) -> Result<Self, String> {
-        if enabled && self.c1_draft_count.is_none_or(|c1| c1 < 6) {
-            return Err("--mtp-c1-adaptive-ema requires --mtp-c1-drafts 6 or more".to_owned());
-        }
-        if enabled && self.c1_deep_drafts.is_some() {
-            return Err(
-                "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
-            );
-        }
-        self.c1_adaptive_ema = enabled;
-        Ok(self)
-    }
-
-    pub fn with_c1_deep_drafts(
-        mut self,
-        c1_deep_drafts: Option<usize>,
-        c1_deep_context: usize,
-    ) -> Result<Self, String> {
-        if let Some(deep) = c1_deep_drafts {
-            let Some(c1) = self.c1_draft_count else {
-                return Err("--mtp-c1-deep-drafts requires --mtp-c1-drafts".to_owned());
-            };
-            if deep == 0 || deep > c1 {
-                return Err(format!(
-                    "--mtp-c1-deep-drafts must be in 1..={c1}, got {deep}"
-                ));
-            }
-            if c1_deep_context == 0 {
-                return Err("--mtp-c1-deep-context must be 1 or more".to_owned());
-            }
-            if self.c1_adaptive_ema {
-                return Err(
-                    "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
-                );
-            }
-        }
-        self.c1_deep_drafts = c1_deep_drafts;
-        self.c1_deep_context = c1_deep_context;
-        Ok(self)
-    }
-
-    pub fn with_batch_draft_count(
-        mut self,
-        batch_draft_count: Option<usize>,
-    ) -> Result<Self, String> {
-        if let Some(batch_d) = batch_draft_count {
-            if batch_d == 0 || batch_d > self.draft_count {
-                return Err(format!(
-                    "--mtp-batch-drafts must be in 1..={}, got {batch_d}",
-                    self.draft_count
-                ));
-            }
-            if let Some(adaptive) = self.drafter.adaptive_mtp()
-                && adaptive.applies_to_batch(MTP_BATCH_DRAFTS_MIN_BATCH)
-            {
-                adaptive
-                    .validate(batch_d)
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        self.batch_draft_count = batch_draft_count;
-        Ok(self)
-    }
-
-    pub fn with_adaptive_mtp(mut self, config: Option<AdaptiveMtpConfig>) -> Result<Self, String> {
-        if let Some(cfg) = config {
-            if cfg.applies_to_batch(1) {
-                cfg.validate(self.c1_draft_count.unwrap_or(self.draft_count))
-                    .map_err(|error| error.to_string())?;
-            }
-            cfg.validate(self.draft_count)
-                .map_err(|error| error.to_string())?;
-            if let Some(batch_d) = self.batch_draft_count
-                && cfg.applies_to_batch(MTP_BATCH_DRAFTS_MIN_BATCH)
-            {
-                cfg.validate(batch_d).map_err(|error| error.to_string())?;
-            }
-        }
-        self.drafter
-            .set_adaptive_mtp(config)
-            .map_err(|error| error.to_string())?;
-        Ok(self)
-    }
-
-    pub fn with_draft_sampling(mut self, enabled: bool) -> Self {
-        self.draft_sampling = enabled;
-        self
-    }
-
-    pub fn with_mtp_tree(mut self, config: MtpTreeConfig) -> Self {
-        self.mtp_tree = config;
-        self
-    }
-
-    pub fn stats(&self) -> MtpAcceptanceStats {
-        self.stats
-    }
-
-    pub fn generator(&self) -> &SingleRankGenerator<'ctx> {
-        &self.generator
-    }
-
-    pub fn generator_mut(&mut self) -> &mut SingleRankGenerator<'ctx> {
-        &mut self.generator
-    }
-
-    pub fn drafter(&self) -> &BatchedMtpDrafter<'ctx> {
-        &self.drafter
-    }
-
-    pub fn drafter_mut(&mut self) -> &mut BatchedMtpDrafter<'ctx> {
-        &mut self.drafter
-    }
-
-    fn solo_slot_position(&self, solo_slot_index: Option<usize>) -> usize {
-        let Some(index) = solo_slot_index else {
-            return 0;
-        };
-        let Some(request) = self.enlisted.get(index).copied().flatten() else {
-            return 0;
-        };
-        let pos = self.generator.committed_position(request).unwrap_or(-1);
-        if pos < 0 { 0 } else { (pos + 1) as usize }
-    }
-
-    fn active_draft_count_for(&self, batch_len: usize, solo: Option<SingleRankMtpSlot>) -> usize {
-        if self.live_slots <= 1 && batch_len <= 1 {
-            if let Some(c1) = self.c1_draft_count {
-                let solo_index = solo.map(|slot| slot.target.slot_index());
-                if let Some(deep) = self.c1_deep_drafts
-                    && self.solo_slot_position(solo_index) >= self.c1_deep_context
-                {
-                    return deep;
-                }
-                if self.c1_adaptive_ema {
-                    let ema_bucket = solo_index
-                        .and_then(|idx| self.c1_ema[idx])
-                        .map(|ema| ema.draft_count(c1))
-                        .unwrap_or(c1);
-                    return ema_bucket;
-                }
-                return c1;
-            }
-        }
-        if batch_len >= MTP_BATCH_DRAFTS_MIN_BATCH
-            && let Some(batch_d) = self.batch_draft_count
-        {
-            return batch_d;
-        }
-        self.draft_count
-    }
-
-    fn observe_tree_ema(
-        &mut self,
-        slot_idx: usize,
-        accepted: usize,
-        tree_max_depth: Option<usize>,
-    ) {
-        if self.mtp_tree.enabled && self.mtp_tree.topology == MtpTreeTopology::Adaptive {
-            let thr = self.mtp_tree.branch_threshold;
-            let ema = self.tree_ema[slot_idx].get_or_insert_with(|| TreeAdaptiveEma::new(thr));
-            ema.observe(accepted, tree_max_depth);
-        }
-    }
-
-    fn should_draft_tree(&self, slot: SingleRankMtpSlot) -> bool {
-        if !self.mtp_tree.enabled {
-            return false;
-        }
-        let slot_idx = slot.target.slot_index();
-        match self.mtp_tree.topology {
-            MtpTreeTopology::Chain => false,
-            MtpTreeTopology::Adaptive => {
-                if self.solo_slot_position(Some(slot_idx))
-                    >= crate::executor::tree_spec::TREE_DEEP_CONTEXT_THRESHOLD
-                    && (!self.mtp_tree.deep_sampled
-                        || self.generator.slot_sampling(slot.target).is_none())
-                {
-                    return false;
-                }
-                self.tree_ema[slot_idx].is_some_and(|e| e.use_tree())
-            }
-            _ => true,
-        }
-    }
-
-    fn collapse_pending_trees_for_linear(
-        &mut self,
-        inputs: &[(SingleRankMtpSlot, i64, Vec<i32>)],
-    ) -> Vec<(SingleRankMtpSlot, i64, Vec<i32>)> {
-        let multi_active = inputs.len() > 1 || self.live_slots > 1;
-        let max_len = if multi_active {
-            self.draft_count
-        } else {
-            usize::MAX
-        };
-        let mut out = Vec::with_capacity(inputs.len());
-        for (slot, current, drafts) in inputs {
-            let idx = slot.target.slot_index();
-            if let Some((tree, tree_props)) = self.pending_slot_tree[idx].take() {
-                let primary = tree
-                    .primary_chain_draft_len()
-                    .min(drafts.len())
-                    .min(max_len);
-                let linear_props: Vec<Proposal> = tree_props
-                    .proposals
-                    .get(1..=primary)
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter_map(Clone::clone)
-                    .collect();
-                if !linear_props.is_empty() {
-                    self.drafter.set_proposals(slot.drafter, linear_props);
-                }
-                out.push((*slot, *current, drafts[..primary].to_vec()));
-            } else {
-                out.push((*slot, *current, drafts.clone()));
-            }
-        }
-        out
-    }
-
-    fn pair(
-        &mut self,
-        target: Request,
-        drafter: Result<Request, crate::executor::ExecutorError>,
-    ) -> Result<SingleRankMtpSlot, ApiError> {
-        match drafter {
-            Ok(drafter) => Ok(SingleRankMtpSlot { target, drafter }),
-            Err(error) => {
-                let _ = self.generator.release(target);
-                Err(ApiError::internal(error.to_string()))
-            }
-        }
-    }
-
-    fn enlist(&mut self, slot: SingleRankMtpSlot) -> SingleRankMtpSlot {
-        self.live_slots += 1;
-        let index = slot.target.slot_index();
-        self.enlisted[index] = Some(slot.target);
-        self.c1_ema[index] = self.c1_adaptive_ema.then(C1AdaptiveEma::new);
-        self.pending_slot_tree[index] = None;
-        self.tree_ema[index] = None;
-        slot
-    }
-
-    fn note_acceptance(&mut self, counts: &[(usize, usize, usize)]) {
-        for &(drafted, accepted, emitted) in counts {
-            self.stats.rounds += 1;
-            self.stats.drafted_tokens += drafted as u64;
-            self.stats.accepted_drafts += accepted as u64;
-            self.stats.emitted_tokens += emitted as u64;
-        }
-        if self.stats.rounds.saturating_sub(self.logged_stats.rounds) < MTP_STATS_LOG_INTERVAL {
-            return;
-        }
-        let delta = MtpAcceptanceStats {
-            rounds: self.stats.rounds - self.logged_stats.rounds,
-            drafted_tokens: self.stats.drafted_tokens - self.logged_stats.drafted_tokens,
-            accepted_drafts: self.stats.accepted_drafts - self.logged_stats.accepted_drafts,
-            emitted_tokens: self.stats.emitted_tokens - self.logged_stats.emitted_tokens,
-        };
-        self.logged_stats = self.stats;
-        let _ = self.timing.take_interval();
-        let _ = self.drafter.take_round_phases();
-        let tree_rounds = std::mem::take(&mut self.tree_interval_rounds);
-        let tree_branch_hits = std::mem::take(&mut self.tree_interval_branch_hits);
-        if tree_rounds > 0 {
-            eprintln!(
-                "single-GPU MTP acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds; tree_rounds={} branch_hits={})",
-                delta.mean_drafted_per_round(),
-                delta.mean_accepted_per_round(),
-                delta.mean_emitted_per_round(),
-                delta.rounds,
-                tree_rounds,
-                tree_branch_hits,
-            );
-        } else {
-            eprintln!(
-                "single-GPU MTP acceptance: {:.2} drafted, {:.2} accepted, {:.2} emitted / round ({} rounds)",
-                delta.mean_drafted_per_round(),
-                delta.mean_accepted_per_round(),
-                delta.mean_emitted_per_round(),
-                delta.rounds,
-            );
-        }
-    }
-}
-
-fn single_rank_mtp_absorb<'a>(
-    input: &BatchPrefillInput<'a, SingleRankMtpSlot>,
-) -> (PrefillAbsorb, &'a [i64]) {
-    (
-        PrefillAbsorb {
-            drafter: input.slot.drafter,
-            next_first: input.next_first,
-            want_drafts: input.want_drafts,
-        },
-        input.token_ids,
-    )
-}
-
-impl BatchBackend for SingleRankMtpBackend<'_> {
-    type Slot = SingleRankMtpSlot;
-
-    fn slots(&self) -> usize {
-        self.generator.slot_count().min(self.drafter.slot_count())
-    }
-
-    fn admit(&mut self) -> Result<Self::Slot, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        let target = self.generator.admit().map_err(internal)?;
-        let drafter = self.drafter.admit();
-        let slot = self.pair(target, drafter)?;
-        Ok(self.enlist(slot))
-    }
-
-    fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
-        let slot = self.retain(source)?;
-        Ok(self.enlist(slot))
-    }
-
-    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        let target = self.generator.fork(source.target).map_err(internal)?;
-        let drafter = self.drafter.fork(source.drafter);
-        self.pair(target, drafter)
-    }
-
-    fn set_sampling(
-        &mut self,
-        slot: Self::Slot,
-        sampling: Sampling,
-        reply_start: usize,
-    ) -> Result<(), ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        self.generator
-            .set_sampling(slot.target, sampling, reply_start)
-            .map_err(internal)?;
-        if self.draft_sampling {
-            self.drafter
-                .set_sampling(slot.drafter, sampling)
-                .map_err(internal)?;
-        }
-        Ok(())
-    }
-
-    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
-        self.generator
-            .prefill_chunk(slot.target, token_ids)
-            .map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn decode_step(
-        &mut self,
-        inputs: &[(Self::Slot, i64)],
-        forced: &[ForcedRows],
-    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
-        let inputs: Vec<_> = inputs
-            .iter()
-            .map(|(slot, token)| (slot.target, *token))
-            .collect();
-        self.generator
-            .decode_step(&inputs)
-            .map_err(|e| ApiError::internal(e.to_string()))
-            .and_then(|next| settle_decoded(next, forced))
-    }
-
-    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
-        let target = self.generator.release(slot.target);
-        let drafter = self.drafter.release(slot.drafter);
-        let index = slot.target.slot_index();
-        if self.enlisted[index] == Some(slot.target) {
-            self.enlisted[index] = None;
-            self.c1_ema[index] = None;
-            self.pending_slot_tree[index] = None;
-            self.tree_ema[index] = None;
-            self.live_slots = self.live_slots.saturating_sub(1);
-            if self.live_slots == 0 {
-                self.timing.batch_drained();
-            }
-        }
-        target
-            .and(drafter)
-            .map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn draft_count(&self) -> usize {
-        self.draft_count
-    }
-
-    fn max_draft_count(&self) -> usize {
-        self.draft_count
-            .max(self.c1_draft_count.unwrap_or(0))
-            .max(if self.mtp_tree.enabled {
-                MAX_TREE_NODES - 1
-            } else {
-                0
-            })
-    }
-
-    fn adaptive_mtp_enabled(&self) -> bool {
-        self.drafter.adaptive_mtp().is_some()
-    }
-
-    fn variable_draft_lengths(&self) -> bool {
-        self.adaptive_mtp_enabled()
-            || self.c1_draft_count.is_some_and(|c1| c1 != self.draft_count)
-            || self.c1_adaptive_ema
-            || self.c1_deep_drafts.is_some()
-            || self.mtp_tree.enabled
-            || self
-                .batch_draft_count
-                .is_some_and(|batch_d| batch_d != self.draft_count)
-    }
-
-    fn prefill_chunk_mtp(
-        &mut self,
-        slot: Self::Slot,
-        token_ids: &[i64],
-        next_first: Option<i64>,
-        want_drafts: bool,
-    ) -> Result<(i32, Vec<i32>), ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        self.generator
-            .set_skip_prefill_lm_head(next_first.is_some());
-        let chunk = self
-            .generator
-            .prefill_chunk_mtp(slot.target, token_ids)
-            .map_err(internal)?;
-        let absorb = PrefillAbsorb {
-            drafter: slot.drafter,
-            next_first,
-            want_drafts,
-        };
-        let draft_count = self.active_draft_count_for(1, Some(slot));
-        let mut drafts = absorb_prefill(
-            &mut self.drafter,
-            false,
-            &[(absorb, token_ids)],
-            std::slice::from_ref(&chunk),
-            draft_count,
-        )
-        .map_err(internal)?;
-        Ok((chunk.next_token, drafts.pop().expect("one absorbed chunk")))
-    }
-
-    fn prefill_chunks(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        self.generator.set_skip_prefill_lm_head(
-            !inputs.is_empty() && inputs.iter().all(|i| i.next_first.is_some()),
-        );
-        let target_chunks: Vec<_> = inputs
-            .iter()
-            .map(|input| (input.slot.target, input.token_ids))
-            .collect();
-        let chunks = self
-            .generator
-            .prefill_chunks_mtp(&target_chunks)
-            .map_err(internal)?;
-        let absorbs: Vec<_> = inputs.iter().map(single_rank_mtp_absorb).collect();
-        let draft_count =
-            self.active_draft_count_for(inputs.len(), (inputs.len() == 1).then(|| inputs[0].slot));
-        let drafts = absorb_prefill(&mut self.drafter, true, &absorbs, &chunks, draft_count)
-            .map_err(internal)?;
-        Ok(chunks
-            .into_iter()
-            .zip(drafts)
-            .map(|(chunk, drafts)| BatchPrefillOutcome {
-                next_token: chunk.next_token,
-                drafts,
-            })
-            .collect())
-    }
-
-    fn mtp_round(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        self.mtp_round_with_stop(inputs, forced, &MtpDraftStop::default())
-    }
-
-    fn mtp_round_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-        draft_stop: &MtpDraftStop,
-    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        // Opt-in solo (`batch == 1`) 100% lossless M<=8 MTP tree verify + draft path.
-        if self.mtp_tree.enabled
-            && inputs.len() == 1
-            && !draft_stop.forbid_tree_verify
-            && forced.iter().all(|rows| rows.is_empty())
-        {
-            let (slot, current, drafts) = &inputs[0];
-            let slot_idx = slot.target.slot_index();
-            let pending_tree = self.pending_slot_tree[slot_idx].take();
-            if let Some((tree, ref tree_props)) = pending_tree
-                && !tree.is_linear_chain()
-                && drafts.len() + 1 == tree.len
-            {
-                let verify_started = std::time::Instant::now();
-                self.timing.round_started(verify_started);
-                let (outcome, multi, verify_timing) = self
-                    .generator
-                    .verify_tree_step_timed(
-                        slot.target,
-                        *current,
-                        drafts,
-                        tree,
-                        Some(tree_props),
-                    )
-                    .map_err(internal)?;
-                let draft_started = std::time::Instant::now();
-                let needs_draft = !draft_stop.finishes(0, &outcome.emitted_tokens);
-                if self.c1_adaptive_ema && self.live_slots <= 1 {
-                    let ema = self.c1_ema[slot_idx].get_or_insert_with(C1AdaptiveEma::new);
-                    ema.observe(outcome.accepted_drafts);
-                }
-                if self.live_slots <= 1 {
-                    self.observe_tree_ema(
-                        slot_idx,
-                        outcome.accepted_drafts,
-                        Some(tree.max_depth()),
-                    );
-                }
-                let draft_count = self.active_draft_count_for(1, Some(*slot));
-                let mut next_drafts = Vec::new();
-                if needs_draft {
-                    if let Some(ev) = self.generator.take_streams_compact_event() {
-                        self.drafter.wait_stream_event_raw(ev).map_err(internal)?;
-                    }
-                    let prefetcher = self.generator.ple_prefetcher();
-                    let prefetch_ctx_bonus = if let Some(prefetcher) = &prefetcher {
-                        let next_ctx = self
-                            .generator
-                            .ngram_context(slot.target)
-                            .map_err(internal)?;
-                        let bonus = i64::from(*outcome.emitted_tokens.last().expect("bonus"));
-                        prefetcher.prefetch_async(vec![PrefetchRequest {
-                            context: next_ctx.to_vec(),
-                            tokens: vec![bonus],
-                        }]);
-                        Some((next_ctx, bonus))
-                    } else {
-                        None
-                    };
-                    let mut on_tree_draft =
-                        |_req: crate::executor::Request, branch_drafts: &[i32]| {
-                            if let (Some(prefetcher), Some((next_ctx, bonus))) =
-                                (&prefetcher, prefetch_ctx_bonus)
-                            {
-                                let mut tokens = Vec::with_capacity(1 + branch_drafts.len());
-                                tokens.push(bonus);
-                                tokens.extend(branch_drafts.iter().map(|&id| i64::from(id)));
-                                prefetcher.prefetch_async(vec![PrefetchRequest {
-                                    context: next_ctx.to_vec(),
-                                    tokens,
-                                }]);
-                            }
-                        };
-                    let draft_as_tree = self.live_slots <= 1
-                        && !draft_stop.forbid_tree_verify
-                        && self.should_draft_tree(*slot);
-                    let mut noop_flush = || Ok(());
-                    if draft_as_tree {
-                        let emitted_i64: Vec<i64> = outcome
-                            .emitted_tokens
-                            .iter()
-                            .map(|&id| i64::from(id))
-                            .collect();
-                        let (drafted, next_tree, next_props) = self
-                            .drafter
-                            .draft_tree_round_with_hooks(
-                                slot.drafter,
-                                &emitted_i64,
-                                self.generator.slot_sampler(slot.target),
-                                multi,
-                                draft_count,
-                                &mut on_tree_draft,
-                                &mut noop_flush,
-                            )
-                            .map_err(internal)?;
-                        if let Some(props) = next_props {
-                            self.pending_slot_tree[slot_idx] = Some((next_tree, props));
-                        }
-                        next_drafts = drafted;
-                    } else {
-                        let accepted_linear = Accepted {
-                            count: outcome.accepted_drafts,
-                            bonus: *outcome.emitted_tokens.last().expect("bonus"),
-                            emitted: outcome.emitted_tokens.clone(),
-                        };
-                        let accepted_branch_drafts = &outcome.committed_tokens[1..];
-                        let mut active = self
-                            .drafter
-                            .draft_next_round_with_hooks(
-                                &[DraftNextInput {
-                                    request: slot.drafter,
-                                    accepted: &accepted_linear,
-                                    drafts: accepted_branch_drafts,
-                                    verify_multi: multi,
-                                }],
-                                draft_count,
-                                &mut on_tree_draft,
-                                &mut noop_flush,
-                            )
-                            .map_err(internal)?;
-                        next_drafts = active.pop().unwrap_or_default();
-                    }
-                }
-                let round_end = std::time::Instant::now();
-                self.timing
-                    .round_ended(verify_started, draft_started, round_end, &verify_timing);
-                self.tree_interval_rounds += 1;
-                if outcome
-                    .accepted_path
-                    .iter()
-                    .enumerate()
-                    .any(|(depth, &node)| node != depth)
-                {
-                    self.tree_interval_branch_hits += 1;
-                }
-                self.note_acceptance(&[(
-                    drafts.len(),
-                    outcome.accepted_drafts,
-                    outcome.emitted_tokens.len(),
-                )]);
-                return Ok(vec![MtpRoundOutcome {
-                    emitted: outcome.emitted_tokens,
-                    accepted: outcome.accepted_drafts,
-                    next_drafts,
-                    replaced: Vec::new(),
-                }]);
-            }
-            self.pending_slot_tree[slot_idx] = pending_tree;
-        }
-
-        let collapsed_inputs;
-        let effective_inputs = if self.mtp_tree.enabled {
-            collapsed_inputs = self.collapse_pending_trees_for_linear(inputs);
-            collapsed_inputs.as_slice()
-        } else {
-            inputs
-        };
-        let variable = self.variable_draft_lengths();
-        let (norm_inputs, verify_forced) =
-            normalize_drafts_and_forced(effective_inputs, forced, variable);
-        let verify_inputs: Vec<_> = norm_inputs
-            .iter()
-            .map(|(slot, current, slice)| (slot.target, *current, *slice))
-            .collect();
-        let verified_drafts = verify_inputs.first().map_or(0, |(_, _, d)| d.len());
-        for (slot, _, _) in effective_inputs {
-            let mut proposals = self.drafter.take_proposals(slot.drafter);
-            if variable {
-                proposals.truncate(verified_drafts);
-            }
-            self.generator
-                .set_draft_proposals(slot.target, proposals)
-                .map_err(internal)?;
-        }
-        let verify_started = std::time::Instant::now();
-        self.timing.round_started(verify_started);
-        let (verified, verify_timing) = self
-            .generator
-            .verify_step_timed(&verify_inputs, &verify_forced)
-            .map_err(internal)?;
-        let draft_started = std::time::Instant::now();
-        let needs_draft: Vec<bool> = verified
-            .iter()
-            .enumerate()
-            .map(|(index, outcome)| !draft_stop.finishes(index, &outcome.accepted.emitted))
-            .collect();
-        let mut active_indices = Vec::with_capacity(effective_inputs.len());
-        let mut next_inputs = Vec::with_capacity(effective_inputs.len());
-        for (index, (((slot, _, _), (_, _, drafts)), outcome)) in effective_inputs
-            .iter()
-            .zip(&verify_inputs)
-            .zip(&verified)
-            .enumerate()
-        {
-            if !needs_draft[index] {
-                continue;
-            }
-            active_indices.push(index);
-            next_inputs.push(DraftNextInput {
-                request: slot.drafter,
-                accepted: &outcome.accepted,
-                drafts,
-                verify_multi: outcome.multi,
-            });
-        }
-        if self.c1_adaptive_ema && self.live_slots <= 1 && effective_inputs.len() == 1 {
-            let idx = effective_inputs[0].0.target.slot_index();
-            let ema = self.c1_ema[idx].get_or_insert_with(C1AdaptiveEma::new);
-            ema.observe(verified[0].accepted.count);
-        }
-        if self.mtp_tree.enabled && self.live_slots <= 1 && effective_inputs.len() == 1 {
-            let idx = effective_inputs[0].0.target.slot_index();
-            self.observe_tree_ema(idx, verified[0].accepted.count, None);
-        }
-        let draft_count = self.active_draft_count_for(
-            effective_inputs.len(),
-            (effective_inputs.len() == 1).then(|| effective_inputs[0].0),
-        );
-        let mut next_drafts = vec![Vec::new(); effective_inputs.len()];
-        if !next_inputs.is_empty() {
-            if self.mtp_tree.enabled
-                && effective_inputs.len() == 1
-                && self.live_slots <= 1
-                && !draft_stop.forbid_tree_verify
-                && self.should_draft_tree(effective_inputs[0].0)
-            {
-                let slot = effective_inputs[0].0;
-                let slot_idx = slot.target.slot_index();
-                let outcome = &verified[0];
-                let prefetcher = self.generator.ple_prefetcher();
-                let prefetch_ctx_bonus = if let Some(prefetcher) = &prefetcher {
-                    let next_ctx = self
-                        .generator
-                        .ngram_context(slot.target)
-                        .map_err(internal)?;
-                    let bonus = i64::from(outcome.accepted.bonus);
-                    prefetcher.prefetch_async(vec![PrefetchRequest {
-                        context: next_ctx.to_vec(),
-                        tokens: vec![bonus],
-                    }]);
-                    Some((next_ctx, bonus))
-                } else {
-                    None
-                };
-                let mut on_tree_draft = |_req: crate::executor::Request, branch_drafts: &[i32]| {
-                    if let (Some(prefetcher), Some((next_ctx, bonus))) =
-                        (&prefetcher, prefetch_ctx_bonus)
-                    {
-                        let mut tokens = Vec::with_capacity(1 + branch_drafts.len());
-                        tokens.push(bonus);
-                        tokens.extend(branch_drafts.iter().map(|&id| i64::from(id)));
-                        prefetcher.prefetch_async(vec![PrefetchRequest {
-                            context: next_ctx.to_vec(),
-                            tokens,
-                        }]);
-                    }
-                };
-                let emitted_i64: Vec<i64> = outcome
-                    .accepted
-                    .emitted
-                    .iter()
-                    .map(|&id| i64::from(id))
-                    .collect();
-                let mut noop_flush = || Ok(());
-                let multi_prefix = outcome.multi.prefix(emitted_i64.len()).ok_or_else(|| {
-                    ApiError::internal("missing verify multi rows for tree draft")
-                })?;
-                let (drafted, next_tree, next_props) = self
-                    .drafter
-                    .draft_tree_round_with_hooks(
-                        slot.drafter,
-                        &emitted_i64,
-                        self.generator.slot_sampler(slot.target),
-                        multi_prefix,
-                        draft_count,
-                        &mut on_tree_draft,
-                        &mut noop_flush,
-                    )
-                    .map_err(internal)?;
-                if let Some(props) = next_props {
-                    self.pending_slot_tree[slot_idx] = Some((next_tree, props));
-                }
-                next_drafts[0] = drafted;
-            } else {
-                let prefetcher = self.generator.ple_prefetcher();
-                let mut noop_flush = || Ok(());
-                let active_drafts = if let Some(prefetcher) = prefetcher {
-                    let mut slot_contexts = Vec::with_capacity(next_inputs.len());
-                    let mut bonus_items = Vec::with_capacity(next_inputs.len());
-                    for (index, ((slot, _, _), outcome)) in
-                        effective_inputs.iter().zip(&verified).enumerate()
-                    {
-                        if !needs_draft[index] {
-                            continue;
-                        }
-                        let next_ctx = self
-                            .generator
-                            .ngram_context(slot.target)
-                            .map_err(internal)?;
-                        let bonus = i64::from(outcome.accepted.bonus);
-                        slot_contexts.push((slot.drafter, next_ctx, bonus));
-                        bonus_items.push(PrefetchRequest {
-                            context: next_ctx.to_vec(),
-                            tokens: vec![bonus],
-                        });
-                    }
-                    if !bonus_items.is_empty() {
-                        prefetcher.prefetch_async(bonus_items);
-                    }
-                    draft_with_async_prefetch_and_post_launch(
-                        &mut self.drafter,
-                        &next_inputs,
-                        draft_count,
-                        &prefetcher,
-                        &slot_contexts,
-                        &mut noop_flush,
-                    )
-                    .map_err(internal)?
-                } else {
-                    self.drafter
-                        .draft_next_round(&next_inputs, draft_count)
-                        .map_err(internal)?
-                };
-                for (index, drafts) in active_indices.into_iter().zip(active_drafts) {
-                    next_drafts[index] = drafts;
-                }
-            }
-        }
-        let round_end = std::time::Instant::now();
-        self.timing
-            .round_ended(verify_started, draft_started, round_end, &verify_timing);
-        let counts: Vec<_> = verified
-            .iter()
-            .map(|outcome| {
-                (
-                    verified_drafts,
-                    outcome.accepted.count,
-                    outcome.accepted.emitted.len(),
-                )
-            })
-            .collect();
-        self.note_acceptance(&counts);
-        Ok(verified
-            .into_iter()
-            .zip(next_drafts)
-            .map(|(outcome, next_drafts)| MtpRoundOutcome {
-                emitted: outcome.accepted.emitted,
-                accepted: outcome.accepted.count,
-                next_drafts,
-                replaced: outcome.replaced,
-            })
-            .collect())
     }
 }
 
@@ -7079,21 +3831,6 @@ fn settle_decoded(
         .collect()
 }
 
-fn prefill_outcomes(finished: Vec<(i32, Vec<i32>)>) -> Vec<BatchPrefillOutcome> {
-    finished
-        .into_iter()
-        .map(|(next_token, drafts)| BatchPrefillOutcome { next_token, drafts })
-        .collect()
-}
-
-/// One served request's slots under batched MTP: its two-rank target
-/// pair plus its own drafter slot (Unit III).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BatchedMtpSlot {
-    pub target: BatchedRequest,
-    pub drafter: Request,
-}
-
 /// Cumulative batched-MTP acceptance counters; `rounds` counts
 /// per-request verify rounds, so the means are per request-round.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -7121,2453 +3858,6 @@ impl MtpAcceptanceStats {
 /// Acceptance stats are logged this often (per-request rounds); serve
 /// exits by signal, so a shutdown-only log would never appear.
 const MTP_STATS_LOG_INTERVAL: u64 = 256;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct VerifyPhaseTiming {
-    rank0_stage_seconds: f64,
-    rank0_ple_gather_seconds: f64,
-    rank0_ple_dequant_seconds: f64,
-    rank0_ple_upload_seconds: f64,
-    rank0_enqueue_seconds: f64,
-    rank0_gpu_seconds: f64,
-    rank0_wait_seconds: f64,
-    rank0_payload_download_seconds: f64,
-    peer_copy_seconds: f64,
-    rank1_stage_seconds: f64,
-    rank1_enqueue_seconds: f64,
-    rank1_gpu_seconds: f64,
-    rank1_wait_seconds: f64,
-    argmax_download_seconds: f64,
-    multi_download_seconds: f64,
-    accept_seconds: f64,
-    commit_rank0_seconds: f64,
-    commit_rank1_seconds: f64,
-}
-
-impl VerifyPhaseTiming {
-    fn push(&mut self, step: &BatchedVerifyTiming) {
-        self.rank0_stage_seconds += step.rank0.stage_inputs_seconds;
-        self.rank0_ple_gather_seconds += step.rank0.ple.gather_seconds;
-        self.rank0_ple_dequant_seconds += step.rank0.ple.dequant_seconds;
-        self.rank0_ple_upload_seconds += step.rank0.ple.upload_seconds;
-        self.rank0_enqueue_seconds +=
-            step.rank0.host_enqueue_seconds - step.rank0.stage_inputs_seconds;
-        self.rank0_gpu_seconds += step.rank0.gpu_seconds;
-        self.rank0_wait_seconds += step.rank0.wait_seconds;
-        self.rank0_payload_download_seconds += step.rank0.payload_download_seconds;
-        self.peer_copy_seconds += step.peer_copy_seconds;
-        self.rank1_stage_seconds += step.rank1.stage_inputs_seconds;
-        self.rank1_enqueue_seconds +=
-            step.rank1.host_enqueue_seconds - step.rank1.stage_inputs_seconds;
-        self.rank1_gpu_seconds += step.rank1.gpu_seconds;
-        self.rank1_wait_seconds += step.rank1.wait_seconds;
-        self.argmax_download_seconds += step.rank1.argmax_download_seconds;
-        self.multi_download_seconds += step.rank1.multi_download_seconds;
-        self.accept_seconds += step.accept_seconds;
-        self.commit_rank0_seconds += step.commit_rank0_seconds;
-        self.commit_rank1_seconds += step.commit_rank1_seconds;
-    }
-
-    fn per_call_ms(self, calls: u64) -> Self {
-        let scale = 1000.0 / calls.max(1) as f64;
-        Self {
-            rank0_stage_seconds: self.rank0_stage_seconds * scale,
-            rank0_ple_gather_seconds: self.rank0_ple_gather_seconds * scale,
-            rank0_ple_dequant_seconds: self.rank0_ple_dequant_seconds * scale,
-            rank0_ple_upload_seconds: self.rank0_ple_upload_seconds * scale,
-            rank0_enqueue_seconds: self.rank0_enqueue_seconds * scale,
-            rank0_gpu_seconds: self.rank0_gpu_seconds * scale,
-            rank0_wait_seconds: self.rank0_wait_seconds * scale,
-            rank0_payload_download_seconds: self.rank0_payload_download_seconds * scale,
-            peer_copy_seconds: self.peer_copy_seconds * scale,
-            rank1_stage_seconds: self.rank1_stage_seconds * scale,
-            rank1_enqueue_seconds: self.rank1_enqueue_seconds * scale,
-            rank1_gpu_seconds: self.rank1_gpu_seconds * scale,
-            rank1_wait_seconds: self.rank1_wait_seconds * scale,
-            argmax_download_seconds: self.argmax_download_seconds * scale,
-            multi_download_seconds: self.multi_download_seconds * scale,
-            accept_seconds: self.accept_seconds * scale,
-            commit_rank0_seconds: self.commit_rank0_seconds * scale,
-            commit_rank1_seconds: self.commit_rank1_seconds * scale,
-        }
-    }
-}
-
-/// Wall-time accounting for batched MTP round calls. Counters reset at
-/// every acceptance log line (`take_interval`), so the logged
-/// verify/draft/gap means describe the interval since the previous
-/// line, not the whole run. The gap between one round's end and the
-/// next round's start is only counted while a batch is live:
-/// `batch_drained` (the last slot released) clears the remembered
-/// round end, so idle time spent waiting for the next request never
-/// lands in `gap to next`.
-#[derive(Clone, Copy, Debug, Default)]
-struct MtpRoundTiming {
-    /// Round calls completed in this interval.
-    calls: u64,
-    verify_seconds: f64,
-    draft_seconds: f64,
-    /// Wall time between one round call's end and the next one's start
-    /// (scheduler, HTTP worker, interleaved prefill steps), over
-    /// `gaps` such intervals in this log interval.
-    gap_seconds: f64,
-    gaps: u64,
-    verify_phases: VerifyPhaseTiming,
-    /// Concurrent pipeline steps (Unit OOO) and their wall/device
-    /// split; `device0 + device1 - wall` per step is the overlap.
-    pipeline_calls: u64,
-    pipeline_wall_seconds: f64,
-    pipeline_device0_seconds: f64,
-    pipeline_device1_seconds: f64,
-    last_round_end: Option<std::time::Instant>,
-}
-
-/// One log interval of [`MtpRoundTiming`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct MtpTimingInterval {
-    calls: u64,
-    verify_seconds: f64,
-    draft_seconds: f64,
-    gap_seconds: f64,
-    gaps: u64,
-    verify_phases: VerifyPhaseTiming,
-    pipeline_calls: u64,
-    pipeline_wall_seconds: f64,
-    pipeline_device0_seconds: f64,
-    pipeline_device1_seconds: f64,
-}
-
-impl MtpTimingInterval {
-    fn verify_ms_per_call(&self) -> f64 {
-        1e3 * self.verify_seconds / self.calls.max(1) as f64
-    }
-
-    fn draft_ms_per_call(&self) -> f64 {
-        1e3 * self.draft_seconds / self.calls.max(1) as f64
-    }
-
-    fn gap_ms_per_gap(&self) -> f64 {
-        1e3 * self.gap_seconds / self.gaps.max(1) as f64
-    }
-
-    fn pipeline_wall_ms_per_step(&self) -> f64 {
-        1e3 * self.pipeline_wall_seconds / self.pipeline_calls.max(1) as f64
-    }
-
-    fn pipeline_device0_ms_per_step(&self) -> f64 {
-        1e3 * self.pipeline_device0_seconds / self.pipeline_calls.max(1) as f64
-    }
-
-    fn pipeline_device1_ms_per_step(&self) -> f64 {
-        1e3 * self.pipeline_device1_seconds / self.pipeline_calls.max(1) as f64
-    }
-
-    fn pipeline_overlap_ms_per_step(&self) -> f64 {
-        self.pipeline_device0_ms_per_step() + self.pipeline_device1_ms_per_step()
-            - self.pipeline_wall_ms_per_step()
-    }
-}
-
-impl MtpRoundTiming {
-    fn round_started(&mut self, started: std::time::Instant) {
-        if let Some(end) = self.last_round_end {
-            self.gap_seconds += started.duration_since(end).as_secs_f64();
-            self.gaps += 1;
-        }
-    }
-
-    fn round_ended(
-        &mut self,
-        verify_started: std::time::Instant,
-        draft_started: std::time::Instant,
-        round_end: std::time::Instant,
-        verify: &BatchedVerifyTiming,
-    ) {
-        self.verify_seconds += draft_started.duration_since(verify_started).as_secs_f64();
-        self.draft_seconds += round_end.duration_since(draft_started).as_secs_f64();
-        self.verify_phases.push(verify);
-        self.last_round_end = Some(round_end);
-        self.calls += 1;
-    }
-
-    /// A pipelined group finished: `verify_seconds` is the group's
-    /// rank-0 stage wall (spent in the staging call) plus its rank-1
-    /// wall, so verify/draft stay comparable with the serial sums;
-    /// the concurrent step's own split goes to the pipeline fields
-    /// via [`Self::pipeline_step_ended`].
-    fn pipeline_round_ended(
-        &mut self,
-        verify_seconds: f64,
-        draft_seconds: f64,
-        round_end: std::time::Instant,
-        verify: &BatchedVerifyTiming,
-    ) {
-        self.verify_seconds += verify_seconds;
-        self.draft_seconds += draft_seconds;
-        self.verify_phases.push(verify);
-        self.last_round_end = Some(round_end);
-        self.calls += 1;
-    }
-
-    fn pipeline_step_ended(&mut self, step: &crate::executor::generate::MtpPipelineStepTiming) {
-        self.pipeline_calls += 1;
-        self.pipeline_wall_seconds += step.wall_seconds;
-        self.pipeline_device0_seconds += step.device0_seconds;
-        self.pipeline_device1_seconds += step.device1_seconds;
-    }
-
-    /// Every admitted slot was released (prefilling requests count as
-    /// admitted): the next round starts a fresh batch, so the idle wait for
-    /// it is not a gap. A serial prefill that overlaps no decode round still
-    /// counts as one gap.
-    fn batch_drained(&mut self) {
-        self.last_round_end = None;
-    }
-
-    /// A pipeline fill staged a group on rank 0 and returned no outcome.
-    /// The time from here to the finishing call is that group's verify,
-    /// already in `verify_seconds`, so the finishing call opens no gap.
-    fn fill_staged(&mut self) {
-        self.last_round_end = None;
-    }
-
-    /// Snapshot and reset the interval counters. `last_round_end`
-    /// survives: a gap spanning the log line belongs to the next
-    /// interval, where its round start lands.
-    fn take_interval(&mut self) -> MtpTimingInterval {
-        let interval = MtpTimingInterval {
-            calls: self.calls,
-            verify_seconds: self.verify_seconds,
-            draft_seconds: self.draft_seconds,
-            gap_seconds: self.gap_seconds,
-            gaps: self.gaps,
-            verify_phases: self.verify_phases,
-            pipeline_calls: self.pipeline_calls,
-            pipeline_wall_seconds: self.pipeline_wall_seconds,
-            pipeline_device0_seconds: self.pipeline_device0_seconds,
-            pipeline_device1_seconds: self.pipeline_device1_seconds,
-        };
-        self.calls = 0;
-        self.verify_seconds = 0.0;
-        self.draft_seconds = 0.0;
-        self.gap_seconds = 0.0;
-        self.gaps = 0;
-        self.verify_phases = VerifyPhaseTiming::default();
-        self.pipeline_calls = 0;
-        self.pipeline_wall_seconds = 0.0;
-        self.pipeline_device0_seconds = 0.0;
-        self.pipeline_device1_seconds = 0.0;
-        interval
-    }
-}
-
-/// The native batched-MTP backend: the two-rank [`BatchedGenerator`]
-/// plus the multi-slot [`BatchedMtpDrafter`] (Unit III). Prefill is
-/// serial per request by default and flattened under the scheduler's
-/// batched-prefill option; decode rounds run one flattened
-/// verify step and one flattened drafter round across every decoding
-/// request. A verify or drafter error resolves every involved pending
-/// step on all three executors before returning — the generator and
-/// drafter each resolve their own — so `release` always works.
-/// One pipelined group between its rank-0 stage and its device-1
-/// finish: the scheduler-facing slot snapshot (inputs were consumed
-/// by the staged step and must be re-presented unchanged) plus the
-/// generator's pending verify.
-struct PendingMtpGroup {
-    /// `Some(0 | 1)` for a `--pp-pipeline-mtp` A/B group; `None` for a
-    /// mixed-turn full-decode batch staged by `--overlap-mixed-turns`.
-    group: Option<u8>,
-    slots: Vec<BatchedMtpSlot>,
-    inputs: Vec<(i64, Vec<i32>)>,
-    draft_stop: MtpDraftStop,
-    verify: PendingVerify,
-}
-
-/// One pipeline group's part of a round's inputs, with each request's
-/// forced rows and remaining token budget beside it.
-#[derive(Default)]
-struct MtpGroupInputs {
-    inputs: Vec<(BatchedMtpSlot, i64, Vec<i32>)>,
-    forced: Vec<ForcedRows>,
-    remaining: Vec<usize>,
-}
-
-/// Number of idle requests to move from the larger A/B pipeline group to the
-/// smaller one so tails stay balanced across GPUs (`--rebalance-groups`).
-/// Returns `0` when the groups already differ by fewer than 2 requests.
-fn rebalance_move_count(larger: usize, smaller: usize) -> usize {
-    if larger >= smaller + 2 {
-        (larger - smaller) / 2
-    } else {
-        0
-    }
-}
-
-#[derive(Default)]
-struct MtpPipelineState {
-    enabled: bool,
-    next_fill_group: u8,
-    pending: Option<Box<PendingMtpGroup>>,
-}
-
-impl MtpPipelineState {
-    fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn next_fill_group(&self) -> u8 {
-        if self.enabled {
-            self.next_fill_group
-        } else {
-            0
-        }
-    }
-
-    fn set_next_fill_group(&mut self, next: u8) {
-        if self.enabled {
-            self.next_fill_group = next;
-        }
-    }
-
-    fn pending(&self) -> Option<&PendingMtpGroup> {
-        self.pending.as_deref()
-    }
-
-    fn take_pending(&mut self) -> Option<PendingMtpGroup> {
-        self.pending.take().map(|pending| *pending)
-    }
-
-    fn stage(&mut self, pending: PendingMtpGroup) -> Result<(), ApiError> {
-        if pending.group.is_some() && !self.enabled {
-            return Err(ApiError::internal(
-                "cannot stage a pipelined group while pipelining is disabled",
-            ));
-        }
-        if self.pending.is_some() {
-            return Err(ApiError::internal(
-                "cannot stage a second pipelined group before draining the first",
-            ));
-        }
-        self.pending = Some(Box::new(pending));
-        Ok(())
-    }
-
-    fn set_enabled(&mut self, enabled: bool) -> Result<(), ApiError> {
-        if !enabled && self.pending.is_some() {
-            return Err(ApiError::internal(
-                "cannot disable pipelining with a staged group",
-            ));
-        }
-        if enabled && !self.enabled {
-            self.next_fill_group = 0;
-        }
-        self.enabled = enabled;
-        Ok(())
-    }
-}
-
-/// Wave D10d (Q50) / Wave D11c (`--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA of
-/// accepted drafts (`alpha = 0.25`, initial `ema = 4.0`) mapping solo `c1` requests to a
-/// 2-bucket hysteresis policy (`±0.10` around `2.55`):
-/// - `High` (initial; exits to `Low` when `ema < 2.45`) -> `c1_drafts` (`7` when `--mtp-c1-drafts 7`)
-/// - `Low` (exits to `High` when `ema > 2.65`) -> `4` (verify `M=5`)
-///
-/// Keeps short prompts (`acc >= 3.0`) locked in `High = c1_drafts` with zero mid-request
-/// CUDA graph captures while dropping deep-context prompts (`acc ~ 2.0–2.3`) cleanly to `Low = 4`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum C1EmaBucket {
-    Low,
-    High,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct C1AdaptiveEma {
-    ema: f64,
-    bucket: C1EmaBucket,
-}
-
-impl C1AdaptiveEma {
-    pub(crate) const ALPHA: f64 = 0.25;
-    pub(crate) const INITIAL_EMA: f64 = 4.0;
-    pub(crate) const LOW_ENTER: f64 = 2.45;
-    pub(crate) const LOW_EXIT: f64 = 2.65;
-
-    pub(crate) fn new() -> Self {
-        Self {
-            ema: Self::INITIAL_EMA,
-            bucket: C1EmaBucket::High,
-        }
-    }
-
-    pub(crate) fn observe(&mut self, accepted: usize) {
-        self.ema = (1.0 - Self::ALPHA) * self.ema + Self::ALPHA * (accepted as f64);
-        self.bucket = match self.bucket {
-            C1EmaBucket::High => {
-                if self.ema < Self::LOW_ENTER {
-                    C1EmaBucket::Low
-                } else {
-                    C1EmaBucket::High
-                }
-            }
-            C1EmaBucket::Low => {
-                if self.ema > Self::LOW_EXIT {
-                    C1EmaBucket::High
-                } else {
-                    C1EmaBucket::Low
-                }
-            }
-        };
-    }
-
-    pub(crate) fn draft_count(&self, c1_drafts: usize) -> usize {
-        match self.bucket {
-            C1EmaBucket::Low => 4.min(c1_drafts),
-            C1EmaBucket::High => c1_drafts,
-        }
-    }
-}
-
-impl Default for C1AdaptiveEma {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Pure-host rolling EMA of accepted drafts for `--mtp-tree-topology adaptive`.
-///
-/// Keeps high-acceptance solo rounds (Greedy Code/Math/JSON, structured Sampled) on `v14`'s
-/// exact `--mtp-single-graph` linear fast path (`0.00 ms` overhead, 100% bit-exact) and
-/// switches to `Fork5` (`M = 5`, `11.9 ms` verify, `1.51 ms` draft) at short context (`< 32k`)
-/// once smoothed acceptance falls below `enter_tree` after `MIN_ROUNDS` warmup rounds.
-/// Deep context (`>= 32k`) stays on `v14`'s `M = 5` single-graph `k = 4` path.
-/// Uses right-censored ceiling credit (`accepted == max_depth -> 4.5`) in tree mode so
-/// structured passages inside a request exit promptly back to `k = 7` linear drafting.
-#[derive(Clone, Copy, Debug)]
-struct TreeAdaptiveEma {
-    ema: f64,
-    enter_tree: f64,
-    exit_tree: f64,
-    rounds: u32,
-    use_tree: bool,
-}
-
-impl TreeAdaptiveEma {
-    const ALPHA: f64 = 0.15;
-    const INITIAL_EMA: f64 = 3.5;
-    const DEFAULT_ENTER_TREE: f64 = 2.00;
-    const HYSTERESIS: f64 = 0.40;
-    const MIN_ROUNDS: u32 = 4;
-    const CENSORED_CEILING_CREDIT: f64 = 4.5;
-
-    fn new(branch_threshold: f32) -> Self {
-        let scale = (f64::from(branch_threshold) / 0.80).clamp(0.25, 1.50);
-        let enter_tree = Self::DEFAULT_ENTER_TREE * scale;
-        Self {
-            ema: Self::INITIAL_EMA,
-            enter_tree,
-            exit_tree: enter_tree + Self::HYSTERESIS,
-            rounds: 0,
-            use_tree: false,
-        }
-    }
-
-    fn observe(&mut self, accepted: usize, tree_max_depth: Option<usize>) {
-        self.rounds = self.rounds.saturating_add(1);
-        let sample = match tree_max_depth {
-            Some(max_d) if accepted >= max_d => Self::CENSORED_CEILING_CREDIT,
-            _ => accepted as f64,
-        };
-        self.ema = (1.0 - Self::ALPHA) * self.ema + Self::ALPHA * sample;
-        if self.use_tree {
-            if self.ema > self.exit_tree {
-                self.use_tree = false;
-            }
-        } else if self.rounds >= Self::MIN_ROUNDS && self.ema < self.enter_tree {
-            self.use_tree = true;
-        }
-    }
-
-    fn use_tree(&self) -> bool {
-        self.use_tree
-    }
-}
-
-/// Minimum batch size (`batch.len() >= 4`) where `--mtp-batch-drafts N` (Wave P4a)
-/// overrides `--mtp` for high-concurrency drafting, leaving `c1` and `batch 2..=3`
-/// untouched.
-pub const MTP_BATCH_DRAFTS_MIN_BATCH: usize = 4;
-
-pub struct BatchedMtpBackend<'ctx> {
-    generator: BatchedGenerator<'ctx, 'ctx>,
-    drafter: BatchedMtpDrafter<'ctx>,
-    draft_count: usize,
-    /// Optional single-request (`c1`) draft width (`--mtp-c1-drafts`, Wave Q27).
-    /// When set, solo requests (`live_slots <= 1 && batch_len <= 1`) draft `c1`
-    /// tokens while batched (`c2+`) requests draft `draft_count`.
-    c1_draft_count: Option<usize>,
-    /// Wave D10d / Wave D11c (`--mtp-c1-adaptive-ema`): pure-host per-request rolling EMA
-    /// 2-bucket adaptive `c1` draft length (`4` / `c1_draft_count`). Default off.
-    c1_adaptive_ema: bool,
-    /// Wave D13b (`--mtp-c1-deep-drafts` / `--mtp-c1-deep-context`): deterministic solo `c1`
-    /// draft width once the solo slot's context position reaches `c1_deep_context`. Default off.
-    c1_deep_drafts: Option<usize>,
-    c1_deep_context: usize,
-    /// Wave P4a (`--mtp-batch-drafts N`): optional batch-aware draft width applied when
-    /// `batch_len >= MTP_BATCH_DRAFTS_MIN_BATCH` (4), leaving `c1` and `batch 2..=3` untouched.
-    batch_draft_count: Option<usize>,
-    /// Per-slot EMA state, indexed by target rank-0 slot index, reset on admit/release.
-    c1_ema: [Option<C1AdaptiveEma>; MAX_REQUESTS],
-    stats: MtpAcceptanceStats,
-    /// `stats` as of the last log line; the line prints the delta.
-    logged_stats: MtpAcceptanceStats,
-    /// Per-interval verify/draft/gap wall times (logged with the
-    /// acceptance stats).
-    timing: MtpRoundTiming,
-    /// Request slots not yet released; reaching zero means the batch
-    /// drained, which ends gap accounting until the next batch.
-    live_slots: usize,
-    /// Pipelined MTP (`--pp-pipeline-mtp`, Unit OOO) and mixed-turn staged
-    /// MTP (`--overlap-mixed-turns`, Unit P8), default off.
-    pipeline: MtpPipelineState,
-    /// Group (0 or 1) per live request slot, indexed by the target's rank-0
-    /// slot index and checked against the full request identity. Assigned at
-    /// admit to the smaller group; fixed unless `--rebalance-groups` moves
-    /// idle slots at safe round boundaries. A retained slot (`retain`) has no
-    /// entry.
-    groups: [Option<(Request, u8)>; MAX_REQUESTS],
-    /// `--draft-sampling`: a sampled request's drafts are drawn from the
-    /// drafter's distribution and verified with the speculative-sampling
-    /// rule (docs/sampling.md). Default off.
-    draft_sampling: bool,
-    /// `--overlap-mixed-turns` (Unit P8), default off.
-    overlap_mixed_turns: bool,
-    /// `--rebalance-groups` (Unit P8), default off.
-    rebalance_groups: bool,
-    /// `--mtp-tree`: opt-in 100% lossless M<=8 tree speculation for solo `c1` decode.
-    mtp_tree: MtpTreeConfig,
-    /// Per-slot pending branching `(TreeSpec, TreeProposals)` produced by the previous
-    /// solo tree drafting round, indexed by target rank-0 slot index. Cleared on verify,
-    /// `c1 -> c2+` primary-chain truncation, admit, or release.
-    pending_slot_tree: [Option<(TreeSpec, TreeProposals)>; MAX_REQUESTS],
-    /// Per-slot acceptance EMA gating `--mtp-tree-topology adaptive` (`Linear` single-graph
-    /// when high-acceptance vs `Fork5` tree when low-acceptance).
-    tree_ema: [Option<TreeAdaptiveEma>; MAX_REQUESTS],
-    /// Telemetry counters for `--mtp-tree` rounds and non-primary-chain branch hits since the
-    /// last acceptance log interval.
-    tree_interval_rounds: u64,
-    tree_interval_branch_hits: u64,
-}
-
-/// Trims a verify batch's drafts and forced rows to a uniform draft count
-/// `k = min_i drafts_i.len()` when `--adaptive-mtp` is active and a boundary
-/// transition (new prefill join, group rebalance, or mixed-turn merge) mixes
-/// requests with different draft lengths. Always filters every request's forced
-/// rows against its resulting draft length `drafts_i.len()` so a collapsed
-/// branching tree (e.g. `Fork5` `4 -> 3` on solo `len == 1` or equal-length
-/// peers) never passes an out-of-bounds forced row to `verify_step`.
-fn normalize_drafts_and_forced<'a, S: Copy>(
-    inputs: &'a [(S, i64, Vec<i32>)],
-    forced: &'a [ForcedRows],
-    adaptive: bool,
-) -> (Vec<(S, i64, &'a [i32])>, Vec<ForcedRows>) {
-    let uniform_k = if adaptive && !inputs.is_empty() {
-        let min_len = inputs.iter().map(|(_, _, d)| d.len()).min().unwrap_or(0);
-        let max_len = inputs.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0);
-        (min_len > 0 && min_len < max_len).then_some(min_len)
-    } else {
-        None
-    };
-    let verify_inputs: Vec<_> = inputs
-        .iter()
-        .map(|(slot, current, drafts)| {
-            let slice = match uniform_k {
-                Some(k) => &drafts[..k],
-                None => drafts.as_slice(),
-            };
-            (*slot, *current, slice)
-        })
-        .collect();
-    let verify_forced = if forced.is_empty() {
-        Vec::new()
-    } else {
-        forced
-            .iter()
-            .enumerate()
-            .map(|(index, rows)| {
-                let max_row = verify_inputs
-                    .get(index)
-                    .map_or(0, |(_, _, drafts)| drafts.len());
-                rows.iter()
-                    .copied()
-                    .filter(|(row, _)| *row <= max_row)
-                    .collect()
-            })
-            .collect()
-    };
-    (verify_inputs, verify_forced)
-}
-
-fn normalize_verify_batch<'a>(
-    inputs: &'a [(BatchedMtpSlot, i64, Vec<i32>)],
-    forced: &'a [ForcedRows],
-    adaptive: bool,
-) -> (Vec<(BatchedRequest, i64, &'a [i32])>, Vec<ForcedRows>) {
-    let (norm_inputs, verify_forced) = normalize_drafts_and_forced(inputs, forced, adaptive);
-    let verify_inputs = norm_inputs
-        .into_iter()
-        .map(|(slot, current, slice)| (slot.target, current, slice))
-        .collect();
-    (verify_inputs, verify_forced)
-}
-
-/// Pure gating helper for routing solo `c1` rounds directly to `mtp_round_with_stop`
-/// when `--pp-pipeline-mtp` is active and there is no second group or
-/// pending staged group.
-fn should_bypass_pipeline_for_solo(
-    has_pending: bool,
-    inputs_len: usize,
-    live_slots: usize,
-) -> bool {
-    !has_pending && inputs_len == 1 && live_slots <= 1
-}
-
-impl<'ctx> BatchedMtpBackend<'ctx> {
-    pub fn new(
-        generator: BatchedGenerator<'ctx, 'ctx>,
-        drafter: BatchedMtpDrafter<'ctx>,
-        draft_count: usize,
-    ) -> Result<Self, String> {
-        let max_supported = generator
-            .max_decode_tokens()
-            .min(drafter.max_decode_tokens())
-            .saturating_sub(1);
-        if draft_count == 0 || draft_count > max_supported {
-            return Err(format!(
-                "batched MTP needs a draft count in 1..={max_supported}"
-            ));
-        }
-        Ok(Self {
-            generator,
-            drafter,
-            draft_count,
-            c1_draft_count: None,
-            c1_adaptive_ema: false,
-            c1_deep_drafts: None,
-            c1_deep_context: DEFAULT_MTP_C1_DEEP_CONTEXT,
-            batch_draft_count: None,
-            c1_ema: [None; MAX_REQUESTS],
-            stats: MtpAcceptanceStats::default(),
-            logged_stats: MtpAcceptanceStats::default(),
-            timing: MtpRoundTiming::default(),
-            live_slots: 0,
-            pipeline: MtpPipelineState::default(),
-            groups: [None; MAX_REQUESTS],
-            draft_sampling: false,
-            overlap_mixed_turns: false,
-            rebalance_groups: false,
-            mtp_tree: MtpTreeConfig::default(),
-            pending_slot_tree: std::array::from_fn(|_| None),
-            tree_ema: [None; MAX_REQUESTS],
-            tree_interval_rounds: 0,
-            tree_interval_branch_hits: 0,
-        })
-    }
-
-    /// Sets the batch-aware `c1` draft count (`--mtp-c1-drafts`, Wave Q27).
-    /// Default `None` uses `draft_count` at every concurrency.
-    pub fn with_c1_draft_count(mut self, c1_draft_count: Option<usize>) -> Result<Self, String> {
-        if let Some(c1) = c1_draft_count {
-            let max_supported = self
-                .generator
-                .max_decode_tokens()
-                .min(self.drafter.max_decode_tokens())
-                .saturating_sub(1);
-            if c1 == 0 || c1 > max_supported {
-                return Err(format!(
-                    "batched MTP c1 draft count must be in 1..={max_supported}, got {c1}"
-                ));
-            }
-            // Only validate `c1` against `adaptive` when adaptive early-exit
-            // actually applies at `batch == 1` (`min_batch == 1`); when
-            // `min_batch > 1`, `c1` always drafts fixed `c1` tokens without
-            // adaptive stopping, so `c1 < 2` or `c1 < min_drafts` is valid.
-            if let Some(adaptive) = self.drafter.adaptive_mtp()
-                && adaptive.applies_to_batch(1)
-            {
-                adaptive.validate(c1).map_err(|error| error.to_string())?;
-            }
-        }
-        self.c1_draft_count = c1_draft_count;
-        Ok(self)
-    }
-
-    /// Enables or disables pure-host per-request EMA adaptive `c1` draft length
-    /// (`--mtp-c1-adaptive-ema`, Wave D10d). Requires `c1_draft_count >= Some(6)`.
-    pub fn with_c1_adaptive_ema(mut self, enabled: bool) -> Result<Self, String> {
-        if enabled && self.c1_draft_count.is_none_or(|c1| c1 < 6) {
-            return Err("--mtp-c1-adaptive-ema requires --mtp-c1-drafts 6 or more".to_owned());
-        }
-        if enabled && self.c1_deep_drafts.is_some() {
-            return Err(
-                "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
-            );
-        }
-        self.c1_adaptive_ema = enabled;
-        Ok(self)
-    }
-
-    /// Sets the deterministic context-position thresholded deep-context solo `c1` draft width
-    /// (`--mtp-c1-deep-drafts` / `--mtp-c1-deep-context`, Wave D13b).
-    /// When `c1_deep_drafts` is `Some(deep)`, solo `c1` requests whose context position
-    /// (`committed_position + 1`) reaches `c1_deep_context` draft `deep` tokens instead of
-    /// `c1_draft_count`. Requires `c1_draft_count`, `1 <= deep <= c1_draft_count`,
-    /// `c1_deep_context >= 1`, and cannot be combined with `c1_adaptive_ema`.
-    pub fn with_c1_deep_drafts(
-        mut self,
-        c1_deep_drafts: Option<usize>,
-        c1_deep_context: usize,
-    ) -> Result<Self, String> {
-        if let Some(deep) = c1_deep_drafts {
-            let Some(c1) = self.c1_draft_count else {
-                return Err("--mtp-c1-deep-drafts requires --mtp-c1-drafts".to_owned());
-            };
-            if deep == 0 || deep > c1 {
-                return Err(format!(
-                    "--mtp-c1-deep-drafts must be in 1..={c1}, got {deep}"
-                ));
-            }
-            if c1_deep_context == 0 {
-                return Err("--mtp-c1-deep-context must be 1 or more".to_owned());
-            }
-            if self.c1_adaptive_ema {
-                return Err(
-                    "--mtp-c1-deep-drafts cannot be combined with --mtp-c1-adaptive-ema".to_owned(),
-                );
-            }
-            if let Some(adaptive) = self.drafter.adaptive_mtp()
-                && adaptive.applies_to_batch(1)
-            {
-                adaptive.validate(deep).map_err(|error| error.to_string())?;
-            }
-        }
-        self.c1_deep_drafts = c1_deep_drafts;
-        self.c1_deep_context = c1_deep_context;
-        Ok(self)
-    }
-
-    /// Sets the batch-aware high-concurrency draft width (`--mtp-batch-drafts`, Wave P4a)
-    /// applied when `batch.len() >= 4`, leaving `c1` (`c1_draft_count`/`c1_deep_drafts`)
-    /// and `batch 2..=3` (`draft_count`) untouched. Default `None`.
-    pub fn with_batch_draft_count(
-        mut self,
-        batch_draft_count: Option<usize>,
-    ) -> Result<Self, String> {
-        if let Some(batch_d) = batch_draft_count {
-            if batch_d == 0 || batch_d > self.draft_count {
-                return Err(format!(
-                    "--mtp-batch-drafts must be in 1..={}, got {batch_d}",
-                    self.draft_count
-                ));
-            }
-            if let Some(adaptive) = self.drafter.adaptive_mtp() {
-                adaptive
-                    .validate(batch_d)
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        self.batch_draft_count = batch_draft_count;
-        Ok(self)
-    }
-
-    /// Queries the active solo slot's authoritative context position (`committed_position + 1`,
-    /// i.e., committed token count / next token's 0-based position) directly from `generator`.
-    fn solo_slot_position(&self, solo_slot_index: Option<usize>) -> usize {
-        let rank0_request = solo_slot_index
-            .and_then(|idx| self.groups[idx].map(|(request, _)| request))
-            .or_else(|| {
-                self.groups
-                    .iter()
-                    .flatten()
-                    .next()
-                    .map(|(request, _)| *request)
-            });
-        let Some(request) = rank0_request else {
-            return 0;
-        };
-        self.generator
-            .rank0_committed_position(request)
-            .ok()
-            .map_or(0, |pos| (pos + 1).max(0) as usize)
-    }
-
-    /// Active draft width for the next drafting step: `c1_draft_count` (or `c1_deep_drafts`
-    /// once solo slot context position `>= c1_deep_context`, or host-EMA bucket when
-    /// `--mtp-c1-adaptive-ema` is on) when only one request is live and the batch has
-    /// at most one request, otherwise `draft_count`.
-    ///
-    /// Pipelined invariant: this width ONLY controls the `draft_count` for the NEXT round's
-    /// draft launch (`drafter.draft_next_round` / `absorb_prefill`). Any in-flight staged
-    /// round always verifies against its own staged `PendingVerify::rows - 1` (`drafts.len()`),
-    /// so a policy transition mid-pipeline cannot mismatch in-flight drafted vs verified
-    /// token counts.
-    fn active_draft_count_for_slots(&self, slots: &[BatchedMtpSlot]) -> usize {
-        self.active_draft_count_for(slots.len(), (slots.len() == 1).then(|| slots[0]))
-    }
-
-    fn active_draft_count_for(&self, batch_len: usize, solo_slot: Option<BatchedMtpSlot>) -> usize {
-        self.active_draft_count_for_index(
-            batch_len,
-            solo_slot.map(|slot| slot.target.rank0.slot_index()),
-        )
-    }
-
-    fn active_draft_count_for_index(
-        &self,
-        batch_len: usize,
-        solo_slot_index: Option<usize>,
-    ) -> usize {
-        if self.live_slots <= 1 && batch_len <= 1 {
-            let base = self.c1_draft_count.unwrap_or(self.draft_count);
-            if let Some(deep_drafts) = self.c1_deep_drafts {
-                if self.solo_slot_position(solo_slot_index) >= self.c1_deep_context {
-                    deep_drafts
-                } else {
-                    base
-                }
-            } else if self.c1_adaptive_ema {
-                let ema = solo_slot_index
-                    .and_then(|idx| self.c1_ema[idx])
-                    .or_else(|| self.c1_ema.iter().flatten().copied().next())
-                    .unwrap_or_else(C1AdaptiveEma::new);
-                ema.draft_count(base)
-            } else {
-                base
-            }
-        } else if batch_len >= MTP_BATCH_DRAFTS_MIN_BATCH
-            && let Some(batch_drafts) = self.batch_draft_count
-        {
-            batch_drafts
-        } else {
-            self.draft_count
-        }
-    }
-
-    /// Enables or disables confidence-adaptive uniform-batch MTP early-exit
-    /// (`--adaptive-mtp`, Unit P13). Default off keeps fixed `draft_count`.
-    pub fn with_adaptive_mtp(mut self, config: Option<AdaptiveMtpConfig>) -> Result<Self, String> {
-        if let Some(adaptive) = config {
-            adaptive
-                .validate(self.draft_count)
-                .map_err(|error| error.to_string())?;
-            if let Some(c1) = self.c1_draft_count
-                && adaptive.applies_to_batch(1)
-            {
-                adaptive.validate(c1).map_err(|error| error.to_string())?;
-            }
-            if let Some(deep) = self.c1_deep_drafts
-                && adaptive.applies_to_batch(1)
-            {
-                adaptive.validate(deep).map_err(|error| error.to_string())?;
-            }
-            if let Some(batch_d) = self.batch_draft_count {
-                adaptive
-                    .validate(batch_d)
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        self.drafter
-            .set_adaptive_mtp(config)
-            .map_err(|error| error.to_string())?;
-        Ok(self)
-    }
-
-    /// Enables sampled drafts (`--draft-sampling`). Default off keeps
-    /// argmax drafts and the sample-then-compare verify.
-    pub fn with_draft_sampling(mut self, enabled: bool) -> Self {
-        self.draft_sampling = enabled;
-        self
-    }
-
-    /// Enables pipelined batched MTP (`--pp-pipeline-mtp`): two
-    /// stable request groups alternate across the devices. Default
-    /// off keeps `mtp_round` exactly as before.
-    pub fn with_pipeline_mtp(mut self, enabled: bool) -> Self {
-        self.pipeline
-            .set_enabled(enabled)
-            .expect("a new backend has no staged group");
-        self
-    }
-
-    /// Enables cross-GPU mixed prefill+decode turn overlap
-    /// (`--overlap-mixed-turns`, Unit P8). Default off.
-    pub fn with_overlap_mixed_turns(mut self, enabled: bool) -> Self {
-        self.overlap_mixed_turns = enabled;
-        self
-    }
-
-    /// Enables A/B pipeline group rebalancing at safe round boundaries
-    /// (`--rebalance-groups`, Unit P8). Default off.
-    pub fn with_rebalance_groups(mut self, enabled: bool) -> Self {
-        self.rebalance_groups = enabled;
-        self
-    }
-
-    /// Enables opt-in 100% lossless M<=8 MTP tree speculation (`--mtp-tree`). Default off.
-    pub fn with_mtp_tree(mut self, config: MtpTreeConfig) -> Self {
-        self.mtp_tree = config;
-        self
-    }
-
-    fn observe_tree_ema(
-        &mut self,
-        slot_idx: usize,
-        accepted: usize,
-        tree_max_depth: Option<usize>,
-    ) {
-        if self.mtp_tree.enabled && self.mtp_tree.topology == MtpTreeTopology::Adaptive {
-            let thr = self.mtp_tree.branch_threshold;
-            let ema = self.tree_ema[slot_idx].get_or_insert_with(|| TreeAdaptiveEma::new(thr));
-            ema.observe(accepted, tree_max_depth);
-        }
-    }
-
-    fn should_draft_tree(&self, slot: BatchedMtpSlot) -> bool {
-        if !self.mtp_tree.enabled {
-            return false;
-        }
-        let slot_idx = slot.target.rank0.slot_index();
-        match self.mtp_tree.topology {
-            MtpTreeTopology::Chain => false,
-            MtpTreeTopology::Adaptive => {
-                // At deep context (`>= 32k`), `v14`'s `--mtp-c1-deep-drafts 4` already hits
-                // `M = 5` with a single-graph 1.53 ms draft; keep deep greedy on that path,
-                // and allow deep sampled `Fork5` when opt-in `--mtp-tree-deep-sampled` is on.
-                if self.solo_slot_position(Some(slot_idx))
-                    >= crate::executor::tree_spec::TREE_DEEP_CONTEXT_THRESHOLD
-                    && (!self.mtp_tree.deep_sampled
-                        || self.generator.slot_sampling(slot.target).is_none())
-                {
-                    return false;
-                }
-                self.tree_ema[slot_idx].is_some_and(|e| e.use_tree())
-            }
-            _ => true,
-        }
-    }
-
-    /// Truncates any slot carrying a pending branching tree down to its primary linear
-    /// chain (`nodes 1..=primary_len`) and transfers the corresponding branch-0 proposals
-    /// back onto `self.drafter`, guaranteeing a 100% lossless `c1 -> c2+` transition.
-    /// When multiple requests are active (`inputs.len() > 1 || self.live_slots > 1`),
-    /// `primary` is also capped at `self.draft_count` so `DeepAsym` (`primary = 5`) never
-    /// exceeds `c1_shared_recurrent_k8`'s `MAX_TOKENS = 5` batched limit.
-    fn collapse_pending_trees_for_linear(
-        &mut self,
-        inputs: &[(BatchedMtpSlot, i64, Vec<i32>)],
-    ) -> Vec<(BatchedMtpSlot, i64, Vec<i32>)> {
-        let multi_active = inputs.len() > 1 || self.live_slots > 1;
-        let max_len = if multi_active {
-            self.draft_count
-        } else {
-            usize::MAX
-        };
-        let mut out = Vec::with_capacity(inputs.len());
-        for (slot, current, drafts) in inputs {
-            let idx = slot.target.rank0.slot_index();
-            if let Some((tree, tree_props)) = self.pending_slot_tree[idx].take() {
-                let primary = tree
-                    .primary_chain_draft_len()
-                    .min(drafts.len())
-                    .min(max_len);
-                let linear_props: Vec<Proposal> = tree_props
-                    .proposals
-                    .get(1..=primary)
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter_map(Clone::clone)
-                    .collect();
-                if !linear_props.is_empty() {
-                    self.drafter.set_proposals(slot.drafter, linear_props);
-                }
-                out.push((*slot, *current, drafts[..primary].to_vec()));
-            } else {
-                out.push((*slot, *current, drafts.clone()));
-            }
-        }
-        out
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_pipeline_mtp(&mut self, enabled: bool) -> Result<(), ApiError> {
-        self.pipeline.set_enabled(enabled)
-    }
-
-    /// Live request slots and the size of each pipeline group.
-    #[cfg(test)]
-    pub(crate) fn request_accounting(&self) -> (usize, [usize; 2]) {
-        let mut counts = [0usize; 2];
-        for entry in self.groups.iter().flatten() {
-            counts[usize::from(entry.1)] += 1;
-        }
-        (self.live_slots, counts)
-    }
-
-    /// The stable pipeline group of a live slot, assigned at admit.
-    /// A slot with no entry (backend built before admission tracked
-    /// groups cannot happen — every slot comes from `admit`) is
-    /// assigned to the smaller group on first sight.
-    fn group_of(&mut self, slot: BatchedMtpSlot) -> u8 {
-        let index = slot.target.rank0.slot_index();
-        if let Some((request, group)) = self.groups[index]
-            && request == slot.target.rank0
-        {
-            return group;
-        }
-        let group = self.smaller_group();
-        self.groups[index] = Some((slot.target.rank0, group));
-        group
-    }
-
-    fn smaller_group(&self) -> u8 {
-        let mut counts = [0usize; 2];
-        for entry in self.groups.iter().flatten() {
-            counts[usize::from(entry.1)] += 1;
-        }
-        u8::from(counts[1] < counts[0])
-    }
-
-    /// Pairs a fresh target slot with its drafter slot, admitted or
-    /// forked alike; a failed drafter half releases the target.
-    fn pair(
-        &mut self,
-        target: BatchedRequest,
-        drafter: Result<Request, crate::executor::ExecutorError>,
-    ) -> Result<BatchedMtpSlot, ApiError> {
-        match drafter {
-            Ok(drafter) => Ok(BatchedMtpSlot { target, drafter }),
-            Err(error) => {
-                let _ = self.generator.release(target);
-                Err(ApiError::internal(error.to_string()))
-            }
-        }
-    }
-
-    /// Makes a paired slot a request's: it counts as live and joins a
-    /// pipeline group.
-    fn enlist(&mut self, slot: BatchedMtpSlot) -> BatchedMtpSlot {
-        self.live_slots += 1;
-        // Stable pipeline group for the slot's whole life:
-        // the smaller group, so joins rebalance the pair.
-        let group = self.smaller_group();
-        let index = slot.target.rank0.slot_index();
-        self.groups[index] = Some((slot.target.rank0, group));
-        self.c1_ema[index] = self.c1_adaptive_ema.then(C1AdaptiveEma::new);
-        self.pending_slot_tree[index] = None;
-        self.tree_ema[index] = None;
-        slot
-    }
-
-    /// Records a finished pipelined group (timing + acceptance) and
-    /// pairs its outcomes with their slots.
-    ///
-    /// For solo `c1` requests under `--mtp-c1-adaptive-ema`, observes the
-    /// verified round's accepted count here so the NEXT draft launch queries
-    /// the updated EMA bucket (while any already-drafted in-flight round
-    /// continues verifying with its own `PendingVerify` draft count).
-    fn finish_pipeline_outcomes(
-        &mut self,
-        slots: Vec<BatchedMtpSlot>,
-        finish: MtpPipelineFinish,
-    ) -> Vec<(BatchedMtpSlot, MtpRoundOutcome)> {
-        let round_end = std::time::Instant::now();
-        self.timing.pipeline_round_ended(
-            finish.rank0_wall_seconds + finish.verify_wall_seconds,
-            finish.draft_wall_seconds,
-            round_end,
-            &finish.timing,
-        );
-        if self.c1_adaptive_ema
-            && self.live_slots <= 1
-            && slots.len() == 1
-            && finish.outcomes.len() == 1
-        {
-            let idx = slots[0].target.rank0.slot_index();
-            self.c1_ema[idx]
-                .get_or_insert_with(C1AdaptiveEma::new)
-                .observe(finish.outcomes[0].accepted.count);
-        }
-        let counts: Vec<_> = finish
-            .outcomes
-            .iter()
-            .map(|outcome| {
-                (
-                    finish.verified_drafts,
-                    outcome.accepted.count,
-                    outcome.accepted.emitted.len(),
-                )
-            })
-            .collect();
-        let outcomes: Vec<_> = slots
-            .into_iter()
-            .zip(finish.outcomes)
-            .zip(finish.next_drafts)
-            .map(|((slot, outcome), drafts)| {
-                (
-                    slot,
-                    MtpRoundOutcome {
-                        emitted: outcome.accepted.emitted,
-                        accepted: outcome.accepted.count,
-                        next_drafts: drafts,
-                        replaced: outcome.replaced,
-                    },
-                )
-            })
-            .collect();
-        self.note_acceptance(&counts);
-        outcomes
-    }
-
-    /// Error cleanup for the pipelined paths: drop the pending group
-    /// and resolve every involved target slot on both ranks. The
-    /// drafter resolves its own pending steps inside its calls, and
-    /// a group that reached its drafter round has no drafter step
-    /// pending, so every slot stays releasable.
-    fn reset_pipeline_pending(&mut self, extra: &[BatchedMtpSlot]) {
-        let mut requests: Vec<BatchedRequest> = extra.iter().map(|slot| slot.target).collect();
-        if let Some(pending) = self.pipeline.take_pending() {
-            requests.extend(pending.slots.iter().map(|slot| slot.target));
-        }
-        self.generator.resolve_pending_requests(&requests);
-    }
-
-    pub fn stats(&self) -> MtpAcceptanceStats {
-        self.stats
-    }
-
-    #[cfg(test)]
-    pub(crate) fn generator(&self) -> &BatchedGenerator<'ctx, 'ctx> {
-        &self.generator
-    }
-
-    #[cfg(test)]
-    pub(crate) fn drafter(&self) -> &BatchedMtpDrafter<'ctx> {
-        &self.drafter
-    }
-}
-
-fn mtp_absorb<'a>(input: &BatchPrefillInput<'a, BatchedMtpSlot>) -> (PrefillAbsorb, &'a [i64]) {
-    (
-        PrefillAbsorb {
-            drafter: input.slot.drafter,
-            next_first: input.next_first,
-            want_drafts: input.want_drafts,
-        },
-        input.token_ids,
-    )
-}
-
-impl BatchBackend for BatchedMtpBackend<'_> {
-    type Slot = BatchedMtpSlot;
-
-    fn slots(&self) -> usize {
-        self.generator.slot_count().min(self.drafter.slot_count())
-    }
-
-    fn admit(&mut self) -> Result<Self::Slot, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        let target = self.generator.admit().map_err(internal)?;
-        let drafter = self.drafter.admit();
-        let slot = self.pair(target, drafter)?;
-        Ok(self.enlist(slot))
-    }
-
-    fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
-        let slot = self.retain(source)?;
-        Ok(self.enlist(slot))
-    }
-
-    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        let target = self.generator.fork(source.target).map_err(internal)?;
-        let drafter = self.drafter.fork(source.drafter);
-        self.pair(target, drafter)
-    }
-
-    fn set_sampling(
-        &mut self,
-        slot: Self::Slot,
-        sampling: Sampling,
-        reply_start: usize,
-    ) -> Result<(), ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        self.generator
-            .set_sampling(slot.target, sampling, reply_start)
-            .map_err(internal)?;
-        if self.draft_sampling {
-            self.drafter
-                .set_sampling(slot.drafter, sampling)
-                .map_err(internal)?;
-        }
-        Ok(())
-    }
-
-    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
-        self.generator
-            .prefill_chunk(slot.target, token_ids)
-            .map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn decode_step(
-        &mut self,
-        inputs: &[(Self::Slot, i64)],
-        forced: &[ForcedRows],
-    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
-        let inputs: Vec<_> = inputs
-            .iter()
-            .map(|(slot, token)| (slot.target, *token))
-            .collect();
-        self.generator
-            .decode_step(&inputs)
-            .map_err(|e| ApiError::internal(e.to_string()))
-            .and_then(|next| settle_decoded(next, forced))
-    }
-
-    fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
-        if self
-            .pipeline
-            .pending()
-            .is_some_and(|pending| pending.slots.contains(&slot))
-        {
-            return Err(ApiError::internal(
-                "cannot release a staged pipelined request before draining it",
-            ));
-        }
-        if self.generator.prefill_staged_contains(slot.target) {
-            return Err(ApiError::internal(
-                "cannot release a request whose prefill chunk is staged before draining it",
-            ));
-        }
-        // Both releases are attempted even when the first fails; the
-        // first error wins (as in `BatchedGenerator::release`).
-        // Staged slots are never released; cancel drains first. A
-        // finished group's slots may be released while the other
-        // group is staged — they have no pending step.
-        let target = self.generator.release(slot.target);
-        let drafter = self.drafter.release(slot.drafter);
-        let index = slot.target.rank0.slot_index();
-        // Only a request's slot was enlisted; a retained one leaves the
-        // live count and the gap accounting alone.
-        if matches!(self.groups[index], Some((request, _)) if request == slot.target.rank0) {
-            self.groups[index] = None;
-            self.c1_ema[index] = None;
-            self.pending_slot_tree[index] = None;
-            self.tree_ema[index] = None;
-            self.live_slots = self.live_slots.saturating_sub(1);
-            if self.live_slots == 0 {
-                self.timing.batch_drained();
-            }
-        }
-        target
-            .and(drafter)
-            .map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn draft_count(&self) -> usize {
-        self.draft_count
-    }
-
-    fn max_draft_count(&self) -> usize {
-        self.draft_count
-            .max(self.c1_draft_count.unwrap_or(0))
-            .max(if self.mtp_tree.enabled {
-                MAX_TREE_NODES - 1
-            } else {
-                0
-            })
-    }
-
-    fn adaptive_mtp_enabled(&self) -> bool {
-        self.drafter.adaptive_mtp().is_some()
-    }
-
-    fn variable_draft_lengths(&self) -> bool {
-        self.adaptive_mtp_enabled()
-            || self.c1_draft_count.is_some_and(|c1| c1 != self.draft_count)
-            || self.c1_adaptive_ema
-            || self.c1_deep_drafts.is_some()
-            || self.mtp_tree.enabled
-            || self
-                .batch_draft_count
-                .is_some_and(|batch_d| batch_d != self.draft_count)
-    }
-
-    fn prefill_chunk_mtp(
-        &mut self,
-        slot: Self::Slot,
-        token_ids: &[i64],
-        next_first: Option<i64>,
-        want_drafts: bool,
-    ) -> Result<(i32, Vec<i32>), ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        self.generator
-            .set_skip_prefill_lm_head(next_first.is_some());
-        let chunk = self
-            .generator
-            .prefill_chunk_mtp(slot.target, token_ids)
-            .map_err(internal)?;
-        // The token after each chunk row: the rest of the chunk, then
-        // the next chunk's first token — or, on the last chunk, the
-        // chunk's greedy next token (the serial engine's absorb ids).
-        let absorb = PrefillAbsorb {
-            drafter: slot.drafter,
-            next_first,
-            want_drafts,
-        };
-        let draft_count = self.active_draft_count_for(1, Some(slot));
-        let mut drafts = absorb_prefill(
-            &mut self.drafter,
-            false,
-            &[(absorb, token_ids)],
-            std::slice::from_ref(&chunk),
-            draft_count,
-        )
-        .map_err(internal)?;
-        Ok((chunk.next_token, drafts.pop().expect("one absorbed chunk")))
-    }
-
-    fn prefill_chunks(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        self.generator.set_skip_prefill_lm_head(
-            !inputs.is_empty() && inputs.iter().all(|i| i.next_first.is_some()),
-        );
-        let target_chunks: Vec<_> = inputs
-            .iter()
-            .map(|input| (input.slot.target, input.token_ids))
-            .collect();
-        let chunks = self
-            .generator
-            .prefill_chunks_mtp(&target_chunks)
-            .map_err(internal)?;
-        let absorbs: Vec<_> = inputs.iter().map(mtp_absorb).collect();
-        let draft_count =
-            self.active_draft_count_for(inputs.len(), (inputs.len() == 1).then(|| inputs[0].slot));
-        let drafts = absorb_prefill(&mut self.drafter, true, &absorbs, &chunks, draft_count)
-            .map_err(internal)?;
-        Ok(chunks
-            .into_iter()
-            .zip(drafts)
-            .map(|(chunk, drafts)| BatchPrefillOutcome {
-                next_token: chunk.next_token,
-                drafts,
-            })
-            .collect())
-    }
-
-    fn prefill_overlap_enabled(&self) -> bool {
-        self.generator.overlap_prefill()
-    }
-
-    fn prefill_staged(&self) -> bool {
-        self.generator.prefill_staged()
-    }
-
-    fn prefill_overlapped(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-    ) -> Result<(), ApiError> {
-        BatchBackend::prefill_overlapped_with_hint(self, inputs, flattened, None)
-    }
-
-    fn prefill_overlapped_with_hint(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-        next_chunk_hint: Option<(Self::Slot, &[i64])>,
-    ) -> Result<(), ApiError> {
-        // The two stages exclude each other: each would step the other's
-        // staged slots' executors out of order.
-        if self.pipeline.pending().is_some() {
-            return Err(ApiError::internal(
-                "an overlapped prefill step needs the staged pipelined MTP group drained first",
-            ));
-        }
-        let steps: Vec<_> = inputs
-            .iter()
-            .map(|input| PrefillStepInput {
-                request: input.slot.target,
-                token_ids: input.token_ids,
-                absorb: Some(mtp_absorb(input).0),
-                skip_lm_head: input.next_first.is_some(),
-            })
-            .collect();
-        let draft_count =
-            self.active_draft_count_for(inputs.len(), (inputs.len() == 1).then(|| inputs[0].slot));
-        self.generator
-            .prefill_overlapped_with_hint(
-                Some(&mut self.drafter),
-                &steps,
-                flattened,
-                draft_count,
-                next_chunk_hint.map(|(slot, ids)| (slot.target, ids)),
-            )
-            .map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        let solo_index = (self.live_slots == 1)
-            .then(|| {
-                self.groups
-                    .iter()
-                    .flatten()
-                    .next()
-                    .map(|(request, _)| request.slot_index())
-            })
-            .flatten();
-        let draft_count = self.active_draft_count_for_index(self.live_slots, solo_index);
-        self.generator
-            .prefill_drain(Some(&mut self.drafter), draft_count)
-            .map(prefill_outcomes)
-            .map_err(|e| ApiError::internal(e.to_string()))
-    }
-
-    fn prefill_overlapped_with_mtp_finish(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        if !self.overlap_mixed_turns {
-            return Err(ApiError::internal(
-                "mixed prefill+MTP overlap called while --overlap-mixed-turns is disabled",
-            ));
-        }
-        let Some(pending) = self.pipeline.take_pending() else {
-            return Err(ApiError::internal(
-                "mixed prefill+MTP overlap needs a staged MTP batch",
-            ));
-        };
-        let finish_slots = pending.slots.clone();
-        let finish_drafter_slots: Vec<_> = finish_slots.iter().map(|slot| slot.drafter).collect();
-        let steps: Vec<_> = inputs
-            .iter()
-            .map(|input| PrefillStepInput {
-                request: input.slot.target,
-                token_ids: input.token_ids,
-                absorb: Some(mtp_absorb(input).0),
-                skip_lm_head: input.next_first.is_some(),
-            })
-            .collect();
-        let started = std::time::Instant::now();
-        self.timing.round_started(started);
-        let draft_count = self.active_draft_count_for_slots(&finish_slots);
-        match self
-            .generator
-            .prefill_stage_overlapped_with_verify_finish_with_stop(
-                &mut self.drafter,
-                pending.verify,
-                &finish_drafter_slots,
-                &steps,
-                flattened,
-                draft_count,
-                pending.draft_stop,
-            ) {
-            Ok((finish, step_timing)) => {
-                self.timing.pipeline_step_ended(&step_timing);
-                Ok(self.finish_pipeline_outcomes(finish_slots, finish))
-            }
-            Err(error) => {
-                let mut involved = finish_slots;
-                involved.extend(inputs.iter().map(|input| input.slot));
-                self.reset_pipeline_pending(&involved);
-                Err(ApiError::internal(error.to_string()))
-            }
-        }
-    }
-
-    fn mtp_stage_overlapped_with_prefill_finish(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-    ) -> Result<(), ApiError> {
-        self.mtp_stage_overlapped_with_prefill_finish_with_stop(
-            inputs,
-            forced,
-            &MtpDraftStop::default(),
-        )
-    }
-
-    fn mtp_stage_overlapped_with_prefill_finish_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-        draft_stop: &MtpDraftStop,
-    ) -> Result<(), ApiError> {
-        if !self.overlap_mixed_turns {
-            return Err(ApiError::internal(
-                "mixed MTP+prefill overlap called while --overlap-mixed-turns is disabled",
-            ));
-        }
-        if inputs.is_empty() {
-            return Err(ApiError::internal(
-                "mixed MTP+prefill overlap needs at least one decode input",
-            ));
-        }
-        if !forced.is_empty() && forced.len() != inputs.len() {
-            return Err(ApiError::internal(
-                "mixed MTP+prefill overlap needs forced rows for every input or for none",
-            ));
-        }
-        if self.pipeline.pending().is_some() {
-            return Err(ApiError::internal(
-                "cannot stage a mixed MTP batch while another MTP batch is staged",
-            ));
-        }
-        let collapsed_inputs;
-        let effective_inputs = if self.mtp_tree.enabled {
-            collapsed_inputs = self.collapse_pending_trees_for_linear(inputs);
-            collapsed_inputs.as_slice()
-        } else {
-            inputs
-        };
-        let (verify_inputs, verify_forced) =
-            normalize_verify_batch(effective_inputs, forced, self.variable_draft_lengths());
-        let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
-        let started = std::time::Instant::now();
-        self.timing.round_started(started);
-        let draft_count =
-            self.active_draft_count_for(inputs.len(), (inputs.len() == 1).then(|| inputs[0].0));
-        match self.generator.verify_stage_overlapped_with_prefill_finish(
-            Some(&mut self.drafter),
-            &verify_inputs,
-            &verify_forced,
-            draft_count,
-        ) {
-            Ok((verify, _prefill_outcomes)) => {
-                if let Err(error) = self.pipeline.stage(PendingMtpGroup {
-                    group: None,
-                    slots: slots.clone(),
-                    inputs: inputs
-                        .iter()
-                        .map(|(_, current, drafts)| (*current, drafts.clone()))
-                        .collect(),
-                    draft_stop: draft_stop.clone(),
-                    verify,
-                }) {
-                    self.reset_pipeline_pending(&slots);
-                    return Err(error);
-                }
-                self.timing.fill_staged();
-                Ok(())
-            }
-            Err(error) => {
-                self.reset_pipeline_pending(&slots);
-                Err(ApiError::internal(error.to_string()))
-            }
-        }
-    }
-
-    fn mtp_round(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        self.mtp_round_with_stop(inputs, forced, &MtpDraftStop::default())
-    }
-
-    fn mtp_round_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-        draft_stop: &MtpDraftStop,
-    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        // Opt-in solo (`batch == 1`) 100% lossless M<=8 MTP tree verify + draft path.
-        if self.mtp_tree.enabled
-            && inputs.len() == 1
-            && !draft_stop.forbid_tree_verify
-            && forced.iter().all(|rows| rows.is_empty())
-        {
-            let (slot, current, drafts) = &inputs[0];
-            let slot_idx = slot.target.rank0.slot_index();
-            let pending_tree = self.pending_slot_tree[slot_idx].take();
-            if let Some((tree, ref tree_props)) = pending_tree
-                && !tree.is_linear_chain()
-                && drafts.len() + 1 == tree.len
-            {
-                let verify_started = std::time::Instant::now();
-                self.timing.round_started(verify_started);
-                let fast_commit = self.generator.fast_commit();
-                let (outcome, multi, mut verify_timing) = self
-                    .generator
-                    .verify_tree_step_timed(
-                        slot.target,
-                        *current,
-                        drafts,
-                        tree,
-                        Some(tree_props),
-                        fast_commit,
-                    )
-                    .map_err(internal)?;
-                let draft_started = std::time::Instant::now();
-                let needs_draft = !draft_stop.finishes(0, &outcome.emitted_tokens);
-                if self.c1_adaptive_ema && self.live_slots <= 1 {
-                    let ema = self.c1_ema[slot_idx].get_or_insert_with(C1AdaptiveEma::new);
-                    ema.observe(outcome.accepted_drafts);
-                }
-                if self.live_slots <= 1 {
-                    self.observe_tree_ema(
-                        slot_idx,
-                        outcome.accepted_drafts,
-                        Some(tree.max_depth()),
-                    );
-                }
-                let draft_count = self.active_draft_count_for(1, Some(*slot));
-                let mut next_drafts = Vec::new();
-                let mut deferred_commit_r0_seconds = 0.0f64;
-                if needs_draft {
-                    if let Some(ev) = self.generator.take_rank1_streams_compact_event() {
-                        self.drafter.wait_stream_event_raw(ev).map_err(internal)?;
-                    }
-                    let prefetcher = self.generator.rank0_ple_prefetcher();
-                    let prefetch_ctx_bonus = if let Some(prefetcher) = &prefetcher {
-                        let next_ctx = self
-                            .generator
-                            .rank0_ngram_context(slot.target)
-                            .map_err(internal)?;
-                        let bonus = i64::from(*outcome.emitted_tokens.last().expect("bonus"));
-                        prefetcher.prefetch_async(vec![PrefetchRequest {
-                            context: next_ctx.to_vec(),
-                            tokens: vec![bonus],
-                        }]);
-                        Some((next_ctx, bonus))
-                    } else {
-                        None
-                    };
-                    let mut on_tree_draft =
-                        |_req: crate::executor::Request, branch_drafts: &[i32]| {
-                            if let (Some(prefetcher), Some((next_ctx, bonus))) =
-                                (&prefetcher, prefetch_ctx_bonus)
-                            {
-                                let mut tokens = Vec::with_capacity(1 + branch_drafts.len());
-                                tokens.push(bonus);
-                                tokens.extend(branch_drafts.iter().map(|&id| i64::from(id)));
-                                prefetcher.prefetch_async(vec![PrefetchRequest {
-                                    context: next_ctx.to_vec(),
-                                    tokens,
-                                }]);
-                            }
-                        };
-                    let draft_as_tree = self.live_slots <= 1
-                        && !draft_stop.forbid_tree_verify
-                        && self.should_draft_tree(*slot);
-                    let (rank1, mut commit) = self.generator.draft_ranks();
-                    let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
-                        deferred_commit_r0_seconds += commit()?;
-                        Ok(())
-                    };
-                    if draft_as_tree {
-                        let emitted_i64: Vec<i64> = outcome
-                            .emitted_tokens
-                            .iter()
-                            .map(|&id| i64::from(id))
-                            .collect();
-                        let draft_res = self.drafter.draft_tree_round_with_hooks(
-                            slot.drafter,
-                            &emitted_i64,
-                            rank1.slot_sampler(slot.target.rank1),
-                            multi,
-                            draft_count,
-                            &mut on_tree_draft,
-                            &mut flush_r0,
-                        );
-                        let tail_flush = commit();
-                        verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
-                        if let Ok(extra) = tail_flush {
-                            verify_timing.commit_rank0_seconds += extra;
-                        }
-                        let (drafted, next_tree, next_props) = draft_res.map_err(internal)?;
-                        tail_flush.map_err(internal)?;
-                        if let Some(props) = next_props {
-                            self.pending_slot_tree[slot_idx] = Some((next_tree, props));
-                        }
-                        next_drafts = drafted;
-                    } else {
-                        // Switch back to linear drafts (a peer joined, EMA crossed exit
-                        // threshold, context reached >= 32k, or tree verify is forbidden near
-                        // a forced-row boundary).
-                        let accepted_linear = Accepted {
-                            count: outcome.accepted_drafts,
-                            bonus: *outcome.emitted_tokens.last().expect("bonus"),
-                            emitted: outcome.emitted_tokens.clone(),
-                        };
-                        let accepted_branch_drafts = &outcome.committed_tokens[1..];
-                        let draft_res = self.drafter.draft_next_round_with_hooks(
-                            &[DraftNextInput {
-                                request: slot.drafter,
-                                accepted: &accepted_linear,
-                                drafts: accepted_branch_drafts,
-                                verify_multi: multi,
-                            }],
-                            draft_count,
-                            &mut on_tree_draft,
-                            &mut flush_r0,
-                        );
-                        let tail_flush = commit();
-                        verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
-                        if let Ok(extra) = tail_flush {
-                            verify_timing.commit_rank0_seconds += extra;
-                        }
-                        let mut active = draft_res.map_err(internal)?;
-                        tail_flush.map_err(internal)?;
-                        next_drafts = active.pop().unwrap_or_default();
-                    }
-                } else {
-                    verify_timing.commit_rank0_seconds += self
-                        .generator
-                        .flush_deferred_rank0_commit()
-                        .map_err(internal)?;
-                }
-                let round_end = std::time::Instant::now();
-                self.timing
-                    .round_ended(verify_started, draft_started, round_end, &verify_timing);
-                self.tree_interval_rounds += 1;
-                if outcome
-                    .accepted_path
-                    .iter()
-                    .enumerate()
-                    .any(|(depth, &node)| node != depth)
-                {
-                    self.tree_interval_branch_hits += 1;
-                }
-                self.note_acceptance(&[(
-                    drafts.len(),
-                    outcome.accepted_drafts,
-                    outcome.emitted_tokens.len(),
-                )]);
-                return Ok(vec![MtpRoundOutcome {
-                    emitted: outcome.emitted_tokens,
-                    accepted: outcome.accepted_drafts,
-                    next_drafts,
-                    replaced: Vec::new(),
-                }]);
-            }
-            // Restore if it did not match (will be safely collapsed below if non-empty).
-            self.pending_slot_tree[slot_idx] = pending_tree;
-        }
-
-        let collapsed_inputs;
-        let effective_inputs = if self.mtp_tree.enabled {
-            collapsed_inputs = self.collapse_pending_trees_for_linear(inputs);
-            collapsed_inputs.as_slice()
-        } else {
-            inputs
-        };
-        let variable = self.variable_draft_lengths();
-        let (verify_inputs, verify_forced) =
-            normalize_verify_batch(effective_inputs, forced, variable);
-        let verified_drafts = verify_inputs.first().map_or(0, |(_, _, d)| d.len());
-        // The proposals behind each request's drafts go to its verify rows
-        // (empty unless `--draft-sampling` drew them).
-        for (slot, _, _) in effective_inputs {
-            let mut proposals = self.drafter.take_proposals(slot.drafter);
-            if variable {
-                proposals.truncate(verified_drafts);
-            }
-            self.generator
-                .set_draft_proposals(slot.target, proposals)
-                .map_err(internal)?;
-        }
-        let verify_started = std::time::Instant::now();
-        self.timing.round_started(verify_started);
-        let fast_commit = self.generator.fast_commit();
-        let (verified, mut verify_timing) = if fast_commit {
-            self.generator
-                .verify_step_timed_defer_rank0(&verify_inputs, &verify_forced)
-                .map_err(internal)?
-        } else {
-            self.generator
-                .verify_step_timed(&verify_inputs, &verify_forced)
-                .map_err(internal)?
-        };
-        let draft_started = std::time::Instant::now();
-        let needs_draft: Vec<bool> = verified
-            .iter()
-            .enumerate()
-            .map(|(index, outcome)| !draft_stop.finishes(index, &outcome.accepted.emitted))
-            .collect();
-        let mut active_indices = Vec::with_capacity(effective_inputs.len());
-        let mut next_inputs = Vec::with_capacity(effective_inputs.len());
-        for (index, (((slot, _, _), (_, _, drafts)), outcome)) in effective_inputs
-            .iter()
-            .zip(&verify_inputs)
-            .zip(&verified)
-            .enumerate()
-        {
-            if !needs_draft[index] {
-                continue;
-            }
-            active_indices.push(index);
-            next_inputs.push(DraftNextInput {
-                request: slot.drafter,
-                accepted: &outcome.accepted,
-                drafts,
-                verify_multi: outcome.multi,
-            });
-        }
-        if self.c1_adaptive_ema && self.live_slots <= 1 && effective_inputs.len() == 1 {
-            let idx = effective_inputs[0].0.target.rank0.slot_index();
-            let ema = self.c1_ema[idx].get_or_insert_with(C1AdaptiveEma::new);
-            ema.observe(verified[0].accepted.count);
-        }
-        if self.mtp_tree.enabled && self.live_slots <= 1 && effective_inputs.len() == 1 {
-            let idx = effective_inputs[0].0.target.rank0.slot_index();
-            self.observe_tree_ema(idx, verified[0].accepted.count, None);
-        }
-        let draft_count = self.active_draft_count_for(
-            effective_inputs.len(),
-            (effective_inputs.len() == 1).then(|| effective_inputs[0].0),
-        );
-        let mut next_drafts = vec![Vec::new(); effective_inputs.len()];
-        let mut deferred_commit_r0_seconds = 0.0f64;
-        if !next_inputs.is_empty() {
-            // When `--mtp-tree` is enabled and we are solo `c1` (`live_slots <= 1`), draft the
-            // next round as an M<=8 tree only when the active policy requests tree drafting;
-            // high-acceptance `adaptive` rounds stay on `v14`'s `--mtp-single-graph` fast path.
-            if self.mtp_tree.enabled
-                && effective_inputs.len() == 1
-                && self.live_slots <= 1
-                && !draft_stop.forbid_tree_verify
-                && self.should_draft_tree(effective_inputs[0].0)
-            {
-                let slot = effective_inputs[0].0;
-                let slot_idx = slot.target.rank0.slot_index();
-                let outcome = &verified[0];
-                let prefetcher = self.generator.rank0_ple_prefetcher();
-                let prefetch_ctx_bonus = if let Some(prefetcher) = &prefetcher {
-                    let next_ctx = self
-                        .generator
-                        .rank0_ngram_context(slot.target)
-                        .map_err(internal)?;
-                    let bonus = i64::from(outcome.accepted.bonus);
-                    prefetcher.prefetch_async(vec![PrefetchRequest {
-                        context: next_ctx.to_vec(),
-                        tokens: vec![bonus],
-                    }]);
-                    Some((next_ctx, bonus))
-                } else {
-                    None
-                };
-                let mut on_tree_draft = |_req: crate::executor::Request, branch_drafts: &[i32]| {
-                    if let (Some(prefetcher), Some((next_ctx, bonus))) =
-                        (&prefetcher, prefetch_ctx_bonus)
-                    {
-                        let mut tokens = Vec::with_capacity(1 + branch_drafts.len());
-                        tokens.push(bonus);
-                        tokens.extend(branch_drafts.iter().map(|&id| i64::from(id)));
-                        prefetcher.prefetch_async(vec![PrefetchRequest {
-                            context: next_ctx.to_vec(),
-                            tokens,
-                        }]);
-                    }
-                };
-                let emitted_i64: Vec<i64> = outcome
-                    .accepted
-                    .emitted
-                    .iter()
-                    .map(|&id| i64::from(id))
-                    .collect();
-                let (rank1, mut commit) = self.generator.draft_ranks();
-                let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
-                    deferred_commit_r0_seconds += commit()?;
-                    Ok(())
-                };
-                let multi_prefix = outcome.multi.prefix(emitted_i64.len()).ok_or_else(|| {
-                    ApiError::internal("missing verify multi rows for tree draft")
-                })?;
-                let draft_res = self.drafter.draft_tree_round_with_hooks(
-                    slot.drafter,
-                    &emitted_i64,
-                    rank1.slot_sampler(slot.target.rank1),
-                    multi_prefix,
-                    draft_count,
-                    &mut on_tree_draft,
-                    &mut flush_r0,
-                );
-                let tail_flush = commit();
-                verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
-                if let Ok(extra) = tail_flush {
-                    verify_timing.commit_rank0_seconds += extra;
-                }
-                let (drafted, next_tree, next_props) = draft_res.map_err(internal)?;
-                tail_flush.map_err(internal)?;
-                if let Some(props) = next_props {
-                    self.pending_slot_tree[slot_idx] = Some((next_tree, props));
-                }
-                next_drafts[0] = drafted;
-            } else {
-                // Default mode skips synchronous rank-0 prefetch here (measured on SM80 Unit NNN,
-                // serial madvise hints added ~1.8 ms to the draft phase). When `--fast-ple-stage`
-                // is enabled, submit non-blocking prefetch jobs to the background 2-thread pool.
-                let prefetcher = self.generator.rank0_ple_prefetcher();
-                let draft_result = if let Some(prefetcher) = prefetcher {
-                    let mut slot_contexts = Vec::with_capacity(next_inputs.len());
-                    let mut bonus_items = Vec::with_capacity(next_inputs.len());
-                    for (index, ((slot, _, _), outcome)) in
-                        effective_inputs.iter().zip(&verified).enumerate()
-                    {
-                        if !needs_draft[index] {
-                            continue;
-                        }
-                        let next_ctx = self
-                            .generator
-                            .rank0_ngram_context(slot.target)
-                            .map_err(internal)?;
-                        let bonus = i64::from(outcome.accepted.bonus);
-                        slot_contexts.push((slot.drafter, next_ctx, bonus));
-                        bonus_items.push(PrefetchRequest {
-                            context: next_ctx.to_vec(),
-                            tokens: vec![bonus],
-                        });
-                    }
-                    if !bonus_items.is_empty() {
-                        prefetcher.prefetch_async(bonus_items);
-                    }
-                    let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
-                        deferred_commit_r0_seconds +=
-                            self.generator.flush_deferred_rank0_commit()?;
-                        Ok(())
-                    };
-                    draft_with_async_prefetch_and_post_launch(
-                        &mut self.drafter,
-                        &next_inputs,
-                        draft_count,
-                        &prefetcher,
-                        &slot_contexts,
-                        &mut flush_r0,
-                    )
-                } else {
-                    let mut flush_r0 = || -> Result<(), crate::executor::ExecutorError> {
-                        deferred_commit_r0_seconds +=
-                            self.generator.flush_deferred_rank0_commit()?;
-                        Ok(())
-                    };
-                    self.drafter.draft_next_round_with_hooks(
-                        &next_inputs,
-                        draft_count,
-                        &mut |_, _| {},
-                        &mut flush_r0,
-                    )
-                };
-                let tail_flush = self.generator.flush_deferred_rank0_commit();
-                verify_timing.commit_rank0_seconds += deferred_commit_r0_seconds;
-                if let Ok(extra) = tail_flush {
-                    verify_timing.commit_rank0_seconds += extra;
-                }
-                let active_drafts = draft_result.map_err(internal)?;
-                tail_flush.map_err(internal)?;
-                for (index, drafts) in active_indices.into_iter().zip(active_drafts) {
-                    next_drafts[index] = drafts;
-                }
-            }
-        } else {
-            verify_timing.commit_rank0_seconds += self
-                .generator
-                .flush_deferred_rank0_commit()
-                .map_err(internal)?;
-        }
-        let round_end = std::time::Instant::now();
-        self.timing
-            .round_ended(verify_started, draft_started, round_end, &verify_timing);
-        let counts: Vec<_> = verify_inputs
-            .iter()
-            .zip(&verified)
-            .map(|((_, _, drafts), outcome)| {
-                (
-                    drafts.len(),
-                    outcome.accepted.count,
-                    outcome.accepted.emitted.len(),
-                )
-            })
-            .collect();
-        let outcomes: Vec<_> = verified
-            .into_iter()
-            .zip(next_drafts)
-            .map(|(outcome, drafts)| MtpRoundOutcome {
-                emitted: outcome.accepted.emitted,
-                accepted: outcome.accepted.count,
-                next_drafts: drafts,
-                replaced: outcome.replaced,
-            })
-            .collect();
-        self.note_acceptance(&counts);
-        Ok(outcomes)
-    }
-
-    fn mtp_pipeline_enabled(&self) -> bool {
-        self.pipeline.enabled()
-    }
-
-    fn mtp_pipeline_pending(&self) -> bool {
-        self.pipeline.pending().is_some()
-    }
-
-    fn mtp_pipeline_pending_contains(&self, slot: Self::Slot) -> bool {
-        self.pipeline
-            .pending()
-            .is_some_and(|pending| pending.slots.contains(&slot))
-    }
-
-    fn mtp_round_pipelined(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        self.mtp_round_pipelined_with_stop(inputs, forced, &MtpDraftStop::default())
-    }
-
-    fn mtp_round_pipelined_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-        draft_stop: &MtpDraftStop,
-    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        if !self.pipeline.enabled() {
-            return Err(ApiError::internal(
-                "pipelined MTP round called while pipelining is disabled",
-            ));
-        }
-        if inputs.is_empty() {
-            return Err(ApiError::internal(
-                "pipelined MTP round needs at least one input",
-            ));
-        }
-        // The groups below take their rows by input index.
-        if !forced.is_empty() && forced.len() != inputs.len() {
-            return Err(ApiError::internal(
-                "pipelined MTP round needs forced rows for every input or for none",
-            ));
-        }
-        // With one live request there is no second PP group to overlap. Finish
-        // immediately, preserving ordinary pipeline staging as soon as a peer joins.
-        if should_bypass_pipeline_for_solo(
-            self.pipeline.pending().is_some(),
-            inputs.len(),
-            self.live_slots,
-        ) {
-            let slot = inputs[0].0;
-            let mut outcomes = self.mtp_round_with_stop(inputs, forced, draft_stop)?;
-            let outcome = outcomes
-                .pop()
-                .ok_or_else(|| ApiError::internal("solo MTP round returned no outcome"))?;
-            return Ok(vec![(slot, outcome)]);
-        }
-        // Partition by stable group, preserving scheduler order
-        // within each group (the group steps as its own flattened
-        // batch, exactly like an unpipelined call over those slots).
-        let mut by_group = [MtpGroupInputs::default(), MtpGroupInputs::default()];
-        for (index, (slot, current, drafts)) in inputs.iter().enumerate() {
-            let group = &mut by_group[usize::from(self.group_of(*slot))];
-            group.inputs.push((*slot, *current, drafts.clone()));
-            if !forced.is_empty() {
-                group.forced.push(forced_rows_of(forced, index).to_vec());
-            }
-            if let Some(&rem) = draft_stop.remaining.get(index) {
-                group.remaining.push(rem);
-            }
-        }
-        let started = std::time::Instant::now();
-        self.timing.round_started(started);
-        let Some(pending) = self.pipeline.take_pending() else {
-            // Rebalance A/B groups at safe round boundaries (nothing staged)
-            // when `--rebalance-groups` is enabled and `|len(A) - len(B)| >= 2`.
-            if self.rebalance_groups {
-                let len0 = by_group[0].inputs.len();
-                let len1 = by_group[1].inputs.len();
-                let (from, to) = if len0 > len1 { (0, 1) } else { (1, 0) };
-                let move_count =
-                    rebalance_move_count(by_group[from].inputs.len(), by_group[to].inputs.len());
-                if move_count > 0 {
-                    let split_at = by_group[from].inputs.len() - move_count;
-                    for (slot, _, _) in &by_group[from].inputs[split_at..] {
-                        self.groups[slot.target.rank0.slot_index()] =
-                            Some((slot.target.rank0, to as u8));
-                    }
-                    // Rebuild both groups in `inputs` order so a staged group's
-                    // slot order matches the positional snapshot check on the
-                    // next call.
-                    by_group = [MtpGroupInputs::default(), MtpGroupInputs::default()];
-                    for (index, (slot, current, drafts)) in inputs.iter().enumerate() {
-                        let group = &mut by_group[usize::from(self.group_of(*slot))];
-                        group.inputs.push((*slot, *current, drafts.clone()));
-                        if !forced.is_empty() {
-                            group.forced.push(forced_rows_of(forced, index).to_vec());
-                        }
-                        if let Some(&rem) = draft_stop.remaining.get(index) {
-                            group.remaining.push(rem);
-                        }
-                    }
-                }
-            }
-            // Pipeline fill: stage one present group on rank 0; its
-            // outcomes land on the next call. Fills alternate the
-            // preferred group, so a fill after a drain does not
-            // always re-stage group 0.
-            let preferred = self.pipeline.next_fill_group();
-            let group = if by_group[usize::from(preferred)].inputs.is_empty() {
-                1 - preferred
-            } else {
-                preferred
-            };
-            self.pipeline.set_next_fill_group(1 - group);
-            let MtpGroupInputs {
-                inputs: start,
-                forced: start_forced,
-                remaining: start_remaining,
-            } = std::mem::take(&mut by_group[usize::from(group)]);
-            let verify_start;
-            let effective_start = if self.mtp_tree.enabled {
-                verify_start = self.collapse_pending_trees_for_linear(&start);
-                verify_start.as_slice()
-            } else {
-                start.as_slice()
-            };
-            let (verify_inputs, verify_forced) = normalize_verify_batch(
-                effective_start,
-                &start_forced,
-                self.variable_draft_lengths(),
-            );
-            return match self
-                .generator
-                .verify_rank0_stage(&verify_inputs, &verify_forced)
-            {
-                Ok(verify) => {
-                    self.pipeline.stage(PendingMtpGroup {
-                        group: Some(group),
-                        slots: start.iter().map(|(slot, _, _)| *slot).collect(),
-                        inputs: start
-                            .into_iter()
-                            .map(|(_, current, drafts)| (current, drafts))
-                            .collect(),
-                        draft_stop: MtpDraftStop {
-                            remaining: start_remaining,
-                            eos_ids: draft_stop.eos_ids.clone(),
-                            forbid_tree_verify: draft_stop.forbid_tree_verify,
-                        },
-                        verify,
-                    })?;
-                    self.timing.fill_staged();
-                    Ok(Vec::new())
-                }
-                Err(error) => Err(internal(error)),
-            };
-        };
-        let Some(pending_group) = pending.group else {
-            // A mixed-turn full-decode batch stayed staged after prefill ended
-            // (e.g. the last prefiller was cancelled): validate its snapshot
-            // and finish it serially, returning the pipeline to Ready.
-            let snapshot_ok = pending.slots.iter().zip(&pending.inputs).all(
-                |(staged, (staged_current, staged_drafts))| {
-                    inputs
-                        .iter()
-                        .find(|(slot, _, _)| slot == staged)
-                        .is_some_and(|(_, current, drafts)| {
-                            current == staged_current && drafts == staged_drafts
-                        })
-                },
-            );
-            if !snapshot_ok {
-                self.pipeline.stage(pending)?;
-                self.reset_pipeline_pending(&[]);
-                return Err(ApiError::internal(
-                    "pipelined MTP inputs changed for a staged request",
-                ));
-            }
-            let finish_slots = pending.slots.clone();
-            let finish_drafter_slots: Vec<_> =
-                finish_slots.iter().map(|slot| slot.drafter).collect();
-            let draft_count = self.active_draft_count_for_slots(&finish_slots);
-            return match self.generator.verify_finish_pending_with_stop(
-                &mut self.drafter,
-                pending.verify,
-                &finish_drafter_slots,
-                draft_count,
-                pending.draft_stop,
-            ) {
-                Ok(finish) => Ok(self.finish_pipeline_outcomes(finish_slots, finish)),
-                Err(error) => Err(internal(error)),
-            };
-        };
-        // The pending group's slots must be re-presented with the
-        // exact inputs their staged step consumed; the scheduler
-        // never touches a staged request's current token or drafts,
-        // so a mismatch is a scheduler bug, never a new round.
-        let presented = &by_group[usize::from(pending_group)].inputs;
-        let snapshot_ok = presented.len() == pending.slots.len()
-            && presented
-                .iter()
-                .zip(&pending.slots)
-                .zip(&pending.inputs)
-                .all(
-                    |(((slot, current, drafts), staged), (staged_current, staged_drafts))| {
-                        slot == staged && current == staged_current && drafts == staged_drafts
-                    },
-                );
-        if !snapshot_ok {
-            self.pipeline.stage(pending)?;
-            self.reset_pipeline_pending(&[]);
-            return Err(ApiError::internal(
-                "pipelined MTP inputs changed for a staged request",
-            ));
-        }
-        let finish_slots = pending.slots.clone();
-        let finish_drafter_slots: Vec<_> = finish_slots.iter().map(|slot| slot.drafter).collect();
-        let MtpGroupInputs {
-            inputs: mut start,
-            forced: mut start_forced,
-            remaining: mut start_remaining,
-        } = std::mem::take(&mut by_group[usize::from(1 - pending_group)]);
-        if self.rebalance_groups {
-            // Only idle slots in `start` may move; staged slots in `pending`
-            // are never moved. Moved slots stay idle for this half-step and
-            // join `pending_group` on the next round.
-            let move_count = rebalance_move_count(start.len(), pending.slots.len());
-            if move_count > 0 {
-                let split_at = start.len() - move_count;
-                for (slot, _, _) in start.drain(split_at..) {
-                    self.groups[slot.target.rank0.slot_index()] =
-                        Some((slot.target.rank0, pending_group));
-                }
-                if !start_forced.is_empty() {
-                    start_forced.truncate(split_at);
-                }
-                if !start_remaining.is_empty() {
-                    start_remaining.truncate(split_at);
-                }
-            }
-        }
-        if start.is_empty() {
-            // Only the staged group is decoding: finish it serially
-            // (no overlap partner this call).
-            let draft_count = self.active_draft_count_for_slots(&finish_slots);
-            return match self.generator.verify_finish_pending_with_stop(
-                &mut self.drafter,
-                pending.verify,
-                &finish_drafter_slots,
-                draft_count,
-                pending.draft_stop,
-            ) {
-                Ok(finish) => Ok(self.finish_pipeline_outcomes(finish_slots, finish)),
-                Err(error) => Err(internal(error)),
-            };
-        }
-        let verify_start;
-        let effective_start = if self.mtp_tree.enabled {
-            verify_start = self.collapse_pending_trees_for_linear(&start);
-            verify_start.as_slice()
-        } else {
-            start.as_slice()
-        };
-        let (start_inputs, start_verify_forced) = normalize_verify_batch(
-            effective_start,
-            &start_forced,
-            self.variable_draft_lengths(),
-        );
-        let start_slots: Vec<_> = start.iter().map(|(slot, _, _)| *slot).collect();
-        let draft_count = self.active_draft_count_for_slots(&finish_slots);
-        match self.generator.verify_pipeline_step_with_stop(
-            &mut self.drafter,
-            pending.verify,
-            &finish_drafter_slots,
-            &start_inputs,
-            &start_verify_forced,
-            draft_count,
-            pending.draft_stop,
-        ) {
-            Ok((verify, finish, step_timing)) => {
-                self.timing.pipeline_step_ended(&step_timing);
-                self.pipeline.stage(PendingMtpGroup {
-                    group: Some(1 - pending_group),
-                    slots: start_slots,
-                    inputs: start
-                        .into_iter()
-                        .map(|(_, current, drafts)| (current, drafts))
-                        .collect(),
-                    draft_stop: MtpDraftStop {
-                        remaining: start_remaining,
-                        eos_ids: draft_stop.eos_ids.clone(),
-                        forbid_tree_verify: draft_stop.forbid_tree_verify,
-                    },
-                    verify,
-                })?;
-                Ok(self.finish_pipeline_outcomes(finish_slots, finish))
-            }
-            Err(error) => {
-                // The pending snapshot is already consumed; resolve
-                // every involved slot explicitly so nothing stays
-                // pending on either rank.
-                let mut involved = finish_slots;
-                involved.extend(start_slots);
-                self.reset_pipeline_pending(&involved);
-                Err(internal(error))
-            }
-        }
-    }
-
-    fn mtp_pipeline_drain(&mut self) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        let Some(pending) = self.pipeline.take_pending() else {
-            return Ok(Vec::new());
-        };
-        let started = std::time::Instant::now();
-        self.timing.round_started(started);
-        let slots = pending.slots.clone();
-        let drafter_slots: Vec<_> = slots.iter().map(|slot| slot.drafter).collect();
-        let draft_count = self.active_draft_count_for_slots(&slots);
-        match self.generator.verify_finish_pending_with_stop(
-            &mut self.drafter,
-            pending.verify,
-            &drafter_slots,
-            draft_count,
-            pending.draft_stop,
-        ) {
-            Ok(finish) => Ok(self.finish_pipeline_outcomes(slots, finish)),
-            Err(error) => Err(internal(error)),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn format_mtp_acceptance_log(
-    total_rounds: u64,
-    rounds: u64,
-    drafted: u64,
-    accepted: u64,
-    emitted: u64,
-    draft_count: usize,
-    adaptive_mtp: bool,
-    interval: &MtpTimingInterval,
-    draft: crate::executor::mtp::DraftPhaseTiming,
-) -> String {
-    let phases = interval.verify_phases.per_call_ms(interval.calls);
-    let pipeline = if interval.pipeline_calls > 0 {
-        format!(
-            "; pipeline ({} concurrent steps): step {:.2} ms, device0 {:.2} ms, \
-             device1 {:.2} ms, overlap {:.2} ms",
-            interval.pipeline_calls,
-            interval.pipeline_wall_ms_per_step(),
-            interval.pipeline_device0_ms_per_step(),
-            interval.pipeline_device1_ms_per_step(),
-            interval.pipeline_overlap_ms_per_step(),
-        )
-    } else {
-        String::new()
-    };
-    let drafted_clause = if adaptive_mtp {
-        format!(
-            ", mean drafted {:.3}/{}",
-            drafted as f64 / rounds.max(1) as f64,
-            draft_count
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "sm80-serve: batched MTP acceptance after {} request-rounds (last {}): \
-         mean accepted {:.3}/{}{drafted_clause}, mean emitted {:.3} tokens/round; \
-         per round call ({} calls, {:.2} requests each): verify {:.2} ms, draft {:.2} ms, gap to next {:.2} ms; \
-         verify phases ms: r0 stage {:.2}, ple gather {:.2}, dequant {:.2}, upload {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}, payload {:.2}; \
-         peer {:.2}; r1 stage {:.2}, enqueue {:.2}, gpu {:.2}, wait {:.2}; \
-         argmax {:.2}, multi {:.2}, accept {:.2}, commits {:.2}/{:.2}{pipeline}; \
-         draft phases ms: glue {:.2}, stage {:.2}, enqueue {:.2}, wait {:.2}, \
-         download {:.2}, commit {:.2}",
-        total_rounds,
-        rounds,
-        accepted as f64 / rounds.max(1) as f64,
-        draft_count,
-        emitted as f64 / rounds.max(1) as f64,
-        interval.calls,
-        rounds as f64 / interval.calls.max(1) as f64,
-        interval.verify_ms_per_call(),
-        interval.draft_ms_per_call(),
-        interval.gap_ms_per_gap(),
-        phases.rank0_stage_seconds,
-        phases.rank0_ple_gather_seconds,
-        phases.rank0_ple_dequant_seconds,
-        phases.rank0_ple_upload_seconds,
-        phases.rank0_enqueue_seconds,
-        phases.rank0_gpu_seconds,
-        phases.rank0_wait_seconds,
-        phases.rank0_payload_download_seconds,
-        phases.peer_copy_seconds,
-        phases.rank1_stage_seconds,
-        phases.rank1_enqueue_seconds,
-        phases.rank1_gpu_seconds,
-        phases.rank1_wait_seconds,
-        phases.argmax_download_seconds,
-        phases.multi_download_seconds,
-        phases.accept_seconds,
-        phases.commit_rank0_seconds,
-        phases.commit_rank1_seconds,
-        draft.glue_seconds,
-        draft.stage_seconds,
-        draft.enqueue_seconds,
-        draft.wait_seconds,
-        draft.download_seconds,
-        draft.commit_seconds,
-    )
-}
-
-impl<'ctx> BatchedMtpBackend<'ctx> {
-    /// Acceptance accounting and the periodic log line, shared by the
-    /// serial and pipelined round paths. `rounds` grows by the batch
-    /// (or group) size per call, so log on crossing an interval.
-    /// Values are the delta since the previous log line (except the
-    /// leading cumulative round count), and gaps only span live
-    /// batches, so an idle period between batches never inflates
-    /// `gap to next`.
-    fn note_acceptance(&mut self, rounds: &[(usize, usize, usize)]) {
-        let logged_intervals = self.stats.rounds / MTP_STATS_LOG_INTERVAL;
-        for &(drafted, accepted, emitted) in rounds {
-            self.stats.rounds += 1;
-            self.stats.drafted_tokens += drafted as u64;
-            self.stats.accepted_drafts += accepted as u64;
-            self.stats.emitted_tokens += emitted as u64;
-        }
-        if self.stats.rounds / MTP_STATS_LOG_INTERVAL > logged_intervals {
-            let interval = self.timing.take_interval();
-            let rounds = self.stats.rounds - self.logged_stats.rounds;
-            let drafted = self.stats.drafted_tokens - self.logged_stats.drafted_tokens;
-            let accepted = self.stats.accepted_drafts - self.logged_stats.accepted_drafts;
-            let emitted = self.stats.emitted_tokens - self.logged_stats.emitted_tokens;
-            self.logged_stats = self.stats;
-            let draft = self.drafter.take_round_phases().per_call_ms(interval.calls);
-            let tree_rounds = std::mem::take(&mut self.tree_interval_rounds);
-            let tree_branch_hits = std::mem::take(&mut self.tree_interval_branch_hits);
-            let base_line = format_mtp_acceptance_log(
-                self.stats.rounds,
-                rounds,
-                drafted,
-                accepted,
-                emitted,
-                self.max_draft_count(),
-                self.variable_draft_lengths(),
-                &interval,
-                draft,
-            );
-            if tree_rounds > 0 {
-                eprintln!(
-                    "{base_line}; tree: rounds {tree_rounds}/{rounds}, branch_hits {tree_branch_hits}"
-                );
-            } else {
-                eprintln!("{base_line}");
-            }
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThinkBudgetState {
@@ -9771,54 +4061,6 @@ fn budget_forced_row(
             .then_some((row, budget.close))
         }
     }
-}
-
-/// Returns `true` when verifying or drafting a branching `--mtp-tree` for
-/// `decoding` could reach a `--thinking-budget` cap or a
-/// `--tool-call-header-newline` trigger along a non-primary branch (even if
-/// `forced_rows` on the primary chain is empty).
-fn decoding_forbids_tree_verify(
-    header: Option<&HeaderIds>,
-    budget: Option<ThinkingBudget>,
-    decoding: &DecodingState,
-) -> bool {
-    if let Some(budget) = budget {
-        match decoding.think_budget {
-            ThinkBudgetState::Off => {}
-            ThinkBudgetState::Open {
-                budget: state_budget,
-                counted,
-            } => {
-                let limit = budget.tokens.min(state_budget.tokens);
-                if limit.saturating_sub(counted) <= crate::executor::tree_spec::MAX_TREE_NODES {
-                    return true;
-                }
-            }
-            ThinkBudgetState::WaitingForOpen {
-                budget: state_budget,
-            } => {
-                let limit = budget.tokens.min(state_budget.tokens);
-                if limit <= crate::executor::tree_spec::MAX_TREE_NODES {
-                    return true;
-                }
-            }
-        }
-    }
-    if let Some(ids) = header {
-        // Condition strictly on committed reply history, never on speculative `drafts`:
-        // conditioning tree collapse on the drawn proposals biases the marginal target
-        // distribution (Astra B5). A complete `<tool_call>\n<function=NAME>` header
-        // needs at least 6 tokens before forcing `\n` on the 7th, exceeding every
-        // branching tree preset's max depth (<= 5).
-        if decoding
-            .reply
-            .iter()
-            .any(|&tok| i64::from(tok) == ids.tool_call)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Every row the two rules fix in a request's next step. On a row both
@@ -10942,7 +5184,6 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let mut inputs = Vec::new();
         let mut forced = Vec::new();
         let mut remaining = Vec::new();
-        let mut forbid_tree_verify = false;
         for request in self.decoding_window() {
             let decoding = request.decoding().expect("decoding phase selected");
             if decoding.drafts.is_empty()
@@ -10966,15 +5207,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     decoding,
                     &decoding.drafts,
                 ));
-                if decoding_forbids_tree_verify(self.header.as_ref(), self.budget, decoding) {
-                    forbid_tree_verify = true;
-                }
             }
         }
         let draft_stop = MtpDraftStop {
             remaining,
             eos_ids: self.eos_ids.clone(),
-            forbid_tree_verify,
+            forbid_tree_verify: false,
         };
         Ok((inputs, forced, draft_stop))
     }
@@ -11701,109 +5939,8 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     }
 }
 
-/// The native batched engine without MTP: the scheduler over the
-/// two-rank batched generator.
-pub type NativeBatchedEngine<'ctx> = BatchedScheduler<BatchedGenerator<'ctx, 'ctx>>;
-
-/// The native batched engine with MTP (Unit III): the scheduler over
-/// the generator + batched drafter backend.
-pub type NativeBatchedMtpEngine<'ctx> = BatchedScheduler<BatchedMtpBackend<'ctx>>;
-
-/// Builds the batched engine for `sm80-serve --max-batch > 1` from a
-/// normally loaded engine: with a drafter loaded (`--mtp K`) it runs
-/// batched MTP, otherwise plain batched greedy decode. Pipelined
-/// decode applies only without MTP; pipelined MTP (`pipeline_mtp`,
-/// Unit OOO) applies only with it. `config.pp_overlap_prefill` overlaps
-/// the ranks across prefill steps (Unit IIII). `prefix_cache` retained
-/// prefixes (Unit JJJJ) must fit beside `max_batch` in the executors'
-/// `--slots`. `header` turns `--tool-call-header-newline` on. The caller
-/// logs ignored combinations.
-#[allow(clippy::too_many_arguments)]
-pub fn native_batched_engine<'ctx>(
-    loaded: LoadedEngine<'ctx>,
-    config: &EngineConfig,
-    max_batch: usize,
-    pipeline_decode: bool,
-    pipeline_mtp: bool,
-    batched_prefill: bool,
-    prefix_cache: usize,
-    eos_ids: Vec<i64>,
-    header: Option<HeaderIds>,
-    budget: Option<ThinkingBudget>,
-) -> Result<Box<dyn BatchedEngine + 'ctx>, String> {
-    let LoadedEngine {
-        generator, drafter, ..
-    } = loaded;
-    let mut generator = generator
-        .into_batched()
-        .map_err(|error| error.to_string())?;
-    generator
-        .set_overlap_prefill(config.pp_overlap_prefill)
-        .map_err(|error| error.to_string())?;
-    match drafter {
-        Some(drafter) => {
-            let drafter = drafter.into_batched().map_err(|error| error.to_string())?;
-            let overlap_mixed =
-                config.overlap_mixed_turns && config.pp_overlap_prefill && config.mtp > 0;
-            let rebalance_groups = config.rebalance_groups && pipeline_mtp;
-            let backend = BatchedMtpBackend::new(generator, drafter, config.mtp)?
-                .with_c1_draft_count(config.mtp_c1_drafts)?
-                .with_c1_adaptive_ema(config.mtp_c1_adaptive_ema)?
-                .with_c1_deep_drafts(
-                    config.mtp_c1_deep_drafts,
-                    config.effective_mtp_c1_deep_context(),
-                )?
-                .with_batch_draft_count(config.mtp_batch_drafts)?
-                .with_pipeline_mtp(pipeline_mtp)
-                .with_draft_sampling(config.draft_sampling)
-                .with_overlap_mixed_turns(overlap_mixed)
-                .with_rebalance_groups(rebalance_groups)
-                .with_mtp_tree(config.options.mtp_tree);
-            Ok(Box::new(
-                BatchedScheduler::new(
-                    backend,
-                    max_batch,
-                    config.prefill_chunk,
-                    config.max_context(),
-                    eos_ids,
-                )
-                .with_batched_prefill(batched_prefill)
-                .with_overlap_mixed_turns(overlap_mixed)
-                .with_prefix_cache_options(
-                    prefix_cache,
-                    config.group_prefix_cache,
-                    config.prefix_cache_fine_cut,
-                )
-                .with_lookup_shadow(config.lookup_shadow)
-                .with_tool_call_header_newline(header)
-                .with_thinking_budget(budget),
-            ))
-        }
-        None => {
-            generator.set_pipeline_decode(pipeline_decode);
-            Ok(Box::new(
-                BatchedScheduler::new(
-                    generator,
-                    max_batch,
-                    config.prefill_chunk,
-                    config.max_context(),
-                    eos_ids,
-                )
-                .with_batched_prefill(batched_prefill)
-                .with_prefix_cache_options(
-                    prefix_cache,
-                    config.group_prefix_cache,
-                    config.prefix_cache_fine_cut,
-                )
-                .with_tool_call_header_newline(header)
-                .with_thinking_budget(budget),
-            ))
-        }
-    }
-}
-
 /// Builds a batched [`BatchedScheduler`] backed by a single-GPU full-model
-/// [`SingleRankGenerator`] (with optional same-GPU [`SingleRankMtpBackend`]).
+/// [`SingleRankGenerator`].
 #[allow(clippy::too_many_arguments)]
 pub fn native_single_gpu_batched_engine<'ctx>(
     loaded: LoadedSingleRankEngine<'ctx>,
@@ -11815,59 +5952,24 @@ pub fn native_single_gpu_batched_engine<'ctx>(
     header: Option<HeaderIds>,
     budget: Option<ThinkingBudget>,
 ) -> Result<Box<dyn BatchedEngine + 'ctx>, String> {
-    let LoadedSingleRankEngine {
-        generator, drafter, ..
-    } = loaded;
-    match drafter {
-        Some(drafter) => {
-            let drafter = drafter.into_batched().map_err(|error| error.to_string())?;
-            let backend = SingleRankMtpBackend::new(generator, drafter, config.mtp)?
-                .with_c1_draft_count(config.mtp_c1_drafts)?
-                .with_c1_adaptive_ema(config.mtp_c1_adaptive_ema)?
-                .with_c1_deep_drafts(
-                    config.mtp_c1_deep_drafts,
-                    config.effective_mtp_c1_deep_context(),
-                )?
-                .with_batch_draft_count(config.mtp_batch_drafts)?
-                .with_draft_sampling(config.draft_sampling)
-                .with_mtp_tree(config.options.mtp_tree);
-            Ok(Box::new(
-                BatchedScheduler::new(
-                    backend,
-                    max_batch,
-                    config.prefill_chunk,
-                    config.max_context(),
-                    eos_ids,
-                )
-                .with_batched_prefill(batched_prefill)
-                .with_prefix_cache_options(
-                    prefix_cache,
-                    config.group_prefix_cache,
-                    config.prefix_cache_fine_cut,
-                )
-                .with_lookup_shadow(config.lookup_shadow)
-                .with_tool_call_header_newline(header)
-                .with_thinking_budget(budget),
-            ))
-        }
-        None => Ok(Box::new(
-            BatchedScheduler::new(
-                generator,
-                max_batch,
-                config.prefill_chunk,
-                config.max_context(),
-                eos_ids,
-            )
-            .with_batched_prefill(batched_prefill)
-            .with_prefix_cache_options(
-                prefix_cache,
-                config.group_prefix_cache,
-                config.prefix_cache_fine_cut,
-            )
-            .with_tool_call_header_newline(header)
-            .with_thinking_budget(budget),
-        )),
-    }
+    let LoadedSingleRankEngine { generator } = loaded;
+    Ok(Box::new(
+        BatchedScheduler::new(
+            generator,
+            max_batch,
+            config.prefill_chunk,
+            config.max_context(),
+            eos_ids,
+        )
+        .with_batched_prefill(batched_prefill)
+        .with_prefix_cache_options(
+            prefix_cache,
+            config.group_prefix_cache,
+            config.prefix_cache_fine_cut,
+        )
+        .with_tool_call_header_newline(header)
+        .with_thinking_budget(budget),
+    ))
 }
 
 /// Builds a batched [`BatchedScheduler`] backed by a single-GPU full-model
@@ -11936,8 +6038,6 @@ pub struct FakeSlot {
     pub sampling: Option<Sampling>,
     /// What `drafts` were drawn from (`draft_sampling`); empty otherwise.
     pub proposals: Vec<Proposal>,
-    /// Wave D10d: per-request rolling EMA for `--mtp-c1-adaptive-ema`.
-    pub(crate) c1_ema: Option<C1AdaptiveEma>,
 }
 
 /// Deterministic [`BatchBackend`] for CPU tests and `sm80-serve
@@ -11962,18 +6062,6 @@ pub struct FakeBatchBackend {
     pub mtp: usize,
     /// Optional `c1` MTP draft width (`--mtp-c1-drafts`, Wave Q27).
     pub c1_draft_count: Option<usize>,
-    /// Wave D10d (`--mtp-c1-adaptive-ema`): host-EMA adaptive solo `c1` draft length.
-    pub c1_adaptive_ema: bool,
-    /// Wave D13b (`--mtp-c1-deep-drafts` / `--mtp-c1-deep-context`): deterministic
-    /// solo `c1` draft width once slot context position reaches `c1_deep_context`.
-    pub c1_deep_drafts: Option<usize>,
-    pub c1_deep_context: usize,
-    pub batch_draft_count: Option<usize>,
-    /// `--adaptive-mtp` (Unit P13): uniform-batch confidence early-exit.
-    pub adaptive_mtp: Option<AdaptiveMtpConfig>,
-    /// Optional scripted per-step draft confidence probabilities for
-    /// deterministic `--adaptive-mtp` tests.
-    pub fake_draft_probs: Option<Vec<f32>>,
     /// Witness: verified draft lengths of every request in each `mtp_round`.
     pub verified_draft_lens: Vec<Vec<usize>>,
     /// `--draft-sampling` (docs/sampling.md).
@@ -12102,12 +6190,6 @@ impl Default for FakeBatchBackend {
             eos_token: super::tokenizer::MOCK_EOS,
             mtp: 0,
             c1_draft_count: None,
-            c1_adaptive_ema: false,
-            c1_deep_drafts: None,
-            c1_deep_context: DEFAULT_MTP_C1_DEEP_CONTEXT,
-            batch_draft_count: None,
-            adaptive_mtp: None,
-            fake_draft_probs: None,
             verified_draft_lens: Vec::new(),
             draft_sampling: false,
             fail_prefill_on_call: None,
@@ -12377,46 +6459,6 @@ impl FakeBatchBackend {
             .collect();
         (drafts, Vec::new())
     }
-
-    fn fake_draft_prob(prompt: &[i64], generation: usize, step: usize) -> f32 {
-        let mut hash: u64 = 0x517c_c1b7_2722_0a95;
-        for id in prompt {
-            hash = (hash ^ (*id as u64).wrapping_add(1)).wrapping_mul(0x100_0000_0193);
-        }
-        hash ^= ((generation as u64) << 8) ^ (step as u64);
-        hash = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        0.15 + 0.80 * (((hash >> 32) % 100) as f32 / 99.0)
-    }
-
-    fn adaptive_draft_len(
-        adaptive: Option<AdaptiveMtpConfig>,
-        max_drafts: usize,
-        fake_draft_probs: Option<&[f32]>,
-        slots: &[(&[i64], usize, &[Proposal])],
-    ) -> usize {
-        let Some(config) = adaptive.filter(|cfg| cfg.applies_to_batch(slots.len())) else {
-            return max_drafts;
-        };
-        let mut cum_conf = vec![1.0_f32; slots.len()];
-        for step in 1..=max_drafts {
-            let step_probs: Vec<f32> = slots
-                .iter()
-                .map(|(prompt, generation, proposals)| {
-                    if let Some(scripted) = fake_draft_probs {
-                        scripted.get(step - 1).copied().unwrap_or(1.0)
-                    } else if let Some(proposal) = proposals.get(step - 1) {
-                        proposal.drawn_prob()
-                    } else {
-                        Self::fake_draft_prob(prompt, *generation, step)
-                    }
-                })
-                .collect();
-            if should_stop_adaptive(config, step, max_drafts, &mut cum_conf, &step_probs) {
-                return step;
-            }
-        }
-        max_drafts
-    }
 }
 
 impl BatchBackend for FakeBatchBackend {
@@ -12446,7 +6488,6 @@ impl BatchBackend for FakeBatchBackend {
                 absorbed_next: None,
                 sampling: None,
                 proposals: Vec::new(),
-                c1_ema: self.c1_adaptive_ema.then(C1AdaptiveEma::new),
             },
         );
         Ok(slot)
@@ -12472,7 +6513,6 @@ impl BatchBackend for FakeBatchBackend {
         let mut copy = fake.clone();
         copy.sampling = None;
         copy.proposals.clear();
-        copy.c1_ema = self.c1_adaptive_ema.then(C1AdaptiveEma::new);
         self.free_slot()?;
         let slot = self.next_slot;
         self.next_slot += 1;
@@ -12632,18 +6672,8 @@ impl BatchBackend for FakeBatchBackend {
         }
     }
 
-    fn adaptive_mtp_enabled(&self) -> bool {
-        self.adaptive_mtp.is_some()
-    }
-
     fn variable_draft_lengths(&self) -> bool {
-        self.adaptive_mtp.is_some()
-            || self.c1_draft_count.is_some_and(|c1| c1 != self.mtp)
-            || self.c1_adaptive_ema
-            || self.c1_deep_drafts.is_some()
-            || self
-                .batch_draft_count
-                .is_some_and(|batch_d| batch_d != self.mtp)
+        self.c1_draft_count.is_some_and(|c1| c1 != self.mtp)
     }
 
     fn prefill_chunk_mtp(
@@ -12662,11 +6692,7 @@ impl BatchBackend for FakeBatchBackend {
         let eos = self.eos_token;
         let is_solo = self.slots.len() <= 1;
         let base_c1 = self.c1_draft_count.unwrap_or(self.mtp);
-        let c1_deep_drafts = self.c1_deep_drafts;
-        let c1_deep_context = self.c1_deep_context;
         let mtp = self.mtp;
-        let adaptive_mtp = self.adaptive_mtp;
-        let fake_draft_probs = self.fake_draft_probs.clone();
         let draft_sampling = self.draft_sampling;
         let fake = self
             .slots
@@ -12691,34 +6717,13 @@ impl BatchBackend for FakeBatchBackend {
         fake.generation = 1;
         fake.position = fake.prompt.len() as i64 - 1;
         fake.round = 0;
-        let slot_position = (fake.position + 1).max(0) as usize;
-        let drafts = if is_solo {
-            if let Some(deep) = c1_deep_drafts
-                && slot_position >= c1_deep_context
-            {
-                deep
-            } else {
-                base_c1
-            }
-        } else {
-            mtp
-        };
-        let (mut drafted, mut proposals) = if want_drafts {
+        let drafts = if is_solo { base_c1 } else { mtp };
+        let (drafted, proposals) = if want_drafts {
             let sampling = fake.sampling.as_ref();
             Self::make_drafts(eos, &fake.prompt, 1, 0, drafts, sampling, draft_sampling)
         } else {
             (Vec::new(), Vec::new())
         };
-        if want_drafts && adaptive_mtp.is_some() {
-            let k = Self::adaptive_draft_len(
-                adaptive_mtp,
-                drafts,
-                fake_draft_probs.as_deref(),
-                &[(&fake.prompt, 1, &proposals)],
-            );
-            drafted.truncate(k);
-            proposals.truncate(k);
-        }
         fake.drafts = drafted.clone();
         fake.proposals = proposals;
         Ok((token, drafted))
@@ -12733,12 +6738,9 @@ impl BatchBackend for FakeBatchBackend {
         self.prefill_batch_rows
             .push(inputs.iter().map(|input| input.token_ids.len()).collect());
         let mtp = self.mtp > 0;
-        let batch_override = (inputs.len() >= MTP_BATCH_DRAFTS_MIN_BATCH)
-            .then_some(self.batch_draft_count)
-            .flatten();
         let mut outcomes = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let (next_token, mut drafts) = if mtp {
+            let (next_token, drafts) = if mtp {
                 self.prefill_chunk_mtp(
                     input.slot,
                     input.token_ids,
@@ -12748,15 +6750,6 @@ impl BatchBackend for FakeBatchBackend {
             } else {
                 (self.prefill_chunk(input.slot, input.token_ids)?, Vec::new())
             };
-            if let Some(batch_d) = batch_override
-                && drafts.len() > batch_d
-            {
-                drafts.truncate(batch_d);
-                if let Some(fake) = self.slots.get_mut(&input.slot) {
-                    fake.drafts.truncate(batch_d);
-                    fake.proposals.truncate(batch_d);
-                }
-            }
             outcomes.push(BatchPrefillOutcome { next_token, drafts });
         }
         Ok(outcomes)
@@ -12793,7 +6786,6 @@ impl BatchBackend for FakeBatchBackend {
         // Validate every input before mutating any slot: a round that
         // hands one request another's current token or drafts fails
         // here, exactly the cross-request mutations the tests inject.
-        let adaptive = self.adaptive_mtp;
         let max_drafts = self.max_draft_count();
         let variable = self.variable_draft_lengths();
         for (slot, current, drafts) in inputs {
@@ -12826,26 +6818,13 @@ impl BatchBackend for FakeBatchBackend {
         let eos = self.eos_token;
         let is_solo_c1 = self.slots.len() <= 1 && inputs.len() <= 1;
         let base_c1 = self.c1_draft_count.unwrap_or(self.mtp);
-        let c1_adaptive_ema = self.c1_adaptive_ema;
-        let c1_deep_drafts = self.c1_deep_drafts;
-        let c1_deep_context = self.c1_deep_context;
-        let mut draft_count = if is_solo_c1 {
-            base_c1
-        } else if inputs.len() >= MTP_BATCH_DRAFTS_MIN_BATCH
-            && let Some(batch_d) = self.batch_draft_count
-        {
-            batch_d
-        } else {
-            self.mtp
-        };
+        let draft_count = if is_solo_c1 { base_c1 } else { self.mtp };
         let draft_sampling = self.draft_sampling;
         let mut verified = Vec::with_capacity(inputs.len());
         let mut next_candidates = Vec::with_capacity(inputs.len());
         for (index, (slot, _, drafts)) in inputs.iter().enumerate() {
             let fake = self.slots.get_mut(slot).expect("validated slot");
             let verify_drafts = &drafts[..verify_k];
-            // The presented drafts are the slot's own (validated above), so its
-            // proposals, when it has any, are theirs; the bonus row has none.
             let target: Vec<i32> = (0..=verify_k)
                 .map(|index| {
                     let proposal = (index < verify_k)
@@ -12872,20 +6851,6 @@ impl BatchBackend for FakeBatchBackend {
             let (accepted, replaced) = forced_accept(verify_drafts, &target, &slot_forced)
                 .map_err(|error| ApiError::internal(error.to_string()))?;
             fake.position += accepted.count as i64 + 1;
-            if is_solo_c1 {
-                if let Some(deep) = c1_deep_drafts {
-                    let slot_position = (fake.position + 1).max(0) as usize;
-                    draft_count = if slot_position >= c1_deep_context {
-                        deep
-                    } else {
-                        base_c1
-                    };
-                } else if c1_adaptive_ema {
-                    let ema = fake.c1_ema.get_or_insert_with(C1AdaptiveEma::new);
-                    ema.observe(accepted.count);
-                    draft_count = ema.draft_count(base_c1);
-                }
-            }
             fake.accepts.push(accepted.count);
             fake.generation += accepted.emitted.len();
             fake.last_output = Some(*accepted.emitted.last().expect("round emits"));
@@ -12918,23 +6883,7 @@ impl BatchBackend for FakeBatchBackend {
             self.draft_chains_run += 1;
             self.drafted_slots += active_count;
         }
-        let next_k = if adaptive.is_some() && active_count > 0 {
-            let meta: Vec<(&[i64], usize, &[Proposal])> = next_candidates
-                .iter()
-                .flatten()
-                .map(|(prompt, generation, _, proposals)| {
-                    (prompt.as_slice(), *generation, proposals.as_slice())
-                })
-                .collect();
-            Self::adaptive_draft_len(
-                adaptive,
-                draft_count,
-                self.fake_draft_probs.as_deref(),
-                &meta,
-            )
-        } else {
-            draft_count
-        };
+        let next_k = draft_count;
         let mut outcomes = Vec::with_capacity(inputs.len());
         for ((slot, accepted, replaced), candidate) in verified.into_iter().zip(next_candidates) {
             let fake = self.slots.get_mut(&slot).expect("validated slot");
@@ -13242,7 +7191,11 @@ impl BatchBackend for FakeBatchBackend {
                 let len0 = by_group[0].0.len();
                 let len1 = by_group[1].0.len();
                 let (from, to) = if len0 > len1 { (0, 1) } else { (1, 0) };
-                let move_count = rebalance_move_count(by_group[from].0.len(), by_group[to].0.len());
+                let move_count = by_group[from]
+                    .0
+                    .len()
+                    .saturating_sub(by_group[to].0.len())
+                    / 2;
                 if move_count > 0 {
                     let split_at = by_group[from].0.len() - move_count;
                     for (slot, _, _) in &by_group[from].0[split_at..] {
@@ -13324,7 +7277,7 @@ impl BatchBackend for FakeBatchBackend {
             std::mem::take(&mut by_group[1 - pending_parity]);
         let mut moved = 0usize;
         if self.rebalance_groups {
-            let move_count = rebalance_move_count(next.len(), pending.len());
+            let move_count = next.len().saturating_sub(pending.len()) / 2;
             if move_count > 0 {
                 let split_at = next.len() - move_count;
                 for (slot, _, _) in next.drain(split_at..) {
@@ -13795,50 +7748,6 @@ mod tests {
     }
 
     #[test]
-    fn tree_verify_cannot_bypass_forced_tokens() {
-        let window = crate::executor::tree_spec::MAX_TREE_NODES;
-        let close = 999;
-        let budget = ThinkingBudget::with_open(20, 998, close);
-        let header = HeaderIds {
-            tool_call: 500,
-            newline: 501,
-            lt: 502,
-            function: 503,
-            gt: 504,
-        };
-        let mut state = DecodingState {
-            generated: 11,
-            last_token: 7,
-            drafts: vec![close, 2, 3, 4],
-            reply: vec![7],
-            think_budget: ThinkBudgetState::Off,
-        };
-        for remaining in [1, window, window + 1] {
-            state.think_budget = ThinkBudgetState::Open {
-                budget,
-                counted: budget.tokens - remaining,
-            };
-            assert_eq!(
-                decoding_forbids_tree_verify(Some(&header), Some(budget), &state),
-                remaining <= window
-            );
-        }
-        let small = ThinkingBudget::with_open(window, 998, close);
-        for candidate in [small, budget] {
-            state.think_budget = ThinkBudgetState::WaitingForOpen { budget: candidate };
-            assert_eq!(
-                decoding_forbids_tree_verify(None, Some(candidate), &state),
-                candidate.tokens <= window
-            );
-        }
-        state.think_budget = ThinkBudgetState::Off;
-        state.drafts = vec![1, 2, header.tool_call as i32];
-        assert!(!decoding_forbids_tree_verify(Some(&header), None, &state));
-        state.reply.insert(0, header.tool_call as i32);
-        assert!(decoding_forbids_tree_verify(Some(&header), None, &state));
-    }
-
-    #[test]
     fn w2_prefix_cache_fine_cut_caps_every_repeat_remainder() {
         let mode = Mode { chunk: 3072, ..MTP };
         for remainder in 1..3072 {
@@ -13916,99 +7825,6 @@ mod tests {
         assert_eq!(cached_turn(&mut engine, 6, &no_lookahead, 1).0, 0);
     }
 
-    #[test]
-    fn normalize_drafts_and_forced_filters_oob_forced_rows_without_uniform_k() {
-        // Solo `len == 1` collapsed tree (`Fork5`: 4 -> 3 primary drafts): `uniform_k` is `None`,
-        // yet row 4 from `forced_rows` computed on the pre-collapse drafts MUST be filtered out.
-        let solo = vec![(0usize, 10i64, vec![11i32, 12, 13])];
-        let solo_forced = vec![vec![(0usize, 90i32), (3, 91), (4, 92)]];
-        for adaptive in [false, true] {
-            let (norm_inputs, norm_forced) =
-                normalize_drafts_and_forced(&solo, &solo_forced, adaptive);
-            assert_eq!(norm_inputs[0].2, &[11, 12, 13]);
-            assert_eq!(norm_forced, vec![vec![(0, 90), (3, 91)]]);
-        }
-
-        // Equal-length `len == 2` collapsed batch (`uniform_k == None`): still filters per-slot OOB.
-        let pair_eq = vec![
-            (0usize, 10i64, vec![11i32, 12, 13]),
-            (1usize, 20i64, vec![21i32, 22, 23]),
-        ];
-        let pair_forced = vec![vec![(4usize, 92i32)], vec![(2, 93), (5, 94)]];
-        let (_, norm_eq) = normalize_drafts_and_forced(&pair_eq, &pair_forced, true);
-        assert_eq!(norm_eq, vec![vec![], vec![(2, 93)]]);
-
-        // Mismatched-length `adaptive = true` (`uniform_k == Some(2)`): trims drafts and forced rows.
-        let pair_var = vec![
-            (0usize, 10i64, vec![11i32, 12, 13, 14]),
-            (1usize, 20i64, vec![21i32, 22]),
-        ];
-        let pair_var_forced = vec![vec![(1usize, 80i32), (3, 81)], vec![(2, 82), (3, 83)]];
-        let (norm_var_inputs, norm_var_forced) =
-            normalize_drafts_and_forced(&pair_var, &pair_var_forced, true);
-        assert_eq!(norm_var_inputs[0].2, &[11, 12]);
-        assert_eq!(norm_var_inputs[1].2, &[21, 22]);
-        assert_eq!(norm_var_forced, vec![vec![(1, 80)], vec![(2, 82)]]);
-    }
-
-    #[test]
-    fn solo_pipeline_bypass_transitions_cleanly() {
-        // An empty pipeline can bypass staging for either linear or tree drafting.
-        assert!(should_bypass_pipeline_for_solo(false, 1, 1));
-        assert!(!should_bypass_pipeline_for_solo(true, 1, 1));
-        assert!(!should_bypass_pipeline_for_solo(false, 1, 2));
-        assert!(!should_bypass_pipeline_for_solo(false, 2, 2));
-    }
-
-    #[test]
-    fn parallel_rank_load_joins_rebinds_and_drops_both_contexts() {
-        use crate::cuda::ffi::mock::{self, Operation};
-        use std::thread;
-        mock::reset();
-        let driver = |ordinal| Context::with_driver(mock::driver(), ordinal);
-        let caller = thread::current().id();
-        for (device1, autotune, parallel) in [(1, false, true), (0, false, false), (1, true, false)]
-        {
-            let mut config = EngineConfig::default();
-            config.parallel_rank_load = true;
-            config.device1 = device1;
-            config.options.cublaslt_autotune_startup = autotune;
-            let (tx, rx) = mpsc::channel();
-            let mut contexts = EngineContexts::default();
-            let (rank0, rank1) = load_rank_pair(
-                &mut contexts,
-                &config,
-                driver,
-                move |ctx| {
-                    assert_eq!(thread::current().id() != caller, parallel);
-                    if parallel {
-                        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-                    }
-                    Ok(crate::executor::mock_startup_rank(ctx))
-                },
-                |ctx, _, _| {
-                    assert_eq!(thread::current().id(), caller);
-                    if parallel {
-                        tx.send(()).unwrap();
-                    }
-                    Ok(crate::executor::mock_startup_rank(ctx))
-                },
-            )
-            .unwrap();
-            if parallel {
-                assert_eq!(mock::current_context(), rank0.context_raw_handle());
-            }
-            drop((rank0, rank1));
-            drop(contexts);
-        }
-        assert_eq!(
-            mock::calls()
-                .iter()
-                .filter(|op| **op == Operation::ContextDestroy)
-                .count(),
-            6
-        );
-    }
     #[test]
     fn prefix_cache_failed_fork_replays_uncached_and_releases_request_slots() {
         let prompt = long_prompt(7, 22);

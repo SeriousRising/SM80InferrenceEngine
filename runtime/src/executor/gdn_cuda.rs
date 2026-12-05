@@ -53,6 +53,7 @@ pub(crate) const FLUSH_DELTA_REPLAY_KERNEL: &str = "gdn_flush_delta_replay_cuda"
 const CORE_KERNEL_NAMES: [&str; 3] = [PREFILL_PREPARE_KERNEL, PREFILL_KERNEL, RECURRENT_KERNEL];
 const DECODE_FAST_KERNEL_NAMES: [&str; 2] = [CONV_PREPARE_BA_KERNEL, GATED_RMS_NORM_KERNEL];
 const K8_KERNEL_NAMES: [&str; 2] = [RECURRENT_K8_KERNEL, CONV_PREPARE_BA_K8_KERNEL];
+#[cfg(test)]
 const TREE_KERNEL_NAMES: [&str; 3] = [
     RECURRENT_TREE_K8_KERNEL,
     CONV_PREPARE_BA_TREE_K8_KERNEL,
@@ -647,52 +648,16 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         Ok(stream.launch(function, config, args)?)
     }
 
+    #[cfg(test)]
     pub fn has_tree(&self) -> bool {
         TREE_KERNEL_NAMES
             .iter()
             .all(|name| self.functions.contains_key(*name))
     }
 
-    pub fn recurrent_tree_k8_function(&self) -> &Function<'ctx> {
-        &self.functions[RECURRENT_TREE_K8_KERNEL]
-    }
-
+    #[cfg(test)]
     pub fn recurrent_tree_k8_config(&self, batch: u32) -> LaunchConfig {
         recurrent_config(&self.specs[RECURRENT_TREE_K8_KERNEL], batch, &self.model)
-    }
-
-    pub fn launch_conv_prepare_ba_tree_k8(
-        &self,
-        stream: &Stream<'ctx>,
-        batch: u32,
-        args: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        debug_assert_eq!(args.len(), CONV_PREPARE_BA_TREE_ARGS.len());
-        let spec = &self.specs[CONV_PREPARE_BA_TREE_K8_KERNEL];
-        let function = &self.functions[CONV_PREPARE_BA_TREE_K8_KERNEL];
-        let config = LaunchConfig::new(
-            [batch, self.model.gdn_conv_chunks(), 1],
-            [spec.num_warps * 32, 1, 1],
-            spec.shared_memory_bytes,
-        );
-        Ok(stream.launch(function, config, args)?)
-    }
-
-    pub fn launch_ple_short_conv_tree_k8(
-        &self,
-        stream: &Stream<'ctx>,
-        tokens: u32,
-        args: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        debug_assert_eq!(args.len(), PLE_SHORT_CONV_TREE_ARGS.len());
-        let spec = &self.specs[PLE_SHORT_CONV_TREE_K8_KERNEL];
-        let function = &self.functions[PLE_SHORT_CONV_TREE_K8_KERNEL];
-        let config = LaunchConfig::new(
-            [tokens, (self.model.hc_width() / 128) as u32, 1],
-            [spec.num_warps * 32, 1, 1],
-            spec.shared_memory_bytes,
-        );
-        Ok(stream.launch(function, config, args)?)
     }
 
     pub fn has_delta_replay(&self) -> bool {
@@ -710,18 +675,6 @@ impl<'ctx> GdnCudaBackend<'ctx> {
         debug_assert_eq!(args.len(), DELTA_REPLAY_ARGS.len());
         let function = &self.functions[DELTA_REPLAY_K8_KERNEL];
         let config = recurrent_config(&self.specs[DELTA_REPLAY_K8_KERNEL], batch, &self.model);
-        Ok(stream.launch(function, config, args)?)
-    }
-
-    pub fn launch_delta_replay_tree_k8(
-        &self,
-        stream: &Stream<'ctx>,
-        batch: u32,
-        args: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        debug_assert_eq!(args.len(), DELTA_REPLAY_TREE_ARGS.len());
-        let function = &self.functions[DELTA_REPLAY_TREE_K8_KERNEL];
-        let config = recurrent_config(&self.specs[DELTA_REPLAY_TREE_K8_KERNEL], batch, &self.model);
         Ok(stream.launch(function, config, args)?)
     }
 

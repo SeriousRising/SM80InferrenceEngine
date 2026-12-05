@@ -48,14 +48,17 @@ pub(super) const BF16_PP_PACK_KERNEL: &str = "bf16_pp_pack_cuda";
 pub(super) const BF16_PP_UNPACK_KERNEL: &str = "bf16_pp_unpack_cuda";
 pub(crate) const BF16_PP_BLOCK_ELEMS: usize = 128;
 
+#[cfg(test)]
 pub(crate) const fn bf16_pp_num_blocks(rows: usize, width: usize) -> usize {
     (rows * width) / BF16_PP_BLOCK_ELEMS
 }
 
+#[cfg(test)]
 pub(crate) const fn bf16_pp_data_base_offset(num_blocks: usize) -> usize {
     16 + ((num_blocks * 4 + 7) & !7)
 }
 
+#[cfg(test)]
 pub(crate) const fn bf16_pp_max_packed_bytes(rows: usize, width: usize) -> usize {
     let num_blocks = bf16_pp_num_blocks(rows, width);
     bf16_pp_data_base_offset(num_blocks) + num_blocks * 264
@@ -488,6 +491,7 @@ impl<'ctx> RouterCudaBackend<'ctx> {
         )
     }
 
+    #[cfg(test)]
     pub fn launch_bf16_pp_pack(
         &self,
         stream: &Stream<'ctx>,
@@ -514,6 +518,7 @@ impl<'ctx> RouterCudaBackend<'ctx> {
         )
     }
 
+    #[cfg(test)]
     pub fn launch_bf16_pp_unpack(
         &self,
         stream: &Stream<'ctx>,

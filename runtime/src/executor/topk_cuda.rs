@@ -460,22 +460,10 @@ impl<'ctx> TopkCudaBackend<'ctx> {
             && self.functions.contains_key(MERGE20_PENALIZED_KERNEL)
     }
 
+    #[cfg(test)]
     pub fn has_penalized_tree_topk20(&self) -> bool {
         self.functions.contains_key(SPLIT20_PENALIZED_TREE_KERNEL)
             && self.functions.contains_key(MERGE20_PENALIZED_KERNEL)
-    }
-
-    pub fn split20_penalized_tree_function(&self) -> Option<&Function<'ctx>> {
-        self.functions.get(SPLIT20_PENALIZED_TREE_KERNEL)
-    }
-
-    pub fn split20_penalized_tree_config(&self, tokens: u32, splits: u32) -> Option<LaunchConfig> {
-        let spec = self.specs.get(SPLIT20_PENALIZED_TREE_KERNEL)?;
-        Some(LaunchConfig::new(
-            [splits, tokens, 1],
-            [spec.num_warps * 32, 1, 1],
-            spec.shared_memory_bytes,
-        ))
     }
 
     pub fn split20_penalized_function(&self) -> Option<&Function<'ctx>> {
@@ -539,14 +527,17 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         ))
     }
 
+    #[cfg(test)]
     pub fn has_chain_link_batch(&self) -> bool {
         self.functions.contains_key(CHAIN_LINK_BATCH_KERNEL)
     }
 
+    #[cfg(test)]
     pub fn chain_link_batch_function(&self) -> Option<&Function<'ctx>> {
         self.functions.get(CHAIN_LINK_BATCH_KERNEL)
     }
 
+    #[cfg(test)]
     pub fn chain_link_batch_config(&self, batch: u32) -> Option<LaunchConfig> {
         let spec = self.specs.get(CHAIN_LINK_BATCH_KERNEL)?;
         Some(LaunchConfig::new(
@@ -595,21 +586,9 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         &self.part_nan
     }
 
+    #[cfg(test)]
     pub fn has_chain_link(&self) -> bool {
         self.functions.contains_key(CHAIN_LINK_KERNEL)
-    }
-
-    pub fn chain_link_function(&self) -> Option<&Function<'ctx>> {
-        self.functions.get(CHAIN_LINK_KERNEL)
-    }
-
-    pub fn chain_link_config(&self) -> Option<LaunchConfig> {
-        let spec = self.specs.get(CHAIN_LINK_KERNEL)?;
-        Some(LaunchConfig::new(
-            [1, 1, 1],
-            [spec.num_warps * 32, 1, 1],
-            spec.shared_memory_bytes,
-        ))
     }
 
     #[cfg(test)]
@@ -617,10 +596,12 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         self.functions.contains_key(CHAIN_LINK_V2_KERNEL)
     }
 
+    #[cfg(test)]
     pub fn chain_link_v2_function(&self) -> Option<&Function<'ctx>> {
         self.functions.get(CHAIN_LINK_V2_KERNEL)
     }
 
+    #[cfg(test)]
     pub fn chain_link_v2_config(&self) -> Option<LaunchConfig> {
         let spec = self.specs.get(CHAIN_LINK_V2_KERNEL)?;
         Some(LaunchConfig::new(
@@ -635,10 +616,12 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         self.functions.contains_key(CHAIN_LINK_V3_KERNEL)
     }
 
+    #[cfg(test)]
     pub fn chain_link_v3_function(&self) -> Option<&Function<'ctx>> {
         self.functions.get(CHAIN_LINK_V3_KERNEL)
     }
 
+    #[cfg(test)]
     pub fn chain_link_v3_config(&self) -> Option<LaunchConfig> {
         let spec = self.specs.get(CHAIN_LINK_V3_KERNEL)?;
         Some(LaunchConfig::new(
@@ -648,14 +631,12 @@ impl<'ctx> TopkCudaBackend<'ctx> {
         ))
     }
 
+    #[cfg(test)]
     pub fn has_chain_link_v4(&self) -> bool {
         self.functions.contains_key(CHAIN_LINK_V4_KERNEL)
     }
 
-    pub fn chain_link_v4_function(&self) -> Option<&Function<'ctx>> {
-        self.functions.get(CHAIN_LINK_V4_KERNEL)
-    }
-
+    #[cfg(test)]
     pub fn chain_link_v4_config(&self) -> Option<LaunchConfig> {
         let spec = self.specs.get(CHAIN_LINK_V4_KERNEL)?;
         Some(LaunchConfig::new(
@@ -673,10 +654,12 @@ impl<'ctx> TopkCudaBackend<'ctx> {
             || self.has_chain_link_v4()
     }
 
+    #[cfg(test)]
     pub fn has_device_indirected_chain_link(&self) -> bool {
         self.best_device_indirected_chain_link().is_some()
     }
 
+    #[cfg(test)]
     pub fn best_device_indirected_chain_link(
         &self,
     ) -> Option<(&'static str, &Function<'ctx>, LaunchConfig)> {

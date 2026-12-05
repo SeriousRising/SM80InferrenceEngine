@@ -1009,11 +1009,6 @@ impl PleGatherPool {
         }
     }
 
-    pub(crate) fn idle_at_startup(&self) -> bool {
-        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.job.is_none() && state.active_helpers == 0 && self.prefetch_batches_submitted() == 0
-    }
-
     pub fn gather_threads(&self) -> usize {
         self.gather_threads
     }

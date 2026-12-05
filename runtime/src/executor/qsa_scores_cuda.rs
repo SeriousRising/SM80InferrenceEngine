@@ -239,6 +239,7 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         self.launch_scores_prefill(stream, tokens, max_visible, false, arguments)
     }
 
+    #[cfg(test)]
     pub fn decode_kernel_name(&self, tokens: u32) -> &'static str {
         self.decode_name(tokens, false)
     }
@@ -251,6 +252,7 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         tile.name(self.persistent, hist)
     }
 
+    #[cfg(test)]
     pub fn launch_scores_decode(
         &self,
         stream: &Stream<'ctx>,

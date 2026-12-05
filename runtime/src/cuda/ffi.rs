@@ -1206,10 +1206,6 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow().peer_copies.clone())
     }
 
-    pub(crate) fn clear_peer_copies() {
-        STATE.with(|state| state.borrow_mut().peer_copies.clear());
-    }
-
     pub(crate) fn stream_log() -> Vec<StreamOp> {
         STATE.with(|state| state.borrow().stream_log.clone())
     }

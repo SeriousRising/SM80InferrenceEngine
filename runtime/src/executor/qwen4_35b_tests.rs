@@ -3,17 +3,14 @@
 //! `SingleRankNativeEngine`, and `BatchedScheduler` integration).
 
 use serde_json::{Value, json};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::generate::SingleRankGenerator;
-use super::mtp::MtpDrafter;
 use super::*;
 use crate::cuda::ffi::mock;
 use crate::execution_package::{DType, ExecutionPackage, Layout, sha256};
 use crate::serve::engine::{
-    BatchBackend, BatchPrefillInput, BatchedEngine, BatchedScheduler, Engine, EngineConfig,
-    LoadedSingleRankEngine, SingleRankMtpBackend, SingleRankNativeEngine,
+    Engine, EngineConfig, LoadedSingleRankEngine, SingleRankNativeEngine,
 };
 
 static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -567,95 +564,6 @@ fn synthetic_qwen4_full_model_package(
     build_model_package("synthetic", spec, true, true, &tensors, &extra)
 }
 
-/// Builds a lightweight synthetic `Qwen4-35B-A3B` MTP layer-40 package loadable
-/// on the mock SM80 driver.
-fn synthetic_qwen4_mtp_package(
-    embed_bytes: &[u8],
-    mtp_norm_embed: &[u8],
-    mtp_norm_hidden: &[u8],
-) -> Vec<u8> {
-    let spec = QwenModelSpec::QWEN4_35B_A3B;
-    let layer = spec.mtp_layer;
-    let layer_specs = tensor_specs_for(spec);
-    let qsa_specs = qsa_tensor_specs_for(spec);
-    let head_specs = head_tensor_specs_for(spec);
-    let mut tensors: Vec<(String, DType, Vec<u64>, Layout, Vec<u8>)> = Vec::new();
-    for ts in &layer_specs {
-        if ts.name.starts_with("linear_attn.") {
-            continue;
-        }
-        let width = ts.dtype.byte_width() as usize;
-        tensors.push((
-            format!("layers.{layer}.{}", ts.name),
-            ts.dtype,
-            vec![1],
-            ts.layout,
-            vec![0u8; width],
-        ));
-    }
-    for ts in &qsa_specs {
-        let width = ts.dtype.byte_width() as usize;
-        tensors.push((
-            format!("layers.{layer}.{}", ts.name),
-            ts.dtype,
-            vec![1],
-            ts.layout,
-            vec![0u8; width],
-        ));
-    }
-    for ts in &head_specs {
-        if ts.name == "lm_head.weight" {
-            continue;
-        }
-        let width = ts.dtype.byte_width() as usize;
-        tensors.push((
-            ts.name.to_owned(),
-            ts.dtype,
-            vec![1],
-            ts.layout,
-            vec![0u8; width],
-        ));
-    }
-    for name in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight", "mtp.norm.weight"] {
-        tensors.push((
-            name.to_owned(),
-            DType::Bf16,
-            vec![1],
-            Layout::RowMajor,
-            vec![0u8; 2],
-        ));
-    }
-    let extra = vec![
-        format!("shape hybrid_decode {} 1 16 4", spec.mtp_layer),
-        format!(
-            "host_tensor embed_tokens.weight bf16 16,{} row-major {EMBED_FILE} 0 {} {}",
-            spec.hidden_size,
-            embed_bytes.len(),
-            digest_hex(sha256(embed_bytes).as_bytes())
-        ),
-        "provenance embed_tokens.weight host-copy synthetic".to_owned(),
-        format!(
-            "host_tensor mtp.pre_fc_norm_embedding.weight bf16 {} row-major {MTP_NORM_EMBED_FILE} 0 {} {}",
-            spec.hidden_size,
-            mtp_norm_embed.len(),
-            digest_hex(sha256(mtp_norm_embed).as_bytes())
-        ),
-        "provenance mtp.pre_fc_norm_embedding.weight host-copy synthetic".to_owned(),
-        format!(
-            "host_tensor mtp.pre_fc_norm_hidden.weight bf16 {} row-major {MTP_NORM_HIDDEN_FILE} 0 {} {}",
-            spec.hc_width(),
-            mtp_norm_hidden.len(),
-            digest_hex(sha256(mtp_norm_hidden).as_bytes())
-        ),
-        "provenance mtp.pre_fc_norm_hidden.weight host-copy synthetic".to_owned(),
-    ];
-    build_model_package("synthetic", spec, false, true, &tensors, &extra)
-}
-
-fn queue_argmax_on(executor: &Layer0Executor<'_>, tokens: &[i32]) {
-    let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-    mock::queue_download_contents(executor.scratch.head_argmax.address(), bytes);
-}
 
 #[test]
 fn qwen4_35b_model_spec_geometry_and_auto_detection() {
@@ -1108,9 +1016,9 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
         qsa_prefill_cuda::QsaPrefillCudaBackend::load_with_spec(&ctx, &qsa_pf_dir.0, q38).is_err()
     );
 
-    // 6. qsa_cuda (prep_fused grid "(M, 25, 1)", tree grid "(M, 20, 1)", HEADS=16, QKV_STRIDE=9856)
+    // 6. qsa_cuda (prep_fused grid "(M, 25, 1)", HEADS=16, QKV_STRIDE=9856)
     let qsa_dir = TempDir::new("qsa_cuda_q4");
-    qsa_cuda::write_mock_pack_with_tree(&qsa_dir.0);
+    qsa_cuda::write_mock_pack(&qsa_dir.0);
     edit_manifest(&qsa_dir.0, |m| {
         for k in m["kernels"].as_array_mut().unwrap() {
             if let Some(cs) = k["constexprs"].as_object_mut() {
@@ -1152,213 +1060,6 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
 }
 
 #[test]
-fn single_rank_qwen4_35b_e2e_prefill_decode_mtp_verify_commit_rollback_and_scheduler() {
-    mock::reset();
-    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
-    let kernels = mock_layer_kernel_pack_q4();
-    let qsa = mock_qsa_kernel_pack_q4();
-    let (host_dir, embed_bytes, ple_table, mtp_norm_embed, mtp_norm_hidden) =
-        synthetic_qwen4_host_dir();
-
-    let full_pkg = synthetic_qwen4_full_model_package(&embed_bytes, &ple_table, true);
-    let mtp_pkg = synthetic_qwen4_mtp_package(&embed_bytes, &mtp_norm_embed, &mtp_norm_hidden);
-
-    let full_opts = ExecutorOptions {
-        final_head: true,
-        head_multi: true,
-        pipeline_payload: false,
-        layers: Some((0, 39)),
-        slots: Some(8),
-        host_dir: Some(host_dir.0.clone()),
-        qsa_kernels: Some(qsa.0.clone()),
-        ..ExecutorOptions::default()
-    };
-    let (full_opts, _) = open_host_tensors(&full_pkg, &full_opts).unwrap();
-    let (target_exec, _) = Layer0Executor::load_timed_impl(
-        &ctx,
-        ExecutionPackage::parse(&full_pkg).unwrap(),
-        &kernels.0,
-        false,
-        &full_opts,
-    )
-    .unwrap();
-    assert_eq!(target_exec.model_spec(), QwenModelSpec::QWEN4_35B_A3B);
-    assert_eq!(target_exec.layers().len(), 40);
-    assert!(target_exec.has_embedding());
-    assert!(target_exec.has_final_head());
-    let shared_lm_head = target_exec
-        .shared_lm_head()
-        .expect("single-GPU target shares lm_head on same device");
-
-    let mtp_opts = ExecutorOptions {
-        mtp_head: true,
-        external_lm_head: true,
-        slots: Some(8),
-        host_dir: Some(host_dir.0.clone()),
-        qsa_kernels: Some(qsa.0.clone()),
-        ..ExecutorOptions::default()
-    };
-    let (mtp_opts, _) = open_host_tensors(&mtp_pkg, &mtp_opts).unwrap();
-    let mtp_host = Arc::clone(mtp_opts.host_tensors.as_ref().unwrap());
-    let (mut mtp_exec, _) = Layer0Executor::load_timed_impl(
-        &ctx,
-        ExecutionPackage::parse(&mtp_pkg).unwrap(),
-        &kernels.0,
-        false,
-        &mtp_opts,
-    )
-    .unwrap();
-    assert_eq!(mtp_exec.model_spec(), QwenModelSpec::QWEN4_35B_A3B);
-    assert_eq!(mtp_exec.layers(), [40]);
-    mtp_exec.install_shared_lm_head(shared_lm_head).unwrap();
-
-    let generator = SingleRankGenerator::new(target_exec).unwrap();
-    let drafter = MtpDrafter::new(mtp_exec, mtp_host)
-        .unwrap()
-        .into_batched()
-        .unwrap();
-
-    // 1. Direct SingleRankMtpBackend verify/commit/rollback + zero PP=2 transfer.
-    let mut backend = SingleRankMtpBackend::new(generator, drafter, 4).unwrap();
-    let slots: Vec<_> = (0..3).map(|_| backend.admit().unwrap()).collect();
-
-    // Prefill all 3 slots through BatchBackend::prefill_chunks (MTP absorb + draft).
-    queue_argmax_on(backend.generator().executor(), &[7, 6, 5]);
-    mock::clear_peer_copies();
-    let prefill_inputs = [
-        BatchPrefillInput {
-            slot: slots[0],
-            token_ids: &[1, 2, 3],
-            next_first: None,
-            want_drafts: true,
-        },
-        BatchPrefillInput {
-            slot: slots[1],
-            token_ids: &[2, 3, 4],
-            next_first: None,
-            want_drafts: true,
-        },
-        BatchPrefillInput {
-            slot: slots[2],
-            token_ids: &[3, 4, 5],
-            next_first: None,
-            want_drafts: true,
-        },
-    ];
-    let prefill_outcomes = backend.prefill_chunks(&prefill_inputs).unwrap();
-    assert_eq!(prefill_outcomes.len(), 3);
-    assert!(
-        mock::peer_copies().is_empty(),
-        "single-GPU serving must perform zero PP=2 peer copies"
-    );
-    for (i, slot) in slots.iter().enumerate() {
-        assert_eq!(prefill_outcomes[i].drafts.len(), 4);
-        assert_eq!(backend.generator().committed_position(slot.target).unwrap(), 2);
-        assert_eq!(backend.drafter().base_position(slot.drafter), 2);
-    }
-
-    // Verify round: A accepts 0, B accepts all 4, C accepts 2 (different commit/rollback counts).
-    queue_argmax_on(
-        backend.generator().executor(),
-        &[5, 0, 0, 0, 0, 2, 3, 4, 5, 6, 3, 4, 7, 0, 0],
-    );
-    let round_outcomes = backend
-        .mtp_round(
-            &[
-                (slots[0], 7, vec![1, 2, 3, 4]),
-                (slots[1], 6, vec![2, 3, 4, 5]),
-                (slots[2], 5, vec![3, 4, 5, 6]),
-            ],
-            &[],
-        )
-        .unwrap();
-    assert!(mock::peer_copies().is_empty());
-    assert_eq!(
-        round_outcomes.iter().map(|o| o.accepted).collect::<Vec<_>>(),
-        [0, 4, 2]
-    );
-    assert_eq!(round_outcomes[0].emitted, [5]);
-    assert_eq!(round_outcomes[1].emitted, [2, 3, 4, 5, 6]);
-    assert_eq!(round_outcomes[2].emitted, [3, 4, 7]);
-    assert_eq!(backend.generator().committed_position(slots[0].target).unwrap(), 3);
-    assert_eq!(backend.generator().committed_position(slots[1].target).unwrap(), 7);
-    assert_eq!(backend.generator().committed_position(slots[2].target).unwrap(), 5);
-    assert_eq!(backend.drafter().base_position(slots[0].drafter), 3);
-    assert_eq!(backend.drafter().base_position(slots[1].drafter), 7);
-    assert_eq!(backend.drafter().base_position(slots[2].drafter), 5);
-    assert_eq!(backend.stats().rounds, 3);
-    assert_eq!(backend.stats().accepted_drafts, 6);
-
-    // Second verify round on rolled-back state succeeds cleanly (drafter rewound + re-absorbed).
-    queue_argmax_on(backend.generator().executor(), &[0; 15]);
-    let round2 = backend
-        .mtp_round(
-            &[
-                (slots[0], 5, vec![0, 0, 0, 0]),
-                (slots[1], 6, vec![0, 0, 0, 0]),
-                (slots[2], 7, vec![0, 0, 0, 0]),
-            ],
-            &[],
-        )
-        .unwrap();
-    assert_eq!(
-        round2.iter().map(|o| o.accepted).collect::<Vec<_>>(),
-        [4, 4, 4]
-    );
-    for slot in slots {
-        backend.release(slot).unwrap();
-    }
-
-    // 2. Plug SingleRankMtpBackend directly into BatchedScheduler with PromptPrefixCache!
-    let mut scheduler = BatchedScheduler::new(backend, 4, 8, 4096, vec![15])
-        .with_batched_prefill(true)
-        .with_prefix_cache(2);
-    // Queue argmax = 1 (non-EOS) for prefill/decode steps; BatchedScheduler stops at max_tokens=3.
-    let req1: u64 = 1;
-    let req2: u64 = 2;
-    scheduler.submit(req1, vec![1, 2, 3, 4], 3).unwrap();
-    scheduler.submit(req2, vec![1, 2, 3, 5], 3).unwrap();
-    let mut emitted1 = Vec::new();
-    let mut emitted2 = Vec::new();
-    let mut done1 = false;
-    let mut done2 = false;
-    let mut events = Vec::new();
-    for _ in 0..16 {
-        if done1 && done2 {
-            break;
-        }
-        queue_argmax_on(scheduler.backend().generator().executor(), &[1; 16]);
-        events.clear();
-        scheduler.step(&mut events).unwrap();
-        for event in events.drain(..) {
-            match event {
-                crate::serve::engine::BatchEvent::Token { id, token } => {
-                    if id == req1 {
-                        emitted1.push(token);
-                    } else if id == req2 {
-                        emitted2.push(token);
-                    }
-                }
-                crate::serve::engine::BatchEvent::Finished { id, .. } => {
-                    if id == req1 {
-                        done1 = true;
-                    } else if id == req2 {
-                        done2 = true;
-                    }
-                }
-                crate::serve::engine::BatchEvent::Failed { id, cancelled } => {
-                    panic!("request {id} failed (cancelled={cancelled})");
-                }
-            }
-        }
-    }
-    assert!(done1 && done2, "both scheduled single-GPU MTP requests must finish");
-    assert_eq!(emitted1.len(), 3);
-    assert_eq!(emitted2.len(), 3);
-    assert!(mock::peer_copies().is_empty());
-}
-
-#[test]
 fn single_rank_native_engine_qwen4_35b_serial_prefill_decode_and_eos() {
     mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
@@ -1387,13 +1088,10 @@ fn single_rank_native_engine_qwen4_35b_serial_prefill_decode_and_eos() {
     .unwrap();
     let loaded = LoadedSingleRankEngine {
         generator: SingleRankGenerator::new(target_exec).unwrap(),
-        drafter: None,
-        draft_vocab: None,
-        draft_head_additional_device_bytes: 0,
     };
     let mut config = EngineConfig::default();
     config.prefill_chunk = 4;
-    let mut engine = SingleRankNativeEngine::new(loaded, &config).unwrap();
+    let mut engine = SingleRankNativeEngine::new(loaded, &config);
     let mut emitted = Vec::new();
     let outcome = engine
         .generate(&[1, 2, 3, 4, 5], 4, &[15], &mut |tokens| {

@@ -693,21 +693,6 @@ impl SlotSampler {
             .unwrap_or(0)
     }
 
-    /// Rank 1 has committed through the accepted draft. Its emitted bonus is
-    /// already in the reply, but will enter the target's history on the next verify.
-    pub(super) fn penalize_root_candidates(
-        &self,
-        logits: &mut [f32],
-        mapped_ids: &[i32],
-        bonus: i64,
-    ) {
-        for (logit, &id) in logits.iter_mut().zip(mapped_ids) {
-            if i64::from(id) == bonus || self.committed_count(id) > 0 {
-                *logit -= self.sampling.presence_penalty;
-            }
-        }
-    }
-
     /// Committed reply-token count for `id` plus occurrences among a branch's ancestor
     /// `ancestor_tokens` (starting at absolute index `base_position`), isolating siblings.
     pub fn count_with_ancestor_prefix(
