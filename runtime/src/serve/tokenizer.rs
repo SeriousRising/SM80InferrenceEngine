@@ -693,9 +693,11 @@ type MergeTable = HashMap<(u32, u32), (u32, u32)>;
 #[derive(Debug)]
 struct NativeByteLevelTokenizer {
     template: ChatTemplateKind,
-    bytes: [u32; 128],
+    nfc_normalize: bool,
+    utf8_split: tokenizers::pre_tokenizers::split::Split,
+    bytes: [u32; 256],
     /// Populated only when `model.ignore_merges == true` (Qwen4 / tiktoken-compat):
-    /// whole ASCII pre-tokenized pieces in `model.vocab` bypass BPE merge rules.
+    /// whole pre-tokenized UTF-8 pieces in `model.vocab` bypass BPE merge rules.
     whole_piece: HashMap<Box<[u8]>, u32>,
     merges: MergeTable,
     added: HashMap<String, i64>,
@@ -771,11 +773,10 @@ impl NativeByteLevelTokenizer {
                 byte_level,
             ]
         });
+        let nfc_normalize = root["normalizer"] == json!({"type": "NFC"});
         let normalizer_ok = match template {
-            ChatTemplateKind::Qwen38 => root["normalizer"] == json!({"type": "NFC"}),
-            ChatTemplateKind::Qwen4 => {
-                root["normalizer"].is_null() || root["normalizer"] == json!({"type": "NFC"})
-            }
+            ChatTemplateKind::Qwen38 => nfc_normalize,
+            ChatTemplateKind::Qwen4 => root["normalizer"].is_null() || nfc_normalize,
         };
         if root["version"] != "1.0"
             || !normalizer_ok
@@ -819,18 +820,16 @@ impl NativeByteLevelTokenizer {
             }
             if ignore_merges {
                 scratch.clear();
-                let mut ascii_bytes = true;
+                let mut valid_bytes = true;
                 for ch in token_str.chars() {
-                    if let Some(byte) = gpt2_char_to_byte(ch)
-                        && byte.is_ascii()
-                    {
+                    if let Some(byte) = gpt2_char_to_byte(ch) {
                         scratch.push(byte);
                     } else {
-                        ascii_bytes = false;
+                        valid_bytes = false;
                         break;
                     }
                 }
-                if ascii_bytes && scratch.len() > 1 {
+                if valid_bytes && scratch.len() > 1 {
                     whole_piece.insert(scratch.as_slice().into(), id as u32);
                 }
             }
@@ -842,7 +841,7 @@ impl NativeByteLevelTokenizer {
                 .and_then(|id| parse_token_id(id, "model.vocab"))
                 .map(|id| id as u32)
         };
-        let mut bytes = [0; 128];
+        let mut bytes = [0u32; 256];
         for (byte, id) in bytes.iter_mut().enumerate() {
             *id = id_for(gpt2_byte_to_char(byte as u8).encode_utf8(&mut [0; 4]))?;
         }
@@ -1013,8 +1012,16 @@ impl NativeByteLevelTokenizer {
         else {
             return Err(format!("missing {} chat template markers", template.name()));
         };
+        let utf8_split = tokenizers::pre_tokenizers::split::Split::new(
+            tokenizers::pre_tokenizers::split::SplitPattern::Regex(QWEN_SPLIT.to_owned()),
+            tokenizers::SplitDelimiterBehavior::Isolated,
+            false,
+        )
+        .map_err(|e| format!("failed to compile Qwen UTF-8 split regex: {e}"))?;
         Ok(Self {
             template,
+            nfc_normalize,
+            utf8_split,
             bytes,
             whole_piece,
             merges,
@@ -1025,8 +1032,7 @@ impl NativeByteLevelTokenizer {
     }
 
     fn supports_text(&self, text: &str) -> bool {
-        text.is_ascii()
-            && !text.contains("|>")
+        !text.contains("|>")
             && !text.match_indices('<').any(|(at, _)| {
                 let suffix = &text[at..];
                 suffix.starts_with("<|")
@@ -1321,12 +1327,12 @@ impl NativeByteLevelTokenizer {
         cache: &mut PieceCache,
     ) {
         // Qwen4 does not trim `system`/`developer`/`user` content. When content begins with
-        // ASCII whitespace (e.g. `\n` or ` \n`), the preceding `\n` can merge into the same
+        // whitespace (e.g. `\n` or ` \n`), the preceding `\n` can merge into the same
         // pre-tokenization piece, so encode `{role}\n{content}` as one span.
         if content
-            .as_bytes()
-            .first()
-            .is_some_and(|&byte| qwen_ascii_space(byte))
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '\x1c'..='\x1f'))
         {
             let mut joined = String::with_capacity(role.len() + 1 + content.len());
             joined.push_str(role);
@@ -1347,62 +1353,86 @@ impl NativeByteLevelTokenizer {
         text: &str,
         cache: &mut PieceCache,
     ) {
-        // The template trims content. Its first byte therefore cannot
+        // The template trims content. Its first char therefore cannot
         // extend the preceding newline match or be prefixed by that LF.
         self.append_plain(ids, prefix, cache);
         self.append_plain(ids, text, cache);
     }
 
     fn append_plain(&self, ids: &mut Vec<i64>, text: &str, cache: &mut PieceCache) {
-        let mut rest = text.as_bytes();
-        while !rest.is_empty() {
-            let end = qwen_ascii_piece_len(rest);
-            let piece = &rest[..end];
-            rest = &rest[end..];
-            if let [byte] = piece {
-                ids.push(i64::from(self.bytes[usize::from(*byte)]));
-                continue;
+        if text.is_ascii() {
+            let mut rest = text.as_bytes();
+            while !rest.is_empty() {
+                let end = qwen_ascii_piece_len(rest);
+                let piece = &rest[..end];
+                rest = &rest[end..];
+                self.encode_piece_bytes(ids, piece, cache);
             }
-            if !self.whole_piece.is_empty()
-                && let Some(&id) = self.whole_piece.get(piece)
+            return;
+        }
+        use tokenizers::{Normalizer, PreTokenizedString, PreTokenizer};
+        let mut pts = if self.nfc_normalize {
+            let mut ns = tokenizers::NormalizedString::from(text);
+            let _ = tokenizers::normalizers::unicode::NFC.normalize(&mut ns);
+            PreTokenizedString::from(ns)
+        } else {
+            PreTokenizedString::from(text)
+        };
+        if self.utf8_split.pre_tokenize(&mut pts).is_ok() {
+            for (piece, _, _) in
+                pts.get_splits(tokenizers::OffsetReferential::Original, tokenizers::OffsetType::Byte)
             {
-                ids.push(i64::from(id));
-                continue;
-            }
-            if let Some(cached) = cache.get(piece) {
-                ids.extend_from_slice(cached);
-                continue;
-            }
-            let start = ids.len();
-            if piece.len() <= SHORT_PIECE_BYTES {
-                let mut symbols = [0; SHORT_PIECE_BYTES];
-                for (&byte, id) in piece.iter().zip(symbols.iter_mut()) {
-                    *id = self.bytes[usize::from(byte)];
+                if !piece.is_empty() {
+                    self.encode_piece_bytes(ids, piece.as_bytes(), cache);
                 }
-                let mut len = piece.len();
-                while let Some((_, left, merged)) = symbols[..len]
-                    .windows(2)
-                    .enumerate()
-                    .filter_map(|(left, pair)| {
-                        let &(rank, merged) = self.merges.get(&(pair[0], pair[1]))?;
-                        Some((rank, left, merged))
-                    })
-                    .min()
-                {
-                    symbols[left] = merged;
-                    symbols.copy_within(left + 2..len, left + 1);
-                    len -= 1;
-                }
-                ids.extend(symbols[..len].iter().map(|&id| i64::from(id)));
-            } else {
-                self.merge_long_piece(piece, ids);
             }
-            if piece.len() <= MAX_CACHED_PIECE_BYTES {
-                if cache.len() == PIECE_CACHE_CAPACITY {
-                    cache.clear();
-                }
-                cache.insert(piece.into(), ids[start..].into());
+        }
+    }
+
+    fn encode_piece_bytes(&self, ids: &mut Vec<i64>, piece: &[u8], cache: &mut PieceCache) {
+        if let [byte] = piece {
+            ids.push(i64::from(self.bytes[usize::from(*byte)]));
+            return;
+        }
+        if !self.whole_piece.is_empty()
+            && let Some(&id) = self.whole_piece.get(piece)
+        {
+            ids.push(i64::from(id));
+            return;
+        }
+        if let Some(cached) = cache.get(piece) {
+            ids.extend_from_slice(cached);
+            return;
+        }
+        let start = ids.len();
+        if piece.len() <= SHORT_PIECE_BYTES {
+            let mut symbols = [0; SHORT_PIECE_BYTES];
+            for (&byte, id) in piece.iter().zip(symbols.iter_mut()) {
+                *id = self.bytes[usize::from(byte)];
             }
+            let mut len = piece.len();
+            while let Some((_, left, merged)) = symbols[..len]
+                .windows(2)
+                .enumerate()
+                .filter_map(|(left, pair)| {
+                    let &(rank, merged) = self.merges.get(&(pair[0], pair[1]))?;
+                    Some((rank, left, merged))
+                })
+                .min()
+            {
+                symbols[left] = merged;
+                symbols.copy_within(left + 2..len, left + 1);
+                len -= 1;
+            }
+            ids.extend(symbols[..len].iter().map(|&id| i64::from(id)));
+        } else {
+            self.merge_long_piece(piece, ids);
+        }
+        if piece.len() <= MAX_CACHED_PIECE_BYTES {
+            if cache.len() == PIECE_CACHE_CAPACITY {
+                cache.clear();
+            }
+            cache.insert(piece.into(), ids[start..].into());
         }
     }
 
@@ -1468,8 +1498,8 @@ fn qwen_ascii_space(byte: u8) -> bool {
 }
 
 fn trim_template_text(text: &str) -> &str {
-    // Python str.strip (Jinja's trim) also strips ASCII information separators.
-    text.trim_matches(|ch: char| matches!(ch, ' ' | '\t'..='\r' | '\x1c'..='\x1f'))
+    // Python str.strip (Jinja's trim) strips Unicode whitespace plus ASCII information separators.
+    text.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\x1c'..='\x1f'))
 }
 
 fn qwen_ascii_piece_len(input: &[u8]) -> usize {
@@ -2642,7 +2672,11 @@ for line in sys.stdin:
             261
         );
         assert!(!spawned.exists());
-        assert_eq!(tokenizer.encode_raw("caf\u{e9}").unwrap(), [900]);
+        // UTF-8 non-ASCII now encodes natively in-process without spawning the helper!
+        assert_eq!(tokenizer.encode_raw("caf\u{e9}").unwrap(), [99, 97, 102, 195, 169]);
+        assert!(!spawned.exists());
+        // Special/added token still triggers lazy fallback to the helper subprocess.
+        assert_eq!(tokenizer.encode_raw("<think>").unwrap(), [900]);
         assert_eq!(
             tokenizer
                 .encode_chat(&[message("user", "<think>")], &[], None)
@@ -3002,8 +3036,25 @@ for line in sys.stdin:
                 .is_none()
         );
 
+        // Non-ASCII UTF-8 (accented Latin, CJK, emoji, UTF-8 reasoning) encodes natively!
+        let mut utf8_reasoning = message("assistant", "ok");
+        utf8_reasoning
+            .extra
+            .insert("reasoning_content".to_owned(), json!("caf\u{e9}"));
+        for msgs in [
+            vec![message("user", "Z\u{fc}rich, Krak\u{f3}w, M\u{e1}laga \u{2014} caf\u{e9} na\u{ef}ve r\u{e9}sum\u{e9}.")],
+            vec![message("user", "hi"), utf8_reasoning],
+        ] {
+            assert!(
+                qwen4
+                    .try_encode_chat(&msgs, &[], Some(&json!({"enable_thinking": true})), &mut cache)
+                    .is_some(),
+                "expected native UTF-8 encoding for {msgs:?}"
+            );
+        }
+
         // Assistant tool_calls, tool role, media/native_fallback, unknown role, empty messages,
-        // non-ASCII, and added-token seams -> fallback.
+        // and added-token seams -> fallback.
         let mut with_tool_calls = message("assistant", "");
         with_tool_calls.extra.insert(
             "tool_calls".to_owned(),
@@ -3014,7 +3065,7 @@ for line in sys.stdin:
         let mut bad_reasoning = message("assistant", "ok");
         bad_reasoning
             .extra
-            .insert("reasoning_content".to_owned(), json!("caf\u{e9}"));
+            .insert("reasoning_content".to_owned(), json!("has <think> tag"));
 
         for msgs in [
             vec![],
@@ -3022,7 +3073,6 @@ for line in sys.stdin:
             vec![message("user", "hi"), message("tool", "output")],
             vec![with_media],
             vec![message("custom", "hi")],
-            vec![message("user", "caf\u{e9}")],
             vec![message("user", "use <think> tag")],
             vec![message("user", "edge<thi")],
             vec![message("user", "/think>edge")],

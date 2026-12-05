@@ -2646,6 +2646,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                 .join("marlin_dense")
         });
 
+    let t_start = std::time::Instant::now();
     let dflash2_manifest = DFlash2Manifest::load_file(dflash2_pkg_path)?;
     let mapped = MappedFile::open(package_path)?;
     let pkg = ExecutionPackage::parse(mapped.bytes())?;
@@ -2714,9 +2715,17 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     let context = contexts.rank0.insert(Context::new(device_ordinal)?);
     require_supported_ampere_sm(context)?;
     let cubins = crate::executor::StartupCubins::default();
-    let (mut executor, shared_cublaslt_tuning, dflash2_mapped) = cubins.during(
-        || -> Result<(Layer0Executor<'ctx>, Option<CublasLtTuning>, MappedFile), Box<dyn Error>> {
-            let (mut executor, dflash2_mapped) = if fast_startup_parallel {
+    let (mut executor, target_timing, shared_cublaslt_tuning, dflash2_mapped) = cubins.during(
+        || -> Result<
+            (
+                Layer0Executor<'ctx>,
+                crate::executor::LoadTiming,
+                Option<CublasLtTuning>,
+                MappedFile,
+            ),
+            Box<dyn Error>,
+        > {
+            let (mut executor, target_timing, dflash2_mapped) = if fast_startup_parallel {
                 let (options, deferred_ple, _) = open_host_tensors_deferred_ple_shared_cache(
                     pkg.manifest(),
                     &base_options,
@@ -2746,13 +2755,13 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                     });
                     (load_res, ple_res, df_res)
                 });
-                let (executor, _) = load_res?;
+                let (executor, timing) = load_res?;
                 if let Err(err) = ple_res {
                     drop(executor);
                     return Err(ExecutorError::Ple(err.to_string()).into());
                 }
                 let dflash2_mapped = df_res?;
-                (executor, dflash2_mapped)
+                (executor, timing, dflash2_mapped)
             } else {
                 let (options, _) = {
                     let mut guard = host_cache
@@ -2764,11 +2773,11 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                         &mut guard,
                     )?
                 };
-                let (executor, _) =
+                let (executor, timing) =
                     Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
                 let dflash2_mapped =
                     DFlash2Weights::verify_file(&dflash2_manifest, &dflash2_checkpoint_dir)?;
-                (executor, dflash2_mapped)
+                (executor, timing, dflash2_mapped)
             };
             if !executor.has_embedding() {
                 return Err("single-GPU package has no embed_tokens.weight".into());
@@ -2787,7 +2796,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
             let shared_cublaslt_tuning = executor
                 .export_cublaslt_tuning()
                 .filter(|table| !table.entries.is_empty());
-            Ok((executor, shared_cublaslt_tuning, dflash2_mapped))
+            Ok((executor, target_timing, shared_cublaslt_tuning, dflash2_mapped))
         },
     )?;
 
@@ -2801,6 +2810,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         );
     }
 
+    let t_after_target = std::time::Instant::now();
     let host_embed = executor
         .host_embedding()
         .ok_or("single-GPU executor has no host embed_tokens.weight for DFlash2 drafter")?;
@@ -2989,8 +2999,9 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         config.options.small_gemm_prepack_b,
         config.dflash2_w8a16,
     )?;
+    let t_after_drafter_init = std::time::Instant::now();
     eprintln!(
-        "loaded single-GPU {} + native SM80 Qwen4 DFlash2 drafter on device {} (draft_steps={}, draft_head={}, w8a16_backbone={}, host_embed={}, prepack_b={}, qsa_sidecar={}, qsa_min_ctx={}, {:.3} GiB drafter VRAM)",
+        "loaded single-GPU {} + native SM80 Qwen4 DFlash2 drafter on device {} (draft_steps={}, draft_head={}, w8a16_backbone={}, host_embed={}, prepack_b={}, qsa_sidecar={}, qsa_min_ctx={}, {:.3} GiB drafter VRAM) | startup_phases: target={:.2}s (pkg={:.2}s hash={:.2}s stage={:.2}s h2d={:.2}s upload={:.2}s kern={:.2}s) drafter={:.2}s total={:.2}s",
         model.name,
         device_ordinal,
         config.dflash2_draft_steps(),
@@ -3001,6 +3012,15 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         drafter.has_qsa_sidecar(),
         qsa_min_ctx,
         drafter.device_bytes() as f64 / (1u64 << 30) as f64,
+        t_after_target.duration_since(t_start).as_secs_f64(),
+        target_timing.package_validation_seconds,
+        target_timing.device_range_hash_seconds,
+        target_timing.pinned_staging_seconds,
+        target_timing.h2d_upload_seconds,
+        target_timing.weight_upload_seconds,
+        target_timing.kernel_load_seconds,
+        t_after_drafter_init.duration_since(t_after_target).as_secs_f64(),
+        t_after_drafter_init.duration_since(t_start).as_secs_f64(),
     );
     let generator = SingleRankGenerator::new(executor)?;
     Ok(LoadedSingleRankDFlash2Engine { generator, drafter })
@@ -4905,6 +4925,21 @@ pub trait BatchBackend {
         Ok((self.prefill_chunk(slot, token_ids)?, Vec::new()))
     }
 
+    /// Same as [`Self::prefill_chunk_mtp`], informing sliding-window drafters how many
+    /// additional prompt tokens will be prefilled into `slot` before any cache retention,
+    /// fork, or decode reads the drafter ring buffer.
+    fn prefill_chunk_mtp_with_tail(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+        want_drafts: bool,
+        remaining_before_read: usize,
+    ) -> Result<(i32, Vec<i32>), ApiError> {
+        let _ = remaining_before_read;
+        self.prefill_chunk_mtp(slot, token_ids, next_first, want_drafts)
+    }
+
     /// Multi-request prefill. The default is the old serial sequence;
     /// native backends override it with one flattened step per executor.
     fn prefill_chunks(
@@ -6670,27 +6705,57 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
         next_first: Option<i64>,
         want_drafts: bool,
     ) -> Result<(i32, Vec<i32>), ApiError> {
+        self.prefill_chunk_mtp_with_tail(slot, token_ids, next_first, want_drafts, 0)
+    }
+
+    fn prefill_chunk_mtp_with_tail(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        next_first: Option<i64>,
+        want_drafts: bool,
+        remaining_before_read: usize,
+    ) -> Result<(i32, Vec<i32>), ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         let start_pos = (self.generator.committed_position(slot).map_err(internal)? + 1).max(0)
             as u32;
-        self.generator
-            .set_skip_prefill_lm_head(next_first.is_some());
-        let next_token = self
-            .generator
-            .prefill_chunk(slot, token_ids)
-            .map_err(internal)?;
-
         let n = token_ids.len();
         let slot_idx = slot.slot_index() as u32;
-        let proj_slots = vec![slot_idx; n];
-        let proj_positions: Vec<u32> = (0..n).map(|r| start_pos + r as u32).collect();
-        let taps_buf = self
-            .generator
-            .dflash2_taps_buffer()
-            .ok_or_else(|| ApiError::internal("missing DFlash2 target taps buffer"))?;
-        self.drafter
-            .project_contiguous_rows(taps_buf, 0, &proj_slots, &proj_positions)
-            .map_err(internal)?;
+        // DFlash2's SWA ring buffer holds only the most recent 2048 tokens; any rows that will
+        // be overwritten before the next retention/fork/decode read need neither tap capture nor
+        // ring KV projection (100% bit-exact).
+        let ring_window = crate::qwen_dflash2::DFLASH2_SLIDING_WINDOW;
+        let keep = if want_drafts {
+            n.min(ring_window)
+        } else {
+            ring_window.saturating_sub(remaining_before_read).min(n)
+        };
+        let skip_taps = keep == 0;
+        self.generator
+            .set_skip_prefill_lm_head(next_first.is_some());
+        self.generator.set_skip_dflash2_taps(skip_taps);
+        let prefill_res = self.generator.prefill_chunk(slot, token_ids);
+        self.generator.set_skip_dflash2_taps(false);
+        let next_token = prefill_res.map_err(internal)?;
+
+        if keep == 0 {
+            self.drafter
+                .advance_slot_ctx_len(slot_idx as usize, start_pos as usize + n)
+                .map_err(internal)?;
+        } else {
+            let first_row = n - keep;
+            let proj_slots = vec![slot_idx; keep];
+            let proj_positions: Vec<u32> = (first_row..n)
+                .map(|r| start_pos + r as u32)
+                .collect();
+            let taps_buf = self
+                .generator
+                .dflash2_taps_buffer()
+                .ok_or_else(|| ApiError::internal("missing DFlash2 target taps buffer"))?;
+            self.drafter
+                .project_contiguous_rows(taps_buf, first_row, &proj_slots, &proj_positions)
+                .map_err(internal)?;
+        }
 
         let drafts = if want_drafts {
             self.sync_qsa_slot_state(&[slot_idx], &[0])?;
@@ -6926,6 +6991,24 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
         let project_s = proj_started.elapsed().as_secs_f64();
 
         // Batched GPU-0 draft for all requests that did not finish on this round.
+        // Overlap async host PLE/embed prefetch of the committed bonus anchor behind GPU drafting.
+        let ple_prefetcher = self.generator.ple_prefetcher();
+        if let Some(prefetcher) = &ple_prefetcher
+            && !active_slots.is_empty()
+        {
+            let mut bonus_items = Vec::with_capacity(active_slots.len());
+            for (&slot, &anchor) in active_slots.iter().zip(&active_anchors) {
+                if let Ok(next_ctx) = self.generator.ngram_context(slot) {
+                    bonus_items.push(PrefetchRequest {
+                        context: next_ctx.to_vec(),
+                        tokens: vec![i64::from(anchor)],
+                    });
+                }
+            }
+            if !bonus_items.is_empty() {
+                prefetcher.prefetch_async(bonus_items);
+            }
+        }
         let draft_started = std::time::Instant::now();
         let mut next_drafts = vec![Vec::new(); inputs.len()];
         if !active_slots.is_empty() {
@@ -6940,6 +7023,25 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
                     return Err(err);
                 }
             };
+            if let Some(prefetcher) = &ple_prefetcher {
+                let mut draft_items = Vec::with_capacity(active_slots.len());
+                for ((&slot, &anchor), drafts) in
+                    active_slots.iter().zip(&active_anchors).zip(&drafted)
+                {
+                    if let Ok(next_ctx) = self.generator.ngram_context(slot) {
+                        let mut toks = Vec::with_capacity(1 + drafts.len());
+                        toks.push(i64::from(anchor));
+                        toks.extend(drafts.iter().map(|&d| i64::from(d)));
+                        draft_items.push(PrefetchRequest {
+                            context: next_ctx.to_vec(),
+                            tokens: toks,
+                        });
+                    }
+                }
+                if !draft_items.is_empty() {
+                    prefetcher.prefetch_async(draft_items);
+                }
+            }
             for (req_idx, drafts) in active_indices.into_iter().zip(drafted) {
                 next_drafts[req_idx] = drafts;
             }
@@ -10426,6 +10528,22 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         }
     }
 
+    fn fine_leaf_end(&self, prompt: &[i64], grid: usize) -> usize {
+        let raw_end = prompt.len().saturating_sub(1);
+        let effective_end = if self.prefix_cache.fine_cut && raw_end >= grid {
+            // Stop before a trailing chat-template turn closer (`<|im_end|>`) so follow-up
+            // continuations that append to the user message hit the retained prefix immediately.
+            let tail_start = prompt.len().saturating_sub(16);
+            prompt[tail_start..]
+                .iter()
+                .position(|tok| self.eos_ids.contains(tok))
+                .map_or(raw_end, |rel| (tail_start + rel).saturating_sub(1))
+        } else {
+            raw_end
+        };
+        effective_end / grid * grid
+    }
+
     /// An ungrouped request's slot, cached row count and cut for a new copy.
     fn admit_cached(
         &mut self,
@@ -10436,7 +10554,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             return Ok((slot, cached, None));
         }
         let grid = self.prefix_cache.cut_grid(self.prefill_chunk);
-        let at = prefix_cut(&[prompt], &[prompt.len()], grid);
+        let at = self.fine_leaf_end(prompt, grid);
         let cut = if let Some(index) = self.prefix_cache.deepest(prompt) {
             if let Some((slot, position, kind)) = self.fork_cached(index)? {
                 let keep_shared = match kind {
@@ -10466,6 +10584,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     fn retain_prefixes(&mut self) -> Result<(), ApiError> {
         let grid = self.prefix_cache.cut_grid(self.prefill_chunk);
         for index in 0..self.requests.len() {
+            let in_group = self.in_group(self.requests[index].id);
+            let leaf_end = self.fine_leaf_end(&self.requests[index].prompt, grid);
             let request = &mut self.requests[index];
             let SchedPhase::Prefilling {
                 prefilled,
@@ -10475,14 +10595,20 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 continue;
             };
             if prefilled == at {
+                // When the prefix cache can hold >= 2 entries and this cut saved an interior
+                // sibling prefix (`at < leaf_end`), schedule a second retention at `leaf_end`
+                // so a follow-up request on this longer prompt gets a full leaf hit too.
+                let next_retain_at = (self.prefix_cache.limit >= 2
+                    && !in_group
+                    && at < leaf_end)
+                    .then_some(leaf_end);
                 request.phase = SchedPhase::Prefilling {
                     prefilled,
-                    retain_at: None,
+                    retain_at: next_retain_at,
                 };
-                let leaf_end = (request.prompt.len() - 1) / grid * grid;
-                let (id, source, tokens) =
-                    (request.id, request.slot, request.prompt[..=at].to_vec());
-                let kind = if self.in_group(id) {
+                let (source, tokens) =
+                    (request.slot, request.prompt[..=at].to_vec());
+                let kind = if in_group {
                     RetainedKind::Group
                 } else {
                     // A shared cut can also be the shorter sibling's natural end.
@@ -11337,11 +11463,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 .iter()
                 .position(|r| r.is_prefilling())
                 .expect("has_prefill checked");
-            let (id, slot, start, end) = {
+            let (id, slot, start, end, remaining_before_read) = {
                 let request = &self.requests[index];
                 let start = request.prefilled().expect("prefill phase selected");
-                let end = (start + self.prefill_chunk).min(self.prefill_limit(request));
-                (request.id, request.slot, start, end)
+                let limit = self.prefill_limit(request);
+                let end = (start + self.prefill_chunk).min(limit);
+                (request.id, request.slot, start, end, limit.saturating_sub(end))
             };
             let held = self.in_group(id);
             let chunk: Vec<i64> = self.requests[index].prompt[start..end].to_vec();
@@ -11351,8 +11478,13 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             let (next, drafts) = if self.backend.draft_count() > 0 {
                 // The last chunk drafts the first round if there is room beyond the first token.
                 let want_drafts = is_last && request.max_tokens > 1;
-                self.backend
-                    .prefill_chunk_mtp(slot, &chunk, next_first, want_drafts)?
+                self.backend.prefill_chunk_mtp_with_tail(
+                    slot,
+                    &chunk,
+                    next_first,
+                    want_drafts,
+                    remaining_before_read,
+                )?
             } else {
                 (
                     self.backend

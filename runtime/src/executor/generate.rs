@@ -5640,6 +5640,10 @@ impl<'ctx> SingleRankGenerator<'ctx> {
         self.executor.dflash2_taps_enabled()
     }
 
+    pub fn set_skip_dflash2_taps(&self, skip: bool) {
+        self.executor.set_skip_dflash2_taps(skip);
+    }
+
     pub fn dflash2_taps_buffer(&self) -> Option<&crate::cuda::DeviceBuffer<'ctx, u16>> {
         self.executor.dflash2_taps_buffer()
     }

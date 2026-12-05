@@ -1293,6 +1293,21 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         Ok(())
     }
 
+    /// Advances a slot's logical ring context length without GPU projection (used when a
+    /// long prefill chunk lies entirely beyond the 2048-token sliding window before the next read).
+    pub fn advance_slot_ctx_len(&mut self, slot: usize, next_len: usize) -> Result<(), ExecutorError> {
+        if slot >= self.slots {
+            return Err(ExecutorError::InvalidBatch(format!(
+                "DFlash2 advance_slot_ctx_len({slot}) out of range 0..{}",
+                self.slots
+            )));
+        }
+        if next_len > self.slot_ctx_lens[slot] {
+            self.slot_ctx_lens[slot] = next_len;
+        }
+        Ok(())
+    }
+
     /// Rewinds a slot's logical ring context length to `new_len <= current_len`.
     pub fn rewind_slot(&mut self, slot: usize, new_len: usize) -> Result<(), ExecutorError> {
         if slot >= self.slots {

@@ -33,6 +33,7 @@ pub(super) struct DFlash2Taps<'ctx> {
     #[allow(dead_code)]
     combine_mean_smem: u32,
     use_stream_mean: bool,
+    skip_capture: std::cell::Cell<bool>,
     ready_rows: Option<usize>,
     qsa_sidecar: Option<DFlash2QsaSidecarTaps<'ctx>>,
 }
@@ -103,6 +104,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             combine_mean_num_warps: num_warps,
             combine_mean_smem: shared_memory_bytes,
             use_stream_mean: false,
+            skip_capture: std::cell::Cell::new(false),
             ready_rows: None,
             qsa_sidecar: None,
         });
@@ -339,6 +341,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.dflash2_taps.is_some()
     }
 
+    pub fn set_skip_dflash2_taps(&self, skip: bool) {
+        if let Some(taps) = self.dflash2_taps.as_ref() {
+            taps.skip_capture.set(skip);
+        }
+    }
+
     pub fn dflash2_taps_ready_rows(&self) -> Option<usize> {
         self.dflash2_taps.as_ref().and_then(|taps| taps.ready_rows)
     }
@@ -366,7 +374,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let Some(taps) = self.dflash2_taps.as_ref() else {
             return Ok(());
         };
-        if taps.use_stream_mean {
+        if taps.use_stream_mean || taps.skip_capture.get() {
             return Ok(());
         }
         let Some(prev_layer) = layer.checked_sub(1) else {
@@ -392,7 +400,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let Some(taps) = self.dflash2_taps.as_ref() else {
             return Ok(());
         };
-        if !taps.use_stream_mean {
+        if !taps.use_stream_mean || taps.skip_capture.get() {
             return Ok(());
         }
         let Some(tap_idx) = taps.target_layers.iter().position(|&target| target == layer) else {
