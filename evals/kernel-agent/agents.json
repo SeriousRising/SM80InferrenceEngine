@@ -708,6 +708,30 @@
       "transcript_format": "jsonl",
       "notes": "Clean CODEX_HOME (login only): no MCP servers, no global AGENTS.md. Codex --json reports no model id, so the fallback column reads model-unreported. gpt-6.2 offers ultra above max; this row runs at max."
     },
+    "gpt-6-3-astra-high": {
+      "kind": "command",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "command": [
+        "env",
+        "CODEX_HOME=/home/charrison/Projects/SM80InferrenceEngine/.local/kae/codex-home",
+        "codex",
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "-s",
+        "workspace-write",
+        "-m",
+        "{model}",
+        "-c",
+        "model_reasoning_effort={effort}",
+        "-"
+      ],
+      "prompt_via": "stdin",
+      "transcript_format": "jsonl",
+      "notes": "Clean CODEX_HOME (login only): no MCP servers, no global AGENTS.md. Codex --json reports no model id, so the fallback column reads model-unreported. Run at high by Cody's request (2026-12-11); the GPT 6.2 rows ran at max."
+    },
     "claude-mythos-5-2-max": {
       "kind": "command",
       "model": "claude-mythos-5-2",
