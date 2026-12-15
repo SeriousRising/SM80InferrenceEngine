@@ -78,6 +78,7 @@ pub struct EngineConfig {
     pub fast_native_detokenizer: bool,
     pub tool_call_header_newline: bool,
     pub thinking_budget: Option<usize>,
+    pub thinking_answer_reserve: Option<usize>,
     pub fast_ple_stage: bool,
     qwen_hc_cuda_max_m_cli: bool,
     gemm: String,
@@ -118,6 +119,7 @@ impl Default for EngineConfig {
             fast_native_detokenizer: false,
             tool_call_header_newline: false,
             thinking_budget: None,
+            thinking_answer_reserve: None,
             fast_ple_stage: false,
             qwen_hc_cuda_max_m_cli: false,
             gemm: "triton".to_owned(),
@@ -2471,6 +2473,11 @@ pub struct GroupMember {
     /// The reply starts inside its reasoning (the prompt ends with the
     /// `<think>` tag), as the HTTP layer decided for the request.
     pub thinking: bool,
+    /// Optional per-request cap on reasoning tokens before forcing `</think>`.
+    pub thinking_budget: Option<usize>,
+    /// Optional per-request answer reserve: forces `</think>` with at least
+    /// this many tokens remaining before `max_tokens` / `max_context`.
+    pub thinking_answer_reserve: Option<usize>,
 }
 
 /// The steppable multi-request engine the batched HTTP worker drives
@@ -2518,6 +2525,8 @@ pub trait BatchedEngine {
             max_tokens,
             sampling,
             thinking: false,
+            thinking_budget: None,
+            thinking_answer_reserve: None,
         })
     }
     /// `submit_sampled` for a request that also says whether its reply
@@ -4441,6 +4450,12 @@ pub struct BatchedScheduler<B: BatchBackend> {
     header_newlines: u64,
     /// `--thinking-budget`: None is off.
     budget: Option<ThinkingBudget>,
+    /// `</think>` token id resolved from the tokenizer, used by per-request
+    /// `thinking_budget` and `thinking_answer_reserve` even when `--thinking-budget`
+    /// is off.
+    think_close_id: Option<i32>,
+    /// `--thinking-answer-reserve`: None is off.
+    answer_reserve: Option<usize>,
     /// Tokens that rule has replaced since startup.
     thinking_closes: u64,
 }
@@ -4482,6 +4497,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             header: None,
             header_newlines: 0,
             budget: None,
+            think_close_id: None,
+            answer_reserve: None,
             thinking_closes: 0,
         }
     }
@@ -4516,10 +4533,32 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// off.
     pub fn with_thinking_budget(mut self, budget: Option<ThinkingBudget>) -> Self {
         self.budget = budget;
+        if let Some(budget) = budget {
+            self.think_close_id = Some(budget.close);
+        }
         self
     }
 
-    /// Tokens `--thinking-budget` has replaced since startup.
+    /// Configures the `</think>` token id for per-request `thinking_budget` and
+    /// `thinking_answer_reserve` (or server-wide `--thinking-answer-reserve`)
+    /// when `--thinking-budget` is off.
+    pub fn with_think_close_id(mut self, close_id: Option<i32>) -> Self {
+        self.think_close_id = close_id;
+        self
+    }
+
+    /// Forces `</think>` with at least `reserve` answer tokens remaining before
+    /// `max_tokens` (already clamped to `max_context - prompt_tokens`) whenever
+    /// `max_tokens >= reserve + 2`, or after the first thinking token otherwise
+    /// (`--thinking-answer-reserve`, docs/native-serve.md). None, the default,
+    /// is off.
+    pub fn with_thinking_answer_reserve(mut self, reserve: Option<usize>) -> Self {
+        self.answer_reserve = reserve;
+        self
+    }
+
+    /// Tokens `--thinking-budget`, `--thinking-answer-reserve`, or per-request
+    /// thinking-budget overrides have replaced since startup.
     pub fn thinking_budget_closes(&self) -> u64 {
         self.thinking_closes
     }
@@ -4527,7 +4566,11 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// The log line of a forced row where the model chose another token:
     /// only the budget rule forces the `</think>` id.
     fn note_replaced(&mut self, id: u64, at: usize, replaced: i32, by: i32) {
-        if self.budget.is_none_or(|budget| budget.close != by) {
+        let close_id = self
+            .budget
+            .map(|budget| budget.close)
+            .or(self.think_close_id);
+        if close_id != Some(by) {
             return self.note_header_newline(id, at, replaced);
         }
         self.thinking_closes += 1;
@@ -4538,9 +4581,41 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         );
     }
 
-    /// The thinking-budget rule for a request when `--thinking-budget` is on.
-    fn think_close(&self, thinking: bool) -> Option<ThinkingBudget> {
-        self.budget.filter(|_| thinking)
+    /// Resolves the effective thinking-budget rule for a request, combining
+    /// per-request overrides with server defaults (`--thinking-budget` and
+    /// `--thinking-answer-reserve`).
+    fn resolve_think_close(
+        &self,
+        thinking: bool,
+        max_tokens: usize,
+        req_budget: Option<usize>,
+        req_reserve: Option<usize>,
+    ) -> Result<Option<ThinkingBudget>, ApiError> {
+        if !thinking {
+            return Ok(None);
+        }
+        let explicit = req_budget.or_else(|| self.budget.map(|budget| budget.tokens));
+        let reserve = req_reserve.or(self.answer_reserve);
+        // A forced `</think>` at reply index `cap` consumes `cap` thinking tokens
+        // plus 1 close token, leaving `max_tokens - (cap + 1)` answer tokens.
+        let reserve_cap = reserve.map(|r| max_tokens.saturating_sub(r.saturating_add(1)).max(1));
+        let effective = match (explicit, reserve_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(tokens) = effective else {
+            return Ok(None);
+        };
+        if let Some(mut base) = self.budget {
+            base.tokens = tokens;
+            Ok(Some(base))
+        } else if let Some(close) = self.think_close_id {
+            Ok(Some(ThinkingBudget::qwen(tokens, close)))
+        } else {
+            Err(ApiError::bad_request(
+                "thinking_budget and thinking_answer_reserve cannot be applied: the server tokenizer has no </think> token",
+            ))
+        }
     }
 
     /// Keeps up to `entries` prompt prefixes for later requests to fork
@@ -4980,7 +5055,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 while !self.groups[index].unforked.is_empty() {
                     let member = &self.groups[index].unforked[0];
                     let (sampling, prompt_tokens) = (member.sampling, member.prompt_ids.len());
-                    let think_close = self.think_close(member.thinking);
+                    let think_close = self.resolve_think_close(
+                        member.thinking,
+                        member.max_tokens,
+                        member.thinking_budget,
+                        member.thinking_answer_reserve,
+                    )?;
                     let forked = self.backend.fork(owner_slot).and_then(|slot| {
                         self.arm_sampling(slot, sampling, prompt_tokens)
                             .map(|()| slot)
@@ -5222,6 +5302,10 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let mut inputs = Vec::new();
         let mut forced = Vec::new();
         let mut remaining = Vec::new();
+        let with_forced = self.header.is_some()
+            || self
+                .decoding_window()
+                .any(|request| request.think_budget.is_some());
         for request in self.decoding_window() {
             let decoding = request.decoding().expect("decoding phase selected");
             if decoding.drafts.is_empty()
@@ -5238,10 +5322,10 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 decoding.drafts.clone(),
             ));
             remaining.push(request.max_tokens.saturating_sub(decoding.generated));
-            if self.header.is_some() || self.budget.is_some() {
+            if with_forced {
                 forced.push(forced_rows(
                     self.header.as_ref(),
-                    self.budget,
+                    request.think_budget,
                     decoding,
                     &decoding.drafts,
                 ));
@@ -5425,7 +5509,6 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     }
 
     fn collect_decode_inputs(&self, ids: &[u64]) -> Vec<BatchDecodeInput<B::Slot>> {
-        let with_forced = self.header.is_some() || self.budget.is_some();
         ids.iter()
             .map(|&id| {
                 let request = self
@@ -5434,8 +5517,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     .find(|request| request.id == id)
                     .expect("decoding ids collected from requests");
                 let decoding = request.decoding().expect("decode ids are decoding");
-                let forced = if with_forced {
-                    forced_rows(self.header.as_ref(), self.budget, decoding, &[])
+                let forced = if self.header.is_some() || request.think_budget.is_some() {
+                    forced_rows(self.header.as_ref(), request.think_budget, decoding, &[])
                         .into_iter()
                         .find_map(|(row, tok)| (row == 0).then_some(tok))
                 } else {
@@ -5590,10 +5673,17 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             })
             .collect();
         let ids: Vec<u64> = self.decoding_window().map(|request| request.id).collect();
-        let forced: Vec<ForcedRows> = if self.header.is_some() || self.budget.is_some() {
+        let with_forced = self.header.is_some()
+            || self
+                .decoding_window()
+                .any(|request| request.think_budget.is_some());
+        let forced: Vec<ForcedRows> = if with_forced {
             self.decoding_window()
-                .filter_map(SchedRequest::decoding)
-                .map(|decoding| forced_rows(self.header.as_ref(), self.budget, decoding, &[]))
+                .filter_map(|request| {
+                    request.decoding().map(|decoding| {
+                        forced_rows(self.header.as_ref(), request.think_budget, decoding, &[])
+                    })
+                })
                 .collect()
         } else {
             Vec::new()
@@ -5799,6 +5889,8 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             max_tokens,
             sampling,
             thinking,
+            thinking_budget,
+            thinking_answer_reserve,
         } = request;
         if prompt_ids.is_empty() || max_tokens == 0 {
             return Err(ApiError::bad_request(
@@ -5812,10 +5904,15 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         }
         self.validate(prompt_ids.len(), max_tokens)?;
         self.backend.validate_prompt(&prompt_ids)?;
+        let think_close = self.resolve_think_close(
+            thinking,
+            max_tokens,
+            thinking_budget,
+            thinking_answer_reserve,
+        )?;
         let (slot, cached, retain_at) = self.admit_cached(&prompt_ids)?;
         self.arm_sampling(slot, sampling, prompt_ids.len())?;
         self.backend.attach_request(slot, id, &prompt_ids, sampling);
-        let think_close = self.think_close(thinking);
         let mut request = SchedRequest::new(id, slot, prompt_ids, max_tokens, think_close);
         request.phase = SchedPhase::Prefilling {
             prefilled: cached,
@@ -5856,6 +5953,12 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         for member in &members {
             self.validate(member.prompt_ids.len(), member.max_tokens)?;
             self.backend.validate_prompt(&member.prompt_ids)?;
+            self.resolve_think_close(
+                member.thinking,
+                member.max_tokens,
+                member.thinking_budget,
+                member.thinking_answer_reserve,
+            )?;
         }
         let prompts: Vec<&[i64]> = members
             .iter()
@@ -5900,12 +6003,18 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             self.backend
                 .attach_request(slot, member.id, &member.prompt_ids, member.sampling);
             self.groups[index].members.push(member.id);
+            let think_close = self.resolve_think_close(
+                member.thinking,
+                member.max_tokens,
+                member.thinking_budget,
+                member.thinking_answer_reserve,
+            )?;
             let mut request = SchedRequest::new(
                 member.id,
                 slot,
                 member.prompt_ids,
                 member.max_tokens,
-                self.think_close(member.thinking),
+                think_close,
             );
             request.phase = SchedPhase::Prefilling {
                 prefilled: cached,
@@ -5989,6 +6098,7 @@ pub fn native_single_gpu_batched_engine<'ctx>(
     eos_ids: Vec<i64>,
     header: Option<HeaderIds>,
     budget: Option<ThinkingBudget>,
+    think_close_id: Option<i32>,
 ) -> Result<Box<dyn BatchedEngine + 'ctx>, String> {
     let LoadedSingleRankEngine { generator } = loaded;
     Ok(Box::new(
@@ -6006,7 +6116,9 @@ pub fn native_single_gpu_batched_engine<'ctx>(
             config.prefix_cache_fine_cut,
         )
         .with_tool_call_header_newline(header)
-        .with_thinking_budget(budget),
+        .with_think_close_id(think_close_id)
+        .with_thinking_budget(budget)
+        .with_thinking_answer_reserve(config.thinking_answer_reserve),
     ))
 }
 
@@ -6022,6 +6134,7 @@ pub fn native_single_gpu_dflash2_engine<'ctx>(
     eos_ids: Vec<i64>,
     header: Option<HeaderIds>,
     budget: Option<ThinkingBudget>,
+    think_close_id: Option<i32>,
 ) -> Result<Box<dyn BatchedEngine + 'ctx>, String> {
     let LoadedSingleRankDFlash2Engine { generator, drafter } = loaded;
     let backend = SingleRankDFlash2Backend::new(generator, drafter, config.dflash2_draft_steps())?;
@@ -6041,7 +6154,9 @@ pub fn native_single_gpu_dflash2_engine<'ctx>(
         )
         .with_lookup_shadow(config.lookup_shadow)
         .with_tool_call_header_newline(header)
-        .with_thinking_budget(budget),
+        .with_think_close_id(think_close_id)
+        .with_thinking_budget(budget)
+        .with_thinking_answer_reserve(config.thinking_answer_reserve),
     ))
 }
 
@@ -7590,6 +7705,8 @@ mod tests {
                 max_tokens: *max_tokens,
                 sampling: Sampling::GREEDY,
                 thinking: false,
+                thinking_budget: None,
+                thinking_answer_reserve: None,
             })
             .collect()
     }
@@ -7768,6 +7885,8 @@ mod tests {
                         max_tokens: 20,
                         sampling: Sampling::GREEDY,
                         thinking,
+                        thinking_budget: None,
+                        thinking_answer_reserve: None,
                     })
                     .unwrap();
                 let mut out = std::collections::HashMap::new();
@@ -7938,6 +8057,8 @@ mod tests {
                         max_tokens,
                         sampling,
                         thinking: id % 3 == 0,
+                        thinking_budget: None,
+                        thinking_answer_reserve: None,
                     })
                     .unwrap();
             }
@@ -8095,5 +8216,206 @@ mod tests {
         for (&id, expected) in &ref_tokens {
             assert_eq!(tokens.get(&id), Some(expected), "request {id} mismatch");
         }
+    }
+
+    #[test]
+    fn per_request_thinking_budget_and_answer_reserve_work_across_modes_and_groups() {
+        let close = close_id(&mut MockTokenizer::default()).unwrap();
+        let script: Vec<Vec<i32>> = (b'a'..=b'n').map(|id| vec![i32::from(id)]).collect();
+        let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
+        let prompt_ids = FakeBatchBackend::scripted_prompt(&reply);
+
+        // 1. Per-request thinking_budget works with no server --thinking-budget across
+        //    plain decode, continuous decode pipeline, serial MTP, and pipelined MTP,
+        //    and increments thinking_budget_closes.
+        for (mtp, pipeline, decode_pipeline) in [
+            (0, false, false),
+            (0, false, true),
+            (4, false, false),
+            (4, true, false),
+        ] {
+            let mut engine = mode_scheduler(
+                3,
+                Mode {
+                    mtp,
+                    pipeline,
+                    ..MTP
+                },
+                false,
+            )
+            .with_think_close_id(Some(close));
+            engine.backend_mut().decode_pipeline = decode_pipeline;
+            engine
+                .submit_request(GroupMember {
+                    id: 1,
+                    prompt_ids: prompt_ids.clone(),
+                    max_tokens: 20,
+                    sampling: Sampling::GREEDY,
+                    thinking: true,
+                    thinking_budget: Some(4),
+                    thinking_answer_reserve: None,
+                })
+                .unwrap();
+            let mut out = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut out);
+            let mut expected: Vec<_> = script.iter().map(|tokens| tokens[0]).collect();
+            expected[4] = close;
+            expected.push(MOCK_EOS);
+            assert_eq!(
+                out[&1].0, expected,
+                "mtp={mtp}, pipeline={pipeline}, decode_pipeline={decode_pipeline}"
+            );
+            assert_eq!(engine.thinking_budget_closes(), 1);
+            assert_eq!(engine.tool_call_header_newlines(), 0);
+        }
+
+        // 2. Server-wide --thinking-answer-reserve and per-request overrides:
+        //    max_tokens=10, reserve=4 -> cap = 10 - (4 + 1) = 5 -> index 5 is </think>,
+        //    leaving indices 6,7,8,9 (4 full answer tokens).
+        //    Explicit thinking_budget=8 is capped down to 5 by reserve=4;
+        //    explicit thinking_budget=3 stays 3 because 3 < 5;
+        //    tight max_tokens=3, reserve=10 clamps cap to 1 (earliest close at index 1).
+        for (server_budget, server_reserve, req_budget, req_reserve, max_tokens, expected_close_at) in [
+            (None, Some(4), None, None, 10usize, Some(5usize)),
+            (Some(8), Some(4), None, None, 10, Some(5)),
+            (Some(3), Some(4), None, None, 10, Some(3)),
+            (Some(3), None, Some(7), None, 12, Some(7)),
+            (None, None, None, Some(10), 3, Some(1)),
+            (None, Some(10), None, Some(2), 10, Some(7)),
+        ] {
+            let mut engine = mode_scheduler(2, Mode { mtp: 4, ..MTP }, false)
+                .with_think_close_id(Some(close))
+                .with_thinking_budget(server_budget.map(|n| ThinkingBudget::qwen(n, close)))
+                .with_thinking_answer_reserve(server_reserve);
+            engine
+                .submit_request(GroupMember {
+                    id: 1,
+                    prompt_ids: prompt_ids.clone(),
+                    max_tokens,
+                    sampling: Sampling::GREEDY,
+                    thinking: true,
+                    thinking_budget: req_budget,
+                    thinking_answer_reserve: req_reserve,
+                })
+                .unwrap();
+            let mut out = std::collections::HashMap::new();
+            run_to_idle(&mut engine, &mut out);
+            let mut expected: Vec<_> = script[..max_tokens].iter().map(|t| t[0]).collect();
+            if let Some(pos) = expected_close_at {
+                expected[pos] = close;
+            }
+            assert_eq!(
+                out[&1].0, expected,
+                "server=({server_budget:?},{server_reserve:?}) req=({req_budget:?},{req_reserve:?}) max={max_tokens}"
+            );
+            assert_eq!(engine.thinking_budget_closes(), 1);
+            if let Some(pos) = expected_close_at {
+                let effective_reserve = req_reserve.or(server_reserve);
+                if let Some(r) = effective_reserve
+                    && max_tokens >= r + 2
+                {
+                    assert!(
+                        max_tokens - (pos + 1) >= r,
+                        "answer tokens after </think> must be >= reserve {r}"
+                    );
+                }
+            }
+        }
+
+        // 3. Start groups apply independent per-member budgets and reserves across
+        //    both fresh (member 0) and unforked (members 1..N) slots.
+        let mut engine = mode_scheduler(3, Mode { mtp: 4, ..MTP }, false)
+            .with_think_close_id(Some(close));
+        let group = vec![
+            GroupMember {
+                id: 10,
+                prompt_ids: prompt_ids.clone(),
+                max_tokens: 10,
+                sampling: Sampling::GREEDY,
+                thinking: true,
+                thinking_budget: Some(2),
+                thinking_answer_reserve: None,
+            },
+            GroupMember {
+                id: 11,
+                prompt_ids: prompt_ids.clone(),
+                max_tokens: 10,
+                sampling: Sampling::GREEDY,
+                thinking: true,
+                thinking_budget: None,
+                thinking_answer_reserve: Some(3), // cap = 10 - 4 = 6
+            },
+            GroupMember {
+                id: 12,
+                prompt_ids: prompt_ids.clone(),
+                max_tokens: 10,
+                sampling: Sampling::GREEDY,
+                thinking: false,
+                thinking_budget: Some(2),
+                thinking_answer_reserve: Some(3),
+            },
+        ];
+        engine
+            .submit_group_cached(group, &[prompt_ids.len() - 1])
+            .unwrap();
+        let mut out = std::collections::HashMap::new();
+        run_to_idle(&mut engine, &mut out);
+        let mut exp10: Vec<_> = script[..10].iter().map(|t| t[0]).collect();
+        exp10[2] = close;
+        let mut exp11: Vec<_> = script[..10].iter().map(|t| t[0]).collect();
+        exp11[6] = close;
+        let exp12: Vec<_> = script[..10].iter().map(|t| t[0]).collect();
+        assert_eq!(out[&10].0, exp10);
+        assert_eq!(out[&11].0, exp11);
+        assert_eq!(out[&12].0, exp12);
+        assert_eq!(engine.thinking_budget_closes(), 2);
+        assert_eq!(engine.backend().live_slots(), 0);
+
+        // 4. Fail-closed 400 when think_close_id is None, with zero leaked slots
+        //    for both single requests and start groups (even when only an unforked member requests it).
+        let mut no_close = mode_scheduler(3, Mode { mtp: 0, ..MTP }, false);
+        let err = no_close
+            .submit_request(GroupMember {
+                id: 20,
+                prompt_ids: prompt_ids.clone(),
+                max_tokens: 10,
+                sampling: Sampling::GREEDY,
+                thinking: true,
+                thinking_budget: Some(3),
+                thinking_answer_reserve: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(no_close.capacity(), 3);
+        assert_eq!(no_close.backend().live_slots(), 0);
+
+        let group_err = no_close
+            .submit_group_cached(
+                vec![
+                    GroupMember {
+                        id: 21,
+                        prompt_ids: prompt_ids.clone(),
+                        max_tokens: 10,
+                        sampling: Sampling::GREEDY,
+                        thinking: false,
+                        thinking_budget: None,
+                        thinking_answer_reserve: None,
+                    },
+                    GroupMember {
+                        id: 22,
+                        prompt_ids: prompt_ids.clone(),
+                        max_tokens: 10,
+                        sampling: Sampling::GREEDY,
+                        thinking: true,
+                        thinking_budget: None,
+                        thinking_answer_reserve: Some(4),
+                    },
+                ],
+                &[prompt_ids.len() - 1],
+            )
+            .unwrap_err();
+        assert_eq!(group_err.status, 400);
+        assert_eq!(no_close.capacity(), 3);
+        assert_eq!(no_close.backend().live_slots(), 0);
     }
 }

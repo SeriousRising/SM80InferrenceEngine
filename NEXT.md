@@ -1,5 +1,11 @@
 # Next steps
 
+## December 14 SM80 Thinking-Budget Guard (`t3/sm80-thinking-budget-guard`)
+
+| Unit | Current evidence and next gate | Implementation and independent review |
+|---|---|---|
+| **SM80 Thinking-Budget Guard & Answer Reserve (`t3/sm80-thinking-budget-guard`)** | **Completed & CPU-Verified.** Added per-request `thinking_budget` and `thinking_answer_reserve` on `/v1/chat/completions`, server-wide `--thinking-answer-reserve R` (`R >= 1`, default off) deriving `reserve_cap = max(1, max_tokens.saturating_sub(R + 1))` against `fit_max_tokens`-clamped completion budget (`min(explicit, reserve_cap)` when both active), per-request `thinking_budget` resolution across all 3 batched decode paths (MTP/DFlash2, continuous decode pipeline, plain batched decode) plus `start_group` fresh/unforked members, fail-closed HTTP `400` without slot leaks on non-batched `--max-batch 1` or missing `</think>` token, and `--thinking-budget` / `--thinking-answer-reserve` support on `--dflash2-package --max-batch 1`. Default launch remains dry-run and all new flags default off (bit-exact when unused). **Evidence:** 304 Rust tests PASS (`258` lib + `6` `sm80-serve` + `40` integration, `4` hardware-ignored), 254 Python tests PASS (`38` skipped), 0 new `clippy` warnings on touched lines, `docs/native-serve.md` updated. **Next gate:** fast-forward merge `t3/sm80-thinking-budget-guard` to `main` when approved; optionally verify live with `Qwen4-35B-A3B` + DFlash2 during an approved VM131 window. | Strictly `gemini-4-neon (high)` implementation; 1 independent read-only `gemini-4-neon (high)` code audit (`APPROVED`, 0 P0 / 0 P1 / 3 P2 polish items applied and re-tested on branch head). |
+
 ## December 4 Qwen4-35B-A3B-NVFP4 + DFlash2 (SM80 CMP 170HX + SM86 RTX 3080 Ti)
 
 | Unit | Current evidence and next gate | Implementation and independent review |

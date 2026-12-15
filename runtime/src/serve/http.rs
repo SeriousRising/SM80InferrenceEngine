@@ -643,6 +643,15 @@ fn run_job(
         let _ = send(Event::Aborted);
         return false;
     }
+    if !tokenize_only
+        && (request.thinking_budget.is_some() || request.thinking_answer_reserve.is_some())
+    {
+        drop(_inflight);
+        let _ = send(Event::Failed(ApiError::bad_request(
+            "thinking_budget and thinking_answer_reserve require the batched or DFlash2 serving path",
+        )));
+        return false;
+    }
     let started = Instant::now();
     let prompt = tokenizer
         .encode_chat(
@@ -1440,6 +1449,8 @@ fn admit_job(
         max_tokens: request.max_tokens,
         sampling: request.sampling,
         thinking: request.thinking,
+        thinking_budget: request.thinking_budget,
+        thinking_answer_reserve: request.thinking_answer_reserve,
     }) {
         Ok(cached_tokens) => {
             // Hand text delivery to the detokenization thread. This
@@ -1919,6 +1930,8 @@ fn admit_group(
             max_tokens: member.job.request.max_tokens,
             sampling: member.job.request.sampling,
             thinking: member.job.request.thinking,
+            thinking_budget: member.job.request.thinking_budget,
+            thinking_answer_reserve: member.job.request.thinking_answer_reserve,
         })
         .collect();
     let cached_tokens = match engine.submit_group_cached(submitted, &hints) {
@@ -2941,10 +2954,12 @@ mod tests {
         let worker = spawn_worker_batched_with_fast_ipc(true, move || {
             let mut detok = MockTokenizer::default();
             let ids = header.then(|| HeaderIds::read(&mut detok).unwrap());
+            let close = thinking::close_id(&mut detok).ok();
             let budget = budget
-                .map(|max| ThinkingBudget::qwen(max, thinking::close_id(&mut detok).unwrap()));
+                .map(|max| ThinkingBudget::qwen(max, close.expect("mock tokenizer has </think>")));
             let engine = BatchedScheduler::new(backend, 2, 4, 4096, vec![i64::from(MOCK_EOS)])
                 .with_tool_call_header_newline(ids)
+                .with_think_close_id(close)
                 .with_thinking_budget(budget);
             let encode = MockTokenizer {
                 encoded: prompt,
@@ -3140,6 +3155,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn per_request_thinking_budget_and_answer_reserve_work_end_to_end() {
+        let reasoning: Vec<_> = b"0123456789".iter().copied().map(i32::from).collect();
+        // Server has NO --thinking-budget default, but per-request thinking_budget
+        // and thinking_answer_reserve still enforce </think> via think_close_id.
+        let harness = batched(
+            FakeBatchBackend {
+                mtp: 4,
+                ..FakeBatchBackend::default()
+            },
+            &reasoning,
+            false,
+            None,
+        );
+
+        // 1. Per-request thinking_budget=3 without server default.
+        let response = harness
+            .chat(json!({"reasoning_effort": "low", "thinking_budget": 3}))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["choices"][0]["message"]["reasoning_content"], "012");
+        assert_eq!(body["choices"][0]["message"]["content"], "456789");
+        assert_eq!(
+            body["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            4
+        );
+
+        // 2. Per-request thinking_answer_reserve=3 with max_tokens=8:
+        //    cap = 8 - (3 + 1) = 4 -> 4 thinking tokens ("0123"), </think>, 3 answer tokens ("567").
+        let response = harness
+            .chat(json!({
+                "reasoning_effort": "low",
+                "max_tokens": 8,
+                "thinking_answer_reserve": 3
+            }))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["choices"][0]["message"]["reasoning_content"], "0123");
+        assert_eq!(body["choices"][0]["message"]["content"], "567");
+        assert_eq!(body["choices"][0]["finish_reason"], "length");
+
+        // 3. Invalid 0 values rejected with HTTP 400.
+        for bad in [
+            json!({"reasoning_effort": "low", "thinking_budget": 0}),
+            json!({"reasoning_effort": "low", "thinking_answer_reserve": 0}),
+        ] {
+            let response = harness.chat(bad).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // 4. Non-batched (--max-batch 1) server rejects per-request budget/reserve with 400
+        //    and stays healthy for normal requests.
+        let solo = serial("ok");
+        for req in [
+            json!({"reasoning_effort": "low", "thinking_budget": 4}),
+            json!({"reasoning_effort": "low", "thinking_answer_reserve": 2}),
+        ] {
+            let response = solo.chat(req).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(!solo.worker.is_dead());
+        let ok = solo.chat(json!({})).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        // 5. Batched server whose tokenizer lacks </think> rejects thinking_budget with 400
+        //    without killing the worker or leaking slots.
+        let rows: Vec<_> = reasoning.iter().map(std::slice::from_ref).collect();
+        let prompt = FakeBatchBackend::scripted_prompt(&rows);
+        let worker = spawn_worker_batched_with_fast_ipc(true, move || {
+            let engine = BatchedScheduler::new(
+                FakeBatchBackend::default(),
+                2,
+                4,
+                4096,
+                vec![i64::from(MOCK_EOS)],
+            );
+            let encode = MockTokenizer {
+                encoded: Some(prompt),
+                ..MockTokenizer::default()
+            };
+            Ok((
+                Box::new(engine),
+                Box::new(encode),
+                Box::new(MockTokenizer::default()),
+            ))
+        })
+        .unwrap();
+        let no_close = Harness::new(worker, 2, 0);
+        let rejected = no_close
+            .chat(json!({"reasoning_effort": "low", "thinking_budget": 4}))
+            .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert!(!no_close.worker.is_dead());
+        let ok = no_close.chat(json!({"reasoning_effort": "none"})).await;
+        assert_eq!(ok.status(), StatusCode::OK);
     }
 
     #[test]

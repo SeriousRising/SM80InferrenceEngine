@@ -84,7 +84,8 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --check-topk                 verify device top-64 candidates against host sort (diagnostic)\n\
                      --lookup-shadow              log shadow lookup-draft scores (diagnostic)\n\
                      --tool-call-header-newline   force newline after <function=NAME> in tool calls (needs --max-batch > 1)\n\
-                     --thinking-budget N          force </think> after N thinking tokens (N >= 1; needs --max-batch > 1)\n\
+                     --thinking-budget N          force </think> after N thinking tokens (N >= 1; needs --max-batch > 1 or --dflash2-package)\n\
+                     --thinking-answer-reserve N  force </think> with at least N answer tokens left before max_tokens/context (N >= 1; needs --max-batch > 1 or --dflash2-package)\n\
                      --allow-nongreedy-as-greedy  accept sampling fields unchecked and decode greedily\n\
                      --fast-startup-parallel      overlap parallel PLE shard hashing with single-pass upload+SHA-256\n\
                      --fast-startup-single-pass   single-pass hash-during-upload with 8-wide AVX2 batched upload\n\
@@ -134,6 +135,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             | "--top-p"
             | "--top-k"
             | "--thinking-budget"
+            | "--thinking-answer-reserve"
             | "--prefix-cache" => {
                 let value = args
                     .next()
@@ -219,6 +221,18 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                                 })?,
                         )
                     }
+                    "--thinking-answer-reserve" => {
+                        engine.thinking_answer_reserve = Some(
+                            value
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|tokens| *tokens >= 1)
+                                .ok_or_else(|| {
+                                    "--thinking-answer-reserve must be an integer of 1 or more"
+                                        .to_owned()
+                                })?,
+                        )
+                    }
                     "--prefix-cache" => {
                         prefix_cache = value.parse().map_err(|_| {
                             "--prefix-cache must be a nonnegative integer".to_owned()
@@ -278,9 +292,16 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 .to_owned(),
         );
     }
-    if max_batch == 1 && engine.thinking_budget.is_some() {
+    let uses_batched_scheduler = max_batch > 1 || (!mock_engine && engine.dflash2_enabled());
+    if !uses_batched_scheduler && engine.thinking_budget.is_some() {
         return Err(
-            "--thinking-budget needs --max-batch 2 or more: only the batched path applies it"
+            "--thinking-budget needs --max-batch 2 or more (or --dflash2-package): only the batched or DFlash2 path applies it"
+                .to_owned(),
+        );
+    }
+    if !uses_batched_scheduler && engine.thinking_answer_reserve.is_some() {
+        return Err(
+            "--thinking-answer-reserve needs --max-batch 2 or more (or --dflash2-package): only the batched or DFlash2 path applies it"
                 .to_owned(),
         );
     }
@@ -386,10 +407,20 @@ fn format_dry_run_summary(arguments: &Arguments) -> String {
     } else {
         String::new()
     };
+    let thinking_controls = {
+        let mut s = String::new();
+        if let Some(budget) = arguments.engine.thinking_budget {
+            s.push_str(&format!(" thinking_budget={budget}"));
+        }
+        if let Some(reserve) = arguments.engine.thinking_answer_reserve {
+            s.push_str(&format!(" thinking_answer_reserve={reserve}"));
+        }
+        s
+    };
     format!(
         "sm80-serve dry-run: mode={mode} single_gpu={single_gpu} dp={} devices={devices} \
          listen={} model={} max_batch={} slots={} max_context={} prefill_chunk={} \
-         prefix_cache={} moe_gpu_layers={moe_gpu_layers}{moe_expert_cache} package={package}{dflash2}",
+         prefix_cache={} moe_gpu_layers={moe_gpu_layers}{moe_expert_cache} package={package}{dflash2}{thinking_controls}",
         arguments.dp,
         arguments.listen,
         arguments.serve.model,
@@ -429,21 +460,37 @@ fn header_ids(tokenizer: &mut dyn sm80_runtime::serve::Tokenizer) -> Option<Head
     }
 }
 
-/// `--thinking-budget N`: the rule with the `</think>` id as `tokenizer`
-/// has it, and one line saying so. Without the id the server does not
-/// start: a run that asked for a cap must not serve uncapped.
-fn thinking_budget(
+/// Resolves `--thinking-budget N`, `--thinking-answer-reserve R`, and the
+/// tokenizer's `</think>` id for per-request overrides. When either CLI flag is
+/// set, a missing `</think>` token aborts startup so a run that asked for a
+/// guard cannot serve unguarded. When neither CLI flag is set, the `</think>`
+/// id is resolved best-effort so per-request API overrides work out of the box.
+fn resolve_thinking_controls(
     tokens: Option<usize>,
+    reserve: Option<usize>,
     tokenizer: &mut dyn sm80_runtime::serve::Tokenizer,
-) -> Result<Option<ThinkingBudget>, String> {
-    let Some(tokens) = tokens else {
-        return Ok(None);
-    };
-    let close = close_id(tokenizer)
-        .map_err(|reason| format!("--thinking-budget cannot be applied: {reason}"))?;
-    let budget = ThinkingBudget::qwen(tokens, close);
-    eprintln!("thinking budget: on; {tokens} reply tokens, close token id {close}");
-    Ok(Some(budget))
+) -> Result<(Option<ThinkingBudget>, Option<i32>), String> {
+    if tokens.is_none() && reserve.is_none() {
+        return Ok((None, close_id(tokenizer).ok()));
+    }
+    let close = close_id(tokenizer).map_err(|reason| {
+        let flag = if tokens.is_some() {
+            "--thinking-budget"
+        } else {
+            "--thinking-answer-reserve"
+        };
+        format!("{flag} cannot be applied: {reason}")
+    })?;
+    let budget = tokens.map(|limit| {
+        eprintln!("thinking budget: on; {limit} reply tokens, close token id {close}");
+        ThinkingBudget::qwen(limit, close)
+    });
+    if let Some(reserve) = reserve {
+        eprintln!(
+            "thinking answer reserve: on; {reserve} answer tokens reserved, close token id {close}"
+        );
+    }
+    Ok((budget, Some(close)))
 }
 
 /// Starts both persistent tokenizer helpers concurrently with `load_engine`
@@ -544,10 +591,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 .tool_call_header_newline
                 .then(|| header_ids(&mut MockTokenizer::default()))
                 .flatten();
-            let budget = thinking_budget(
+            let (budget, think_close) = resolve_thinking_controls(
                 arguments.engine.thinking_budget,
+                arguments.engine.thinking_answer_reserve,
                 &mut MockTokenizer::default(),
             )?;
+            let answer_reserve = arguments.engine.thinking_answer_reserve;
             let mut handles = Vec::with_capacity(dp);
             for _ in 0..dp {
                 let header = header.clone();
@@ -574,7 +623,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 )
                                 .with_lookup_shadow(lookup_shadow)
                                 .with_tool_call_header_newline(header)
-                                .with_thinking_budget(budget),
+                                .with_think_close_id(think_close)
+                                .with_thinking_budget(budget)
+                                .with_thinking_answer_reserve(answer_reserve),
                             )
                                 as Box<dyn sm80_runtime::serve::BatchedEngine>,
                             Box::new(MockTokenizer::default())
@@ -654,7 +705,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         .tool_call_header_newline
                         .then(|| header_ids(&mut tokenizer))
                         .flatten();
-                    let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
+                    let (budget, think_close) = resolve_thinking_controls(
+                        config.thinking_budget,
+                        config.thinking_answer_reserve,
+                        &mut tokenizer,
+                    )?;
                     let engine = native_single_gpu_dflash2_engine(
                         loaded,
                         &config,
@@ -664,6 +719,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         eos,
                         header,
                         budget,
+                        think_close,
                     )?;
                     Ok((
                         engine,
@@ -716,7 +772,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         .tool_call_header_newline
                         .then(|| header_ids(&mut tokenizer))
                         .flatten();
-                    let budget = thinking_budget(config.thinking_budget, &mut tokenizer)?;
+                    let (budget, think_close) = resolve_thinking_controls(
+                        config.thinking_budget,
+                        config.thinking_answer_reserve,
+                        &mut tokenizer,
+                    )?;
                     let engine = native_single_gpu_batched_engine(
                         loaded,
                         &config,
@@ -726,6 +786,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         eos,
                         header,
                         budget,
+                        think_close,
                     )?;
                     Ok((
                         engine,
@@ -1137,5 +1198,98 @@ mod tests {
         assert_eq!(args.engine.dflash2_qsa_min_ctx, Some(0));
         let summary = super::format_dry_run_summary(&args);
         assert!(summary.contains("dflash2_qsa_min_ctx=0"), "{summary}");
+
+        // 6. --thinking-budget and --thinking-answer-reserve are allowed with
+        //    --dflash2-package even at --max-batch 1 (since DFlash2 always runs BatchedScheduler).
+        let mut dflash2_guarded = base.to_vec();
+        dflash2_guarded.extend_from_slice(&[
+            "--thinking-budget",
+            "4096",
+            "--thinking-answer-reserve",
+            "512",
+        ]);
+        let args = parse(&dflash2_guarded).unwrap().unwrap();
+        assert_eq!(args.max_batch, 1);
+        assert_eq!(args.engine.thinking_budget, Some(4096));
+        assert_eq!(args.engine.thinking_answer_reserve, Some(512));
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("thinking_budget=4096"), "{summary}");
+        assert!(summary.contains("thinking_answer_reserve=512"), "{summary}");
+    }
+
+    #[test]
+    fn thinking_answer_reserve_cli_validation_and_batched_requirement() {
+        // Non-DFlash2 --max-batch 1 (and --mock-engine with --dflash2-package at --max-batch 1)
+        // rejects both --thinking-budget and --thinking-answer-reserve.
+        for flags in [
+            vec!["--mock-engine", "--thinking-budget", "128"],
+            vec!["--mock-engine", "--thinking-answer-reserve", "128"],
+            vec![
+                "--mock-engine",
+                "--dflash2-package",
+                "dflash2/manifest.json",
+                "--dflash2-checkpoint-dir",
+                "dflash2",
+                "--dflash2-kernels",
+                "kernels_dflash2",
+                "--thinking-budget",
+                "128",
+            ],
+            vec![
+                "--mock-engine",
+                "--dflash2-package",
+                "dflash2/manifest.json",
+                "--dflash2-checkpoint-dir",
+                "dflash2",
+                "--dflash2-kernels",
+                "kernels_dflash2",
+                "--thinking-answer-reserve",
+                "128",
+            ],
+            vec!["--mock-engine", "--max-batch", "2", "--thinking-budget", "0"],
+            vec![
+                "--mock-engine",
+                "--max-batch",
+                "2",
+                "--thinking-answer-reserve",
+                "0",
+            ],
+            vec![
+                "--mock-engine",
+                "--max-batch",
+                "2",
+                "--thinking-answer-reserve",
+                "abc",
+            ],
+        ] {
+            assert!(parse(&flags).is_err(), "expected error for {flags:?}");
+        }
+
+        // Batched mock-engine accepts both flags and reports them in dry-run summary.
+        let args = parse(&[
+            "--mock-engine",
+            "--max-batch",
+            "2",
+            "--thinking-budget",
+            "1024",
+            "--thinking-answer-reserve",
+            "256",
+            "--dry-run",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(args.engine.thinking_budget, Some(1024));
+        assert_eq!(args.engine.thinking_answer_reserve, Some(256));
+        let summary = super::format_dry_run_summary(&args);
+        assert!(summary.contains("thinking_budget=1024"), "{summary}");
+        assert!(summary.contains("thinking_answer_reserve=256"), "{summary}");
+
+        // Without the flags, dry-run summary omits them.
+        let plain = parse(&["--mock-engine", "--max-batch", "2", "--dry-run"])
+            .unwrap()
+            .unwrap();
+        let summary = super::format_dry_run_summary(&plain);
+        assert!(!summary.contains("thinking_budget="), "{summary}");
+        assert!(!summary.contains("thinking_answer_reserve="), "{summary}");
     }
 }

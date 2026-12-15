@@ -105,6 +105,11 @@ pub struct ChatRequest {
     pub chat_template_kwargs: Option<Value>,
     /// Whether the reply starts with reasoning ([`decide_thinking`]).
     pub thinking: bool,
+    /// Optional per-request cap on reasoning tokens before forcing `</think>`.
+    pub thinking_budget: Option<usize>,
+    /// Optional per-request answer reserve: forces `</think>` with at least
+    /// this many tokens remaining before `max_tokens` / `max_context`.
+    pub thinking_answer_reserve: Option<usize>,
     /// Batched mode only: start this request with the rest of its group.
     pub start_group: Option<StartGroup>,
     /// Token positions up to which the group's prompts may be shared.
@@ -572,6 +577,8 @@ pub fn parse_chat_request_with_format(
             .ok_or_else(|| ApiError::bad_request("stream must be a boolean"))?,
     };
     let (thinking, chat_template_kwargs) = request_template(obj, reply_format, default_thinking)?;
+    let thinking_budget = positive_tokens(obj, "thinking_budget", max_context)?;
+    let thinking_answer_reserve = positive_tokens(obj, "thinking_answer_reserve", max_context)?;
 
     let start_group = match obj.get("start_group") {
         None | Some(Value::Null) => None,
@@ -655,6 +662,8 @@ pub fn parse_chat_request_with_format(
         include_usage,
         chat_template_kwargs: Some(chat_template_kwargs),
         thinking,
+        thinking_budget,
+        thinking_answer_reserve,
         start_group,
         shared_prefixes,
         sampling,
@@ -1085,5 +1094,50 @@ mod tests {
         let with_tool = r#"{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}"#;
         let req = parse(with_tool).unwrap();
         assert!(req.messages[1].native_fallback);
+    }
+
+    #[test]
+    fn thinking_budget_and_answer_reserve_parse_and_validate() {
+        let defaults = parse(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        assert_eq!(defaults.thinking_budget, None);
+        assert_eq!(defaults.thinking_answer_reserve, None);
+
+        let nulls = parse(
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_budget":null,"thinking_answer_reserve":null}"#,
+        )
+        .unwrap();
+        assert_eq!(nulls.thinking_budget, None);
+        assert_eq!(nulls.thinking_answer_reserve, None);
+
+        let valid = parse(
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_budget":2048,"thinking_answer_reserve":512}"#,
+        )
+        .unwrap();
+        assert_eq!(valid.thinking_budget, Some(2048));
+        assert_eq!(valid.thinking_answer_reserve, Some(512));
+
+        // Values above max_context clamp safely rather than overflowing or failing.
+        let clamped = parse(
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_budget":999999999,"thinking_answer_reserve":999999999}"#,
+        )
+        .unwrap();
+        assert_eq!(clamped.thinking_budget, Some(4096));
+        assert_eq!(clamped.thinking_answer_reserve, Some(4096));
+
+        for bad in [
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_budget":0}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_budget":-5}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_budget":1.5}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_budget":"64"}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_budget":true}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_answer_reserve":0}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_answer_reserve":-1}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_answer_reserve":2.5}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_answer_reserve":"64"}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking_answer_reserve":false}"#,
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert_eq!(err.status, 400, "expected 400 for {bad}");
+        }
     }
 }

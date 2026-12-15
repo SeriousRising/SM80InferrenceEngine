@@ -586,25 +586,58 @@ sm80-serve: tool-call header newline: request 7, reply token 12: the model wrote
   start with the flag must print `<tool_call> 248058, newline 198,
   < 27, function 1628, > 29`.
 
-### Thinking budget (`--max-batch` > 1, `--thinking-budget N`, Unit XXXX)
+### Thinking budget and answer reserve (`--thinking-budget N`, `--thinking-answer-reserve R`, per-request overrides)
 
 With `--thinking-budget N`, a thinking reply that has `N` reply tokens
 and no `</think>` token among them gets the `</think>` token as its
 next token, whatever the model chose. After that token nothing is
 constrained, and the model writes its answer. `N` is 1 or more. Default
-off. The server refuses the flag without `--max-batch` 2 or more.
+off.
+
+With `--thinking-answer-reserve R` (`R >= 1`, default off), the server
+derives a per-request cap from each request's effective completion
+budget `max_tokens` (already clamped via `fit_max_tokens` against
+`max_context - prompt_tokens`, minus any MTP/DFlash2 context reserve):
+`reserve_cap = max(1, max_tokens.saturating_sub(R + 1))`. Whenever
+`max_tokens >= R + 2`, forcing `</think>` at reply index `reserve_cap`
+leaves at least `R` answer tokens after `</think>` so long-prompt or
+tight-budget agent turns still close reasoning and emit a final answer
+or tool call instead of truncating inside `<think>`. When both an
+explicit budget and an answer reserve are active, the scheduler applies
+`min(explicit_budget, reserve_cap)`.
+
+Both flags work on any batched server (`--max-batch` 2 or more) and on
+single-slot DFlash2 servers (`--dflash2-package --max-batch 1`, which
+run through `BatchedScheduler`). The server refuses both flags on the
+non-DFlash2 solo path (`--max-batch 1`).
+
+**Per-request API overrides.** `/v1/chat/completions` accepts optional
+positive-integer fields `thinking_budget` and `thinking_answer_reserve`
+(null or omitted inherits the server default; 0 or non-integer returns
+HTTP 400). On batched and DFlash2 servers, per-request overrides work
+even when `--thinking-budget` was not passed at startup (the server
+resolves the tokenizer's `</think>` id best-effort). On a non-batched
+`--max-batch 1` server, any chat completion request carrying
+`thinking_budget` or `thinking_answer_reserve` is rejected with HTTP 400
+(leaving the worker healthy). On a batched or DFlash2 server whose
+tokenizer has no `</think>` token, any thinking request requiring a cap
+is rejected with HTTP 400 without leaking a slot.
 
 **Why.** Coding agents wait on this server for about 95% of a run's
 wall time. On 1,351 logged agent requests, 83% of all generated tokens
 are reasoning, the text before `</think>`. The tail is long: the median
 reply has about 400 reasoning tokens, 5% of replies have more than
-5,000, and the longest has 24,000. The flag exists so that the cost of
-a cap in answer quality can be measured against the time the cap saves.
-Neither has been measured yet.
+5,000, and the longest has 24,000. On long prompts or tight `max_tokens`
+caps, unbounded thinking also exhausts the entire completion budget
+before closing `</think>`, leaving an empty answer. `--thinking-budget`,
+`--thinking-answer-reserve`, and the per-request fields bound reasoning
+without any weight changes or training cost.
 
 **The rule.** It applies to a request that thinks, as the HTTP layer
 decided (see "Thinking and `reasoning_content`"). That decision reaches
-the scheduler as a field of the submission (`GroupMember::thinking`).
+the scheduler as a field of the submission (`GroupMember::thinking`),
+together with `GroupMember::thinking_budget` and
+`GroupMember::thinking_answer_reserve`.
 The scheduler does not read the prompt for it. The scheduler keeps two
 things per request: the count of reply tokens, and whether the
 reasoning is still open. The reasoning is open until a reply token is
@@ -621,8 +654,8 @@ off, sampled tokens included. So is every reply that does not think.
 
 **How a step applies it.** The rule uses the forced rows of
 `--tool-call-header-newline` above, with the same results in every mode
-(greedy, sampled, `--draft-sampling`, serial and pipelined MTP, plain
-decode steps):
+(greedy, sampled, `--draft-sampling`, serial and pipelined MTP, DFlash2
+speculative verify, plain decode steps):
 
 - Row `r` of a step yields reply token `count + r`. The row of token
   `N` is forced when no draft before it is `</think>`.
@@ -632,20 +665,23 @@ decode steps):
 - A forced token past `max_tokens` is not delivered, not counted and
   not logged. With `N` equal to `max_tokens` or more, the rule never
   shows.
-- In a start group each member has its own count.
+- In a start group each member has its own count and effective budget.
 
 Both rules can be on. If both would fix the same row, the `</think>`
 stands (`forced_rows`).
 
 **Token id.** The server reads the id of `</think>` at start from the
-helper's added vocabulary (`token_ids`, as for `<tool_call>`). If the
-tokenizer has no such token the server does not start: a run that asked
-for a cap must not serve uncapped. With the rule on it prints `N` and
-the id.
+helper's added vocabulary (`token_ids`, as for `<tool_call>`). If either
+`--thinking-budget` or `--thinking-answer-reserve` is set and the
+tokenizer has no such token, the server does not start: a run that
+asked for a guard must not serve unguarded. When neither CLI flag is
+set, the server still resolves `</think>` best-effort so per-request
+API overrides work out of the box.
 
 **Log.** Each forced close prints one line. `request` is the worker's
 request counter and `reply token` is the token's index in that
-request's `generated_ids`, which equals `N`:
+request's `generated_ids`, which equals the request's effective cap
+`N`:
 
 ```text
 sm80-serve: thinking budget: request 7, reply token 512: the model wrote token 1234 with its reasoning still open, replaced by </think> (3 since start)
@@ -662,14 +698,18 @@ unchanged, and no field is added.
 
 **Limits.**
 
-- Batched path only. The solo path (`--max-batch 1`) and
-  `sm80-generate` are unchanged.
-- One budget for the whole server. There is no per-request budget and
-  none by `reasoning_effort`.
+- Batched and DFlash2 paths only. The non-DFlash2 solo path
+  (`--max-batch 1`) returns HTTP 400 if a request specifies
+  `thinking_budget` or `thinking_answer_reserve` (and is otherwise
+  unchanged); `sm80-generate` is unchanged.
+- No automatic budget lookup by `reasoning_effort` (callers set
+  `thinking_budget` and/or `thinking_answer_reserve` explicitly or via
+  server defaults).
 - The cut is abrupt. The reasoning can stop in the middle of a
   sentence, and the model is not told to wrap up.
-- The effect on answer quality is not measured. Neither is the time
-  saved.
+- When `max_tokens < reserve + 2`, the earliest forced close is reply
+  token 1 (after the prefill-emitted token 0), leaving
+  `max_tokens.saturating_sub(2)` answer tokens.
 - After a forced close the model can write `</think>` again by itself.
   Only the first closing token splits a reply, so a later one reaches
   the client as text in `content`.
