@@ -6,6 +6,7 @@ pub mod executor;
 pub mod fake_worker;
 mod fast_sha256;
 pub mod host_tensors;
+pub mod nemochonk;
 pub mod ple;
 pub mod policy;
 pub mod qwen_dflash2;
