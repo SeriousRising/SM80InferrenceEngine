@@ -868,8 +868,8 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             });
         }
 
-        // Allocate shared execution scratch (max_chunk = 2048 for TILE_M=64 MXFP4 + cuBLASLt prefill!)
-        let max_chunk = 2048usize;
+        // Allocate shared execution scratch (max_chunk = 3072 -> ~60 tok/expert = 94% TILE_M=64 fill!)
+        let max_chunk = 3072usize;
         let max_wy_chunks = max_chunk.div_ceil(16);
         let num_kv_splits_decode = 64u32;
         let num_kv_splits_prefill = 4u32;
@@ -1193,11 +1193,10 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         .map_err(|e| e.to_string())?;
                     need_post_relu2 = false;
                 } else if (n as usize) * (k as usize) <= self.scratch.w8_deq.len() {
-                    let tot = (n as usize) * ((k as usize) >> 4);
                     stream
                         .launch(
                             &self.kernels.w8_dequant_bf16,
-                            LaunchConfig::one_dimensional((tot as u32).div_ceil(256), 256),
+                            LaunchConfig::new([(k >> 3).div_ceil(256), n, 1], [256, 1, 1], 0),
                             &[
                                 weight.as_arg(),
                                 scales.as_arg(),
@@ -1602,80 +1601,119 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             }
         }
 
-        // 4. Indexer score + topk selection (fixed-grid graph-capturable when pos_ptr is Some)
+        // 4. Indexer score + topk selection (fixed-grid graph-capturable when pos_ptr is Some;
+        //    sub-batched inside dsa_scores cap when pos_ptr is None so full max_chunk=3072 works up to 1M ctx!)
         let topk = self.cfg.dsa.topk;
-        let (score_stride, launch_score, score_grid_x) = if pos_ptr.is_some() {
-            let stride = self.max_context.min(self.scratch.dsa_scores.len() / m.max(1));
-            (stride, true, 512u32)
+        if pos_ptr.is_some() {
+            let score_stride = self.max_context.min(self.scratch.dsa_scores.len() / m.max(1));
+            self.stream
+                .launch(
+                    &self.kernels.dsa_indexer_score,
+                    LaunchConfig::new([512u32, m32, 1], [128, 1, 1], 0),
+                    &[
+                        self.scratch.dsa_idx_q_fp8.as_arg(),
+                        self.scratch.dsa_idx_w_eff.as_arg(),
+                        st.idx_k_cache.as_arg(),
+                        self.scratch.dsa_scores.as_arg(),
+                        KernelArg::from(start_pos as i32),
+                        KernelArg::from(m as i32),
+                        KernelArg::from(score_stride as i32),
+                        KernelArg::from(topk as i32),
+                        pos_arg(),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            self.stream
+                .launch(
+                    &self.kernels.dsa_indexer_topk,
+                    LaunchConfig::new([m32, 1, 1], [512, 1, 1], 0),
+                    &[
+                        self.scratch.dsa_scores.as_arg(),
+                        self.scratch.dsa_sel.as_arg(),
+                        self.scratch.dsa_valid.as_arg(),
+                        KernelArg::from(start_pos as i32),
+                        KernelArg::from(m as i32),
+                        KernelArg::from(score_stride as i32),
+                        KernelArg::from(topk as i32),
+                        pos_arg(),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
         } else {
-            let max_causal = start_pos + m;
-            if max_causal > topk && m * max_causal > self.scratch.dsa_scores.len() {
-                return Err(format!(
-                    "dsa_scores overflow: m={m} * max_causal={max_causal} > {}",
-                    self.scratch.dsa_scores.len()
-                ));
-            }
-            (max_causal, max_causal > topk, (max_causal as u32).div_ceil(4).min(512).max(1))
-        };
-        if launch_score {
-            if pos_ptr.is_none() && m >= 16 {
-                let max_causal = (start_pos + m).min(score_stride);
-                self.stream
-                    .launch(
-                        &self.kernels.dsa_indexer_score_tc,
-                        LaunchConfig::new(
-                            [(max_causal as u32).div_ceil(64).max(1), m32.div_ceil(16), 1],
-                            [128, 1, 1],
-                            0,
-                        ),
-                        &[
-                            self.scratch.dsa_idx_q_fp8.as_arg(),
-                            self.scratch.dsa_idx_w_eff.as_arg(),
-                            st.idx_k_cache.as_arg(),
-                            self.scratch.dsa_scores.as_arg(),
-                            KernelArg::from(start_pos as i32),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(score_stride as i32),
-                            KernelArg::from(topk as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+            let max_causal_all = start_pos + m;
+            let sub_cap = if max_causal_all > topk {
+                (self.scratch.dsa_scores.len() / max_causal_all.max(1)).max(1)
             } else {
+                m
+            };
+            let mut off = 0usize;
+            while off < m {
+                let sub_m = (m - off).min(sub_cap);
+                let sub_m32 = sub_m as u32;
+                let sub_start = start_pos + off;
+                let sub_max_causal = sub_start + sub_m;
+                if sub_max_causal > topk {
+                    if sub_m >= 16 {
+                        self.stream
+                            .launch(
+                                &self.kernels.dsa_indexer_score_tc,
+                                LaunchConfig::new(
+                                    [(sub_max_causal as u32).div_ceil(64).max(1), sub_m32.div_ceil(16), 1],
+                                    [128, 1, 1],
+                                    0,
+                                ),
+                                &[
+                                    self.scratch.dsa_idx_q_fp8.as_arg_at(off * idx_qn as usize).map_err(|e| e.to_string())?,
+                                    self.scratch.dsa_idx_w_eff.as_arg_at(off * idx_h as usize).map_err(|e| e.to_string())?,
+                                    st.idx_k_cache.as_arg(),
+                                    self.scratch.dsa_scores.as_arg(),
+                                    KernelArg::from(sub_start as i32),
+                                    KernelArg::from(sub_m as i32),
+                                    KernelArg::from(sub_max_causal as i32),
+                                    KernelArg::from(topk as i32),
+                                ],
+                            )
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        let gx = (sub_max_causal as u32).div_ceil(4).min(512).max(1);
+                        self.stream
+                            .launch(
+                                &self.kernels.dsa_indexer_score,
+                                LaunchConfig::new([gx, sub_m32, 1], [128, 1, 1], 0),
+                                &[
+                                    self.scratch.dsa_idx_q_fp8.as_arg_at(off * idx_qn as usize).map_err(|e| e.to_string())?,
+                                    self.scratch.dsa_idx_w_eff.as_arg_at(off * idx_h as usize).map_err(|e| e.to_string())?,
+                                    st.idx_k_cache.as_arg(),
+                                    self.scratch.dsa_scores.as_arg(),
+                                    KernelArg::from(sub_start as i32),
+                                    KernelArg::from(sub_m as i32),
+                                    KernelArg::from(sub_max_causal as i32),
+                                    KernelArg::from(topk as i32),
+                                    KernelArg::from(0u64),
+                                ],
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
                 self.stream
                     .launch(
-                        &self.kernels.dsa_indexer_score,
-                        LaunchConfig::new([score_grid_x, m32, 1], [128, 1, 1], 0),
+                        &self.kernels.dsa_indexer_topk,
+                        LaunchConfig::new([sub_m32, 1, 1], [512, 1, 1], 0),
                         &[
-                            self.scratch.dsa_idx_q_fp8.as_arg(),
-                            self.scratch.dsa_idx_w_eff.as_arg(),
-                            st.idx_k_cache.as_arg(),
                             self.scratch.dsa_scores.as_arg(),
-                            KernelArg::from(start_pos as i32),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(score_stride as i32),
+                            self.scratch.dsa_sel.as_arg_at(off * topk).map_err(|e| e.to_string())?,
+                            self.scratch.dsa_valid.as_arg_at(off).map_err(|e| e.to_string())?,
+                            KernelArg::from(sub_start as i32),
+                            KernelArg::from(sub_m as i32),
+                            KernelArg::from(sub_max_causal as i32),
                             KernelArg::from(topk as i32),
-                            pos_arg(),
+                            KernelArg::from(0u64),
                         ],
                     )
                     .map_err(|e| e.to_string())?;
+                off += sub_m;
             }
         }
-        self.stream
-            .launch(
-                &self.kernels.dsa_indexer_topk,
-                LaunchConfig::new([m32, 1, 1], [512, 1, 1], 0),
-                &[
-                    self.scratch.dsa_scores.as_arg(),
-                    self.scratch.dsa_sel.as_arg(),
-                    self.scratch.dsa_valid.as_arg(),
-                    KernelArg::from(start_pos as i32),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(score_stride as i32),
-                    KernelArg::from(topk as i32),
-                    pos_arg(),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
 
         // 5. Sparse MQA Attention: Tensor-Core direct prefill (M>=16 FP8 KV) or 16-Head-Shared Split-KV
         if m >= 16 && st.kv_is_fp8 && self.cfg.n_heads == 16 && self.cfg.head_dim == 256 {
@@ -1758,7 +1796,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         self.launch_linear(&self.scratch.dsa_attn_out, &w.wo, y_out, m as u32, d, qn)
     }
 
-    fn run_moe_routed_on(
+    fn run_moe_gate_down_on(
         &self,
         stream: &Stream<'ctx>,
         x_shortcut: &DeviceBuffer<'ctx, u16>,
@@ -1767,12 +1805,8 @@ impl<'ctx> NemoChonkEngine<'ctx> {
     ) -> Result<(), String> {
         let d = self.cfg.dim as u32;
         let lat = self.cfg.moe.expert_latent_dim as u32;
-        let inter = self.cfg.moe.expert_hidden_dim as u32;
         let n_exp = self.cfg.moe.num_experts as u32;
-        let topk = self.cfg.moe.num_experts_per_tok as u32;
         let m32 = m as u32;
-
-        // 1. Fused FP32 Router + BF16 Latent down_proj (1 launch for M<=4; split cuBLASLt views for M>4)
         if m <= 4 {
             stream
                 .launch(
@@ -1789,7 +1823,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         KernelArg::from(d as i32),
                     ],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())
         } else {
             let gate_view = w
                 .w_gate_down
@@ -1802,8 +1836,23 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             self.blas
                 .gemm_bf16_to_f32(stream, &self.scratch.blas_ws, x_shortcut, &gate_view, &self.scratch.router_logits, m32, n_exp, d)
                 .map_err(|e| e.to_string())?;
-            self.launch_bf16_gemm_on(stream, x_shortcut, &down_view, &self.scratch.moe_z, m32, lat, d)?;
+            self.launch_bf16_gemm_on(stream, x_shortcut, &down_view, &self.scratch.moe_z, m32, lat, d)
         }
+    }
+
+    /// Runs top-k routing, MXFP4 grouped/GEMV w1+w2, and latent RMSNorm (writing `moe_y_norm`).
+    /// Uses zero `blas_ws` / `w8_deq` so it safely overlaps on `aux_stream` with Mixer + Shared FFN!
+    fn run_moe_experts_to_norm_on(
+        &self,
+        stream: &Stream<'ctx>,
+        w: &MoeWeights<'ctx>,
+        m: usize,
+    ) -> Result<(), String> {
+        let lat = self.cfg.moe.expert_latent_dim as u32;
+        let inter = self.cfg.moe.expert_hidden_dim as u32;
+        let n_exp = self.cfg.moe.num_experts as u32;
+        let topk = self.cfg.moe.num_experts_per_tok as u32;
+        let m32 = m as u32;
 
         // 2. Single-barrier warp-parallel Sigmoid+Bias Top-10 + fused nz_mask zeroing!
         stream
@@ -1864,7 +1913,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             stream
                 .launch(
                     &self.kernels.mxfp4_grouped_w1_relu2,
-                    LaunchConfig::new([inter.div_ceil(256), max_tiles, 1], [256, 1, 1], 0),
+                    LaunchConfig::new([inter.div_ceil(256), max_tiles, 1], [256, 1, 1], 75_776),
                     &[
                         self.scratch.moe_y_exp.as_arg(),
                         w.exp_w1.as_arg(),
@@ -1884,7 +1933,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             stream
                 .launch(
                     &self.kernels.mxfp4_grouped_w2_exp,
-                    LaunchConfig::new([lat.div_ceil(256), max_tiles, 1], [256, 1, 1], 0),
+                    LaunchConfig::new([lat.div_ceil(256), max_tiles, 1], [256, 1, 1], 76_048),
                     &[
                         self.scratch.moe_act.as_arg(),
                         self.scratch.moe_nz_mask.as_arg(),
@@ -1955,8 +2004,21 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     KernelArg::from(self.cfg.norm_eps),
                 ],
             )
-            .map_err(|e| e.to_string())?;
-        self.launch_linear_ex(stream, &self.scratch.moe_y_norm, &w.up_proj, &self.scratch.y_routed, m32, d, lat, 0.0)
+            .map_err(|e| e.to_string())
+    }
+
+    fn run_moe_routed_on(
+        &self,
+        stream: &Stream<'ctx>,
+        x_shortcut: &DeviceBuffer<'ctx, u16>,
+        w: &MoeWeights<'ctx>,
+        m: usize,
+    ) -> Result<(), String> {
+        let d = self.cfg.dim as u32;
+        let lat = self.cfg.moe.expert_latent_dim as u32;
+        self.run_moe_gate_down_on(stream, x_shortcut, w, m)?;
+        self.run_moe_experts_to_norm_on(stream, w, m)?;
+        self.launch_linear_ex(stream, &self.scratch.moe_y_norm, &w.up_proj, &self.scratch.y_routed, m as u32, d, lat, 0.0)
     }
 
     fn run_moe_shared_on(
@@ -2159,14 +2221,24 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         for (bi, blk) in self.blocks.iter().enumerate() {
             let next_blk = self.blocks.get(bi + 1);
             let overlap_moe = matches!(&blk.ffn, FfnWeights::Moe(_)) && m <= 4;
+            let overlap_moe_prefill = matches!(&blk.ffn, FfnWeights::Moe(_)) && m >= 16;
 
-            // In MoE layers (m <= 4): x_shortcut is already ready before the mixer!
-            // Fork aux_stream NOW so the ENTIRE Routed MoE runs concurrently with Mixer + Shared FFN!
+            // In MoE layers: x_shortcut is already ready before the mixer!
+            // - Decode (m <= 4): fork aux_stream for the ENTIRE Routed MoE concurrently with Mixer + Shared FFN.
+            // - Prefill (m >= 16): run router+down_proj on main_stream (cuBLASLt), then fork aux_stream for
+            //   top-k + MXFP4 w1/w2 + reduce_rmsnorm (0 w8_deq / 0 blas_ws!) concurrently with Mixer + Shared FFN!
             if overlap_moe {
                 if let FfnWeights::Moe(mw) = &blk.ffn {
                     self.stream.record_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
                     self.aux_stream.wait_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
                     self.run_moe_routed_on(&self.aux_stream, &self.scratch.x_shortcut, mw, m)?;
+                }
+            } else if overlap_moe_prefill {
+                if let FfnWeights::Moe(mw) = &blk.ffn {
+                    self.run_moe_gate_down_on(&self.stream, &self.scratch.x_shortcut, mw, m)?;
+                    self.stream.record_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
+                    self.aux_stream.wait_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
+                    self.run_moe_experts_to_norm_on(&self.aux_stream, mw, m)?;
                 }
             }
 
@@ -2373,7 +2445,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                             self.stream
                                 .launch(
                                     &self.kernels.gdp_wy_scan,
-                                    LaunchConfig::new([self.cfg.gdp.n_v_heads as u32, 4, 1], [128, 1, 1], 0),
+                                    LaunchConfig::new([self.cfg.gdp.n_v_heads as u32, 2, 1], [256, 1, 1], 0),
                                     &[
                                         self.scratch.wy_w.as_arg(),
                                         self.scratch.wy_u.as_arg(),
@@ -2511,12 +2583,16 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                             ],
                         )
                         .map_err(|e| e.to_string())?;
-                    if !overlap_moe {
+                    if !overlap_moe && !overlap_moe_prefill {
                         self.run_moe_routed_on(&self.stream, &self.scratch.x_shortcut, mw, m)?;
                     }
                     self.run_moe_shared_on(&self.stream, &self.scratch.x_ffn, mw, m)?;
                     if overlap_moe {
                         self.stream.join_stream(&self.aux_stream, &self.ev_join).map_err(|e| e.to_string())?;
+                    } else if overlap_moe_prefill {
+                        self.stream.join_stream(&self.aux_stream, &self.ev_join).map_err(|e| e.to_string())?;
+                        let lat = self.cfg.moe.expert_latent_dim as u32;
+                        self.launch_linear_ex(&self.stream, &self.scratch.moe_y_norm, &mw.up_proj, &self.scratch.y_routed, m32, d32, lat, 0.0)?;
                     }
                     self.fuse_wide_write_and_read_next(
                         &self.scratch.y_routed,
@@ -3125,20 +3201,14 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         let can_mtp =
             req.use_mtp && self.mtp.is_some() && eff_mtp_steps > 0 && req.temperature <= 0.0;
 
-        // 2. Chunked prefill (dynamically capped to keep dsa_scores within scratch up to 1M ctx)
+        // 2. Chunked prefill (full max_chunk=3072 across all context lengths; dsa_scores sub-batches internally!)
         let d = self.cfg.dim;
         let total_p = req.prompt_ids.len();
-        let dsa_scores_cap = self.scratch.dsa_scores.len();
         let mut pos = 0usize;
         let mut last_chunk_len = 0usize;
         let mut last_chunk_start = 0usize;
         while pos < total_p {
-            let max_for_pos = if pos + self.scratch.max_chunk > self.cfg.dsa.topk {
-                (dsa_scores_cap / (pos + self.scratch.max_chunk).max(1)).max(1)
-            } else {
-                self.scratch.max_chunk
-            };
-            let chunk = (total_p - pos).min(self.scratch.max_chunk).min(max_for_pos);
+            let chunk = (total_p - pos).min(self.scratch.max_chunk);
             let mut staged = vec![0u16; chunk * d];
             for i in 0..chunk {
                 let gpos = pos + i;

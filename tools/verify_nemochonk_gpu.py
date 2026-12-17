@@ -100,6 +100,7 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
     drv.lib.cuMemFree_v2.argtypes = [ctypes.c_uint64]
     drv.lib.cuMemcpyHtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
     drv.lib.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
+    drv.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     dev = ctypes.c_int()
     drv.check(drv.lib.cuDeviceGet(ctypes.byref(dev), device))
     ctx = ctypes.c_void_p()
@@ -111,6 +112,10 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
         mx_mod = drv.load_cubin((kernels_dir / "nemochonk_mxfp4.cubin").read_bytes())
         vis_mod = drv.load_cubin((kernels_dir / "nemochonk_vision.cubin").read_bytes())
         mods = [ops_mod, mx_mod, vis_mod]
+        W1_SMEM = 75_776
+        W2_SMEM = 76_048
+        drv.check(drv.lib.cuFuncSetAttribute(drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w1_relu2"), 8, W1_SMEM))
+        drv.check(drv.lib.cuFuncSetAttribute(drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w2_exp"), 8, W2_SMEM))
 
         results: dict[str, Any] = {}
         rng = np.random.default_rng(20261217)
@@ -297,6 +302,7 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
             (inter // 256, 2 * topk, 1),
             (256, 1, 1),
             [b_yexp_g, b_w1, b_s1, b_te, b_ts, b_tl, b_nt, b_act_g, b_nz_g, inter, lat, 16.0],
+            smem=W1_SMEM,
         )
         launch(
             drv,
@@ -304,6 +310,7 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
             (lat // 256, 2 * topk, 1),
             (256, 1, 1),
             [b_act_g, b_nz_g, b_w2, b_s2, b_sp, b_te, b_ts, b_tl, b_nt, b_yexp_g, lat, inter],
+            smem=W2_SMEM,
         )
         launch(
             drv,
@@ -717,7 +724,7 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
         launch(
             drv,
             drv.get_function(ops_mod, "nemochonk_w8_dequant_bf16"),
-            (((wn * (wk // 16)) + 255) // 256, 1, 1),
+            (((wk // 8) + 255) // 256, wn, 1),
             (256, 1, 1),
             [b_wi8, b_ws, b_wdeq, wn, wk],
         )
@@ -813,8 +820,8 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
         launch(
             drv,
             drv.get_function(ops_mod, "nemochonk_gdp_wy_scan"),
-            (wy_h, 4, 1),
-            (128, 1, 1),
+            (wy_h, 2, 1),
+            (256, 1, 1),
             [b_tw, b_tu, b_tkt, b_tqd, b_tmq, b_tdec, b_ws_wy, b_wy_out, wy_t, wy_h],
         )
         got_y_ref = bf16_bits_to_f32_np(b_wy_ref.download((wy_t, wy_h, 64), np.uint16))
@@ -865,9 +872,9 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
         launch(drv, drv.get_function(mx_mod, "nemochonk_moe_gather_z_fp16"), (t32_m, 1, 1), (96, 1, 1),
                [bt_z, bt_sp, bt_y_g, bt_nz_g, t32_m, 2, 1, t32_lat])
         launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w1_relu2"), (t32_inter // 256, 2, 1), (256, 1, 1),
-               [bt_y_g, bt_w1, bt_s1, bt_te, bt_ts, bt_tl, bt_nt, bt_act_g, bt_nz_g, t32_inter, t32_lat, 16.0])
+               [bt_y_g, bt_w1, bt_s1, bt_te, bt_ts, bt_tl, bt_nt, bt_act_g, bt_nz_g, t32_inter, t32_lat, 16.0], smem=W1_SMEM)
         launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w2_exp"), (t32_lat // 256, 2, 1), (256, 1, 1),
-               [bt_act_g, bt_nz_g, bt_w2, bt_s2, bt_sp, bt_te, bt_ts, bt_tl, bt_nt, bt_y_g, t32_lat, t32_inter])
+               [bt_act_g, bt_nz_g, bt_w2, bt_s2, bt_sp, bt_te, bt_ts, bt_tl, bt_nt, bt_y_g, t32_lat, t32_inter], smem=W2_SMEM)
         got_t32_ref = bf16_bits_to_f32_np(bt_y_ref.download((t32_m, t32_lat), np.uint16))
         got_t32_g = bf16_bits_to_f32_np(bt_y_g.download((t32_m, t32_lat), np.uint16))
         t32_err = float(np.max(np.abs(got_t32_g - got_t32_ref)))
@@ -1071,9 +1078,9 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
         launch(drv, drv.get_function(mx_mod, "nemochonk_moe_gather_z_fp16"), (t64_m, 1, 1), (96, 1, 1),
                [b64_z, b64_sp, b64_y_g, b64_nz_g, t64_m, 2, 1, t64_lat])
         launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w1_relu2"), (t64_inter // 256, 2, 1), (256, 1, 1),
-               [b64_y_g, b64_w1, b64_s1, b64_te, b64_ts, b64_tl, b64_nt, b64_act_g, b64_nz_g, t64_inter, t64_lat, 16.0])
+               [b64_y_g, b64_w1, b64_s1, b64_te, b64_ts, b64_tl, b64_nt, b64_act_g, b64_nz_g, t64_inter, t64_lat, 16.0], smem=W1_SMEM)
         launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w2_exp"), (t64_lat // 256, 2, 1), (256, 1, 1),
-               [b64_act_g, b64_nz_g, b64_w2, b64_s2, b64_sp, b64_te, b64_ts, b64_tl, b64_nt, b64_y_g, t64_lat, t64_inter])
+               [b64_act_g, b64_nz_g, b64_w2, b64_s2, b64_sp, b64_te, b64_ts, b64_tl, b64_nt, b64_y_g, t64_lat, t64_inter], smem=W2_SMEM)
         t64_err = float(np.max(np.abs(bf16_bits_to_f32_np(b64_y_g.download((t64_m, t64_lat), np.uint16)) - bf16_bits_to_f32_np(b64_y_r.download((t64_m, t64_lat), np.uint16)))))
         t64_nt = int(b64_nt.download((1,), np.int32)[0])
         results["mxfp4_grouped_tile64_60tok"] = {

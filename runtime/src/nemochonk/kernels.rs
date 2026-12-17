@@ -172,8 +172,18 @@ impl<'ctx> NemoChonkKernels<'ctx> {
             mxfp4_dequant_bf16: f_mx("nemochonk_mxfp4_dequant_bf16")?,
             moe_group_tokens: f_mx("nemochonk_moe_group_tokens")?,
             moe_gather_z_fp16: f_mx("nemochonk_moe_gather_z_fp16")?,
-            mxfp4_grouped_w1_relu2: f_mx("nemochonk_mxfp4_grouped_w1_relu2")?,
-            mxfp4_grouped_w2_exp: f_mx("nemochonk_mxfp4_grouped_w2_exp")?,
+            mxfp4_grouped_w1_relu2: {
+                let f = f_mx("nemochonk_mxfp4_grouped_w1_relu2")?;
+                f.set_max_dynamic_shared_memory(75_776)
+                    .map_err(|e| format!("set_max_dynamic_shared_memory(w1): {e}"))?;
+                f
+            },
+            mxfp4_grouped_w2_exp: {
+                let f = f_mx("nemochonk_mxfp4_grouped_w2_exp")?;
+                f.set_max_dynamic_shared_memory(76_048)
+                    .map_err(|e| format!("set_max_dynamic_shared_memory(w2): {e}"))?;
+                f
+            },
 
             vit_patchify_bf16: f_vis("nemochonk_vit_patchify_bf16")?,
             vit_rope_interleaved_bf16: f_vis("nemochonk_vit_rope_interleaved_bf16")?,
