@@ -1,0 +1,82 @@
+{
+  "model": "Mistral 5 NemoChonk Nano (NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL)",
+  "branch": "t3/nemochonk-sm80",
+  "date": "2026-12-17",
+  "hardware": {
+    "host": "vm131",
+    "gpu": "1x NVIDIA CMP 170HX (SM80 GA100, 64 GiB HBM2e, 175 W, GPU 0)",
+    "gpu_isolation": "CUDA_VISIBLE_DEVICES=0 (--device 0); GPU 1 untouched"
+  },
+  "configuration": {
+    "dense_precision": "marlin_w8a16",
+    "moe_precision": "direct_linear_mxfp4_e2m1_ue8m0",
+    "lm_head_precision": "bf16",
+    "embeddings_placement": "host_ram_1.50_gib",
+    "vision_encoder": "pixtral_30l_bf16_loaded",
+    "mtp": "enabled_depth_3_default_k2_zero_replay_gdp_snapshots",
+    "max_context": 1048576,
+    "cuda_graphs": true,
+    "custom_sm80_kernels": 36,
+    "ptxas_stack_and_spill_bytes": 0
+  },
+  "memory_and_startup": {
+    "load_time_s": 51.12,
+    "measured_vram_gib": 61.44,
+    "measured_vram_mib": 62910,
+    "total_vram_mib": 65536,
+    "vram_headroom_gib": 2.56,
+    "estimated_vram_gib": 62.16
+  },
+  "kernel_parity_sm80_gpu0": {
+    "all_pass": true,
+    "suites": {
+      "wide_read_dual_norm": {"max_abs": 0.0},
+      "sigmoid_bias_topk": {"id_mismatches": 0, "w_max_abs": 5.96e-08},
+      "mxfp4_w1_relu2_w2_reduce": {"max_abs": 0.0390625},
+      "mxfp4_w2_exp_and_reduce_rmsnorm": {"max_abs": 0.03125},
+      "gdp_recurrent_and_o_norm": {"max_abs": 0.0001220703125, "snap_t1_max_abs": 3.73e-08},
+      "vit_patch_merge_channel_major": {"max_abs": 0.0},
+      "vit_rope_and_attn": {"max_abs": 6.10e-05},
+      "dsa_fp8_kv_indexer_sparse_mqa": {"max_abs": 0.001953125},
+      "multi_token_bf16_gemv_m4": {"bf16_max_abs": 0.0, "f32_max_abs": 9.54e-07}
+    }
+  },
+  "benchmarks_gpu0_single_card": {
+    "short_context_256_tokens_greedy": {
+      "prompt": "Write a concise Python implementation of quicksort and explain its average and worst-case time complexity.",
+      "exact_greedy_parity_all_modes": true,
+      "baseline_pre_phase4_eager_k0_tok_s": 62.14,
+      "baseline_pre_phase4_mtp_k3_replay_tok_s": 44.45,
+      "phase4_eager_k0_tok_s": 83.56,
+      "phase4_graph_k0_tok_s": 90.78,
+      "phase4_graph_mtp_k1_tok_s": 104.77,
+      "phase4_graph_mtp_k1_accept_rate": 0.728,
+      "phase4_graph_mtp_k2_tok_s": 105.08,
+      "phase4_graph_mtp_k2_accept_rate": 0.631,
+      "phase4_graph_mtp_k3_tok_s": 93.07,
+      "phase4_graph_mtp_k3_accept_rate": 0.497
+    },
+    "long_context_5934_tokens_dsa_sparse_needle": {
+      "prompt_tokens": 5934,
+      "needle_recall": "AMETHYST-7429",
+      "exact_recall": true,
+      "graph_k0_prefill_tok_s": 280.1,
+      "graph_k0_decode_tok_s": 67.16,
+      "graph_mtp_k2_prefill_tok_s": 267.1,
+      "graph_mtp_k2_decode_tok_s": 91.08,
+      "graph_mtp_k2_accept_rate": 0.806
+    },
+    "multimodal_pixtral_vit": {
+      "input": "112x112 P6 PPM red square centered on white background",
+      "prompt_tokens": 52,
+      "prefill_ms": 313.5,
+      "response": "A solid red square is centered on a plain white background.",
+      "pass": true
+    },
+    "functional_checks": {
+      "capital_of_france_matches_cpu_ref_think_I_paris": true,
+      "math_17_times_23_eq_391": true,
+      "sse_streaming_mistral5_recommended_sampling": true
+    }
+  }
+}

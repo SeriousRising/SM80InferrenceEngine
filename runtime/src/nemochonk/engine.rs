@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::cuda::{Blas, Context, DeviceBuffer, KernelArg, LaunchConfig, Stream};
+use crate::cuda::{Blas, CaptureMode, Context, DeviceBuffer, GraphExec, KernelArg, LaunchConfig, Stream};
 use crate::executor::TensorBuffer;
 use crate::executor::marlin_dense::{MarlinDenseBackend, MarlinDenseTiles};
 
@@ -79,6 +79,8 @@ pub struct GenerateRequest {
     pub thinking_budget: Option<usize>,
     pub thinking_answer_reserve: Option<usize>,
     pub use_mtp: bool,
+    pub mtp_steps: Option<usize>,
+    pub use_cuda_graphs: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -261,7 +263,7 @@ struct Scratch<'ctx> {
     moe_z: DeviceBuffer<'ctx, u16>,
     moe_act: DeviceBuffer<'ctx, u16>,
     moe_nz_mask: DeviceBuffer<'ctx, u32>,
-    moe_y_lat: DeviceBuffer<'ctx, u16>,
+    moe_y_exp: DeviceBuffer<'ctx, u16>,
     moe_y_norm: DeviceBuffer<'ctx, u16>,
     // MTP scratch
     mtp_e_norm: DeviceBuffer<'ctx, u16>,
@@ -273,6 +275,9 @@ struct Scratch<'ctx> {
     argmax_vals: DeviceBuffer<'ctx, f32>,
     argmax_ids: DeviceBuffer<'ctx, i32>,
     argmax_out: DeviceBuffer<'ctx, i32>,
+    // Device-side position scalars for static CUDA Graph capture
+    d_pos: DeviceBuffer<'ctx, i32>,
+    d_mtp_pos: DeviceBuffer<'ctx, i32>,
     num_kv_splits: u32,
     num_argmax_splits: u32,
 }
@@ -284,6 +289,7 @@ pub struct NemoChonkEngine<'ctx> {
     pub precision: DensePrecision,
     pub mtp_draft_steps: usize,
     pub load_time_s: f64,
+    pub measured_vram_bytes: usize,
     pub shard_sha256: Vec<String>,
     ctx: &'ctx Context,
     stream: Stream<'ctx>,
@@ -302,6 +308,11 @@ pub struct NemoChonkEngine<'ctx> {
     mtp: Option<MtpWeights<'ctx>>,
     mtp_dsa_state: Option<DsaStateBufs<'ctx>>,
     scratch: Scratch<'ctx>,
+    // Lazily captured static CUDA Graphs for decode (M=1), MTP verify (M=2..4), and MTP commit/draft (M=1..4)
+    graph_decode_m1_greedy: Option<GraphExec<'ctx>>,
+    graph_decode_m1_logits: Option<GraphExec<'ctx>>,
+    graph_verify_m: [Option<GraphExec<'ctx>>; 3],
+    graph_mtp_m: [Option<GraphExec<'ctx>>; 4],
     seq_len: usize,
 }
 
@@ -445,7 +456,11 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 ))?,
             })
         };
-        let upload_moe = |prefix: &str, with_wide_conn: bool| -> Result<MoeWeights<'ctx>, String> {
+        let mut moe_stage_w1: Vec<u8> = Vec::new();
+        let mut moe_stage_s1: Vec<u8> = Vec::new();
+        let mut moe_stage_w2: Vec<u8> = Vec::new();
+        let mut moe_stage_s2: Vec<u8> = Vec::new();
+        let mut upload_moe = |prefix: &str, with_wide_conn: bool| -> Result<MoeWeights<'ctx>, String> {
             let d = cfg.dim;
             let inter = cfg.moe.expert_hidden_dim;
             let lat = cfg.moe.expert_latent_dim;
@@ -455,6 +470,36 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             let s1_e_bytes = inter * (lat / 32);
             let w2_e_bytes = lat * (inter / 2);
             let s2_e_bytes = lat * (inter / 32);
+
+            if moe_stage_w1.len() != n_exp * w1_e_bytes {
+                moe_stage_w1.resize(n_exp * w1_e_bytes, 0);
+                moe_stage_s1.resize(n_exp * s1_e_bytes, 0);
+                moe_stage_w2.resize(n_exp * w2_e_bytes, 0);
+                moe_stage_s2.resize(n_exp * s2_e_bytes, 0);
+            }
+
+            for e in 0..n_exp {
+                sf.read_raw_into(
+                    &format!("{prefix}.experts.{e}.w1.weight"),
+                    Some("U8"),
+                    &mut moe_stage_w1[e * w1_e_bytes..(e + 1) * w1_e_bytes],
+                )?;
+                sf.read_raw_into(
+                    &format!("{prefix}.experts.{e}.w1.weight_scale"),
+                    Some("U8"),
+                    &mut moe_stage_s1[e * s1_e_bytes..(e + 1) * s1_e_bytes],
+                )?;
+                sf.read_raw_into(
+                    &format!("{prefix}.experts.{e}.w2.weight"),
+                    Some("U8"),
+                    &mut moe_stage_w2[e * w2_e_bytes..(e + 1) * w2_e_bytes],
+                )?;
+                sf.read_raw_into(
+                    &format!("{prefix}.experts.{e}.w2.weight_scale"),
+                    Some("U8"),
+                    &mut moe_stage_s2[e * s2_e_bytes..(e + 1) * s2_e_bytes],
+                )?;
+            }
 
             let exp_w1 = ctx
                 .allocate::<u8>(n_exp * w1_e_bytes)
@@ -469,24 +514,18 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 .allocate::<u8>(n_exp * s2_e_bytes)
                 .map_err(|e| format!("alloc {prefix} exp_s2: {e}"))?;
 
-            for e in 0..n_exp {
-                let (_, b_w1) = sf.read_u8(&format!("{prefix}.experts.{e}.w1.weight"))?;
-                let (_, b_s1) = sf.read_u8(&format!("{prefix}.experts.{e}.w1.weight_scale"))?;
-                let (_, b_w2) = sf.read_u8(&format!("{prefix}.experts.{e}.w2.weight"))?;
-                let (_, b_s2) = sf.read_u8(&format!("{prefix}.experts.{e}.w2.weight_scale"))?;
-                stream
-                    .copy_from_host_slice_at_async(&b_w1, &exp_w1, e * w1_e_bytes)
-                    .map_err(|err| err.to_string())?;
-                stream
-                    .copy_from_host_slice_at_async(&b_s1, &exp_s1, e * s1_e_bytes)
-                    .map_err(|err| err.to_string())?;
-                stream
-                    .copy_from_host_slice_at_async(&b_w2, &exp_w2, e * w2_e_bytes)
-                    .map_err(|err| err.to_string())?;
-                stream
-                    .copy_from_host_slice_at_async(&b_s2, &exp_s2, e * s2_e_bytes)
-                    .map_err(|err| err.to_string())?;
-            }
+            stream
+                .copy_from_host_slice_at_async(&moe_stage_w1, &exp_w1, 0)
+                .map_err(|err| err.to_string())?;
+            stream
+                .copy_from_host_slice_at_async(&moe_stage_s1, &exp_s1, 0)
+                .map_err(|err| err.to_string())?;
+            stream
+                .copy_from_host_slice_at_async(&moe_stage_w2, &exp_w2, 0)
+                .map_err(|err| err.to_string())?;
+            stream
+                .copy_from_host_slice_at_async(&moe_stage_s2, &exp_s2, 0)
+                .map_err(|err| err.to_string())?;
             stream.synchronize().map_err(|e| e.to_string())?;
 
             Ok(MoeWeights {
@@ -635,9 +674,10 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             None
         };
 
-        // Allocate GDP & DSA state pools
+        // Allocate GDP & DSA state pools (3 per-step snapshot slots per layer for zero-replay MTP k<=3)
         let mut gdp_states = Vec::with_capacity(gdp_count);
         let ssm_elems = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim;
+        let snap_slots = 3usize;
         for _ in 0..gdp_count {
             let alloc_snaps = mtp.is_some();
             gdp_states.push(GdpStateBufs {
@@ -646,22 +686,22 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 conv_v: ctx.allocate::<u16>(gdp_v * 3).map_err(|e| e.to_string())?,
                 ssm: ctx.allocate::<f32>(ssm_elems).map_err(|e| e.to_string())?,
                 snap_conv_q: if alloc_snaps {
-                    Some(ctx.allocate::<u16>(gdp_q * 3).map_err(|e| e.to_string())?)
+                    Some(ctx.allocate::<u16>(snap_slots * gdp_q * 3).map_err(|e| e.to_string())?)
                 } else {
                     None
                 },
                 snap_conv_k: if alloc_snaps {
-                    Some(ctx.allocate::<u16>(gdp_k * 3).map_err(|e| e.to_string())?)
+                    Some(ctx.allocate::<u16>(snap_slots * gdp_k * 3).map_err(|e| e.to_string())?)
                 } else {
                     None
                 },
                 snap_conv_v: if alloc_snaps {
-                    Some(ctx.allocate::<u16>(gdp_v * 3).map_err(|e| e.to_string())?)
+                    Some(ctx.allocate::<u16>(snap_slots * gdp_v * 3).map_err(|e| e.to_string())?)
                 } else {
                     None
                 },
                 snap_ssm: if alloc_snaps {
-                    Some(ctx.allocate::<f32>(ssm_elems).map_err(|e| e.to_string())?)
+                    Some(ctx.allocate::<f32>(snap_slots * ssm_elems).map_err(|e| e.to_string())?)
                 } else {
                     None
                 },
@@ -765,8 +805,8 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 .allocate::<u16>(max_chunk * topk_e * cfg.moe.expert_hidden_dim)
                 .map_err(|e| e.to_string())?,
             moe_nz_mask: ctx.allocate::<u32>(max_chunk * topk_e * 4).map_err(|e| e.to_string())?,
-            moe_y_lat: ctx
-                .allocate::<u16>(max_chunk * cfg.moe.expert_latent_dim)
+            moe_y_exp: ctx
+                .allocate::<u16>(max_chunk * topk_e * cfg.moe.expert_latent_dim)
                 .map_err(|e| e.to_string())?,
             moe_y_norm: ctx
                 .allocate::<u16>(max_chunk * cfg.moe.expert_latent_dim)
@@ -783,11 +823,15 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 .allocate::<i32>(8 * num_argmax_splits as usize)
                 .map_err(|e| e.to_string())?,
             argmax_out: ctx.allocate::<i32>(8).map_err(|e| e.to_string())?,
+            d_pos: ctx.allocate::<i32>(1).map_err(|e| e.to_string())?,
+            d_mtp_pos: ctx.allocate::<i32>(1).map_err(|e| e.to_string())?,
             num_kv_splits,
             num_argmax_splits,
         };
 
         stream.synchronize().map_err(|e| e.to_string())?;
+        let (free_after, total_after) = ctx.memory_info().map_err(|e| e.to_string())?;
+        let measured_vram_bytes = total_after.saturating_sub(free_after);
         Ok(Self {
             cfg,
             footprint,
@@ -795,6 +839,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             precision: ecfg.precision,
             mtp_draft_steps: ecfg.mtp_draft_steps.min(3),
             load_time_s: t0.elapsed().as_secs_f64(),
+            measured_vram_bytes,
             shard_sha256,
             ctx,
             stream,
@@ -812,6 +857,10 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             mtp,
             mtp_dsa_state,
             scratch,
+            graph_decode_m1_greedy: None,
+            graph_decode_m1_logits: None,
+            graph_verify_m: [None, None, None],
+            graph_mtp_m: [None, None, None, None],
             seq_len: 0,
         })
     }
@@ -827,44 +876,28 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         self.stream.synchronize().map_err(|e| e.to_string())
     }
 
-    fn save_gdp_snapshots(&self) -> Result<(), String> {
+    /// Zero-replay MTP rollback: restores every GDP layer's conv & SSM state to post-token `slot`
+    /// (`slot = accepted` in `0..k`), written directly by the verify pass.
+    fn restore_gdp_snapshot_slot(&self, slot: usize) -> Result<(), String> {
         for st in &self.gdp_states {
             if let (Some(sq), Some(sk), Some(sv), Some(ss)) =
                 (&st.snap_conv_q, &st.snap_conv_k, &st.snap_conv_v, &st.snap_ssm)
             {
+                let q_len = st.conv_q.len();
+                let k_len = st.conv_k.len();
+                let v_len = st.conv_v.len();
+                let s_len = st.ssm.len();
                 self.stream
-                    .copy_device_range(&st.conv_q, 0, sq, 0, st.conv_q.len())
+                    .copy_device_range(sq, slot * q_len, &st.conv_q, 0, q_len)
                     .map_err(|e| e.to_string())?;
                 self.stream
-                    .copy_device_range(&st.conv_k, 0, sk, 0, st.conv_k.len())
+                    .copy_device_range(sk, slot * k_len, &st.conv_k, 0, k_len)
                     .map_err(|e| e.to_string())?;
                 self.stream
-                    .copy_device_range(&st.conv_v, 0, sv, 0, st.conv_v.len())
+                    .copy_device_range(sv, slot * v_len, &st.conv_v, 0, v_len)
                     .map_err(|e| e.to_string())?;
                 self.stream
-                    .copy_device_range(&st.ssm, 0, ss, 0, st.ssm.len())
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
-    }
-
-    fn restore_gdp_snapshots(&self) -> Result<(), String> {
-        for st in &self.gdp_states {
-            if let (Some(sq), Some(sk), Some(sv), Some(ss)) =
-                (&st.snap_conv_q, &st.snap_conv_k, &st.snap_conv_v, &st.snap_ssm)
-            {
-                self.stream
-                    .copy_device_range(sq, 0, &st.conv_q, 0, sq.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(sk, 0, &st.conv_k, 0, sk.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(sv, 0, &st.conv_v, 0, sv.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(ss, 0, &st.ssm, 0, ss.len())
+                    .copy_device_range(ss, slot * s_len, &st.ssm, 0, s_len)
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -886,7 +919,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     self.stream
                         .launch(
                             &self.kernels.bf16_gemv_bf16,
-                            LaunchConfig::new([n.div_ceil(4), m, 1], [128, 1, 1], 0),
+                            LaunchConfig::new([n.div_ceil(4), 1, 1], [128, 1, 1], 0),
                             &[
                                 x.as_arg(),
                                 wb.as_arg(),
@@ -959,7 +992,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             self.stream
                 .launch(
                     &self.kernels.bf16_gemv_bf16,
-                    LaunchConfig::new([n.div_ceil(4), m, 1], [128, 1, 1], 0),
+                    LaunchConfig::new([n.div_ceil(4), 1, 1], [128, 1, 1], 0),
                     &[
                         x.as_arg(),
                         w.as_arg(),
@@ -990,7 +1023,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             self.stream
                 .launch(
                     &self.kernels.bf16_gemv_f32,
-                    LaunchConfig::new([n.div_ceil(4), m, 1], [128, 1, 1], 0),
+                    LaunchConfig::new([n.div_ceil(4), 1, 1], [128, 1, 1], 0),
                     &[
                         x.as_arg(),
                         w.as_arg(),
@@ -1016,6 +1049,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         y_out: &DeviceBuffer<'ctx, u16>,
         start_pos: usize,
         m: usize,
+        pos_ptr: Option<&DeviceBuffer<'ctx, i32>>,
     ) -> Result<(), String> {
         let d = self.cfg.dim as u32;
         let qn = (self.cfg.n_heads * self.cfg.head_dim) as u32;
@@ -1066,6 +1100,10 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         self.launch_linear(h_in, &w.wv, &self.scratch.dsa_v, m32, kvn, d)?;
 
         // 3. Write KV + Indexer K caches and quantize Indexer Q + w_eff
+        let pos_arg = || match pos_ptr {
+            Some(b) => b.as_arg(),
+            None => KernelArg::from(0u64),
+        };
         let write_fn = if st.kv_is_fp8 {
             &self.kernels.dsa_write_fp8_kv_and_idx
         } else {
@@ -1087,19 +1125,31 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     self.scratch.dsa_idx_w_eff.as_arg(),
                     KernelArg::from(start_pos as i32),
                     KernelArg::from(m as i32),
+                    pos_arg(),
                 ],
             )
             .map_err(|e| e.to_string())?;
 
-        // 4. Indexer score (only needed when max causal length > topk) + topk selection
-        let max_causal = start_pos + m;
+        // 4. Indexer score + topk selection (fixed-grid graph-capturable when pos_ptr is Some)
         let topk = self.cfg.dsa.topk;
-        let score_stride = max_causal.min(self.scratch.dsa_scores.len() / self.scratch.max_chunk);
-        if max_causal > topk {
+        let (score_stride, launch_score, score_grid_x) = if pos_ptr.is_some() {
+            let stride = self.max_context.min(self.scratch.dsa_scores.len() / m.max(1));
+            (stride, true, 512u32)
+        } else {
+            let max_causal = start_pos + m;
+            if max_causal > topk && m * max_causal > self.scratch.dsa_scores.len() {
+                return Err(format!(
+                    "dsa_scores overflow: m={m} * max_causal={max_causal} > {}",
+                    self.scratch.dsa_scores.len()
+                ));
+            }
+            (max_causal, max_causal > topk, (max_causal as u32).div_ceil(4).min(512).max(1))
+        };
+        if launch_score {
             self.stream
                 .launch(
                     &self.kernels.dsa_indexer_score,
-                    LaunchConfig::new([(max_causal as u32).div_ceil(4), m32, 1], [128, 1, 1], 0),
+                    LaunchConfig::new([score_grid_x, m32, 1], [128, 1, 1], 0),
                     &[
                         self.scratch.dsa_idx_q_fp8.as_arg(),
                         self.scratch.dsa_idx_w_eff.as_arg(),
@@ -1108,6 +1158,8 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         KernelArg::from(start_pos as i32),
                         KernelArg::from(m as i32),
                         KernelArg::from(score_stride as i32),
+                        KernelArg::from(topk as i32),
+                        pos_arg(),
                     ],
                 )
                 .map_err(|e| e.to_string())?;
@@ -1124,6 +1176,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     KernelArg::from(m as i32),
                     KernelArg::from(score_stride as i32),
                     KernelArg::from(topk as i32),
+                    pos_arg(),
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -1230,16 +1283,15 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             .map_err(|e| e.to_string())?;
         self.stream
             .launch(
-                &self.kernels.mxfp4_w2_reduce_gemv,
-                LaunchConfig::new([lat.div_ceil(4), m32, 1], [128, 1, 1], 0),
+                &self.kernels.mxfp4_w2_exp_gemv,
+                LaunchConfig::new([lat.div_ceil(8), m32 * topk, 1], [256, 1, 1], 0),
                 &[
                     self.scratch.moe_act.as_arg(),
                     self.scratch.moe_nz_mask.as_arg(),
                     w.exp_w2.as_arg(),
                     w.exp_s2.as_arg(),
                     self.scratch.topk_ids.as_arg(),
-                    self.scratch.topk_weights.as_arg(),
-                    self.scratch.moe_y_lat.as_arg(),
+                    self.scratch.moe_y_exp.as_arg(),
                     KernelArg::from(m as i32),
                     KernelArg::from(topk as i32),
                     KernelArg::from(lat as i32),
@@ -1249,13 +1301,15 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             .map_err(|e| e.to_string())?;
         self.stream
             .launch(
-                &self.kernels.rmsnorm_bf16,
+                &self.kernels.moe_reduce_rmsnorm_bf16,
                 LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
                 &[
-                    self.scratch.moe_y_lat.as_arg(),
+                    self.scratch.moe_y_exp.as_arg(),
+                    self.scratch.topk_weights.as_arg(),
                     w.latent_norm.as_arg(),
                     self.scratch.moe_y_norm.as_arg(),
                     KernelArg::from(m as i32),
+                    KernelArg::from(topk as i32),
                     KernelArg::from(lat as i32),
                     KernelArg::from(self.cfg.norm_eps),
                 ],
@@ -1282,7 +1336,15 @@ impl<'ctx> NemoChonkEngine<'ctx> {
 
     /// Execute one forward chunk of `m` tokens (embeddings already staged in `scratch.embeds`).
     /// Leaves post-readout normalized final hidden states `[m, D]` in `scratch.x_mixer`.
-    fn forward_chunk(&mut self, start_pos: usize, m: usize) -> Result<(), String> {
+    /// When `use_pos_ptr` is true, DSA kernels read `start_pos` from `scratch.d_pos` (graph-capturable).
+    /// When `save_gdp_snaps` is true and `m > 1`, GDP kernels save post-step states `0..m-2` for zero-replay MTP.
+    fn forward_chunk(
+        &self,
+        start_pos: usize,
+        m: usize,
+        use_pos_ptr: bool,
+        save_gdp_snaps: bool,
+    ) -> Result<(), String> {
         let d = self.cfg.dim;
         let d32 = d as u32;
         let m32 = m as u32;
@@ -1364,12 +1426,17 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         d32,
                     )?;
 
-                    // Causal conv1d + SiLU on q, k, v
-                    for (xin, wconv, cstate, yout, ch) in [
-                        (&self.scratch.gdp_q, &gw.q_conv1d, &st.conv_q, &self.scratch.gdp_q_c, gdp_q),
-                        (&self.scratch.gdp_k, &gw.k_conv1d, &st.conv_k, &self.scratch.gdp_k_c, gdp_k),
-                        (&self.scratch.gdp_v, &gw.v_conv1d, &st.conv_v, &self.scratch.gdp_v_c, gdp_v),
+                    // Causal conv1d + SiLU on q, k, v (with optional per-step snapshot for zero-replay MTP)
+                    for (xin, wconv, cstate, snap_opt, yout, ch) in [
+                        (&self.scratch.gdp_q, &gw.q_conv1d, &st.conv_q, &st.snap_conv_q, &self.scratch.gdp_q_c, gdp_q),
+                        (&self.scratch.gdp_k, &gw.k_conv1d, &st.conv_k, &st.snap_conv_k, &self.scratch.gdp_k_c, gdp_k),
+                        (&self.scratch.gdp_v, &gw.v_conv1d, &st.conv_v, &st.snap_conv_v, &self.scratch.gdp_v_c, gdp_v),
                     ] {
+                        let snap_arg = if save_gdp_snaps && m > 1 {
+                            snap_opt.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
+                        } else {
+                            KernelArg::from(0u64)
+                        };
                         self.stream
                             .launch(
                                 &self.kernels.gdp_conv1d_silu,
@@ -1381,12 +1448,18 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                                     yout.as_arg(),
                                     KernelArg::from(m as i32),
                                     KernelArg::from(ch as i32),
+                                    snap_arg,
                                 ],
                             )
                             .map_err(|e| e.to_string())?;
                     }
 
                     // Rank-3 Householder recurrence (96 CTAs = 24 heads x 4 v_tiles)
+                    let snap_ssm_arg = if save_gdp_snaps && m > 1 {
+                        st.snap_ssm.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
+                    } else {
+                        KernelArg::from(0u64)
+                    };
                     self.stream
                         .launch(
                             &self.kernels.gdp_recurrent,
@@ -1403,6 +1476,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                                 self.scratch.gdp_y.as_arg(),
                                 KernelArg::from(m as i32),
                                 KernelArg::from(self.cfg.gdp.n_v_heads as i32),
+                                snap_ssm_arg,
                             ],
                         )
                         .map_err(|e| e.to_string())?;
@@ -1427,7 +1501,8 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 }
                 MixerWeights::Dsa(dw) => {
                     let st = &self.dsa_states[blk.dsa_state_idx.unwrap()];
-                    self.run_dsa(&self.scratch.x_mixer, dw, st, &self.scratch.y_mixer, start_pos, m)?;
+                    let p = if use_pos_ptr { Some(&self.scratch.d_pos) } else { None };
+                    self.run_dsa(&self.scratch.x_mixer, dw, st, &self.scratch.y_mixer, start_pos, m, p)?;
                 }
             }
 
@@ -1635,24 +1710,247 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         Ok(out)
     }
 
-    /// Run single MTP draft step (`h_prev` in `scratch.x_mixer[0..D]`, `tok_id` embedded in `scratch.embeds[0..D]`).
-    /// Writes `h_next` back into `scratch.x_mixer[0..D]` and returns greedy draft token ID.
-    fn run_mtp_draft_step(&self, tok_id: i32, mtp_pos: usize) -> Result<i32, String> {
+    /// Enqueue `lm_head` (+ optional greedy `argmax`) for `m_logits` rows starting at `hidden_row_offset == 0`
+    /// without synchronizing (graph-capturable).
+    fn enqueue_logits_from_zero(&self, m_logits: usize, with_argmax: bool) -> Result<(), String> {
+        let d = self.cfg.dim;
+        let v = self.cfg.vocab_size;
+        self.launch_bf16_gemm_f32(
+            &self.scratch.x_mixer,
+            &self.lm_head,
+            &self.scratch.logits_f32,
+            m_logits as u32,
+            v as u32,
+            d as u32,
+        )?;
+        if with_argmax {
+            let splits = self.scratch.num_argmax_splits;
+            self.stream
+                .launch(
+                    &self.kernels.argmax_split_f32,
+                    LaunchConfig::new([splits, m_logits as u32, 1], [256, 1, 1], 0),
+                    &[
+                        self.scratch.logits_f32.as_arg(),
+                        self.scratch.argmax_vals.as_arg(),
+                        self.scratch.argmax_ids.as_arg(),
+                        KernelArg::from(v as i32),
+                        KernelArg::from(splits as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            self.stream
+                .launch(
+                    &self.kernels.argmax_merge_f32,
+                    LaunchConfig::new([m_logits as u32, 1, 1], [256, 1, 1], 0),
+                    &[
+                        self.scratch.argmax_vals.as_arg(),
+                        self.scratch.argmax_ids.as_arg(),
+                        self.scratch.argmax_out.as_arg(),
+                        KernelArg::from(splits as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn read_argmax_ids(&self, m_logits: usize) -> Result<Vec<i32>, String> {
+        let mut ids = vec![0i32; m_logits];
+        self.stream
+            .copy_to_host_slice_async(&self.scratch.argmax_out, 0, &mut ids)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(ids)
+    }
+
+    fn read_and_sample_logits(
+        &self,
+        m_logits: usize,
+        temperature: f32,
+        top_p: f32,
+        min_p: f32,
+        rng_state: &mut u64,
+    ) -> Result<Vec<i32>, String> {
+        let v = self.cfg.vocab_size;
+        let mut host_logits = vec![0.0f32; m_logits * v];
+        self.stream
+            .copy_to_host_slice_async(&self.scratch.logits_f32, 0, &mut host_logits)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(m_logits);
+        for row in 0..m_logits {
+            let slice = &host_logits[row * v..(row + 1) * v];
+            out.push(sample_logits_f32(slice, temperature, top_p, min_p, rng_state));
+        }
+        Ok(out)
+    }
+
+    fn capture_graph<F>(&self, f: F) -> Result<GraphExec<'ctx>, String>
+    where
+        F: FnOnce(&Self) -> Result<(), String>,
+    {
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.stream
+            .begin_capture(CaptureMode::ThreadLocal)
+            .map_err(|e| format!("begin_capture: {e}"))?;
+        let cap_res = f(self);
+        let graph_res = self.stream.end_capture().map_err(|e| format!("end_capture: {e}"));
+        cap_res?;
+        let graph = graph_res?;
+        graph.instantiate().map_err(|e| format!("graph instantiate: {e}"))
+    }
+
+    /// Execute one `M=1` target decode step (with CUDA Graph when `use_graph` is true).
+    fn run_decode_m1(
+        &mut self,
+        pos: usize,
+        tok: i32,
+        temperature: f32,
+        top_p: f32,
+        min_p: f32,
+        rng_state: &mut u64,
+        use_graph: bool,
+    ) -> Result<i32, String> {
+        let greedy = temperature <= 0.0;
+        self.upload_host_embeds(&[tok])?;
+        if use_graph {
+            let pos_i32 = [pos as i32];
+            self.stream
+                .copy_from_host_slice_at_async(&pos_i32, &self.scratch.d_pos, 0)
+                .map_err(|e| e.to_string())?;
+            if greedy {
+                if self.graph_decode_m1_greedy.is_none() {
+                    let exec = self.capture_graph(|eng| {
+                        eng.forward_chunk(0, 1, true, false)?;
+                        eng.enqueue_logits_from_zero(1, true)
+                    })?;
+                    self.graph_decode_m1_greedy = Some(exec);
+                }
+                self.stream
+                    .launch_graph(self.graph_decode_m1_greedy.as_ref().unwrap())
+                    .map_err(|e| e.to_string())?;
+                return Ok(self.read_argmax_ids(1)?[0]);
+            } else {
+                if self.graph_decode_m1_logits.is_none() {
+                    let exec = self.capture_graph(|eng| {
+                        eng.forward_chunk(0, 1, true, false)?;
+                        eng.enqueue_logits_from_zero(1, false)
+                    })?;
+                    self.graph_decode_m1_logits = Some(exec);
+                }
+                self.stream
+                    .launch_graph(self.graph_decode_m1_logits.as_ref().unwrap())
+                    .map_err(|e| e.to_string())?;
+                return Ok(self.read_and_sample_logits(1, temperature, top_p, min_p, rng_state)?[0]);
+            }
+        }
+        self.forward_chunk(pos, 1, false, false)?;
+        let ids = self.compute_logits_and_sample(0, 1, temperature, top_p, min_p, rng_state)?;
+        Ok(ids[0])
+    }
+
+    /// Execute one `M = 1 + k` (`k in 1..=3`) target verify step with per-step GDP snapshots (zero-replay!).
+    fn run_verify_step(
+        &mut self,
+        base_pos: usize,
+        verify_in: &[i32],
+        use_graph: bool,
+    ) -> Result<Vec<i32>, String> {
+        let m = verify_in.len();
+        let k = m - 1;
+        self.upload_host_embeds(verify_in)?;
+        if use_graph && (1..=3).contains(&k) {
+            let pos_i32 = [base_pos as i32];
+            self.stream
+                .copy_from_host_slice_at_async(&pos_i32, &self.scratch.d_pos, 0)
+                .map_err(|e| e.to_string())?;
+            if self.graph_verify_m[k - 1].is_none() {
+                let exec = self.capture_graph(|eng| {
+                    eng.forward_chunk(0, m, true, true)?;
+                    eng.enqueue_logits_from_zero(m, true)
+                })?;
+                self.graph_verify_m[k - 1] = Some(exec);
+            }
+            self.stream
+                .launch_graph(self.graph_verify_m[k - 1].as_ref().unwrap())
+                .map_err(|e| e.to_string())?;
+            return self.read_argmax_ids(m);
+        }
+        self.forward_chunk(base_pos, m, false, true)?;
+        let mut dummy_rng = 0u64;
+        self.compute_logits_and_sample(0, m, 0.0, 1.0, 0.0, &mut dummy_rng)
+    }
+
+    /// Execute an `m`-token (`1..=4`) MTP commit/draft step (`h_in` in `x_mixer[0..m*D]`, `toks` in `embeds[0..m*D]`).
+    /// Leaves final `mtp_h` copied to `x_mixer[0..D]` and returns greedy next draft token ID!
+    fn run_mtp_step_and_sample(
+        &mut self,
+        mtp_pos: usize,
+        toks: &[i32],
+        use_graph: bool,
+    ) -> Result<i32, String> {
+        let m = toks.len();
+        let d = self.cfg.dim;
+        self.upload_host_embeds(toks)?;
+        if use_graph && (1..=4).contains(&m) {
+            let pos_i32 = [mtp_pos as i32];
+            self.stream
+                .copy_from_host_slice_at_async(&pos_i32, &self.scratch.d_mtp_pos, 0)
+                .map_err(|e| e.to_string())?;
+            if self.graph_mtp_m[m - 1].is_none() {
+                let exec = self.capture_graph(|eng| {
+                    eng.run_mtp_chunk(0, m, true)?;
+                    if m > 1 {
+                        eng.stream
+                            .copy_device_range(
+                                &eng.scratch.x_mixer,
+                                (m - 1) * d,
+                                &eng.scratch.x_mixer,
+                                0,
+                                d,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
+                    eng.enqueue_logits_from_zero(1, true)
+                })?;
+                self.graph_mtp_m[m - 1] = Some(exec);
+            }
+            self.stream
+                .launch_graph(self.graph_mtp_m[m - 1].as_ref().unwrap())
+                .map_err(|e| e.to_string())?;
+            return Ok(self.read_argmax_ids(1)?[0]);
+        }
+        self.run_mtp_chunk(mtp_pos, m, false)?;
+        let mut dummy_rng = 0u64;
+        let d0 = self.compute_logits_and_sample(m - 1, 1, 0.0, 1.0, 0.0, &mut dummy_rng)?[0];
+        if m > 1 {
+            self.stream
+                .copy_device_range(&self.scratch.x_mixer, (m - 1) * d, &self.scratch.x_mixer, 0, d)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(d0)
+    }
+
+    /// Execute an `m`-token MTP chunk (`h_in` in `scratch.x_mixer[0..m*D]`, shifted `e_in` in `scratch.embeds[0..m*D]`).
+    /// Updates MTP's DSA KV cache at `mtp_pos..mtp_pos+m` and writes normalized `mtp_h` into `scratch.x_mixer[0..m*D]`.
+    fn run_mtp_chunk(&self, mtp_pos: usize, m: usize, use_pos_ptr: bool) -> Result<(), String> {
         let mtp = self.mtp.as_ref().ok_or_else(|| "MTP not loaded".to_owned())?;
         let mtp_st = self.mtp_dsa_state.as_ref().unwrap();
         let d = self.cfg.dim;
         let d32 = d as u32;
+        let m32 = m as u32;
+        let elems = (m * d) as i64;
+        let add_blocks = (elems as u32).div_ceil(256);
 
-        self.upload_host_embeds(&[tok_id])?;
         self.stream
             .launch(
                 &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([1, 1, 1], [256, 1, 1], 0),
+                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
                 &[
                     self.scratch.embeds.as_arg(),
                     mtp.norm_e.as_arg(),
                     self.scratch.mtp_e_norm.as_arg(),
-                    KernelArg::from(1i32),
+                    KernelArg::from(m as i32),
                     KernelArg::from(d as i32),
                     KernelArg::from(self.cfg.norm_eps),
                 ],
@@ -1661,12 +1959,12 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         self.stream
             .launch(
                 &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([1, 1, 1], [256, 1, 1], 0),
+                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
                 &[
                     self.scratch.x_mixer.as_arg(),
                     mtp.norm_h.as_arg(),
                     self.scratch.mtp_h_norm.as_arg(),
-                    KernelArg::from(1i32),
+                    KernelArg::from(m as i32),
                     KernelArg::from(d as i32),
                     KernelArg::from(self.cfg.norm_eps),
                 ],
@@ -1676,28 +1974,28 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         self.stream
             .launch(
                 &self.kernels.concat_2_bf16,
-                LaunchConfig::new([d32.div_ceil(256), 1, 1], [256, 1, 1], 0),
+                LaunchConfig::new([d32.div_ceil(256), m32, 1], [256, 1, 1], 0),
                 &[
                     self.scratch.mtp_e_norm.as_arg(),
                     self.scratch.mtp_h_norm.as_arg(),
                     self.scratch.mtp_concat.as_arg(),
-                    KernelArg::from(1i32),
+                    KernelArg::from(m as i32),
                     KernelArg::from(d as i32),
                 ],
             )
             .map_err(|e| e.to_string())?;
-        self.launch_linear(&self.scratch.mtp_concat, &mtp.linear, &self.scratch.mtp_res, 1, d32, 2 * d32)?;
+        self.launch_linear(&self.scratch.mtp_concat, &mtp.linear, &self.scratch.mtp_res, m32, d32, 2 * d32)?;
 
         // Pre-attention norm + shortcut pre-norm both read pre-attn mtp_res
         self.stream
             .launch(
                 &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([1, 1, 1], [256, 1, 1], 0),
+                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
                 &[
                     self.scratch.mtp_res.as_arg(),
                     mtp.attn_norm.as_arg(),
                     self.scratch.x_mixer.as_arg(),
-                    KernelArg::from(1i32),
+                    KernelArg::from(m as i32),
                     KernelArg::from(d as i32),
                     KernelArg::from(self.cfg.norm_eps),
                 ],
@@ -1706,88 +2004,89 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         self.stream
             .launch(
                 &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([1, 1, 1], [256, 1, 1], 0),
+                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
                 &[
                     self.scratch.mtp_res.as_arg(),
                     mtp.moe.shortcut_norm.as_arg(),
                     self.scratch.x_shortcut.as_arg(),
-                    KernelArg::from(1i32),
+                    KernelArg::from(m as i32),
                     KernelArg::from(d as i32),
                     KernelArg::from(self.cfg.norm_eps),
                 ],
             )
             .map_err(|e| e.to_string())?;
 
-        self.run_dsa(&self.scratch.x_mixer, &mtp.dsa, mtp_st, &self.scratch.y_mixer, mtp_pos, 1)?;
+        let p = if use_pos_ptr {
+            Some(&self.scratch.d_mtp_pos)
+        } else {
+            None
+        };
+        self.run_dsa(&self.scratch.x_mixer, &mtp.dsa, mtp_st, &self.scratch.y_mixer, mtp_pos, m, p)?;
         self.stream
             .launch(
                 &self.kernels.add_bf16,
-                LaunchConfig::one_dimensional(d32.div_ceil(256), 256),
+                LaunchConfig::one_dimensional(add_blocks, 256),
                 &[
                     self.scratch.mtp_res.as_arg(),
                     self.scratch.y_mixer.as_arg(),
                     self.scratch.mtp_res.as_arg(),
-                    KernelArg::from(d as i64),
+                    KernelArg::from(elems),
                 ],
             )
             .map_err(|e| e.to_string())?;
         self.stream
             .launch(
                 &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([1, 1, 1], [256, 1, 1], 0),
+                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
                 &[
                     self.scratch.mtp_res.as_arg(),
                     mtp.moe.ffn_norm.as_arg(),
                     self.scratch.x_ffn.as_arg(),
-                    KernelArg::from(1i32),
+                    KernelArg::from(m as i32),
                     KernelArg::from(d as i32),
                     KernelArg::from(self.cfg.norm_eps),
                 ],
             )
             .map_err(|e| e.to_string())?;
-        self.run_moe(&self.scratch.x_shortcut, &self.scratch.x_ffn, &mtp.moe, 1)?;
+        self.run_moe(&self.scratch.x_shortcut, &self.scratch.x_ffn, &mtp.moe, m)?;
         self.stream
             .launch(
                 &self.kernels.add_bf16,
-                LaunchConfig::one_dimensional(d32.div_ceil(256), 256),
+                LaunchConfig::one_dimensional(add_blocks, 256),
                 &[
                     self.scratch.mtp_res.as_arg(),
                     self.scratch.y_routed.as_arg(),
                     self.scratch.mtp_res.as_arg(),
-                    KernelArg::from(d as i64),
+                    KernelArg::from(elems),
                 ],
             )
             .map_err(|e| e.to_string())?;
         self.stream
             .launch(
                 &self.kernels.add_bf16,
-                LaunchConfig::one_dimensional(d32.div_ceil(256), 256),
+                LaunchConfig::one_dimensional(add_blocks, 256),
                 &[
                     self.scratch.mtp_res.as_arg(),
                     self.scratch.y_shared.as_arg(),
                     self.scratch.mtp_res.as_arg(),
-                    KernelArg::from(d as i64),
+                    KernelArg::from(elems),
                 ],
             )
             .map_err(|e| e.to_string())?;
         self.stream
             .launch(
                 &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([1, 1, 1], [256, 1, 1], 0),
+                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
                 &[
                     self.scratch.mtp_res.as_arg(),
                     mtp.final_norm.as_arg(),
                     self.scratch.x_mixer.as_arg(),
-                    KernelArg::from(1i32),
+                    KernelArg::from(m as i32),
                     KernelArg::from(d as i32),
                     KernelArg::from(self.cfg.norm_eps),
                 ],
             )
-            .map_err(|e| e.to_string())?;
-
-        let mut dummy_rng = 0u64;
-        let ids = self.compute_logits_and_sample(0, 1, 0.0, 1.0, 0.0, &mut dummy_rng)?;
-        Ok(ids[0])
+            .map_err(|e| e.to_string())
     }
 
     /// Generate tokens for a multimodal or text prompt, invoking `on_token(id)` for each emitted token.
@@ -1815,7 +2114,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         let t_prefill = Instant::now();
         // 1. Encode any input images via Pixtral ViT and map onto `[IMG]` (id=10) token positions
         let mut all_vis_emb: Vec<u16> = Vec::new();
-        let mut vis_positions: Vec<usize> = Vec::new();
+        let mut vis_pos_map: HashMap<usize, usize> = HashMap::new();
         if !req.images.is_empty() {
             let vis = self
                 .vision
@@ -1838,27 +2137,45 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 self.stream.synchronize().map_err(|e| e.to_string())?;
                 all_vis_emb.extend_from_slice(&host_emb);
             }
+            let mut v_idx = 0usize;
             for (pos, &tid) in req.prompt_ids.iter().enumerate() {
                 if tid == TOK_IMG {
-                    vis_positions.push(pos);
+                    vis_pos_map.insert(pos, v_idx);
+                    v_idx += 1;
                 }
+            }
+            if v_idx * self.cfg.dim != all_vis_emb.len() {
+                return Err(format!(
+                    "prompt [IMG] token count ({v_idx}) != encoded vision token count ({})",
+                    all_vis_emb.len() / self.cfg.dim
+                ));
             }
         }
 
-        // 2. Chunked prefill
+        let eff_mtp_steps = req.mtp_steps.unwrap_or(self.mtp_draft_steps).min(3);
+        let can_mtp =
+            req.use_mtp && self.mtp.is_some() && eff_mtp_steps > 0 && req.temperature <= 0.0;
+
+        // 2. Chunked prefill (dynamically capped to keep dsa_scores within scratch up to 1M ctx)
         let d = self.cfg.dim;
         let total_p = req.prompt_ids.len();
-        let mut vis_cursor = 0usize;
+        let dsa_scores_cap = self.scratch.dsa_scores.len();
         let mut pos = 0usize;
+        let mut last_chunk_len = 0usize;
+        let mut last_chunk_start = 0usize;
         while pos < total_p {
-            let chunk = (total_p - pos).min(self.scratch.max_chunk);
+            let max_for_pos = if pos + 1 > self.cfg.dsa.topk {
+                (dsa_scores_cap / (pos + self.scratch.max_chunk).max(1)).max(1)
+            } else {
+                self.scratch.max_chunk
+            };
+            let chunk = (total_p - pos).min(self.scratch.max_chunk).min(max_for_pos);
             let mut staged = vec![0u16; chunk * d];
             for i in 0..chunk {
                 let gpos = pos + i;
-                if vis_cursor < vis_positions.len() && vis_positions[vis_cursor] == gpos {
+                if let Some(&v_idx) = vis_pos_map.get(&gpos) {
                     staged[i * d..(i + 1) * d]
-                        .copy_from_slice(&all_vis_emb[vis_cursor * d..(vis_cursor + 1) * d]);
-                    vis_cursor += 1;
+                        .copy_from_slice(&all_vis_emb[v_idx * d..(v_idx + 1) * d]);
                 } else {
                     let id = (req.prompt_ids[gpos] as usize).min(self.cfg.vocab_size - 1);
                     staged[i * d..(i + 1) * d]
@@ -1868,14 +2185,37 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             self.stream
                 .copy_from_host_slice_at_async(&staged, &self.scratch.embeds, 0)
                 .map_err(|e| e.to_string())?;
-            self.forward_chunk(pos, chunk)?;
+            self.forward_chunk(pos, chunk, false, false)?;
+
+            // Populate MTP KV cache for non-final chunks using shifted prompt tokens
+            if can_mtp && pos + chunk < total_p {
+                let mut shifted = vec![0u16; chunk * d];
+                for i in 0..chunk {
+                    let next_gpos = pos + i + 1;
+                    if let Some(&v_idx) = vis_pos_map.get(&next_gpos) {
+                        shifted[i * d..(i + 1) * d]
+                            .copy_from_slice(&all_vis_emb[v_idx * d..(v_idx + 1) * d]);
+                    } else {
+                        let id = (req.prompt_ids[next_gpos] as usize).min(self.cfg.vocab_size - 1);
+                        shifted[i * d..(i + 1) * d]
+                            .copy_from_slice(&self.host_embeddings[id * d..(id + 1) * d]);
+                    }
+                }
+                self.stream
+                    .copy_from_host_slice_at_async(&shifted, &self.scratch.embeds, 0)
+                    .map_err(|e| e.to_string())?;
+                self.run_mtp_chunk(pos, chunk, false)?;
+            }
+
+            last_chunk_start = pos;
+            last_chunk_len = chunk;
             pos += chunk;
         }
         self.seq_len = total_p;
 
         let mut rng = req.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let first_tok = self.compute_logits_and_sample(
-            (total_p - 1) % self.scratch.max_chunk,
+            last_chunk_len - 1,
             1,
             req.temperature,
             req.top_p,
@@ -1884,7 +2224,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         )?[0];
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
-        // 3. Decode loop (with optional greedy MTP depth-3 speculation + thinking-budget guard)
+        // 3. Decode loop (with optional EAGLE-style greedy MTP depth-3 speculation + thinking-budget guard)
         let t_decode = Instant::now();
         let mut emitted = Vec::with_capacity(req.max_tokens);
         let mut finish_reason = "length".to_owned();
@@ -1899,15 +2239,12 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         let mut in_think = false;
         let mut think_tokens = 0usize;
 
-        let mut cur_tok = first_tok;
-        let can_mtp = req.use_mtp && self.mtp.is_some() && self.mtp_draft_steps > 0 && req.temperature <= 0.0;
-
         let mut emit_one = |tok: i32,
                             emitted: &mut Vec<i32>,
                             in_think: &mut bool,
                             think_tokens: &mut usize,
                             finish: &mut String|
-         -> bool {
+         -> (i32, bool) {
             let mut actual = tok;
             if *in_think {
                 *think_tokens += 1;
@@ -1925,14 +2262,16 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             }
             if actual == TOK_EOS {
                 *finish = "stop".to_owned();
-                return false;
+                return (actual, false);
             }
             emitted.push(actual);
             on_token(actual);
-            emitted.len() < req.max_tokens
+            (actual, emitted.len() < req.max_tokens)
         };
 
-        if !emit_one(cur_tok, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason) {
+        let (mut cur_tok, keep_going_first) =
+            emit_one(first_tok, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason);
+        if !keep_going_first {
             let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
             return Ok((
                 emitted.clone(),
@@ -1949,27 +2288,84 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             ));
         }
 
+        // Complete MTP prefill for the final prompt chunk using [prompt_ids[last+1..], cur_tok]
+        let mut next_draft0: Option<i32> = None;
+        let mut dummy_rng = 0u64;
+        if can_mtp {
+            let mut shifted = vec![0u16; last_chunk_len * d];
+            for i in 0..last_chunk_len {
+                if i + 1 < last_chunk_len {
+                    let next_gpos = last_chunk_start + i + 1;
+                    if let Some(&v_idx) = vis_pos_map.get(&next_gpos) {
+                        shifted[i * d..(i + 1) * d]
+                            .copy_from_slice(&all_vis_emb[v_idx * d..(v_idx + 1) * d]);
+                    } else {
+                        let id = (req.prompt_ids[next_gpos] as usize).min(self.cfg.vocab_size - 1);
+                        shifted[i * d..(i + 1) * d]
+                            .copy_from_slice(&self.host_embeddings[id * d..(id + 1) * d]);
+                    }
+                } else {
+                    let id = (cur_tok as usize).min(self.cfg.vocab_size - 1);
+                    shifted[i * d..(i + 1) * d]
+                        .copy_from_slice(&self.host_embeddings[id * d..(id + 1) * d]);
+                }
+            }
+            self.stream
+                .copy_from_host_slice_at_async(&shifted, &self.scratch.embeds, 0)
+                .map_err(|e| e.to_string())?;
+            self.run_mtp_chunk(last_chunk_start, last_chunk_len, false)?;
+            let d0 = self.compute_logits_and_sample(
+                last_chunk_len - 1,
+                1,
+                0.0,
+                1.0,
+                0.0,
+                &mut dummy_rng,
+            )?[0];
+            if last_chunk_len > 1 {
+                self.stream
+                    .copy_device_range(
+                        &self.scratch.x_mixer,
+                        (last_chunk_len - 1) * d,
+                        &self.scratch.x_mixer,
+                        0,
+                        d,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            next_draft0 = Some(d0);
+        }
+
+        let use_graph = req.use_cuda_graphs;
         while emitted.len() < req.max_tokens {
-            if can_mtp && req.max_tokens - emitted.len() >= 2 {
-                // Draft k tokens via MTP, verify [cur_tok, d0, ..., d_{k-1}] in one target call
-                let k = self.mtp_draft_steps.min(req.max_tokens - emitted.len() - 1);
+            let near_think_cap = in_think
+                && effective_think_cap
+                    .is_some_and(|cap| think_tokens + eff_mtp_steps + 1 >= cap);
+            if can_mtp
+                && !near_think_cap
+                && req.max_tokens - emitted.len() >= 2
+                && let Some(d0) = next_draft0.take()
+            {
+                // Draft k tokens via MTP (d0 already ready; run steps 1..k-1 with CUDA Graph)
+                let k = eff_mtp_steps.min(req.max_tokens - emitted.len() - 1);
                 let mut drafts = Vec::with_capacity(k);
-                let mut feed = cur_tok;
-                for step in 0..k {
-                    let dtok = self.run_mtp_draft_step(feed, self.seq_len + step)?;
+                drafts.push(d0);
+                for step in 1..k {
+                    let dtok = self.run_mtp_step_and_sample(
+                        self.seq_len + step - 1,
+                        &[drafts[step - 1]],
+                        use_graph,
+                    )?;
                     drafts.push(dtok);
-                    feed = dtok;
                 }
                 mtp_proposed += k;
 
-                self.save_gdp_snapshots()?;
+                // Single graph-captured verify pass with per-step GDP snapshots -> ZERO target replay!
                 let mut verify_in = Vec::with_capacity(1 + k);
                 verify_in.push(cur_tok);
                 verify_in.extend_from_slice(&drafts);
-                self.upload_host_embeds(&verify_in)?;
                 let base_pos = self.seq_len;
-                self.forward_chunk(base_pos, verify_in.len())?;
-                let verified = self.compute_logits_and_sample(0, verify_in.len(), 0.0, 1.0, 0.0, &mut rng)?;
+                let verified = self.run_verify_step(base_pos, &verify_in, use_graph)?;
 
                 let mut accepted = 0usize;
                 for i in 0..k {
@@ -1981,18 +2377,20 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 }
                 mtp_accepted += accepted;
 
-                // If not all drafts matched, restore GDP snapshot and replay strictly accepted tokens
+                // Zero-replay rollback: restore GDP conv & SSM state from snapshot slot `accepted`!
+                // scratch.x_mixer[0..(accepted+1)*D] ALREADY holds target h_{base_pos..=base_pos+accepted}.
                 if accepted < k {
-                    self.restore_gdp_snapshots()?;
-                    let replay_in = &verify_in[..=accepted];
-                    self.upload_host_embeds(replay_in)?;
-                    self.forward_chunk(base_pos, replay_in.len())?;
+                    self.restore_gdp_snapshot_slot(accepted)?;
                 }
                 self.seq_len = base_pos + accepted + 1;
 
                 let mut keep_going = true;
+                let mut mtp_next = Vec::with_capacity(accepted + 1);
                 for &t in &drafts[..accepted] {
-                    if !emit_one(t, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason) {
+                    let (actual, cont) =
+                        emit_one(t, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason);
+                    mtp_next.push(actual);
+                    if !cont {
                         keep_going = false;
                         break;
                     }
@@ -2001,25 +2399,43 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     break;
                 }
                 let bonus = verified[accepted];
-                cur_tok = bonus;
-                if !emit_one(cur_tok, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason) {
+                let (actual_bonus, cont_bonus) =
+                    emit_one(bonus, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason);
+                cur_tok = actual_bonus;
+                mtp_next.push(actual_bonus);
+                if !cont_bonus {
                     break;
                 }
+
+                // Commit verified (h, next_tok) pairs into MTP KV cache and predict next draft_0 (100% graphed!)
+                let next_d0 = self.run_mtp_step_and_sample(base_pos, &mtp_next, use_graph)?;
+                next_draft0 = Some(next_d0);
             } else {
-                self.upload_host_embeds(&[cur_tok])?;
-                self.forward_chunk(self.seq_len, 1)?;
-                self.seq_len += 1;
-                let next_tok = self.compute_logits_and_sample(
-                    0,
-                    1,
+                let base_pos = self.seq_len;
+                let next_tok = self.run_decode_m1(
+                    base_pos,
+                    cur_tok,
                     req.temperature,
                     req.top_p,
                     req.min_p,
                     &mut rng,
-                )?[0];
-                cur_tok = next_tok;
-                if !emit_one(cur_tok, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason) {
+                    use_graph,
+                )?;
+                self.seq_len += 1;
+                let (actual, cont) = emit_one(
+                    next_tok,
+                    &mut emitted,
+                    &mut in_think,
+                    &mut think_tokens,
+                    &mut finish_reason,
+                );
+                cur_tok = actual;
+                if !cont {
                     break;
+                }
+                if can_mtp {
+                    let next_d0 = self.run_mtp_step_and_sample(base_pos, &[cur_tok], use_graph)?;
+                    next_draft0 = Some(next_d0);
                 }
             }
         }

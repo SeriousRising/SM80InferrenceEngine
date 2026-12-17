@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -407,6 +408,7 @@ pub struct ShardedSafetensors {
     pub shard_paths: Vec<PathBuf>,
     pub shard_sha256: Vec<String>,
     pub tensors: HashMap<String, TensorMeta>,
+    shard_files: Vec<File>,
 }
 
 impl ShardedSafetensors {
@@ -468,6 +470,7 @@ impl ShardedSafetensors {
         };
 
         let mut tensors = HashMap::new();
+        let mut shard_files = Vec::with_capacity(shard_paths.len());
         for (shard_idx, path) in shard_paths.iter().enumerate() {
             let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
             let mut len_buf = [0u8; 8];
@@ -516,12 +519,14 @@ impl ShardedSafetensors {
                     },
                 );
             }
+            shard_files.push(f);
         }
 
         Ok(Self {
             shard_paths,
             shard_sha256,
             tensors,
+            shard_files,
         })
     }
 
@@ -531,15 +536,32 @@ impl ShardedSafetensors {
             .ok_or_else(|| format!("missing tensor `{name}` in checkpoint"))
     }
 
+    pub fn read_raw_into(&self, name: &str, expected_dtype: Option<&str>, dst: &mut [u8]) -> Result<TensorMeta, String> {
+        let meta = self.meta(name)?.clone();
+        if let Some(dt) = expected_dtype
+            && meta.dtype != dt
+        {
+            return Err(format!("expected {dt} for {name}, got {}", meta.dtype));
+        }
+        if dst.len() != meta.byte_len {
+            return Err(format!(
+                "buffer len {} != tensor byte_len {} for {name}",
+                dst.len(),
+                meta.byte_len
+            ));
+        }
+        self.shard_files[meta.shard_idx]
+            .read_exact_at(dst, meta.data_offset)
+            .map_err(|e| format!("pread {name}: {e}"))?;
+        Ok(meta)
+    }
+
     pub fn read_raw(&self, name: &str) -> Result<(TensorMeta, Vec<u8>), String> {
         let meta = self.meta(name)?.clone();
-        let mut f = File::open(&self.shard_paths[meta.shard_idx])
-            .map_err(|e| format!("open shard for {name}: {e}"))?;
-        f.seek(SeekFrom::Start(meta.data_offset))
-            .map_err(|e| format!("seek {name}: {e}"))?;
         let mut buf = vec![0u8; meta.byte_len];
-        f.read_exact(&mut buf)
-            .map_err(|e| format!("read {name}: {e}"))?;
+        self.shard_files[meta.shard_idx]
+            .read_exact_at(&mut buf, meta.data_offset)
+            .map_err(|e| format!("pread {name}: {e}"))?;
         Ok((meta, buf))
     }
 

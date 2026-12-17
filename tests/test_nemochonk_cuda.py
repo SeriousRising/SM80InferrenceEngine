@@ -17,9 +17,9 @@ class TestNemoChonkCudaBuilder(unittest.TestCase):
         payload = json.loads(mprint.call_args[0][0])
         self.assertTrue(payload["dry_run"])
         self.assertEqual(payload["sm"], 80)
-        self.assertEqual(payload["total_kernels"], 34)
+        self.assertEqual(payload["total_kernels"], 36)
         self.assertEqual(len(nemochonk_cuda.OPS_KERNELS), 24)
-        self.assertEqual(len(nemochonk_cuda.MXFP4_KERNELS), 4)
+        self.assertEqual(len(nemochonk_cuda.MXFP4_KERNELS), 6)
         self.assertEqual(len(nemochonk_cuda.VISION_KERNELS), 6)
 
     def test_validate_sm_rejects_invalid(self) -> None:

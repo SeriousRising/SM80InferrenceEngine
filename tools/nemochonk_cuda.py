@@ -58,6 +58,8 @@ OPS_KERNELS: tuple[str, ...] = (
 MXFP4_KERNELS: tuple[str, ...] = (
     "nemochonk_mxfp4_w1_relu2_gemv",
     "nemochonk_zero_u32",
+    "nemochonk_mxfp4_w2_exp_gemv",
+    "nemochonk_moe_reduce_rmsnorm_bf16",
     "nemochonk_mxfp4_w2_reduce_gemv",
     "nemochonk_mxfp4_dequant_bf16",
 )

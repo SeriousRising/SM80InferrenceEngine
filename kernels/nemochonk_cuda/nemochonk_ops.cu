@@ -377,6 +377,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_concat_2_bf16(
 }
 
 // Warp-per-row BF16 GEMV (M=1..4) with BF16 output
+// Warp-per-row multi-token (M=1..4) single-weight-read BF16 GEMV -> BF16.
+// Grid: (ceil(N/4), 1), blockDim: 128 (4 warps). Reads W [N, K] ONCE for all M tokens!
 extern "C" __global__ __launch_bounds__(128) void nemochonk_bf16_gemv_bf16(
     const uint16_t* __restrict__ x, // [M, K]
     const uint16_t* __restrict__ w, // [N, K]
@@ -387,33 +389,99 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_bf16_gemv_bf16(
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x * 4 + warp_id;
-  const int tok = blockIdx.y;
-  if (row >= n || tok >= m) return;
+  if (row >= n || m <= 0) return;
 
-  const uint16_t* x_row = x + static_cast<size_t>(tok) * k;
   const uint16_t* w_row = w + static_cast<size_t>(row) * k;
-  float acc = 0.0f;
   const int k8 = k >> 3;
-  const uint4* xv = reinterpret_cast<const uint4*>(x_row);
   const uint4* wv = reinterpret_cast<const uint4*>(w_row);
-  for (int i = lane; i < k8; i += 32) {
-    uint4 a = xv[i];
-    uint4 b = wv[i];
-    const uint16_t* ap = reinterpret_cast<const uint16_t*>(&a);
-    const uint16_t* bp = reinterpret_cast<const uint16_t*>(&b);
+
+  if (m == 1) {
+    float acc = 0.0f;
+    const uint4* xv = reinterpret_cast<const uint4*>(x);
+    for (int i = lane; i < k8; i += 32) {
+      uint4 a = xv[i];
+      uint4 b = wv[i];
+      const uint16_t* ap = reinterpret_cast<const uint16_t*>(&a);
+      const uint16_t* bp = reinterpret_cast<const uint16_t*>(&b);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      acc = fmaf(bf16_to_f32(ap[j]), bf16_to_f32(bp[j]), acc);
+      for (int j = 0; j < 8; ++j) {
+        acc = fmaf(bf16_to_f32(ap[j]), bf16_to_f32(bp[j]), acc);
+      }
+    }
+    for (int i = (k8 << 3) + lane; i < k; i += 32) {
+      acc = fmaf(bf16_to_f32(x[i]), bf16_to_f32(w_row[i]), acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[row] = f32_to_bf16(acc);
+    return;
+  }
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  const uint16_t* x0 = x;
+  const uint16_t* x1 = (m > 1) ? (x + static_cast<size_t>(k)) : x;
+  const uint16_t* x2 = (m > 2) ? (x + static_cast<size_t>(2) * k) : x;
+  const uint16_t* x3 = (m > 3) ? (x + static_cast<size_t>(3) * k) : x;
+  const uint4* xv0 = reinterpret_cast<const uint4*>(x0);
+  const uint4* xv1 = reinterpret_cast<const uint4*>(x1);
+  const uint4* xv2 = reinterpret_cast<const uint4*>(x2);
+  const uint4* xv3 = reinterpret_cast<const uint4*>(x3);
+
+  for (int i = lane; i < k8; i += 32) {
+    uint4 b = wv[i];
+    const uint16_t* bp = reinterpret_cast<const uint16_t*>(&b);
+    float bw[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) bw[j] = bf16_to_f32(bp[j]);
+
+    uint4 a0 = xv0[i];
+    const uint16_t* p0 = reinterpret_cast<const uint16_t*>(&a0);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc0 = fmaf(bf16_to_f32(p0[j]), bw[j], acc0);
+
+    if (m > 1) {
+      uint4 a1 = xv1[i];
+      const uint16_t* p1 = reinterpret_cast<const uint16_t*>(&a1);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc1 = fmaf(bf16_to_f32(p1[j]), bw[j], acc1);
+    }
+    if (m > 2) {
+      uint4 a2 = xv2[i];
+      const uint16_t* p2 = reinterpret_cast<const uint16_t*>(&a2);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc2 = fmaf(bf16_to_f32(p2[j]), bw[j], acc2);
+    }
+    if (m > 3) {
+      uint4 a3 = xv3[i];
+      const uint16_t* p3 = reinterpret_cast<const uint16_t*>(&a3);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc3 = fmaf(bf16_to_f32(p3[j]), bw[j], acc3);
     }
   }
   for (int i = (k8 << 3) + lane; i < k; i += 32) {
-    acc = fmaf(bf16_to_f32(x_row[i]), bf16_to_f32(w_row[i]), acc);
+    float bw = bf16_to_f32(w_row[i]);
+    acc0 = fmaf(bf16_to_f32(x0[i]), bw, acc0);
+    if (m > 1) acc1 = fmaf(bf16_to_f32(x1[i]), bw, acc1);
+    if (m > 2) acc2 = fmaf(bf16_to_f32(x2[i]), bw, acc2);
+    if (m > 3) acc3 = fmaf(bf16_to_f32(x3[i]), bw, acc3);
   }
-  acc = warp_reduce_sum(acc);
-  if (lane == 0) y[static_cast<size_t>(tok) * n + row] = f32_to_bf16(acc);
+  acc0 = warp_reduce_sum(acc0);
+  if (lane == 0) y[row] = f32_to_bf16(acc0);
+  if (m > 1) {
+    acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) y[static_cast<size_t>(n) + row] = f32_to_bf16(acc1);
+  }
+  if (m > 2) {
+    acc2 = warp_reduce_sum(acc2);
+    if (lane == 0) y[static_cast<size_t>(2) * n + row] = f32_to_bf16(acc2);
+  }
+  if (m > 3) {
+    acc3 = warp_reduce_sum(acc3);
+    if (lane == 0) y[static_cast<size_t>(3) * n + row] = f32_to_bf16(acc3);
+  }
 }
 
-// Warp-per-row BF16 GEMV (M=1..4) with FP32 output (lm_head + FP32 MoE router gate)
+// Warp-per-row multi-token (M=1..4) single-weight-read BF16 GEMV -> FP32 (lm_head + router gate).
+// Grid: (ceil(N/4), 1), blockDim: 128 (4 warps). Reads W [N, K] ONCE for all M tokens!
 extern "C" __global__ __launch_bounds__(128) void nemochonk_bf16_gemv_f32(
     const uint16_t* __restrict__ x, // [M, K]
     const uint16_t* __restrict__ w, // [N, K]
@@ -424,30 +492,95 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_bf16_gemv_f32(
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x * 4 + warp_id;
-  const int tok = blockIdx.y;
-  if (row >= n || tok >= m) return;
+  if (row >= n || m <= 0) return;
 
-  const uint16_t* x_row = x + static_cast<size_t>(tok) * k;
   const uint16_t* w_row = w + static_cast<size_t>(row) * k;
-  float acc = 0.0f;
   const int k8 = k >> 3;
-  const uint4* xv = reinterpret_cast<const uint4*>(x_row);
   const uint4* wv = reinterpret_cast<const uint4*>(w_row);
-  for (int i = lane; i < k8; i += 32) {
-    uint4 a = xv[i];
-    uint4 b = wv[i];
-    const uint16_t* ap = reinterpret_cast<const uint16_t*>(&a);
-    const uint16_t* bp = reinterpret_cast<const uint16_t*>(&b);
+
+  if (m == 1) {
+    float acc = 0.0f;
+    const uint4* xv = reinterpret_cast<const uint4*>(x);
+    for (int i = lane; i < k8; i += 32) {
+      uint4 a = xv[i];
+      uint4 b = wv[i];
+      const uint16_t* ap = reinterpret_cast<const uint16_t*>(&a);
+      const uint16_t* bp = reinterpret_cast<const uint16_t*>(&b);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      acc = fmaf(bf16_to_f32(ap[j]), bf16_to_f32(bp[j]), acc);
+      for (int j = 0; j < 8; ++j) {
+        acc = fmaf(bf16_to_f32(ap[j]), bf16_to_f32(bp[j]), acc);
+      }
+    }
+    for (int i = (k8 << 3) + lane; i < k; i += 32) {
+      acc = fmaf(bf16_to_f32(x[i]), bf16_to_f32(w_row[i]), acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[row] = acc;
+    return;
+  }
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  const uint16_t* x0 = x;
+  const uint16_t* x1 = (m > 1) ? (x + static_cast<size_t>(k)) : x;
+  const uint16_t* x2 = (m > 2) ? (x + static_cast<size_t>(2) * k) : x;
+  const uint16_t* x3 = (m > 3) ? (x + static_cast<size_t>(3) * k) : x;
+  const uint4* xv0 = reinterpret_cast<const uint4*>(x0);
+  const uint4* xv1 = reinterpret_cast<const uint4*>(x1);
+  const uint4* xv2 = reinterpret_cast<const uint4*>(x2);
+  const uint4* xv3 = reinterpret_cast<const uint4*>(x3);
+
+  for (int i = lane; i < k8; i += 32) {
+    uint4 b = wv[i];
+    const uint16_t* bp = reinterpret_cast<const uint16_t*>(&b);
+    float bw[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) bw[j] = bf16_to_f32(bp[j]);
+
+    uint4 a0 = xv0[i];
+    const uint16_t* p0 = reinterpret_cast<const uint16_t*>(&a0);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc0 = fmaf(bf16_to_f32(p0[j]), bw[j], acc0);
+
+    if (m > 1) {
+      uint4 a1 = xv1[i];
+      const uint16_t* p1 = reinterpret_cast<const uint16_t*>(&a1);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc1 = fmaf(bf16_to_f32(p1[j]), bw[j], acc1);
+    }
+    if (m > 2) {
+      uint4 a2 = xv2[i];
+      const uint16_t* p2 = reinterpret_cast<const uint16_t*>(&a2);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc2 = fmaf(bf16_to_f32(p2[j]), bw[j], acc2);
+    }
+    if (m > 3) {
+      uint4 a3 = xv3[i];
+      const uint16_t* p3 = reinterpret_cast<const uint16_t*>(&a3);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc3 = fmaf(bf16_to_f32(p3[j]), bw[j], acc3);
     }
   }
   for (int i = (k8 << 3) + lane; i < k; i += 32) {
-    acc = fmaf(bf16_to_f32(x_row[i]), bf16_to_f32(w_row[i]), acc);
+    float bw = bf16_to_f32(w_row[i]);
+    acc0 = fmaf(bf16_to_f32(x0[i]), bw, acc0);
+    if (m > 1) acc1 = fmaf(bf16_to_f32(x1[i]), bw, acc1);
+    if (m > 2) acc2 = fmaf(bf16_to_f32(x2[i]), bw, acc2);
+    if (m > 3) acc3 = fmaf(bf16_to_f32(x3[i]), bw, acc3);
   }
-  acc = warp_reduce_sum(acc);
-  if (lane == 0) y[static_cast<size_t>(tok) * n + row] = acc;
+  acc0 = warp_reduce_sum(acc0);
+  if (lane == 0) y[row] = acc0;
+  if (m > 1) {
+    acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) y[static_cast<size_t>(n) + row] = acc1;
+  }
+  if (m > 2) {
+    acc2 = warp_reduce_sum(acc2);
+    if (lane == 0) y[static_cast<size_t>(2) * n + row] = acc2;
+  }
+  if (m > 3) {
+    acc3 = warp_reduce_sum(acc3);
+    if (lane == 0) y[static_cast<size_t>(3) * n + row] = acc3;
+  }
 }
 
 extern "C" __global__ __launch_bounds__(256) void nemochonk_argmax_split_f32(
@@ -540,13 +673,15 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_argmax_merge_f32(
 
 // Depthwise causal conv1d (kernel=4, no bias) + SiLU for one slice (q, k, or v).
 // x_in: [T, C], w_conv: [C, 4], conv_state: [C, 3] (updated in-place), y_out: [T, C].
+// Optional snap_conv_out (nullable): [T-1, C, 3] stores post-step state for zero-replay MTP rollback.
 extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_conv1d_silu(
     const uint16_t* __restrict__ x_in,
     const uint16_t* __restrict__ w_conv,
     uint16_t* __restrict__ conv_state,
     uint16_t* __restrict__ y_out,
     int num_tokens,
-    int channels) {
+    int channels,
+    uint16_t* __restrict__ snap_conv_out) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= channels) return;
 
@@ -569,6 +704,12 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_conv1d_silu(
     s0 = s1;
     s1 = s2;
     s2 = xt;
+    if (snap_conv_out != nullptr && t + 1 < num_tokens) {
+      uint16_t* dst = snap_conv_out + (static_cast<size_t>(t) * channels + c) * 3;
+      dst[0] = f32_to_bf16(s0);
+      dst[1] = f32_to_bf16(s1);
+      dst[2] = f32_to_bf16(s2);
+    }
   }
   st[0] = f32_to_bf16(s0);
   st[1] = f32_to_bf16(s1);
@@ -579,6 +720,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_conv1d_silu(
 // Grid: (n_heads=24, 4) -> 96 CTAs, each CTA owns 16 v_rows (4 warps x 4 v_rows).
 // Each warp (32 lanes) owns 1 v_row at a time across dk=128 (4 k elements/lane).
 // State layout: ssm_state [n_heads, dv=64, dk=128] FP32.
+// Optional snap_ssm_out (nullable): [T-1, n_heads, 64, 128] FP32 for zero-replay MTP rollback.
 extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_recurrent(
     const uint16_t* __restrict__ q_in,      // [T, 24, 128]
     const uint16_t* __restrict__ k_in,      // [T, 24, 3, 128]
@@ -590,7 +732,8 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_recurrent(
     float* __restrict__ ssm_state,          // [24, 64, 128] FP32
     uint16_t* __restrict__ y_out,           // [T, 24, 64] BF16
     int num_tokens,
-    int n_heads) {
+    int n_heads,
+    float* __restrict__ snap_ssm_out) {
   const int head = blockIdx.x;
   const int v_tile = blockIdx.y; // 0..3 -> 16 v_rows per CTA
   if (head >= n_heads) return;
@@ -710,6 +853,18 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_recurrent(
       out_v = warp_reduce_sum(out_v);
       if (lane == 0) yt[v_base + r] = f32_to_bf16(out_v);
     }
+    if (snap_ssm_out != nullptr && t + 1 < num_tokens) {
+      float* snap_head =
+          snap_ssm_out + (static_cast<size_t>(t) * n_heads + head) * DV * DK;
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        float* s_row = snap_head + static_cast<size_t>(v_base + r) * DK;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          s_row[lane + c * 32] = s_reg[r][c];
+        }
+      }
+    }
     __syncthreads();
   }
 
@@ -766,11 +921,13 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_dsa_write_fp8_kv_and
     uint8_t* __restrict__ idx_q_fp8_out,     // [T, 4, 128]
     float* __restrict__ idx_w_eff_out,       // [T, 4]
     int start_pos,
-    int num_tokens) {
+    int num_tokens,
+    const int32_t* __restrict__ pos_ptr) {
   const int t = blockIdx.x;
   if (t >= num_tokens) return;
   const int tid = threadIdx.x; // 0..255
-  const int pos = start_pos + t;
+  const int eff_start = (pos_ptr != nullptr) ? *pos_ptr : start_pos;
+  const int pos = eff_start + t;
 
   // 1. Quantize K[256] and V[256] in 4 groups of 128 (2 warps each = 4 warps total? Actually tid 0..127 and 128..255)
   // Group 0: K[0..127] (tid 0..127), Group 1: K[128..255] (tid 128..255)
@@ -854,11 +1011,13 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_dsa_write_bf16_kv_an
     uint8_t* __restrict__ idx_q_fp8_out,     // [T, 4, 128]
     float* __restrict__ idx_w_eff_out,       // [T, 4]
     int start_pos,
-    int num_tokens) {
+    int num_tokens,
+    const int32_t* __restrict__ pos_ptr) {
   const int t = blockIdx.x;
   if (t >= num_tokens) return;
   const int tid = threadIdx.x;
-  const int pos = start_pos + t;
+  const int eff_start = (pos_ptr != nullptr) ? *pos_ptr : start_pos;
+  const int pos = eff_start + t;
 
   uint16_t* kv_row = kv_cache_bf16 + static_cast<size_t>(pos) * 512;
   kv_row[tid] = k_in[static_cast<size_t>(t) * 256 + tid];
@@ -901,7 +1060,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_dsa_write_bf16_kv_an
 }
 
 // Compute FP32 DSA indexer scores for T query tokens over cached FP8 K [0..causal_len).
-// Grid: (ceil(max_causal_len / 4), num_tokens), blockDim: 128 (4 warps, 1 key pos per warp).
+// Grid: (num_blocks_x, num_tokens), blockDim: 128 (4 warps, grid-strided over j < causal_len).
+// When topk > 0 and causal_len <= topk, exits uniformly in O(1) for graph-capturable fixed-grid launch!
 extern "C" __global__ __launch_bounds__(128) void nemochonk_dsa_indexer_score(
     const uint8_t* __restrict__ idx_q_fp8,      // [T, 4, 128]
     const float* __restrict__ idx_w_eff,        // [T, 4]
@@ -909,18 +1069,17 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_dsa_indexer_score(
     float* __restrict__ scores_out,             // [T, score_stride]
     int start_pos,
     int num_tokens,
-    int score_stride) {
+    int score_stride,
+    int topk,
+    const int32_t* __restrict__ pos_ptr) {
   const int t = blockIdx.y;
+  if (t >= num_tokens) return;
+  const int eff_start = (pos_ptr != nullptr) ? *pos_ptr : start_pos;
+  const int causal_len = eff_start + t + 1;
+  if (topk > 0 && causal_len <= topk) return;
+
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const int j = blockIdx.x * 4 + warp_id;
-  if (t >= num_tokens) return;
-  const int causal_len = start_pos + t + 1;
-  if (j >= score_stride) return;
-  if (j >= causal_len) {
-    if (lane == 0) scores_out[static_cast<size_t>(t) * score_stride + j] = -INFINITY;
-    return;
-  }
 
   __shared__ float sh_q[4][128];
   __shared__ float sh_w[4];
@@ -931,31 +1090,34 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_dsa_indexer_score(
   if (threadIdx.x < 4) sh_w[threadIdx.x] = idx_w_eff[static_cast<size_t>(t) * 4 + threadIdx.x];
   __syncthreads();
 
-  const uint8_t* k_row = idx_k_cache + static_cast<size_t>(j) * 132;
-  const float k0 = fp8_e4m3_to_f32(k_row[lane]);
-  const float k1 = fp8_e4m3_to_f32(k_row[lane + 32]);
-  const float k2 = fp8_e4m3_to_f32(k_row[lane + 64]);
-  const float k3 = fp8_e4m3_to_f32(k_row[lane + 96]);
+  const int j_limit = min(causal_len, score_stride);
+  const int j_step = gridDim.x * 4;
+  for (int j = blockIdx.x * 4 + warp_id; j < j_limit; j += j_step) {
+    const uint8_t* k_row = idx_k_cache + static_cast<size_t>(j) * 132;
+    const float k0 = fp8_e4m3_to_f32(k_row[lane]);
+    const float k1 = fp8_e4m3_to_f32(k_row[lane + 32]);
+    const float k2 = fp8_e4m3_to_f32(k_row[lane + 64]);
+    const float k3 = fp8_e4m3_to_f32(k_row[lane + 96]);
 
-  float total = 0.0f;
+    float total = 0.0f;
 #pragma unroll
-  for (int h = 0; h < 4; ++h) {
-    float dot = sh_q[h][lane] * k0 + sh_q[h][lane + 32] * k1 +
-                sh_q[h][lane + 64] * k2 + sh_q[h][lane + 96] * k3;
-    dot = warp_reduce_sum(dot);
-    total += sh_w[h] * fmaxf(0.0f, dot);
-  }
-  if (lane == 0) {
-    const float k_scale = *reinterpret_cast<const float*>(k_row + 128);
-    scores_out[static_cast<size_t>(t) * score_stride + j] = total * k_scale;
+    for (int h = 0; h < 4; ++h) {
+      float dot = sh_q[h][lane] * k0 + sh_q[h][lane + 32] * k1 +
+                  sh_q[h][lane + 64] * k2 + sh_q[h][lane + 96] * k3;
+      dot = warp_reduce_sum(dot);
+      total += sh_w[h] * fmaxf(0.0f, dot);
+    }
+    if (lane == 0) {
+      const float k_scale = *reinterpret_cast<const float*>(k_row + 128);
+      scores_out[static_cast<size_t>(t) * score_stride + j] = total * k_scale;
+    }
   }
 }
 
 // Fast radix-bucket threshold + exact deterministic top-k (k <= 2048) selection per token.
 // Grid: (num_tokens, 1), blockDim: 256.
 // When causal_len <= topk: directly emits [0..causal_len-1] and pads with -1 in O(topk/256).
-// When causal_len > topk: 2-pass IEEE-ordered uint32 histogram (16-bit hi + 16-bit lo) finds exact
-// kth threshold in O(causal_len/256) with zero register spills and deterministic lower-index tie-break.
+// When causal_len > topk: 4-pass IEEE-ordered uint32 histogram finds exact kth threshold in O(causal_len/256).
 extern "C" __global__ __launch_bounds__(256) void nemochonk_dsa_indexer_topk(
     const float* __restrict__ scores, // [T, score_stride]
     int32_t* __restrict__ sel_out,    // [T, topk]
@@ -963,11 +1125,13 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_dsa_indexer_topk(
     int start_pos,
     int num_tokens,
     int score_stride,
-    int topk) {
+    int topk,
+    const int32_t* __restrict__ pos_ptr) {
   const int t = blockIdx.x;
   if (t >= num_tokens) return;
   const int tid = threadIdx.x;
-  const int causal_len = start_pos + t + 1;
+  const int eff_start = (pos_ptr != nullptr) ? *pos_ptr : start_pos;
+  const int causal_len = eff_start + t + 1;
   int32_t* dst = sel_out + static_cast<size_t>(t) * topk;
 
   if (causal_len <= topk) {

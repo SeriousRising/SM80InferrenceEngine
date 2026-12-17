@@ -1,5 +1,11 @@
 # Next steps
 
+## December 17 Mistral 5 NemoChonk Nano (95B-A7B MXFP4) Single-Card CMP 170HX (`t3/nemochonk-sm80`)
+
+| Unit | Current evidence and next gate | Implementation and independent review |
+|---|---|---|
+| **Mistral 5 NemoChonk Nano Single-Card SM80 Multimodal Runtime (`t3/nemochonk-sm80`)** | **Completed, Parity-Verified & Live-Optimized on VM131 GPU 0 (`baselines/nemochonk-nano-cmp170hx.json`).** Full multimodal (30L Pixtral ViT) + Marlin W8A16 dense projections (`GDP + DSA + Shared + Dense FFN + MTP`) + direct linear MXFP4 MoE (512E, top-10, zero-block skip) + zero-replay EAGLE-style MTP (`k=2` default) + static CUDA Graphs + `1,048,576` context running on **1× CMP 170HX (GPU 0, `61.44 / 64.00 GiB` VRAM, `2.56 GiB` headroom; GPU 1 untouched at `0 MiB`)**. **Live GPU 0 benchmarks:** `90.78 tok/s` (`graph_k0`), **`105.08 tok/s`** (`graph_mtp_k2`, `63.1%` acc), `91.08 tok/s` at `5,934`-token DSA sparse context (`80.6%` acc, exact `'AMETHYST-7429'` needle recall), `100%` bit-exact greedy parity across all 5 modes (`eager_k0`, `graph_k0`, `graph_mtp_k1..k3`), live Pixtral ViT multimodal description PASS, 9/9 live GPU 0 kernel parity suites PASS, 36/36 SM80 kernels `0 B` stack / `0` spills, all Rust + Python + Bend formal proofs PASS. **Next gate (optional):** accelerate long-context prefill (`280 tok/s` -> `1,500+ tok/s`) via dequant+cuBLASLt grouped MoE prefill and tiled Flash-MQA prefill, and run independent pre-merge review before merging `t3/nemochonk-sm80` to `main`. | `gemini-4-neon` orchestrator + 4 read-only `research` subagents for official Mistral 5 spec extraction; live SM80 silicon parity & end-to-end verification on VM131 GPU 0. |
+
 ## December 14 SM80 Thinking-Budget Guard (`t3/sm80-thinking-budget-guard`)
 
 | Unit | Current evidence and next gate | Implementation and independent review |

@@ -24,6 +24,7 @@ use tokio::net::TcpListener;
 use sm80_runtime::cuda::Context;
 use sm80_runtime::nemochonk::config::NemoChonkConfig;
 use sm80_runtime::nemochonk::tekken::{TOK_THINK, TOK_THINK_END};
+use sm80_runtime::nemochonk::vision::pixtral_target_dims;
 use sm80_runtime::nemochonk::{
     ChatMessage, DensePrecision, GenerateRequest, GenerateStats, ImageInput, NemoChonkEngine,
     NemoChonkEngineConfig, ReasoningEffort, TekkenTokenizer,
@@ -64,7 +65,7 @@ impl Default for CliArgs {
             precision: DensePrecision::MarlinW8a16,
             load_vision: true,
             load_mtp: true,
-            mtp_draft_steps: 3,
+            mtp_draft_steps: 2,
             verify_sha256: false,
             default_thinking_answer_reserve: None,
             execute: false,
@@ -168,6 +169,12 @@ struct OpenAiChatRequest {
     #[serde(default)]
     thinking_answer_reserve: Option<usize>,
     #[serde(default)]
+    use_mtp: Option<bool>,
+    #[serde(default)]
+    mtp_steps: Option<usize>,
+    #[serde(default)]
+    use_cuda_graphs: Option<bool>,
+    #[serde(default)]
     stream: bool,
 }
 
@@ -221,8 +228,142 @@ struct WorkerJob {
     reply: tokio::sync::oneshot::Sender<WorkerReply>,
 }
 
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return Err(format!("invalid base64 byte: 0x{b:02x}")),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_ppm_p6(bytes: &[u8]) -> Result<ImageInput, String> {
+    if bytes.len() < 7 || &bytes[0..2] != b"P6" {
+        return Err("not a binary P6 PPM image".to_owned());
+    }
+    let mut idx = 2usize;
+    let mut nums = Vec::with_capacity(3);
+    while nums.len() < 3 {
+        while idx < bytes.len() {
+            if bytes[idx] == b'#' {
+                while idx < bytes.len() && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+            } else if bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if start == idx {
+            return Err("malformed P6 PPM header".to_owned());
+        }
+        let s = std::str::from_utf8(&bytes[start..idx]).map_err(|e| e.to_string())?;
+        nums.push(s.parse::<usize>().map_err(|e| e.to_string())?);
+    }
+    if idx >= bytes.len() || !bytes[idx].is_ascii_whitespace() {
+        return Err("missing whitespace after PPM maxval".to_owned());
+    }
+    idx += 1;
+    let (width, height, maxval) = (nums[0], nums[1], nums[2]);
+    if maxval != 255 {
+        return Err(format!("unsupported PPM maxval {maxval} (expected 255)"));
+    }
+    let need = width
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "PPM dimension overflow".to_owned())?;
+    if bytes.len() - idx < need {
+        return Err(format!(
+            "truncated PPM payload: got {}, need {need}",
+            bytes.len() - idx
+        ));
+    }
+    Ok(ImageInput {
+        width,
+        height,
+        rgb: bytes[idx..idx + need].to_vec(),
+    })
+}
+
+fn decode_image_bytes(bytes: &[u8]) -> Result<ImageInput, String> {
+    if bytes.starts_with(b"P6") {
+        return decode_ppm_p6(bytes);
+    }
+    // Fallback for PNG/JPEG/WebP via python3 PIL -> P6 PPM
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("python3")
+        .args([
+            "-c",
+            "import sys, io; from PIL import Image; im=Image.open(io.BytesIO(sys.stdin.buffer.read())).convert('RGB'); w,h=im.size; sys.stdout.buffer.write(f'P6\\n{w} {h}\\n255\\n'.encode()+im.tobytes())",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn python3 PIL decoder for non-PPM image: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|e| format!("write image bytes to decoder: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait image decoder: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "image decode failed (use P6 PPM or install Pillow): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    decode_ppm_p6(&out.stdout)
+}
+
+fn decode_image_url(url: &str) -> Result<ImageInput, String> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (_, payload) = rest
+            .split_once(";base64,")
+            .ok_or_else(|| "data: image_url must be base64-encoded".to_owned())?;
+        let raw = decode_base64(payload)?;
+        return decode_image_bytes(&raw);
+    }
+    if let Some(path) = url.strip_prefix("file://") {
+        let raw = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+        return decode_image_bytes(&raw);
+    }
+    Err("unsupported image_url scheme (expected data:<mime>;base64,... or file://...)".to_owned())
+}
+
 struct ServerState {
     model_name: String,
+    device: i32,
+    precision: String,
+    max_context: usize,
+    load_time_s: f64,
+    measured_vram_bytes: usize,
+    vision_patch_size: usize,
+    vision_merge_size: usize,
+    vision_max_image_size: usize,
     tokenizer: TekkenTokenizer,
     default_thinking_answer_reserve: Option<usize>,
     worker_tx: mpsc::Sender<WorkerJob>,
@@ -236,7 +377,18 @@ async fn handle_request(
     let path = req.uri().path().to_owned();
 
     if method == Method::GET && path == "/health" {
-        return Ok(json_response(StatusCode::OK, json!({"status": "ok"})));
+        return Ok(json_response(
+            StatusCode::OK,
+            json!({
+                "status": "ok",
+                "model": state.model_name,
+                "device": state.device,
+                "precision": state.precision,
+                "max_context": state.max_context,
+                "load_time_s": state.load_time_s,
+                "measured_vram_gib": state.measured_vram_bytes as f64 / 1073741824.0
+            }),
+        ));
     }
     if method == Method::GET && path == "/v1/models" {
         return Ok(json_response(
@@ -278,22 +430,52 @@ async fn handle_request(
             None => Some(ReasoningEffort::High),
         };
         let mut messages = Vec::with_capacity(chat_req.messages.len());
-        let images: Vec<ImageInput> = Vec::new();
+        let mut images: Vec<ImageInput> = Vec::new();
         for m in &chat_req.messages {
             let role = m
                 .get("role")
                 .and_then(|v| v.as_str())
                 .unwrap_or("user")
                 .to_owned();
+            let mut image_grids: Vec<(usize, usize)> = Vec::new();
             let content = match m.get("content") {
                 Some(Value::String(s)) => s.clone(),
                 Some(Value::Array(parts)) => {
                     let mut text = String::new();
                     for p in parts {
-                        if p.get("type").and_then(|v| v.as_str()) == Some("text")
-                            && let Some(t) = p.get("text").and_then(|v| v.as_str())
-                        {
-                            text.push_str(t);
+                        match p.get("type").and_then(|v| v.as_str()) {
+                            Some("text") => {
+                                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                                    text.push_str(t);
+                                }
+                            }
+                            Some("image_url") => {
+                                let url = p
+                                    .get("image_url")
+                                    .and_then(|v| {
+                                        v.as_str().or_else(|| v.get("url").and_then(|u| u.as_str()))
+                                    })
+                                    .ok_or_else(|| "missing image_url.url".to_owned());
+                                let img = match url.and_then(decode_image_url) {
+                                    Ok(i) => i,
+                                    Err(err) => {
+                                        return Ok(json_response(
+                                            StatusCode::BAD_REQUEST,
+                                            json!({"error": err}),
+                                        ));
+                                    }
+                                };
+                                let (_, _, nrows, ncols) = pixtral_target_dims(
+                                    img.height,
+                                    img.width,
+                                    state.vision_patch_size,
+                                    state.vision_merge_size,
+                                    state.vision_max_image_size,
+                                );
+                                image_grids.push((nrows, ncols));
+                                images.push(img);
+                            }
+                            _ => {}
                         }
                     }
                     text
@@ -303,7 +485,7 @@ async fn handle_request(
             messages.push(ChatMessage {
                 role,
                 content,
-                image_grids: Vec::new(),
+                image_grids,
             });
         }
         let prompt_ids = state.tokenizer.format_chat(&messages, effort);
@@ -319,7 +501,9 @@ async fn handle_request(
             thinking_answer_reserve: chat_req
                 .thinking_answer_reserve
                 .or(state.default_thinking_answer_reserve),
-            use_mtp: true,
+            use_mtp: chat_req.use_mtp.unwrap_or(true),
+            mtp_steps: chat_req.mtp_steps,
+            use_cuda_graphs: chat_req.use_cuda_graphs.unwrap_or(true),
         };
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if state
@@ -493,11 +677,16 @@ async fn main() {
 
     // Pin the CUDA Context + NemoChonkEngine onto a single dedicated OS thread.
     let (worker_tx, worker_rx) = mpsc::channel::<WorkerJob>();
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(f64, usize), String>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(f64, usize, usize), String>>();
     let listen_str = args.listen.to_string();
     let dev_id = args.device;
     let prec_str = args.precision.as_str();
     let max_ctx = args.max_context;
+    let (vision_patch_size, vision_merge_size, vision_max_image_size) = cfg
+        .vision_encoder
+        .as_ref()
+        .map(|v| (v.patch_size, v.spatial_merge_size, v.max_image_size))
+        .unwrap_or((14, 2, 1540));
     std::thread::Builder::new()
         .name("nemochonk-gpu-worker".to_owned())
         .spawn(move || {
@@ -515,7 +704,11 @@ async fn main() {
                     return;
                 }
             };
-            let _ = ready_tx.send(Ok((engine.load_time_s, engine.footprint.total_vram_bytes)));
+            let _ = ready_tx.send(Ok((
+                engine.load_time_s,
+                engine.footprint.total_vram_bytes,
+                engine.measured_vram_bytes,
+            )));
             while let Ok(job) = worker_rx.recv() {
                 let res = engine.generate(&job.req, |_| {});
                 let _ = job.reply.send(res);
@@ -523,7 +716,7 @@ async fn main() {
         })
         .expect("spawn nemochonk gpu worker");
 
-    let (load_time_s, est_vram_bytes) = match ready_rx.recv() {
+    let (load_time_s, est_vram_bytes, measured_vram_bytes) = match ready_rx.recv() {
         Ok(Ok(info)) => info,
         Ok(Err(e)) => {
             eprintln!("{e}");
@@ -535,17 +728,26 @@ async fn main() {
         }
     };
     eprintln!(
-        "sm80-nemochonk-serve ready in {:.2}s on GPU {} (precision={}, max_ctx={}, est_vram={:.2} GiB) listening on {}",
+        "sm80-nemochonk-serve ready in {:.2}s on GPU {} (precision={}, max_ctx={}, measured_vram={:.2} GiB, est_vram={:.2} GiB) listening on {}",
         load_time_s,
         dev_id,
         prec_str,
         max_ctx,
+        measured_vram_bytes as f64 / 1073741824.0,
         est_vram_bytes as f64 / 1073741824.0,
         listen_str,
     );
 
     let state = Arc::new(ServerState {
         model_name: args.model_name,
+        device: dev_id,
+        precision: prec_str.to_owned(),
+        max_context: max_ctx,
+        load_time_s,
+        measured_vram_bytes,
+        vision_patch_size,
+        vision_merge_size,
+        vision_max_image_size,
         tokenizer,
         default_thinking_answer_reserve: args.default_thinking_answer_reserve,
         worker_tx,
@@ -594,5 +796,20 @@ mod tests {
         let (r, c) = split_think_and_content(&tok, &ids);
         assert_eq!(r, "plan");
         assert_eq!(c, "Paris");
+    }
+
+    #[test]
+    fn decode_base64_and_ppm_p6_roundtrip() {
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        let img = decode_ppm_p6(&ppm).unwrap();
+        assert_eq!(img.width, 2);
+        assert_eq!(img.height, 2);
+        assert_eq!(img.rgb.len(), 12);
+        // Base64 of "P6\n1 1\n255\n\x01\x02\x03"
+        let b64 = "UDYKMSAxCjI1NQoBAgM=";
+        let raw = decode_base64(b64).unwrap();
+        let img2 = decode_ppm_p6(&raw).unwrap();
+        assert_eq!((img2.width, img2.height, img2.rgb), (1, 1, vec![1, 2, 3]));
     }
 }

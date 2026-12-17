@@ -36,9 +36,11 @@ pub struct NemoChonkKernels<'ctx> {
     pub dsa_mqa_merge: Function<'ctx>,
     pub sigmoid_bias_topk: Function<'ctx>,
 
-    // MXFP4 MoE (4)
+    // MXFP4 MoE (6)
     pub mxfp4_w1_relu2_gemv: Function<'ctx>,
     pub zero_u32: Function<'ctx>,
+    pub mxfp4_w2_exp_gemv: Function<'ctx>,
+    pub moe_reduce_rmsnorm_bf16: Function<'ctx>,
     pub mxfp4_w2_reduce_gemv: Function<'ctx>,
     pub mxfp4_dequant_bf16: Function<'ctx>,
 
@@ -108,6 +110,8 @@ impl<'ctx> NemoChonkKernels<'ctx> {
 
             mxfp4_w1_relu2_gemv: f_mx("nemochonk_mxfp4_w1_relu2_gemv")?,
             zero_u32: f_mx("nemochonk_zero_u32")?,
+            mxfp4_w2_exp_gemv: f_mx("nemochonk_mxfp4_w2_exp_gemv")?,
+            moe_reduce_rmsnorm_bf16: f_mx("nemochonk_moe_reduce_rmsnorm_bf16")?,
             mxfp4_w2_reduce_gemv: f_mx("nemochonk_mxfp4_w2_reduce_gemv")?,
             mxfp4_dequant_bf16: f_mx("nemochonk_mxfp4_dequant_bf16")?,
 
