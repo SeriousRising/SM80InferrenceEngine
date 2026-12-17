@@ -4,79 +4,138 @@
   "date": "2026-12-17",
   "hardware": {
     "host": "vm131",
-    "gpu": "1x NVIDIA CMP 170HX (SM80 GA100, 64 GiB HBM2e, 175 W, GPU 0)",
-    "gpu_isolation": "CUDA_VISIBLE_DEVICES=0 (--device 0); GPU 1 untouched"
+    "gpu": "1x NVIDIA CMP 170HX (SM80 GA100, 64 GiB HBM2e, 175 W TDP, GPU 0)",
+    "gpu_isolation": "CUDA_VISIBLE_DEVICES=0 (--device 0); GPU 1 untouched (0 MiB)",
+    "peak_hbm2e_gb_s": 1769.5,
+    "peak_hbm2e_95pct_gb_s": 1681.0,
+    "sustained_175w_tc_tflops": 80.0,
+    "peak_uncapped_tc_tflops": 213.7
   },
   "configuration": {
-    "dense_precision": "marlin_w8a16",
-    "moe_precision": "direct_linear_mxfp4_e2m1_ue8m0",
-    "lm_head_precision": "bf16",
+    "dense_precision": "rowmajor_w8a16_prmt_hfma2_decode_cublaslt_bf16_prefill",
+    "moe_precision": "direct_linear_mxfp4_e2m1_ue8m0_lop3_shift_tile32_tc_prefill",
+    "lm_head_precision": "rowmajor_w8a16",
     "embeddings_placement": "host_ram_1.50_gib",
     "vision_encoder": "pixtral_30l_bf16_loaded",
     "mtp": "enabled_depth_3_default_k2_zero_replay_gdp_snapshots",
     "max_context": 1048576,
-    "cuda_graphs": true,
-    "custom_sm80_kernels": 36,
+    "prefill_max_chunk": 1024,
+    "gdp_prefill": "chunkwise_wy_tensor_core_c16_l48",
+    "dsa_prefill": "tensor_core_m16n8k16_block256_fp8_kv",
+    "cuda_graphs": "2_stream_fork_join_routed_moe_overlap",
+    "custom_sm80_kernels": 53,
     "ptxas_stack_and_spill_bytes": 0
   },
   "memory_and_startup": {
-    "load_time_s": 51.12,
-    "measured_vram_gib": 61.44,
-    "measured_vram_mib": 62910,
+    "load_time_s": 42.84,
+    "measured_vram_gib": 60.97,
+    "measured_vram_mib": 62468,
     "total_vram_mib": 65536,
-    "vram_headroom_gib": 2.56,
+    "vram_headroom_gib": 3.03,
     "estimated_vram_gib": 62.16
   },
   "kernel_parity_sm80_gpu0": {
     "all_pass": true,
+    "total_suites": 17,
     "suites": {
       "wide_read_dual_norm": {"max_abs": 0.0},
-      "sigmoid_bias_topk": {"id_mismatches": 0, "w_max_abs": 5.96e-08},
+      "sigmoid_bias_topk": {"id_mismatches": 0, "w_max_abs": 8.94e-08, "nz_zeroed": true},
       "mxfp4_w1_relu2_w2_reduce": {"max_abs": 0.0390625},
       "mxfp4_w2_exp_and_reduce_rmsnorm": {"max_abs": 0.03125},
+      "mxfp4_grouped_prefill_pipeline": {"max_abs": 0.03125},
+      "mxfp4_grouped_tile32_28tok": {"num_tiles": 1, "max_abs": 0.0001220703125},
       "gdp_recurrent_and_o_norm": {"max_abs": 0.0001220703125, "snap_t1_max_abs": 3.73e-08},
+      "gdp_wy_tc_prefill_vs_recurrent": {"y_max_abs": 0.0001220703125, "state_max_abs": 0.00033334},
       "vit_patch_merge_channel_major": {"max_abs": 0.0},
       "vit_rope_and_attn": {"max_abs": 6.10e-05},
       "dsa_fp8_kv_indexer_sparse_mqa": {"max_abs": 0.001953125},
-      "multi_token_bf16_gemv_m4": {"bf16_max_abs": 0.0, "f32_max_abs": 9.54e-07}
+      "dsa_mqa_tc_prefill": {"max_abs": 0.001953125},
+      "multi_token_bf16_gemv_m4": {"bf16_max_abs": 0.0, "f32_max_abs": 9.54e-07},
+      "dsa_topk_6k_heavy_ties": {"valid": 2048, "exact_set_match": true},
+      "fused_wide_write_read_dual_norm": {"max_abs": 1.86e-09},
+      "fused_bf16_gemv_gate_down": {"max_abs": 9.54e-07},
+      "w8a16_rowmajor_gemv_and_dequant": {"dequant_max_abs": 0.0, "m1_max_abs": 0.015625, "m2_max_abs": 0.03125, "m3_max_abs": 0.03125, "m4_max_abs": 0.03125, "m1_fused_relu2_max_abs": 0.125}
     }
   },
   "benchmarks_gpu0_single_card": {
-    "short_context_256_tokens_greedy": {
-      "prompt": "Write a concise Python implementation of quicksort and explain its average and worst-case time complexity.",
-      "exact_greedy_parity_all_modes": true,
-      "baseline_pre_phase4_eager_k0_tok_s": 62.14,
-      "baseline_pre_phase4_mtp_k3_replay_tok_s": 44.45,
-      "phase4_eager_k0_tok_s": 83.56,
-      "phase4_graph_k0_tok_s": 90.78,
-      "phase4_graph_mtp_k1_tok_s": 104.77,
-      "phase4_graph_mtp_k1_accept_rate": 0.728,
-      "phase4_graph_mtp_k2_tok_s": 105.08,
-      "phase4_graph_mtp_k2_accept_rate": 0.631,
-      "phase4_graph_mtp_k3_tok_s": 93.07,
-      "phase4_graph_mtp_k3_accept_rate": 0.497
+    "standalone_lm_head_w8a16_m1": {
+      "ms": 0.479,
+      "gb_s": 1681.2,
+      "pct_of_1769_5_peak": 95.0
     },
-    "long_context_5934_tokens_dsa_sparse_needle": {
-      "prompt_tokens": 5934,
-      "needle_recall": "AMETHYST-7429",
+    "short_context_256_tokens_greedy": {
+      "exact_greedy_parity_all_modes": true,
+      "active_hbm2e_gb_per_tok_k0": 5.746,
+      "phase4_baseline_eager_k0_tok_s": 83.56,
+      "phase4_baseline_graph_k0_tok_s": 90.78,
+      "phase4_baseline_graph_mtp_k1_tok_s": 104.77,
+      "phase4_baseline_graph_mtp_k2_tok_s": 105.08,
+      "wave7_eager_k0_tok_s": 170.81,
+      "wave7_graph_k0_tok_s": 179.72,
+      "wave7_graph_k0_ms_tok": 5.56,
+      "wave7_graph_k0_gb_s": 1032.7,
+      "wave7_graph_k0_pct_of_1769_5_peak": 58.4,
+      "wave7_graph_k0_power_w": 160.6,
+      "wave7_graph_k0_sm_mhz": 1282,
+      "wave7_graph_mtp_k1_tok_s": 194.10,
+      "wave7_graph_mtp_k1_accept_rate": 0.608,
+      "wave7_graph_mtp_k2_tok_s": 172.62,
+      "wave7_graph_mtp_k2_accept_rate": 0.459,
+      "wave7_graph_mtp_k3_tok_s": 150.06,
+      "wave7_graph_mtp_k3_accept_rate": 0.372
+    },
+    "long_context_5536_tokens_needle": {
+      "prompt_tokens": 5536,
+      "needle_recall": "AMBER-4729",
       "exact_recall": true,
-      "graph_k0_prefill_tok_s": 280.1,
-      "graph_k0_decode_tok_s": 67.16,
-      "graph_mtp_k2_prefill_tok_s": 267.1,
-      "graph_mtp_k2_decode_tok_s": 91.08,
-      "graph_mtp_k2_accept_rate": 0.806
+      "phase4_baseline_prefill_tok_s": 280.1,
+      "phase4_baseline_k0_decode_tok_s": 67.16,
+      "phase4_baseline_mtp_k2_decode_tok_s": 91.08,
+      "wave7_k0_prefill_tok_s": 3548.6,
+      "wave7_k0_prefill_s": 1.56,
+      "wave7_k0_decode_tok_s": 161.23,
+      "wave7_mtp_k1_prefill_tok_s": 3350.6,
+      "wave7_mtp_k1_decode_tok_s": 197.77,
+      "wave7_mtp_k1_accept_rate": 0.815,
+      "wave7_mtp_k2_decode_tok_s": 183.17,
+      "wave7_mtp_k2_accept_rate": 0.641
+    },
+    "long_context_14086_tokens_needle": {
+      "prompt_tokens": 14086,
+      "needle_recall": "COBALT-9183",
+      "exact_recall": true,
+      "wave7_k0_prefill_tok_s": 3305.9,
+      "wave7_k0_prefill_s": 4.26,
+      "wave7_k0_decode_tok_s": 152.32,
+      "wave7_mtp_k1_prefill_tok_s": 3104.2,
+      "wave7_mtp_k1_decode_tok_s": 183.67,
+      "wave7_mtp_k1_accept_rate": 0.792,
+      "wave7_mtp_k2_decode_tok_s": 151.77,
+      "wave7_mtp_k2_accept_rate": 0.500
+    },
+    "long_context_27691_tokens_needle": {
+      "prompt_tokens": 27691,
+      "needle_recall": "QUARTZ-5518",
+      "exact_recall": true,
+      "wave7_k0_prefill_tok_s": 2977.4,
+      "wave7_k0_prefill_s": 9.30,
+      "wave7_k0_decode_tok_s": 138.29,
+      "wave7_mtp_k1_prefill_tok_s": 2761.0,
+      "wave7_mtp_k1_decode_tok_s": 162.53,
+      "wave7_mtp_k1_accept_rate": 0.685
     },
     "multimodal_pixtral_vit": {
-      "input": "112x112 P6 PPM red square centered on white background",
-      "prompt_tokens": 52,
-      "prefill_ms": 313.5,
-      "response": "A solid red square is centered on a plain white background.",
+      "input": "224x224 P6 PPM solid red square",
+      "prompt_tokens": 104,
+      "prefill_ms": 89.8,
+      "decode_tok_s": 174.89,
+      "response": "Red.",
       "pass": true
     },
-    "functional_checks": {
-      "capital_of_france_matches_cpu_ref_think_I_paris": true,
-      "math_17_times_23_eq_391": true,
-      "sse_streaming_mistral5_recommended_sampling": true
+    "sampled_t06_graph_k0": {
+      "completion_tokens": 160,
+      "decode_tok_s": 161.60,
+      "pass": true
     }
   }
 }

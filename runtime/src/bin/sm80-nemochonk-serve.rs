@@ -41,6 +41,7 @@ struct CliArgs {
     device: i32,
     max_context: usize,
     precision: DensePrecision,
+    lm_head_precision: DensePrecision,
     load_vision: bool,
     load_mtp: bool,
     mtp_draft_steps: usize,
@@ -62,7 +63,8 @@ impl Default for CliArgs {
             cublaslt: None,
             device: 1,
             max_context: 1_048_576,
-            precision: DensePrecision::MarlinW8a16,
+            precision: DensePrecision::RowMajorW8a16,
+            lm_head_precision: DensePrecision::Bf16,
             load_vision: true,
             load_mtp: true,
             mtp_draft_steps: 2,
@@ -114,6 +116,10 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             "--precision" => {
                 let v = it.next().ok_or("missing value for --precision")?;
                 args.precision = DensePrecision::parse(&v)?;
+            }
+            "--lm-head-precision" => {
+                let v = it.next().ok_or("missing value for --lm-head-precision")?;
+                args.lm_head_precision = DensePrecision::parse(&v)?;
             }
             "--no-vision" => args.load_vision = false,
             "--no-mtp" => args.load_mtp = false,
@@ -609,7 +615,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let w8a16 = args.precision == DensePrecision::MarlinW8a16;
+    let w8a16 = args.precision.is_w8a16();
     let footprint = match cfg.estimate_footprint(
         args.max_context,
         w8a16,
@@ -669,6 +675,7 @@ async fn main() {
         device: args.device,
         max_context: args.max_context,
         precision: args.precision,
+        lm_head_precision: args.lm_head_precision,
         load_vision: args.load_vision,
         load_mtp: args.load_mtp,
         mtp_draft_steps: args.mtp_draft_steps,
@@ -780,7 +787,7 @@ mod tests {
     fn default_cli_is_dry_run_w8a16_multimodal() {
         let a = parse_args(["sm80-nemochonk-serve".to_owned()]).unwrap();
         assert!(!a.execute);
-        assert_eq!(a.precision, DensePrecision::MarlinW8a16);
+        assert_eq!(a.precision, DensePrecision::RowMajorW8a16);
         assert!(a.load_vision);
         assert!(a.load_mtp);
         assert_eq!(a.max_context, 1_048_576);

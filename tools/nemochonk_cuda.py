@@ -34,6 +34,8 @@ OPS_KERNELS: tuple[str, ...] = (
     "nemochonk_wide_read_norm_bf16",
     "nemochonk_wide_read_dual_norm_bf16",
     "nemochonk_wide_write_bf16",
+    "nemochonk_wide_write_read_norm_bf16",
+    "nemochonk_wide_write_read_dual_norm_bf16",
     "nemochonk_rmsnorm_bf16",
     "nemochonk_layernorm_bf16",
     "nemochonk_clamped_relu2_bf16",
@@ -41,9 +43,12 @@ OPS_KERNELS: tuple[str, ...] = (
     "nemochonk_concat_2_bf16",
     "nemochonk_bf16_gemv_bf16",
     "nemochonk_bf16_gemv_f32",
+    "nemochonk_bf16_gemv_gate_down",
+    "nemochonk_argmax_split_bf16",
     "nemochonk_argmax_split_f32",
     "nemochonk_argmax_merge_f32",
     "nemochonk_gdp_conv1d_silu",
+    "nemochonk_gdp_conv1d_qkv_silu",
     "nemochonk_gdp_recurrent",
     "nemochonk_gdp_o_norm_gate",
     "nemochonk_dsa_write_fp8_kv_and_idx",
@@ -52,7 +57,16 @@ OPS_KERNELS: tuple[str, ...] = (
     "nemochonk_dsa_indexer_topk",
     "nemochonk_dsa_mqa_splitkv",
     "nemochonk_dsa_mqa_merge",
+    "nemochonk_dsa_mqa_tc_prefill",
     "nemochonk_sigmoid_bias_topk",
+    "nemochonk_quantize_bf16_to_w8_rowmajor",
+    "nemochonk_w8a16_gemv_bf16_m1",
+    "nemochonk_w8a16_gemv_bf16_m2",
+    "nemochonk_w8a16_gemv_bf16_m3",
+    "nemochonk_w8a16_gemv_bf16_m4",
+    "nemochonk_w8_dequant_bf16",
+    "nemochonk_gdp_wy_prep",
+    "nemochonk_gdp_wy_scan",
 )
 
 MXFP4_KERNELS: tuple[str, ...] = (
@@ -62,6 +76,9 @@ MXFP4_KERNELS: tuple[str, ...] = (
     "nemochonk_moe_reduce_rmsnorm_bf16",
     "nemochonk_mxfp4_w2_reduce_gemv",
     "nemochonk_mxfp4_dequant_bf16",
+    "nemochonk_moe_group_tokens",
+    "nemochonk_mxfp4_grouped_w1_relu2",
+    "nemochonk_mxfp4_grouped_w2_exp",
 )
 
 VISION_KERNELS: tuple[str, ...] = (

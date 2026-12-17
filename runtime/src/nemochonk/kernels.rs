@@ -1,4 +1,4 @@
-//! CUDA module loader for the 34 native SM80 NemoChonk kernels
+//! CUDA module loader for the 53 native SM80 NemoChonk kernels
 //! (`nemochonk_ops.cubin`, `nemochonk_mxfp4.cubin`, `nemochonk_vision.cubin`).
 
 use std::path::Path;
@@ -10,12 +10,14 @@ pub struct NemoChonkKernels<'ctx> {
     _mxfp4_mod: Module<'ctx>,
     _vis_mod: Module<'ctx>,
 
-    // Core ops (24)
+    // Core ops (38)
     pub init_wide_residual_bf16: Function<'ctx>,
     pub scatter_vision_bf16: Function<'ctx>,
     pub wide_read_norm_bf16: Function<'ctx>,
     pub wide_read_dual_norm_bf16: Function<'ctx>,
     pub wide_write_bf16: Function<'ctx>,
+    pub wide_write_read_norm_bf16: Function<'ctx>,
+    pub wide_write_read_dual_norm_bf16: Function<'ctx>,
     pub rmsnorm_bf16: Function<'ctx>,
     pub layernorm_bf16: Function<'ctx>,
     pub clamped_relu2_bf16: Function<'ctx>,
@@ -23,9 +25,12 @@ pub struct NemoChonkKernels<'ctx> {
     pub concat_2_bf16: Function<'ctx>,
     pub bf16_gemv_bf16: Function<'ctx>,
     pub bf16_gemv_f32: Function<'ctx>,
+    pub bf16_gemv_gate_down: Function<'ctx>,
+    pub argmax_split_bf16: Function<'ctx>,
     pub argmax_split_f32: Function<'ctx>,
     pub argmax_merge_f32: Function<'ctx>,
     pub gdp_conv1d_silu: Function<'ctx>,
+    pub gdp_conv1d_qkv_silu: Function<'ctx>,
     pub gdp_recurrent: Function<'ctx>,
     pub gdp_o_norm_gate: Function<'ctx>,
     pub dsa_write_fp8_kv_and_idx: Function<'ctx>,
@@ -34,15 +39,27 @@ pub struct NemoChonkKernels<'ctx> {
     pub dsa_indexer_topk: Function<'ctx>,
     pub dsa_mqa_splitkv: Function<'ctx>,
     pub dsa_mqa_merge: Function<'ctx>,
+    pub dsa_mqa_tc_prefill: Function<'ctx>,
     pub sigmoid_bias_topk: Function<'ctx>,
+    pub quantize_bf16_to_w8_rowmajor: Function<'ctx>,
+    pub w8a16_gemv_bf16_m1: Function<'ctx>,
+    pub w8a16_gemv_bf16_m2: Function<'ctx>,
+    pub w8a16_gemv_bf16_m3: Function<'ctx>,
+    pub w8a16_gemv_bf16_m4: Function<'ctx>,
+    pub w8_dequant_bf16: Function<'ctx>,
+    pub gdp_wy_prep: Function<'ctx>,
+    pub gdp_wy_scan: Function<'ctx>,
 
-    // MXFP4 MoE (6)
+    // MXFP4 MoE (9)
     pub mxfp4_w1_relu2_gemv: Function<'ctx>,
     pub zero_u32: Function<'ctx>,
     pub mxfp4_w2_exp_gemv: Function<'ctx>,
     pub moe_reduce_rmsnorm_bf16: Function<'ctx>,
     pub mxfp4_w2_reduce_gemv: Function<'ctx>,
     pub mxfp4_dequant_bf16: Function<'ctx>,
+    pub moe_group_tokens: Function<'ctx>,
+    pub mxfp4_grouped_w1_relu2: Function<'ctx>,
+    pub mxfp4_grouped_w2_exp: Function<'ctx>,
 
     // Pixtral Vision (6)
     pub vit_patchify_bf16: Function<'ctx>,
@@ -88,6 +105,8 @@ impl<'ctx> NemoChonkKernels<'ctx> {
             wide_read_norm_bf16: f_ops("nemochonk_wide_read_norm_bf16")?,
             wide_read_dual_norm_bf16: f_ops("nemochonk_wide_read_dual_norm_bf16")?,
             wide_write_bf16: f_ops("nemochonk_wide_write_bf16")?,
+            wide_write_read_norm_bf16: f_ops("nemochonk_wide_write_read_norm_bf16")?,
+            wide_write_read_dual_norm_bf16: f_ops("nemochonk_wide_write_read_dual_norm_bf16")?,
             rmsnorm_bf16: f_ops("nemochonk_rmsnorm_bf16")?,
             layernorm_bf16: f_ops("nemochonk_layernorm_bf16")?,
             clamped_relu2_bf16: f_ops("nemochonk_clamped_relu2_bf16")?,
@@ -95,9 +114,12 @@ impl<'ctx> NemoChonkKernels<'ctx> {
             concat_2_bf16: f_ops("nemochonk_concat_2_bf16")?,
             bf16_gemv_bf16: f_ops("nemochonk_bf16_gemv_bf16")?,
             bf16_gemv_f32: f_ops("nemochonk_bf16_gemv_f32")?,
+            bf16_gemv_gate_down: f_ops("nemochonk_bf16_gemv_gate_down")?,
+            argmax_split_bf16: f_ops("nemochonk_argmax_split_bf16")?,
             argmax_split_f32: f_ops("nemochonk_argmax_split_f32")?,
             argmax_merge_f32: f_ops("nemochonk_argmax_merge_f32")?,
             gdp_conv1d_silu: f_ops("nemochonk_gdp_conv1d_silu")?,
+            gdp_conv1d_qkv_silu: f_ops("nemochonk_gdp_conv1d_qkv_silu")?,
             gdp_recurrent: f_ops("nemochonk_gdp_recurrent")?,
             gdp_o_norm_gate: f_ops("nemochonk_gdp_o_norm_gate")?,
             dsa_write_fp8_kv_and_idx: f_ops("nemochonk_dsa_write_fp8_kv_and_idx")?,
@@ -106,7 +128,16 @@ impl<'ctx> NemoChonkKernels<'ctx> {
             dsa_indexer_topk: f_ops("nemochonk_dsa_indexer_topk")?,
             dsa_mqa_splitkv: f_ops("nemochonk_dsa_mqa_splitkv")?,
             dsa_mqa_merge: f_ops("nemochonk_dsa_mqa_merge")?,
+            dsa_mqa_tc_prefill: f_ops("nemochonk_dsa_mqa_tc_prefill")?,
             sigmoid_bias_topk: f_ops("nemochonk_sigmoid_bias_topk")?,
+            quantize_bf16_to_w8_rowmajor: f_ops("nemochonk_quantize_bf16_to_w8_rowmajor")?,
+            w8a16_gemv_bf16_m1: f_ops("nemochonk_w8a16_gemv_bf16_m1")?,
+            w8a16_gemv_bf16_m2: f_ops("nemochonk_w8a16_gemv_bf16_m2")?,
+            w8a16_gemv_bf16_m3: f_ops("nemochonk_w8a16_gemv_bf16_m3")?,
+            w8a16_gemv_bf16_m4: f_ops("nemochonk_w8a16_gemv_bf16_m4")?,
+            w8_dequant_bf16: f_ops("nemochonk_w8_dequant_bf16")?,
+            gdp_wy_prep: f_ops("nemochonk_gdp_wy_prep")?,
+            gdp_wy_scan: f_ops("nemochonk_gdp_wy_scan")?,
 
             mxfp4_w1_relu2_gemv: f_mx("nemochonk_mxfp4_w1_relu2_gemv")?,
             zero_u32: f_mx("nemochonk_zero_u32")?,
@@ -114,6 +145,9 @@ impl<'ctx> NemoChonkKernels<'ctx> {
             moe_reduce_rmsnorm_bf16: f_mx("nemochonk_moe_reduce_rmsnorm_bf16")?,
             mxfp4_w2_reduce_gemv: f_mx("nemochonk_mxfp4_w2_reduce_gemv")?,
             mxfp4_dequant_bf16: f_mx("nemochonk_mxfp4_dequant_bf16")?,
+            moe_group_tokens: f_mx("nemochonk_moe_group_tokens")?,
+            mxfp4_grouped_w1_relu2: f_mx("nemochonk_mxfp4_grouped_w1_relu2")?,
+            mxfp4_grouped_w2_exp: f_mx("nemochonk_mxfp4_grouped_w2_exp")?,
 
             vit_patchify_bf16: f_vis("nemochonk_vit_patchify_bf16")?,
             vit_rope_interleaved_bf16: f_vis("nemochonk_vit_rope_interleaved_bf16")?,
