@@ -35,6 +35,12 @@ __device__ __forceinline__ float ue8m0_to_f32(uint8_t u) {
   return (u == 0) ? 0.0f : __uint_as_float(static_cast<uint32_t>(u) << 23);
 }
 
+__device__ __forceinline__ float fast_tanhf(float x) {
+  float r;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
 __device__ __forceinline__ float warp_reduce_sum(float v) {
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
@@ -289,12 +295,16 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_mxfp4_w1_relu2_gemv(
     acc += __shfl_xor_sync(0xffffffffu, acc, 1);
 
     if (lane8 == 0) {
-      const float inv_s = 1.0f / clamp_scale;
-      const float c = bf16_to_f32(f32_to_bf16(clamp_scale * tanhf(acc * inv_s)));
-      const float r = fmaxf(0.0f, c);
-      const uint16_t out_bits = f32_to_bf16(r * r);
-      act_out[static_cast<size_t>(pair) * hidden_inter + row] = out_bits;
-      nz = ((out_bits & 0x7FFFu) != 0);
+      if (acc <= 0.0f) {
+        act_out[static_cast<size_t>(pair) * hidden_inter + row] = 0u;
+      } else {
+        const float inv_s = 1.0f / clamp_scale;
+        const float c = bf16_to_f32(f32_to_bf16(clamp_scale * fast_tanhf(acc * inv_s)));
+        const float r = fmaxf(0.0f, c);
+        const uint16_t out_bits = f32_to_bf16(r * r);
+        act_out[static_cast<size_t>(pair) * hidden_inter + row] = out_bits;
+        nz = ((out_bits & 0x7FFFu) != 0);
+      }
     }
   }
   if (__syncthreads_or(nz) && tid == 0) {
@@ -343,13 +353,86 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_mxfp4_w2_exp_gemv(
     return;
   }
 
-  // 128 blocks x 17 half2 pre-permuted [(a0,a4)...] * 64.0f (8.7 KiB SMEM, 0 overflow since act<=256 -> <=16384!)
+  // Compact active (non-zero) block indices via warp-ballot so ReLU^2 sparsity gives
+  // 100% warp-uniform speedup (zero warp divergence + skips BF16->FP16 conversion on zero blocks!).
   __shared__ __half2 sh_a[128 * 17];
-  __shared__ uint32_t sh_mask[4];
+  __shared__ uint8_t sh_blks[128];
+  __shared__ int sh_w_cnt[4];
+  __shared__ int sh_n_nz;
 
+  const int num_blocks = hidden_inter >> 5; // <= 128
+  if (num_blocks <= 128) {
+    uint32_t m = 0u, b = 0u;
+    if (tid < 128) {
+      if (tid < num_blocks) {
+        m = (nz_mask_in != nullptr)
+            ? ((nz_mask_in[static_cast<size_t>(pair) * 4 + (tid >> 5)] >> (tid & 31)) & 1u)
+            : 1u;
+      }
+      b = __ballot_sync(0xffffffffu, m);
+      if (lane == 0) sh_w_cnt[warp_id] = __popc(b);
+    }
+    __syncthreads();
+    if (tid < 128) {
+      int off = 0;
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        if (w < warp_id) off += sh_w_cnt[w];
+      }
+      if (m) {
+        sh_blks[off + __popc(b & ((1u << lane) - 1u))] = static_cast<uint8_t>(tid);
+      }
+      if (tid == 0) {
+        sh_n_nz = sh_w_cnt[0] + sh_w_cnt[1] + sh_w_cnt[2] + sh_w_cnt[3];
+      }
+    }
+    __syncthreads();
+
+    const int n_nz = sh_n_nz;
+    const uint4* a_src = reinterpret_cast<const uint4*>(
+        act_in + static_cast<size_t>(pair) * hidden_inter);
+    // Load & convert ONLY the n_nz active blocks (4 groups of 8 elements per block)
+    for (int i = tid; i < n_nz * 4; i += 256) {
+      const int bi = i >> 2;
+      const int sub = i & 3;
+      const int orig_blk = sh_blks[bi];
+      uint4 v = __ldg(&a_src[orig_blk * 4 + sub]);
+      const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
+      __half2* dst = sh_a + bi * 17 + sub * 4;
+      dst[0] = __floats2half2_rn(bf16_to_f32(p[0]) * 64.0f, bf16_to_f32(p[4]) * 64.0f);
+      dst[1] = __floats2half2_rn(bf16_to_f32(p[1]) * 64.0f, bf16_to_f32(p[5]) * 64.0f);
+      dst[2] = __floats2half2_rn(bf16_to_f32(p[2]) * 64.0f, bf16_to_f32(p[6]) * 64.0f);
+      dst[3] = __floats2half2_rn(bf16_to_f32(p[3]) * 64.0f, bf16_to_f32(p[7]) * 64.0f);
+    }
+    __syncthreads();
+
+    if (row >= latent_dim) return;
+
+    const size_t w_stride_e = static_cast<size_t>(latent_dim) * (hidden_inter >> 1);
+    const size_t s_stride_e = static_cast<size_t>(latent_dim) * num_blocks;
+    const uint4* w_row = reinterpret_cast<const uint4*>(
+        w2_all + static_cast<size_t>(eid) * w_stride_e +
+        static_cast<size_t>(row) * (hidden_inter >> 1));
+    const uint8_t* s_row =
+        s2_all + static_cast<size_t>(eid) * s_stride_e +
+        static_cast<size_t>(row) * num_blocks;
+
+    float acc = 0.0f;
+    for (int bi = lane; bi < n_nz; bi += 32) {
+      const int blk = sh_blks[bi];
+      acc += dot32_mxfp4_block_lop3(__ldg(&w_row[blk]), __ldg(&s_row[blk]), sh_a + bi * 17);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+      y_exp_out[static_cast<size_t>(pair) * latent_dim + row] = f32_to_bf16(acc);
+    }
+    return;
+  }
+
+  // Fallback for hidden_inter > 4096
   const uint4* a_src = reinterpret_cast<const uint4*>(
       act_in + static_cast<size_t>(pair) * hidden_inter);
-  const int vec_cnt = hidden_inter >> 3; // 512 groups of 8
+  const int vec_cnt = hidden_inter >> 3;
   for (int g = tid; g < vec_cnt; g += 256) {
     uint4 v = a_src[g];
     const uint16_t* p = reinterpret_cast<const uint16_t*>(&v);
@@ -359,16 +442,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_mxfp4_w2_exp_gemv(
     dst[2] = __floats2half2_rn(bf16_to_f32(p[2]) * 64.0f, bf16_to_f32(p[6]) * 64.0f);
     dst[3] = __floats2half2_rn(bf16_to_f32(p[3]) * 64.0f, bf16_to_f32(p[7]) * 64.0f);
   }
-  if (tid < 4) {
-    sh_mask[tid] = (nz_mask_in != nullptr)
-        ? nz_mask_in[static_cast<size_t>(pair) * 4 + tid]
-        : 0xFFFFFFFFu;
-  }
   __syncthreads();
-
   if (row >= latent_dim) return;
-
-  const int num_blocks = hidden_inter >> 5; // 128
   const size_t w_stride_e = static_cast<size_t>(latent_dim) * (hidden_inter >> 1);
   const size_t s_stride_e = static_cast<size_t>(latent_dim) * num_blocks;
   const uint4* w_row = reinterpret_cast<const uint4*>(
@@ -377,29 +452,9 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_mxfp4_w2_exp_gemv(
   const uint8_t* s_row =
       s2_all + static_cast<size_t>(eid) * s_stride_e +
       static_cast<size_t>(row) * num_blocks;
-
   float acc = 0.0f;
-  if (num_blocks == 128) {
-    const bool m0 = (sh_mask[0] >> lane) & 1u;
-    const bool m1 = (sh_mask[1] >> lane) & 1u;
-    const bool m2 = (sh_mask[2] >> lane) & 1u;
-    const bool m3 = (sh_mask[3] >> lane) & 1u;
-    uint4 w0, w1, w2, w3;
-    uint8_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-    if (m0) { w0 = __ldg(&w_row[lane]);      s0 = __ldg(&s_row[lane]); }
-    if (m1) { w1 = __ldg(&w_row[lane + 32]); s1 = __ldg(&s_row[lane + 32]); }
-    if (m2) { w2 = __ldg(&w_row[lane + 64]); s2 = __ldg(&s_row[lane + 64]); }
-    if (m3) { w3 = __ldg(&w_row[lane + 96]); s3 = __ldg(&s_row[lane + 96]); }
-    if (m0) acc += dot32_mxfp4_block_lop3(w0, s0, sh_a + lane * 17);
-    if (m1) acc += dot32_mxfp4_block_lop3(w1, s1, sh_a + (lane + 32) * 17);
-    if (m2) acc += dot32_mxfp4_block_lop3(w2, s2, sh_a + (lane + 64) * 17);
-    if (m3) acc += dot32_mxfp4_block_lop3(w3, s3, sh_a + (lane + 96) * 17);
-  } else {
-    for (int blk = lane; blk < num_blocks; blk += 32) {
-      if ((sh_mask[blk >> 5] >> (blk & 31)) & 1u) {
-        acc += dot32_mxfp4_block_lop3(__ldg(&w_row[blk]), __ldg(&s_row[blk]), sh_a + blk * 17);
-      }
-    }
+  for (int blk = lane; blk < num_blocks; blk += 32) {
+    acc += dot32_mxfp4_block_lop3(__ldg(&w_row[blk]), __ldg(&s_row[blk]), sh_a + blk * 17);
   }
   acc = warp_reduce_sum(acc);
   if (lane == 0) {
@@ -575,7 +630,7 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_mxfp4_dequant_bf16(
 // 4. Tensor-Core Grouped 16-Token-Reuse MXFP4 MoE Prefill (mma.sync.m16n8k16!)
 // ============================================================================
 
-// Bucket-sort topk_ids [num_pairs] by expert into <=32-token tiles (1 CTA, 512 threads, ~12 us).
+// Bucket-sort topk_ids [num_pairs] by expert into <=64-token tiles (1 CTA, 512 threads).
 extern "C" __global__ __launch_bounds__(512) void nemochonk_moe_group_tokens(
     const int32_t* __restrict__ topk_ids, // [num_pairs]
     int32_t* __restrict__ sorted_pairs,   // [num_pairs]
@@ -610,7 +665,7 @@ extern "C" __global__ __launch_bounds__(512) void nemochonk_moe_group_tokens(
       sh_off[e] = p_off;
       sh_toff[e] = t_off;
       p_off += c;
-      t_off += (c + 31) >> 5;
+      t_off += (c + 63) >> 6;
     }
     *num_tiles_out = t_off;
   }
@@ -632,18 +687,19 @@ extern "C" __global__ __launch_bounds__(512) void nemochonk_moe_group_tokens(
     const int c = sh_cnt[tid];
     const int base_off = sh_off[tid];
     const int base_t = sh_toff[tid];
-    const int n_t = (c + 31) >> 5;
+    const int n_t = (c + 63) >> 6;
     for (int sub = 0; sub < n_t; ++sub) {
       tile_expert[base_t + sub] = tid;
-      tile_start[base_t + sub] = base_off + sub * 32;
-      tile_len[base_t + sub] = min(32, c - sub * 32);
+      tile_start[base_t + sub] = base_off + sub * 64;
+      tile_len[base_t + sub] = min(64, c - sub * 64);
     }
   }
 }
 
-// Tensor-Core Grouped 32-token-reuse MXFP4 w1 + clamped_relu2 + nz_mask (K_TILE=8 -> 17.4 KiB SMEM!).
+// Tensor-Core Grouped 64-token-reuse MXFP4 w1 + clamped_relu2 + nz_mask
+// (K_TILE=4 -> 17.4 KiB SMEM, 0-shuffle direct uint32_t weight loads, 4-reg MMA scratch -> ~69 regs, 0 spills!).
 // Grid: (ceil(hidden_inter/128) = 32, max_tiles, 1), blockDim: 256 (8 warps x 16 rows = 128 rows/CTA).
-extern "C" __global__ __launch_bounds__(256) void nemochonk_mxfp4_grouped_w1_relu2(
+extern "C" __global__ __launch_bounds__(256, 2) void nemochonk_mxfp4_grouped_w1_relu2(
     const uint16_t* __restrict__ z_in,       // [T, 768] BF16
     const uint8_t* __restrict__ w1_all,      // [E, 4096, 384] uint8
     const uint8_t* __restrict__ s1_all,      // [E, 4096,  24] uint8
@@ -663,18 +719,17 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_mxfp4_grouped_w1_rel
 
   const int eid = tile_expert[tile_id];
   const int t_start = tile_start[tile_id];
-  const int t_len = tile_len[tile_id]; // 1..32
-  const int n_tok_groups = (t_len + 7) >> 3; // 1..4
-  const int load_toks = n_tok_groups << 3;   // 8, 16, 24, or 32
+  const int t_len = tile_len[tile_id]; // 1..64
+  const int n_tok_groups = (t_len + 7) >> 3; // 1..8
+  const int load_toks = n_tok_groups << 3;   // 8..64
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5; // 0..7
   const int lane = tid & 31;
   const int g = lane >> 2;      // 0..7
   const int t = lane & 3;       // 0..3
-  const int g_base = g << 2;
 
-  __shared__ int32_t sh_pairs[32];
-  __shared__ uint32_t sh_z[32 * 8 * 17]; // 17.4 KiB!
+  __shared__ int32_t sh_pairs[64];
+  __shared__ uint32_t sh_z[64 * 4 * 17]; // 17.4 KiB!
   if (tid < t_len) sh_pairs[tid] = sorted_pairs[t_start + tid];
   __syncthreads();
 
@@ -684,33 +739,26 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_mxfp4_grouped_w1_rel
   const int num_blocks = latent_dim >> 5; // 24
   const size_t w_stride_e = static_cast<size_t>(hidden_inter) * (latent_dim >> 1);
   const size_t s_stride_e = static_cast<size_t>(hidden_inter) * num_blocks;
-  const uint4* w_r0 = reinterpret_cast<const uint4*>(
+  const uint32_t* w_r0 = reinterpret_cast<const uint32_t*>(
       w1_all + static_cast<size_t>(eid) * w_stride_e + static_cast<size_t>(row0) * (latent_dim >> 1));
-  const uint4* w_r1 = reinterpret_cast<const uint4*>(
+  const uint32_t* w_r1 = reinterpret_cast<const uint32_t*>(
       w1_all + static_cast<size_t>(eid) * w_stride_e + static_cast<size_t>(row1) * (latent_dim >> 1));
-  const uint32_t* s_r0_u32 = reinterpret_cast<const uint32_t*>(
-      s1_all + static_cast<size_t>(eid) * s_stride_e + static_cast<size_t>(row0) * num_blocks);
-  const uint32_t* s_r1_u32 = reinterpret_cast<const uint32_t*>(
-      s1_all + static_cast<size_t>(eid) * s_stride_e + static_cast<size_t>(row1) * num_blocks);
+  const uint8_t* s_r0 =
+      s1_all + static_cast<size_t>(eid) * s_stride_e + static_cast<size_t>(row0) * num_blocks;
+  const uint8_t* s_r1 =
+      s1_all + static_cast<size_t>(eid) * s_stride_e + static_cast<size_t>(row1) * num_blocks;
 
-  float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;
-  float acc10 = 0.0f, acc11 = 0.0f, acc12 = 0.0f, acc13 = 0.0f;
-  float acc20 = 0.0f, acc21 = 0.0f, acc22 = 0.0f, acc23 = 0.0f;
-  float acc30 = 0.0f, acc31 = 0.0f, acc32 = 0.0f, acc33 = 0.0f;
-  const uint32_t* b_tok0 = sh_z + g * (8 * 17);
-  const uint32_t* b_tok1 = sh_z + (g + 8) * (8 * 17);
-  const uint32_t* b_tok2 = sh_z + (g + 16) * (8 * 17);
-  const uint32_t* b_tok3 = sh_z + (g + 24) * (8 * 17);
+  float acc[8][4] = {{0.0f}};
 
-  for (int blk_base = 0; blk_base < num_blocks; blk_base += 8) {
-    const int n_blks = min(8, num_blocks - blk_base);
+  for (int blk_base = 0; blk_base < num_blocks; blk_base += 4) {
+    const int n_blks = min(4, num_blocks - blk_base);
     const int n_groups = n_blks * 4;
     for (int idx = tid; idx < load_toks * n_groups; idx += 256) {
       const int u = idx / n_groups;
       const int grp = idx - u * n_groups;
       const int lb = grp >> 2;
       const int word = grp & 3;
-      uint32_t* dst = sh_z + u * (8 * 17) + lb * 17;
+      uint32_t* dst = sh_z + u * (4 * 17) + lb * 17;
       if (u < t_len) {
         const int tok = sh_pairs[u] / topk;
         const uint4 v = reinterpret_cast<const uint4*>(
@@ -731,30 +779,33 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_mxfp4_grouped_w1_rel
     __syncthreads();
 
     if (row1 < hidden_inter) {
-      for (int lb = 0; lb < n_blks; lb += 4) {
-        const int blk4 = blk_base + lb;
-        const uint4 wq0 = __ldg(&w_r0[blk4 + t]);
-        const uint4 wq1 = __ldg(&w_r1[blk4 + t]);
-        const uint32_t s4_0 = __ldg(&s_r0_u32[blk4 >> 2]);
-        const uint32_t s4_1 = __ldg(&s_r1_u32[blk4 >> 2]);
+      for (int lb = 0; lb < n_blks; ++lb) {
+        const int blk = blk_base + lb;
+        const uint32_t wl0 = __ldg(&w_r0[blk * 4 + t]);
+        const uint32_t wl1 = __ldg(&w_r1[blk * 4 + t]);
+        const float sc0 = ue8m0_to_f32(__ldg(&s_r0[blk])) * 256.0f;
+        const float sc1 = ue8m0_to_f32(__ldg(&s_r1[blk])) * 256.0f;
+        const uint32_t a0 = lop3_e2m1_u32(wl0 << 9, wl0 << 12);
+        const uint32_t a1 = lop3_e2m1_u32(wl1 << 9, wl1 << 12);
+        const uint32_t a2 = lop3_e2m1_u32(wl0 << 5, wl0 << 8);
+        const uint32_t a3 = lop3_e2m1_u32(wl1 << 5, wl1 << 8);
+        const uint32_t b0 = lop3_e2m1_u32(wl0 << 1, wl0 << 4);
+        const uint32_t b1 = lop3_e2m1_u32(wl1 << 1, wl1 << 4);
+        const uint32_t b2 = lop3_e2m1_u32(wl0 >> 3, wl0);
+        const uint32_t b3 = lop3_e2m1_u32(wl1 >> 3, wl1);
+        const int b_off = lb * 17;
 #pragma unroll
-        for (int sub = 0; sub < 4; ++sub) {
-          uint32_t r0x = __shfl_sync(0xffffffffu, wq0.x, g_base + sub);
-          uint32_t r0y = __shfl_sync(0xffffffffu, wq0.y, g_base + sub);
-          uint32_t r0z = __shfl_sync(0xffffffffu, wq0.z, g_base + sub);
-          uint32_t r0w = __shfl_sync(0xffffffffu, wq0.w, g_base + sub);
-          uint32_t r1x = __shfl_sync(0xffffffffu, wq1.x, g_base + sub);
-          uint32_t r1y = __shfl_sync(0xffffffffu, wq1.y, g_base + sub);
-          uint32_t r1z = __shfl_sync(0xffffffffu, wq1.z, g_base + sub);
-          uint32_t r1w = __shfl_sync(0xffffffffu, wq1.w, g_base + sub);
-          uint32_t wl0 = (t == 0) ? r0x : ((t == 1) ? r0y : ((t == 2) ? r0z : r0w));
-          uint32_t wl1 = (t == 0) ? r1x : ((t == 1) ? r1y : ((t == 2) ? r1z : r1w));
-          float sc0 = ue8m0_to_f32((s4_0 >> (sub * 8)) & 0xFFu) * 256.0f;
-          float sc1 = ue8m0_to_f32((s4_1 >> (sub * 8)) & 0xFFu) * 256.0f;
-          mma_mxfp4_block_m16n32(wl0, wl1, sc0, sc1, b_tok0, b_tok1, b_tok2, b_tok3,
-                                 (lb + sub) * 17, t, n_tok_groups,
-                                 acc00, acc01, acc02, acc03, acc10, acc11, acc12, acc13,
-                                 acc20, acc21, acc22, acc23, acc30, acc31, acc32, acc33);
+        for (int tg = 0; tg < 8; ++tg) {
+          if (tg < n_tok_groups) {
+            const uint32_t* bt = sh_z + (tg * 8 + g) * (4 * 17) + b_off;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, bt[t], bt[4 + t], 0.0f, 0.0f, 0.0f, 0.0f);
+            mma_m16n8k16_f16(d0, d1, d2, d3, b0, b1, b2, b3, bt[8 + t], bt[12 + t], d0, d1, d2, d3);
+            acc[tg][0] = fmaf(d0, sc0, acc[tg][0]);
+            acc[tg][1] = fmaf(d1, sc0, acc[tg][1]);
+            acc[tg][2] = fmaf(d2, sc1, acc[tg][2]);
+            acc[tg][3] = fmaf(d3, sc1, acc[tg][3]);
+          }
         }
       }
     }
@@ -764,44 +815,46 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_mxfp4_grouped_w1_rel
   if (row1 < hidden_inter) {
     const float inv_s = 1.0f / clamp_scale;
     auto act_fn = [&](float x) -> uint16_t {
-      float c = bf16_to_f32(f32_to_bf16(clamp_scale * tanhf(x * inv_s)));
+      if (x <= 0.0f) return 0u;
+      float c = bf16_to_f32(f32_to_bf16(clamp_scale * fast_tanhf(x * inv_s)));
       float r = fmaxf(0.0f, c);
       return f32_to_bf16(r * r);
     };
     const int out_blk = row_base >> 5;
-    auto emit_pair = [&](int u0, int u1, float c0, float c1, float c2, float c3) {
-      uint32_t nz0 = 0u, nz1 = 0u;
-      if (u0 < t_len) {
-        uint16_t b0 = act_fn(c0), b2 = act_fn(c2);
-        act_out[static_cast<size_t>(sh_pairs[u0]) * hidden_inter + row0] = b0;
-        act_out[static_cast<size_t>(sh_pairs[u0]) * hidden_inter + row1] = b2;
-        nz0 = ((b0 | b2) & 0x7FFFu) != 0;
+#pragma unroll
+    for (int tg = 0; tg < 8; ++tg) {
+      if (tg < n_tok_groups) {
+        const int u0 = tg * 8 + t * 2;
+        const int u1 = u0 + 1;
+        uint32_t nz0 = 0u, nz1 = 0u;
+        if (u0 < t_len) {
+          uint16_t b0 = act_fn(acc[tg][0]), b2 = act_fn(acc[tg][2]);
+          act_out[static_cast<size_t>(sh_pairs[u0]) * hidden_inter + row0] = b0;
+          act_out[static_cast<size_t>(sh_pairs[u0]) * hidden_inter + row1] = b2;
+          nz0 = ((b0 | b2) & 0x7FFFu) != 0;
+        }
+        if (u1 < t_len) {
+          uint16_t b1 = act_fn(acc[tg][1]), b3 = act_fn(acc[tg][3]);
+          act_out[static_cast<size_t>(sh_pairs[u1]) * hidden_inter + row0] = b1;
+          act_out[static_cast<size_t>(sh_pairs[u1]) * hidden_inter + row1] = b3;
+          nz1 = ((b1 | b3) & 0x7FFFu) != 0;
+        }
+        if (__any_sync(0xffffffffu, nz0) && g == 0 && u0 < t_len) {
+          atomicOr(&nz_mask_out[static_cast<size_t>(sh_pairs[u0]) * 4 + (out_blk >> 5)],
+                   1u << (out_blk & 31));
+        }
+        if (__any_sync(0xffffffffu, nz1) && g == 0 && u1 < t_len) {
+          atomicOr(&nz_mask_out[static_cast<size_t>(sh_pairs[u1]) * 4 + (out_blk >> 5)],
+                   1u << (out_blk & 31));
+        }
       }
-      if (u1 < t_len) {
-        uint16_t b1 = act_fn(c1), b3 = act_fn(c3);
-        act_out[static_cast<size_t>(sh_pairs[u1]) * hidden_inter + row0] = b1;
-        act_out[static_cast<size_t>(sh_pairs[u1]) * hidden_inter + row1] = b3;
-        nz1 = ((b1 | b3) & 0x7FFFu) != 0;
-      }
-      if (__any_sync(0xffffffffu, nz0) && g == 0 && u0 < t_len) {
-        atomicOr(&nz_mask_out[static_cast<size_t>(sh_pairs[u0]) * 4 + (out_blk >> 5)],
-                 1u << (out_blk & 31));
-      }
-      if (__any_sync(0xffffffffu, nz1) && g == 0 && u1 < t_len) {
-        atomicOr(&nz_mask_out[static_cast<size_t>(sh_pairs[u1]) * 4 + (out_blk >> 5)],
-                 1u << (out_blk & 31));
-      }
-    };
-    emit_pair(t * 2, t * 2 + 1, acc00, acc01, acc02, acc03);
-    if (n_tok_groups > 1) emit_pair(8 + t * 2, 8 + t * 2 + 1, acc10, acc11, acc12, acc13);
-    if (n_tok_groups > 2) emit_pair(16 + t * 2, 16 + t * 2 + 1, acc20, acc21, acc22, acc23);
-    if (n_tok_groups > 3) emit_pair(24 + t * 2, 24 + t * 2 + 1, acc30, acc31, acc32, acc33);
+    }
   }
 }
 
-// Tensor-Core Grouped 32-token-reuse MXFP4 w2_exp (K_TILE=8 blocks -> 17.4 KiB SMEM!).
+// Tensor-Core Grouped 64-token-reuse MXFP4 w2_exp (K_TILE=4 -> 17.4 KiB SMEM, 0-shuffle, low-reg!).
 // Grid: (ceil(latent_dim/64) = 12, max_tiles, 1), blockDim: 128 (4 warps x 16 rows = 64 rows/CTA).
-extern "C" __global__ __launch_bounds__(128) void nemochonk_mxfp4_grouped_w2_exp(
+extern "C" __global__ __launch_bounds__(128, 3) void nemochonk_mxfp4_grouped_w2_exp(
     const uint16_t* __restrict__ act_in,      // [T * topk, 4096] BF16
     const uint32_t* __restrict__ nz_mask_in,  // [T * topk, 4] uint32 (nullable)
     const uint8_t* __restrict__ w2_all,       // [E, 768, 2048] uint8
@@ -819,7 +872,7 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_mxfp4_grouped_w2_exp
 
   const int eid = tile_expert[tile_id];
   const int t_start = tile_start[tile_id];
-  const int t_len = tile_len[tile_id]; // 1..32
+  const int t_len = tile_len[tile_id]; // 1..64
   const int n_tok_groups = (t_len + 7) >> 3;
   const int load_toks = n_tok_groups << 3;
   const int tid = threadIdx.x;
@@ -827,11 +880,10 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_mxfp4_grouped_w2_exp
   const int lane = tid & 31;
   const int g = lane >> 2;
   const int t = lane & 3;
-  const int g_base = g << 2;
 
-  __shared__ int32_t sh_pairs[32];
+  __shared__ int32_t sh_pairs[64];
   __shared__ uint32_t sh_union_mask[4];
-  __shared__ uint32_t sh_a[32 * 8 * 17]; // 17.4 KiB static SMEM!
+  __shared__ uint32_t sh_a[64 * 4 * 17]; // 17.4 KiB static SMEM!
 
   if (tid < t_len) sh_pairs[tid] = sorted_pairs[t_start + tid];
   __syncthreads();
@@ -853,36 +905,29 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_mxfp4_grouped_w2_exp
   const int num_blocks = hidden_inter >> 5; // 128
   const size_t w_stride_e = static_cast<size_t>(latent_dim) * (hidden_inter >> 1);
   const size_t s_stride_e = static_cast<size_t>(latent_dim) * num_blocks;
-  const uint4* w_r0 = reinterpret_cast<const uint4*>(
+  const uint32_t* w_r0 = reinterpret_cast<const uint32_t*>(
       w2_all + static_cast<size_t>(eid) * w_stride_e + static_cast<size_t>(row0) * (hidden_inter >> 1));
-  const uint4* w_r1 = reinterpret_cast<const uint4*>(
+  const uint32_t* w_r1 = reinterpret_cast<const uint32_t*>(
       w2_all + static_cast<size_t>(eid) * w_stride_e + static_cast<size_t>(row1) * (hidden_inter >> 1));
-  const uint32_t* s_r0_u32 = reinterpret_cast<const uint32_t*>(
-      s2_all + static_cast<size_t>(eid) * s_stride_e + static_cast<size_t>(row0) * num_blocks);
-  const uint32_t* s_r1_u32 = reinterpret_cast<const uint32_t*>(
-      s2_all + static_cast<size_t>(eid) * s_stride_e + static_cast<size_t>(row1) * num_blocks);
+  const uint8_t* s_r0 =
+      s2_all + static_cast<size_t>(eid) * s_stride_e + static_cast<size_t>(row0) * num_blocks;
+  const uint8_t* s_r1 =
+      s2_all + static_cast<size_t>(eid) * s_stride_e + static_cast<size_t>(row1) * num_blocks;
 
-  float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;
-  float acc10 = 0.0f, acc11 = 0.0f, acc12 = 0.0f, acc13 = 0.0f;
-  float acc20 = 0.0f, acc21 = 0.0f, acc22 = 0.0f, acc23 = 0.0f;
-  float acc30 = 0.0f, acc31 = 0.0f, acc32 = 0.0f, acc33 = 0.0f;
-  const uint32_t* b_tok0 = sh_a + g * (8 * 17);
-  const uint32_t* b_tok1 = sh_a + (g + 8) * (8 * 17);
-  const uint32_t* b_tok2 = sh_a + (g + 16) * (8 * 17);
-  const uint32_t* b_tok3 = sh_a + (g + 24) * (8 * 17);
+  float acc[8][4] = {{0.0f}};
 
-  for (int blk_base = 0; blk_base < num_blocks; blk_base += 8) {
-    const uint32_t m8 = (sh_union_mask[blk_base >> 5] >> (blk_base & 31)) & 0xFFu;
-    if (m8 == 0u) continue;
+  for (int blk_base = 0; blk_base < num_blocks; blk_base += 4) {
+    const uint32_t m4 = (sh_union_mask[blk_base >> 5] >> (blk_base & 31)) & 0xFu;
+    if (m4 == 0u) continue;
 
-    const int n_blks = min(8, num_blocks - blk_base);
+    const int n_blks = min(4, num_blocks - blk_base);
     const int n_groups = n_blks * 4;
     for (int idx = tid; idx < load_toks * n_groups; idx += 128) {
       const int u = idx / n_groups;
       const int grp = idx - u * n_groups;
       const int lb = grp >> 2;
       const int word = grp & 3;
-      uint32_t* dst = sh_a + u * (8 * 17) + lb * 17;
+      uint32_t* dst = sh_a + u * (4 * 17) + lb * 17;
       if (u < t_len) {
         const uint4 v = reinterpret_cast<const uint4*>(
             act_in + static_cast<size_t>(sh_pairs[u]) * hidden_inter)[blk_base * 4 + grp];
@@ -902,33 +947,34 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_mxfp4_grouped_w2_exp
     __syncthreads();
 
     if (row1 < latent_dim) {
-      for (int lb = 0; lb < n_blks; lb += 4) {
-        const uint32_t m4 = (m8 >> lb) & 0xFu;
-        if (m4 == 0u) continue;
-        const int blk4 = blk_base + lb;
-        const uint4 wq0 = __ldg(&w_r0[blk4 + t]);
-        const uint4 wq1 = __ldg(&w_r1[blk4 + t]);
-        const uint32_t s4_0 = __ldg(&s_r0_u32[blk4 >> 2]);
-        const uint32_t s4_1 = __ldg(&s_r1_u32[blk4 >> 2]);
+      for (int lb = 0; lb < n_blks; ++lb) {
+        if (((m4 >> lb) & 1u) == 0u) continue;
+        const int blk = blk_base + lb;
+        const uint32_t wl0 = __ldg(&w_r0[blk * 4 + t]);
+        const uint32_t wl1 = __ldg(&w_r1[blk * 4 + t]);
+        const float sc0 = ue8m0_to_f32(__ldg(&s_r0[blk])) * 256.0f;
+        const float sc1 = ue8m0_to_f32(__ldg(&s_r1[blk])) * 256.0f;
+        const uint32_t a0 = lop3_e2m1_u32(wl0 << 9, wl0 << 12);
+        const uint32_t a1 = lop3_e2m1_u32(wl1 << 9, wl1 << 12);
+        const uint32_t a2 = lop3_e2m1_u32(wl0 << 5, wl0 << 8);
+        const uint32_t a3 = lop3_e2m1_u32(wl1 << 5, wl1 << 8);
+        const uint32_t b0 = lop3_e2m1_u32(wl0 << 1, wl0 << 4);
+        const uint32_t b1 = lop3_e2m1_u32(wl1 << 1, wl1 << 4);
+        const uint32_t b2 = lop3_e2m1_u32(wl0 >> 3, wl0);
+        const uint32_t b3 = lop3_e2m1_u32(wl1 >> 3, wl1);
+        const int b_off = lb * 17;
 #pragma unroll
-        for (int sub = 0; sub < 4; ++sub) {
-          if (((m4 >> sub) & 1u) == 0u) continue;
-          uint32_t r0x = __shfl_sync(0xffffffffu, wq0.x, g_base + sub);
-          uint32_t r0y = __shfl_sync(0xffffffffu, wq0.y, g_base + sub);
-          uint32_t r0z = __shfl_sync(0xffffffffu, wq0.z, g_base + sub);
-          uint32_t r0w = __shfl_sync(0xffffffffu, wq0.w, g_base + sub);
-          uint32_t r1x = __shfl_sync(0xffffffffu, wq1.x, g_base + sub);
-          uint32_t r1y = __shfl_sync(0xffffffffu, wq1.y, g_base + sub);
-          uint32_t r1z = __shfl_sync(0xffffffffu, wq1.z, g_base + sub);
-          uint32_t r1w = __shfl_sync(0xffffffffu, wq1.w, g_base + sub);
-          uint32_t wl0 = (t == 0) ? r0x : ((t == 1) ? r0y : ((t == 2) ? r0z : r0w));
-          uint32_t wl1 = (t == 0) ? r1x : ((t == 1) ? r1y : ((t == 2) ? r1z : r1w));
-          float sc0 = ue8m0_to_f32((s4_0 >> (sub * 8)) & 0xFFu) * 256.0f;
-          float sc1 = ue8m0_to_f32((s4_1 >> (sub * 8)) & 0xFFu) * 256.0f;
-          mma_mxfp4_block_m16n32(wl0, wl1, sc0, sc1, b_tok0, b_tok1, b_tok2, b_tok3,
-                                 (lb + sub) * 17, t, n_tok_groups,
-                                 acc00, acc01, acc02, acc03, acc10, acc11, acc12, acc13,
-                                 acc20, acc21, acc22, acc23, acc30, acc31, acc32, acc33);
+        for (int tg = 0; tg < 8; ++tg) {
+          if (tg < n_tok_groups) {
+            const uint32_t* bt = sh_a + (tg * 8 + g) * (4 * 17) + b_off;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, bt[t], bt[4 + t], 0.0f, 0.0f, 0.0f, 0.0f);
+            mma_m16n8k16_f16(d0, d1, d2, d3, b0, b1, b2, b3, bt[8 + t], bt[12 + t], d0, d1, d2, d3);
+            acc[tg][0] = fmaf(d0, sc0, acc[tg][0]);
+            acc[tg][1] = fmaf(d1, sc0, acc[tg][1]);
+            acc[tg][2] = fmaf(d2, sc1, acc[tg][2]);
+            acc[tg][3] = fmaf(d3, sc1, acc[tg][3]);
+          }
         }
       }
     }
@@ -936,19 +982,20 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_mxfp4_grouped_w2_exp
   }
 
   if (row1 < latent_dim) {
-    auto emit_w2 = [&](int u0, int u1, float c0, float c1, float c2, float c3) {
-      if (u0 < t_len) {
-        y_exp_out[static_cast<size_t>(sh_pairs[u0]) * latent_dim + row0] = f32_to_bf16(c0);
-        y_exp_out[static_cast<size_t>(sh_pairs[u0]) * latent_dim + row1] = f32_to_bf16(c2);
+#pragma unroll
+    for (int tg = 0; tg < 8; ++tg) {
+      if (tg < n_tok_groups) {
+        const int u0 = tg * 8 + t * 2;
+        const int u1 = u0 + 1;
+        if (u0 < t_len) {
+          y_exp_out[static_cast<size_t>(sh_pairs[u0]) * latent_dim + row0] = f32_to_bf16(acc[tg][0]);
+          y_exp_out[static_cast<size_t>(sh_pairs[u0]) * latent_dim + row1] = f32_to_bf16(acc[tg][2]);
+        }
+        if (u1 < t_len) {
+          y_exp_out[static_cast<size_t>(sh_pairs[u1]) * latent_dim + row0] = f32_to_bf16(acc[tg][1]);
+          y_exp_out[static_cast<size_t>(sh_pairs[u1]) * latent_dim + row1] = f32_to_bf16(acc[tg][3]);
+        }
       }
-      if (u1 < t_len) {
-        y_exp_out[static_cast<size_t>(sh_pairs[u1]) * latent_dim + row0] = f32_to_bf16(c1);
-        y_exp_out[static_cast<size_t>(sh_pairs[u1]) * latent_dim + row1] = f32_to_bf16(c3);
-      }
-    };
-    emit_w2(t * 2, t * 2 + 1, acc00, acc01, acc02, acc03);
-    if (n_tok_groups > 1) emit_w2(8 + t * 2, 8 + t * 2 + 1, acc10, acc11, acc12, acc13);
-    if (n_tok_groups > 2) emit_w2(16 + t * 2, 16 + t * 2 + 1, acc20, acc21, acc22, acc23);
-    if (n_tok_groups > 3) emit_w2(24 + t * 2, 24 + t * 2 + 1, acc30, acc31, acc32, acc33);
+    }
   }
 }

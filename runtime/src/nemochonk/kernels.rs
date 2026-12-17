@@ -1,4 +1,4 @@
-//! CUDA module loader for the 53 native SM80 NemoChonk kernels
+//! CUDA module loader for the 62 native SM80 NemoChonk kernels
 //! (`nemochonk_ops.cubin`, `nemochonk_mxfp4.cubin`, `nemochonk_vision.cubin`).
 
 use std::path::Path;
@@ -49,6 +49,15 @@ pub struct NemoChonkKernels<'ctx> {
     pub w8_dequant_bf16: Function<'ctx>,
     pub gdp_wy_prep: Function<'ctx>,
     pub gdp_wy_scan: Function<'ctx>,
+    pub dsa_indexer_score_tc: Function<'ctx>,
+    pub gdp_conv1d_qkv_silu_prefill: Function<'ctx>,
+    pub gdp_conv1d_qkv_commit_state: Function<'ctx>,
+    pub gdp_step_fused_m1: Function<'ctx>,
+    pub w8a16_gemv_h2_m1: Function<'ctx>,
+    pub w8a16_gemv_h2_m1_2row: Function<'ctx>,
+    pub w8a16_qkvg_bf16_db_h2_m1: Function<'ctx>,
+    pub wide_write_read_norm_h2_m1: Function<'ctx>,
+    pub wide_write_read_dual_norm_h2_m1: Function<'ctx>,
 
     // MXFP4 MoE (9)
     pub mxfp4_w1_relu2_gemv: Function<'ctx>,
@@ -138,6 +147,15 @@ impl<'ctx> NemoChonkKernels<'ctx> {
             w8_dequant_bf16: f_ops("nemochonk_w8_dequant_bf16")?,
             gdp_wy_prep: f_ops("nemochonk_gdp_wy_prep")?,
             gdp_wy_scan: f_ops("nemochonk_gdp_wy_scan")?,
+            dsa_indexer_score_tc: f_ops("nemochonk_dsa_indexer_score_tc")?,
+            gdp_conv1d_qkv_silu_prefill: f_ops("nemochonk_gdp_conv1d_qkv_silu_prefill")?,
+            gdp_conv1d_qkv_commit_state: f_ops("nemochonk_gdp_conv1d_qkv_commit_state")?,
+            gdp_step_fused_m1: f_ops("nemochonk_gdp_step_fused_m1")?,
+            w8a16_gemv_h2_m1: f_ops("nemochonk_w8a16_gemv_h2_m1")?,
+            w8a16_gemv_h2_m1_2row: f_ops("nemochonk_w8a16_gemv_h2_m1_2row")?,
+            w8a16_qkvg_bf16_db_h2_m1: f_ops("nemochonk_w8a16_qkvg_bf16_db_h2_m1")?,
+            wide_write_read_norm_h2_m1: f_ops("nemochonk_wide_write_read_norm_h2_m1")?,
+            wide_write_read_dual_norm_h2_m1: f_ops("nemochonk_wide_write_read_dual_norm_h2_m1")?,
 
             mxfp4_w1_relu2_gemv: f_mx("nemochonk_mxfp4_w1_relu2_gemv")?,
             zero_u32: f_mx("nemochonk_zero_u32")?,

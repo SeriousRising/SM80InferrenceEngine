@@ -67,6 +67,15 @@ OPS_KERNELS: tuple[str, ...] = (
     "nemochonk_w8_dequant_bf16",
     "nemochonk_gdp_wy_prep",
     "nemochonk_gdp_wy_scan",
+    "nemochonk_dsa_indexer_score_tc",
+    "nemochonk_gdp_conv1d_qkv_silu_prefill",
+    "nemochonk_gdp_conv1d_qkv_commit_state",
+    "nemochonk_gdp_step_fused_m1",
+    "nemochonk_w8a16_gemv_h2_m1",
+    "nemochonk_w8a16_gemv_h2_m1_2row",
+    "nemochonk_w8a16_qkvg_bf16_db_h2_m1",
+    "nemochonk_wide_write_read_norm_h2_m1",
+    "nemochonk_wide_write_read_dual_norm_h2_m1",
 )
 
 MXFP4_KERNELS: tuple[str, ...] = (
