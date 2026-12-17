@@ -205,7 +205,7 @@ Two things were changed after 1,185 real runs had been scored, on Cody's instruc
 
   Neither has a later fix commit, so they were not turned into defect tasks: the eval records a defect only when history proved it. Their 158 runs stay in the database at version 1 and are left out of every table.
 - **What did not change:** every other score. The rule change can only remove a violation and no other run had one, so the remaining runs and scores were relabelled version 2 without re-running. A copy of the database from before the change is `.local/kae/results.pre-v2-20261110.sqlite`.
-- **Second grader for review recall.** `.local/kae/jev_review.py` asks TypeSafe `jev-1.14.0` one yes or no question per recorded defect. It is reported beside the registered keyword score and replaces nothing.
+- **Second grader for review recall.** `.local/kae/jev_review.py` asks TypeSafe `jev-1.16.0` (since 2026-12-16; `jev-1.14.0` before) one yes or no question per recorded defect. It is reported beside the registered keyword score and replaces nothing.
 
 ## Decision thresholds (pre-registered; Cody may change them before the first real run)
 
