@@ -1,4 +1,4 @@
-//! CUDA module loader for the 62 native SM80 NemoChonk kernels
+//! CUDA module loader for the 66 native SM80 NemoChonk kernels
 //! (`nemochonk_ops.cubin`, `nemochonk_mxfp4.cubin`, `nemochonk_vision.cubin`).
 
 use std::path::Path;
@@ -58,8 +58,11 @@ pub struct NemoChonkKernels<'ctx> {
     pub w8a16_qkvg_bf16_db_h2_m1: Function<'ctx>,
     pub wide_write_read_norm_h2_m1: Function<'ctx>,
     pub wide_write_read_dual_norm_h2_m1: Function<'ctx>,
+    pub dsa_qkv_idx_fused_m1: Function<'ctx>,
+    pub dsa_write_fp8_kv_and_idx_ln: Function<'ctx>,
+    pub lm_head_w8a16_argmax_m1: Function<'ctx>,
 
-    // MXFP4 MoE (9)
+    // MXFP4 MoE (10)
     pub mxfp4_w1_relu2_gemv: Function<'ctx>,
     pub zero_u32: Function<'ctx>,
     pub mxfp4_w2_exp_gemv: Function<'ctx>,
@@ -67,6 +70,7 @@ pub struct NemoChonkKernels<'ctx> {
     pub mxfp4_w2_reduce_gemv: Function<'ctx>,
     pub mxfp4_dequant_bf16: Function<'ctx>,
     pub moe_group_tokens: Function<'ctx>,
+    pub moe_gather_z_fp16: Function<'ctx>,
     pub mxfp4_grouped_w1_relu2: Function<'ctx>,
     pub mxfp4_grouped_w2_exp: Function<'ctx>,
 
@@ -156,6 +160,9 @@ impl<'ctx> NemoChonkKernels<'ctx> {
             w8a16_qkvg_bf16_db_h2_m1: f_ops("nemochonk_w8a16_qkvg_bf16_db_h2_m1")?,
             wide_write_read_norm_h2_m1: f_ops("nemochonk_wide_write_read_norm_h2_m1")?,
             wide_write_read_dual_norm_h2_m1: f_ops("nemochonk_wide_write_read_dual_norm_h2_m1")?,
+            dsa_qkv_idx_fused_m1: f_ops("nemochonk_dsa_qkv_idx_fused_m1")?,
+            dsa_write_fp8_kv_and_idx_ln: f_ops("nemochonk_dsa_write_fp8_kv_and_idx_ln")?,
+            lm_head_w8a16_argmax_m1: f_ops("nemochonk_lm_head_w8a16_argmax_m1")?,
 
             mxfp4_w1_relu2_gemv: f_mx("nemochonk_mxfp4_w1_relu2_gemv")?,
             zero_u32: f_mx("nemochonk_zero_u32")?,
@@ -164,6 +171,7 @@ impl<'ctx> NemoChonkKernels<'ctx> {
             mxfp4_w2_reduce_gemv: f_mx("nemochonk_mxfp4_w2_reduce_gemv")?,
             mxfp4_dequant_bf16: f_mx("nemochonk_mxfp4_dequant_bf16")?,
             moe_group_tokens: f_mx("nemochonk_moe_group_tokens")?,
+            moe_gather_z_fp16: f_mx("nemochonk_moe_gather_z_fp16")?,
             mxfp4_grouped_w1_relu2: f_mx("nemochonk_mxfp4_grouped_w1_relu2")?,
             mxfp4_grouped_w2_exp: f_mx("nemochonk_mxfp4_grouped_w2_exp")?,
 

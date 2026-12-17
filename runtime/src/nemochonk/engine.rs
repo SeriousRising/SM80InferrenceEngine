@@ -302,9 +302,10 @@ struct Scratch<'ctx> {
     argmax_vals: DeviceBuffer<'ctx, f32>,
     argmax_ids: DeviceBuffer<'ctx, i32>,
     argmax_out: DeviceBuffer<'ctx, i32>,
-    // Device-side position scalars for static CUDA Graph capture
+    // Device-side position scalars & self-resetting atomic barrier for static CUDA Graph capture
     d_pos: DeviceBuffer<'ctx, i32>,
     d_mtp_pos: DeviceBuffer<'ctx, i32>,
+    barrier_cnt: DeviceBuffer<'ctx, i32>,
     // Pinned host staging buffers for zero-copy async HtoD/DtoH on M<=4 decode/MTP steps
     host_embeds_pin: RefCell<PinnedBuffer<'ctx, u16>>,
     host_pos_pin: RefCell<PinnedBuffer<'ctx, i32>>,
@@ -1006,6 +1007,11 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             argmax_out: ctx.allocate::<i32>(8).map_err(|e| e.to_string())?,
             d_pos: ctx.allocate::<i32>(1).map_err(|e| e.to_string())?,
             d_mtp_pos: ctx.allocate::<i32>(1).map_err(|e| e.to_string())?,
+            barrier_cnt: {
+                let b = ctx.allocate::<i32>(1).map_err(|e| e.to_string())?;
+                stream.memset_zero(&b).map_err(|e| e.to_string())?;
+                b
+            },
             host_embeds_pin: RefCell::new(
                 ctx.allocate_pinned::<u16>(4 * d).map_err(|e| e.to_string())?,
             ),
@@ -1398,12 +1404,11 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         }
     }
 
-    fn run_dsa(
+    fn run_dsa_attn_only(
         &self,
         h_in: &DeviceBuffer<'ctx, u16>,
         w: &DsaWeights<'ctx>,
         st: &DsaStateBufs<'ctx>,
-        y_out: &DeviceBuffer<'ctx, u16>,
         start_pos: usize,
         m: usize,
         pos_ptr: Option<&DeviceBuffer<'ctx, i32>>,
@@ -1418,89 +1423,184 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         let idx_h = self.cfg.dsa.n_heads as u32;
         let idx_kw_n = idx_kn + idx_h;
         let m32 = m as u32;
-
-        // 1. Indexer projections + norms (concurrent with w_qkv on aux_stream when available!)
-        let idx_stream = if allow_aux_overlap && m <= 4 {
-            self.stream.record_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
-            self.aux_stream.wait_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
-            &self.aux_stream
-        } else {
-            &self.stream
-        };
-        idx_stream
-            .launch(
-                &self.kernels.layernorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    h_in.as_arg(),
-                    w.idx_q_norm_w.as_arg(),
-                    w.idx_q_norm_b.as_arg(),
-                    self.scratch.dsa_idx_qn.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.dsa.norm_eps),
-                    KernelArg::from(d as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.launch_linear_ex(idx_stream, &self.scratch.dsa_idx_qn, &w.idx_wq_b, &self.scratch.dsa_idx_q, m32, idx_qn, d, 0.0)?;
-        self.launch_bf16_gemm_on(idx_stream, h_in, &w.w_idx_kw, &self.scratch.dsa_idx_kw, m32, idx_kw_n, d)?;
-        idx_stream
-            .launch(
-                &self.kernels.layernorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.dsa_idx_kw.as_arg(),
-                    w.idx_k_norm_w.as_arg(),
-                    w.idx_k_norm_b.as_arg(),
-                    self.scratch.dsa_idx_k.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(idx_kn as i32),
-                    KernelArg::from(self.cfg.dsa.norm_eps),
-                    KernelArg::from(idx_kw_n as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-
-        // 2. Main MQA fused Q+K+V [4608, 3072]
-        self.launch_linear(h_in, &w.w_qkv, &self.scratch.dsa_qkv, m32, qkv_n, d)?;
-        if allow_aux_overlap && m <= 4 {
-            self.stream.join_stream(&self.aux_stream, &self.ev_join).map_err(|e| e.to_string())?;
-        }
-
-        // 3. Write KV + Indexer K caches and quantize Indexer Q + w_eff (strided from packed qkv & idx_kw!)
         let pos_arg = || match pos_ptr {
             Some(b) => b.as_arg(),
             None => KernelArg::from(0u64),
         };
-        let write_fn = if st.kv_is_fp8 {
-            &self.kernels.dsa_write_fp8_kv_and_idx
+
+        // Wave 9 M=1 3-way fused DSA projections + fused idx_k LN KV write: 6 launches -> 2 launches!
+        let use_fused_m1 = m == 1
+            && st.kv_is_fp8
+            && self.cfg.dim <= 3072
+            && matches!(&w.w_qkv, LinearWeight::RowMajorW8a16 { .. })
+            && matches!(&w.idx_wq_b, LinearWeight::RowMajorW8a16 { .. });
+
+        if use_fused_m1 {
+            if let (
+                LinearWeight::RowMajorW8a16 { weight: qkv_w, scales: qkv_s },
+                LinearWeight::RowMajorW8a16 { weight: iq_w, scales: iq_s },
+            ) = (&w.w_qkv, &w.idx_wq_b)
+            {
+                let qkv_ctas = qkv_n.div_ceil(16);
+                let ikw_ctas = idx_kw_n.div_ceil(4);
+                let iq_ctas = idx_qn.div_ceil(16);
+                self.stream
+                    .launch(
+                        &self.kernels.dsa_qkv_idx_fused_m1,
+                        LaunchConfig::new([qkv_ctas + ikw_ctas + iq_ctas, 1, 1], [128, 1, 1], 0),
+                        &[
+                            h_in.as_arg(),
+                            qkv_w.as_arg(),
+                            qkv_s.as_arg(),
+                            w.w_idx_kw.as_arg(),
+                            w.idx_q_norm_w.as_arg(),
+                            w.idx_q_norm_b.as_arg(),
+                            iq_w.as_arg(),
+                            iq_s.as_arg(),
+                            self.scratch.dsa_qkv.as_arg(),
+                            self.scratch.dsa_idx_kw.as_arg(),
+                            self.scratch.dsa_idx_q.as_arg(),
+                            KernelArg::from(qkv_n as i32),
+                            KernelArg::from(idx_kw_n as i32),
+                            KernelArg::from(idx_qn as i32),
+                            KernelArg::from(d as i32),
+                            KernelArg::from(self.cfg.dsa.norm_eps),
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.stream
+                    .launch(
+                        &self.kernels.dsa_write_fp8_kv_and_idx_ln,
+                        LaunchConfig::new([1, 1, 1], [256, 1, 1], 0),
+                        &[
+                            self.scratch.dsa_qkv.as_arg_at(qn as usize).map_err(|e| e.to_string())?,
+                            self.scratch.dsa_qkv.as_arg_at((qn + kvn) as usize).map_err(|e| e.to_string())?,
+                            self.scratch.dsa_idx_kw.as_arg(),
+                            w.idx_k_norm_w.as_arg(),
+                            w.idx_k_norm_b.as_arg(),
+                            self.scratch.dsa_idx_q.as_arg(),
+                            self.scratch.dsa_idx_kw.as_arg_at(idx_kn as usize).map_err(|e| e.to_string())?,
+                            st.kv_cache.as_arg(),
+                            st.idx_k_cache.as_arg(),
+                            self.scratch.dsa_idx_q_fp8.as_arg(),
+                            self.scratch.dsa_idx_w_eff.as_arg(),
+                            KernelArg::from(start_pos as i32),
+                            KernelArg::from(1i32),
+                            pos_arg(),
+                            KernelArg::from(qkv_n as i32),
+                            KernelArg::from(idx_qn as i32),
+                            KernelArg::from(idx_kw_n as i32),
+                            KernelArg::from(self.cfg.dsa.norm_eps),
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
         } else {
-            &self.kernels.dsa_write_bf16_kv_and_idx
-        };
-        self.stream
-            .launch(
-                write_fn,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.dsa_qkv.as_arg_at(qn as usize).map_err(|e| e.to_string())?,
-                    self.scratch.dsa_qkv.as_arg_at((qn + kvn) as usize).map_err(|e| e.to_string())?,
-                    self.scratch.dsa_idx_k.as_arg(),
-                    self.scratch.dsa_idx_q.as_arg(),
-                    self.scratch.dsa_idx_kw.as_arg_at(idx_kn as usize).map_err(|e| e.to_string())?,
-                    st.kv_cache.as_arg(),
-                    st.idx_k_cache.as_arg(),
-                    self.scratch.dsa_idx_q_fp8.as_arg(),
-                    self.scratch.dsa_idx_w_eff.as_arg(),
-                    KernelArg::from(start_pos as i32),
-                    KernelArg::from(m as i32),
-                    pos_arg(),
-                    KernelArg::from(qkv_n as i32),
-                    KernelArg::from(idx_qn as i32),
-                    KernelArg::from(idx_kw_n as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+            // 1. Indexer projections + norms (concurrent with w_qkv on aux_stream when available!)
+            let idx_stream = if allow_aux_overlap && m <= 4 {
+                self.stream.record_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
+                self.aux_stream.wait_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
+                &self.aux_stream
+            } else {
+                &self.stream
+            };
+            idx_stream
+                .launch(
+                    &self.kernels.layernorm_bf16,
+                    LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
+                    &[
+                        h_in.as_arg(),
+                        w.idx_q_norm_w.as_arg(),
+                        w.idx_q_norm_b.as_arg(),
+                        self.scratch.dsa_idx_qn.as_arg(),
+                        KernelArg::from(m as i32),
+                        KernelArg::from(d as i32),
+                        KernelArg::from(self.cfg.dsa.norm_eps),
+                        KernelArg::from(d as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            self.launch_linear_ex(idx_stream, &self.scratch.dsa_idx_qn, &w.idx_wq_b, &self.scratch.dsa_idx_q, m32, idx_qn, d, 0.0)?;
+            self.launch_bf16_gemm_on(idx_stream, h_in, &w.w_idx_kw, &self.scratch.dsa_idx_kw, m32, idx_kw_n, d)?;
+            if !st.kv_is_fp8 {
+                idx_stream
+                    .launch(
+                        &self.kernels.layernorm_bf16,
+                        LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
+                        &[
+                            self.scratch.dsa_idx_kw.as_arg(),
+                            w.idx_k_norm_w.as_arg(),
+                            w.idx_k_norm_b.as_arg(),
+                            self.scratch.dsa_idx_k.as_arg(),
+                            KernelArg::from(m as i32),
+                            KernelArg::from(idx_kn as i32),
+                            KernelArg::from(self.cfg.dsa.norm_eps),
+                            KernelArg::from(idx_kw_n as i32),
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+
+            // 2. Main MQA fused Q+K+V [4608, 3072]
+            self.launch_linear(h_in, &w.w_qkv, &self.scratch.dsa_qkv, m32, qkv_n, d)?;
+            if allow_aux_overlap && m <= 4 {
+                self.stream.join_stream(&self.aux_stream, &self.ev_join).map_err(|e| e.to_string())?;
+            }
+
+            // 3. Write KV + Indexer K caches (with fused 128-dim idx_k LN for FP8 KV!)
+            if st.kv_is_fp8 {
+                self.stream
+                    .launch(
+                        &self.kernels.dsa_write_fp8_kv_and_idx_ln,
+                        LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
+                        &[
+                            self.scratch.dsa_qkv.as_arg_at(qn as usize).map_err(|e| e.to_string())?,
+                            self.scratch.dsa_qkv.as_arg_at((qn + kvn) as usize).map_err(|e| e.to_string())?,
+                            self.scratch.dsa_idx_kw.as_arg(),
+                            w.idx_k_norm_w.as_arg(),
+                            w.idx_k_norm_b.as_arg(),
+                            self.scratch.dsa_idx_q.as_arg(),
+                            self.scratch.dsa_idx_kw.as_arg_at(idx_kn as usize).map_err(|e| e.to_string())?,
+                            st.kv_cache.as_arg(),
+                            st.idx_k_cache.as_arg(),
+                            self.scratch.dsa_idx_q_fp8.as_arg(),
+                            self.scratch.dsa_idx_w_eff.as_arg(),
+                            KernelArg::from(start_pos as i32),
+                            KernelArg::from(m as i32),
+                            pos_arg(),
+                            KernelArg::from(qkv_n as i32),
+                            KernelArg::from(idx_qn as i32),
+                            KernelArg::from(idx_kw_n as i32),
+                            KernelArg::from(self.cfg.dsa.norm_eps),
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+            } else {
+                self.stream
+                    .launch(
+                        &self.kernels.dsa_write_bf16_kv_and_idx,
+                        LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
+                        &[
+                            self.scratch.dsa_qkv.as_arg_at(qn as usize).map_err(|e| e.to_string())?,
+                            self.scratch.dsa_qkv.as_arg_at((qn + kvn) as usize).map_err(|e| e.to_string())?,
+                            self.scratch.dsa_idx_k.as_arg(),
+                            self.scratch.dsa_idx_q.as_arg(),
+                            self.scratch.dsa_idx_kw.as_arg_at(idx_kn as usize).map_err(|e| e.to_string())?,
+                            st.kv_cache.as_arg(),
+                            st.idx_k_cache.as_arg(),
+                            self.scratch.dsa_idx_q_fp8.as_arg(),
+                            self.scratch.dsa_idx_w_eff.as_arg(),
+                            KernelArg::from(start_pos as i32),
+                            KernelArg::from(m as i32),
+                            pos_arg(),
+                            KernelArg::from(qkv_n as i32),
+                            KernelArg::from(idx_qn as i32),
+                            KernelArg::from(idx_kw_n as i32),
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
 
         // 4. Indexer score + topk selection (fixed-grid graph-capturable when pos_ptr is Some)
         let topk = self.cfg.dsa.topk;
@@ -1638,7 +1738,24 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 )
                 .map_err(|e| e.to_string())?;
         }
-        self.launch_linear(&self.scratch.dsa_attn_out, &w.wo, y_out, m32, d, qn)
+        Ok(())
+    }
+
+    fn run_dsa(
+        &self,
+        h_in: &DeviceBuffer<'ctx, u16>,
+        w: &DsaWeights<'ctx>,
+        st: &DsaStateBufs<'ctx>,
+        y_out: &DeviceBuffer<'ctx, u16>,
+        start_pos: usize,
+        m: usize,
+        pos_ptr: Option<&DeviceBuffer<'ctx, i32>>,
+        allow_aux_overlap: bool,
+    ) -> Result<(), String> {
+        let d = self.cfg.dim as u32;
+        let qn = (self.cfg.n_heads * self.cfg.head_dim) as u32;
+        self.run_dsa_attn_only(h_in, w, st, start_pos, m, pos_ptr, allow_aux_overlap)?;
+        self.launch_linear(&self.scratch.dsa_attn_out, &w.wo, y_out, m as u32, d, qn)
     }
 
     fn run_moe_routed_on(
@@ -1708,7 +1825,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             .map_err(|e| e.to_string())?;
 
         // 3. MXFP4 w1+clamped_relu2 -> MXFP4 w2+reduce_rmsnorm -> up_proj
-        if m >= 16 {
+        if m >= 16 && (lat % 128 == 0) && (inter % 128 == 0) {
             let num_pairs = (m32 * topk) as usize;
             let max_tiles = num_pairs.min(n_exp as usize + num_pairs / 64 + 1) as u32;
             stream
@@ -1727,22 +1844,37 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     ],
                 )
                 .map_err(|e| e.to_string())?;
+            // Coalesced Z gather into moe_y_exp (reused as z_sorted_fp16, 0 B extra VRAM!) + zero tile_nz_mask!
+            stream
+                .launch(
+                    &self.kernels.moe_gather_z_fp16,
+                    LaunchConfig::new([num_pairs as u32, 1, 1], [96, 1, 1], 0),
+                    &[
+                        self.scratch.moe_z.as_arg(),
+                        self.scratch.moe_sorted_pairs.as_arg(),
+                        self.scratch.moe_y_exp.as_arg(),
+                        self.scratch.moe_nz_mask.as_arg(),
+                        KernelArg::from(num_pairs as i32),
+                        KernelArg::from(max_tiles as i32),
+                        KernelArg::from(topk as i32),
+                        KernelArg::from(lat as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
             stream
                 .launch(
                     &self.kernels.mxfp4_grouped_w1_relu2,
-                    LaunchConfig::new([inter.div_ceil(128), max_tiles, 1], [256, 1, 1], 0),
+                    LaunchConfig::new([inter.div_ceil(256), max_tiles, 1], [256, 1, 1], 0),
                     &[
-                        self.scratch.moe_z.as_arg(),
+                        self.scratch.moe_y_exp.as_arg(),
                         w.exp_w1.as_arg(),
                         w.exp_s1.as_arg(),
-                        self.scratch.moe_sorted_pairs.as_arg(),
                         self.scratch.moe_tile_expert.as_arg(),
                         self.scratch.moe_tile_start.as_arg(),
                         self.scratch.moe_tile_len.as_arg(),
                         self.scratch.moe_num_tiles.as_arg(),
                         self.scratch.moe_act.as_arg(),
                         self.scratch.moe_nz_mask.as_arg(),
-                        KernelArg::from(topk as i32),
                         KernelArg::from(inter as i32),
                         KernelArg::from(lat as i32),
                         KernelArg::from(self.cfg.squared_relu_tanh_clamp_scale),
@@ -1752,7 +1884,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             stream
                 .launch(
                     &self.kernels.mxfp4_grouped_w2_exp,
-                    LaunchConfig::new([lat.div_ceil(64), max_tiles, 1], [128, 1, 1], 0),
+                    LaunchConfig::new([lat.div_ceil(256), max_tiles, 1], [256, 1, 1], 0),
                     &[
                         self.scratch.moe_act.as_arg(),
                         self.scratch.moe_nz_mask.as_arg(),
@@ -2038,8 +2170,8 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 }
             }
 
-            // 1. Mixer (GDP or DSA)
-            match &blk.mixer {
+            // 1. Mixer (GDP or DSA) — defer wo so M=1 fuses wo + wide_write_read(_dual)_norm!
+            let (wo_in, wo_w, wo_k): (&DeviceBuffer<'ctx, u16>, &LinearWeight<'ctx>, u32) = match &blk.mixer {
                 MixerWeights::Gdp(gw) => {
                     let st = &self.gdp_states[blk.gdp_state_idx.unwrap()];
                     let can_fuse_m1 = m == 1
@@ -2099,7 +2231,6 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                                 ],
                             )
                             .map_err(|e| e.to_string())?;
-                        self.launch_linear(&self.scratch.gdp_o, &gw.wo, &self.scratch.y_mixer, 1, d32, gdp_o as u32)?;
                     } else {
                         // Fused w_qkvg [18432, 3072] + fused w_db [96, 3072] (concurrent on aux_stream if free!)
                         let overlap_db = !overlap_moe && m <= 4;
@@ -2305,17 +2436,19 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                                 ],
                             )
                             .map_err(|e| e.to_string())?;
-                        self.launch_linear(&self.scratch.gdp_o, &gw.wo, &self.scratch.y_mixer, m32, d32, gdp_o as u32)?;
                     }
+                    (&self.scratch.gdp_o, &gw.wo, gdp_o as u32)
                 }
                 MixerWeights::Dsa(dw) => {
                     let st = &self.dsa_states[blk.dsa_state_idx.unwrap()];
                     let p = if use_pos_ptr { Some(&self.scratch.d_pos) } else { None };
-                    self.run_dsa(&self.scratch.x_mixer, dw, st, &self.scratch.y_mixer, start_pos, m, p, !overlap_moe)?;
+                    self.run_dsa_attn_only(&self.scratch.x_mixer, dw, st, start_pos, m, p, !overlap_moe)?;
+                    (&self.scratch.dsa_attn_out, &dw.wo, (self.cfg.n_heads * self.cfg.head_dim) as u32)
                 }
-            }
+            };
 
-            // 2. Fused mixer wide_write + FFN (or next-block / final readout) wide_read_norm
+            // 2. Mixer wo + fused wide_write + FFN (or next-block / final readout) wide_read_norm
+            self.launch_linear(wo_in, wo_w, &self.scratch.y_mixer, m32, d32, wo_k)?;
             match &blk.ffn {
                 FfnWeights::None => {
                     self.fuse_wide_write_and_read_next(&self.scratch.y_mixer, None, &blk.attn_conn, next_blk, m)?;
@@ -2465,6 +2598,27 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         )
                         .map_err(|e| e.to_string())?;
                 }
+            }
+            LinearWeight::RowMajorW8a16 { weight, scales } if m_logits == 1 && with_argmax && v >= 592 * 16 => {
+                // Wave 9 fused grid-strided lm_head + register argmax + last-CTA-wins merge (0 logit HBM writes!)
+                self.stream
+                    .launch(
+                        &self.kernels.lm_head_w8a16_argmax_m1,
+                        LaunchConfig::new([592, 1, 1], [128, 1, 1], 0),
+                        &[
+                            h_in.as_arg(),
+                            weight.as_arg(),
+                            scales.as_arg(),
+                            self.scratch.argmax_vals.as_arg(),
+                            self.scratch.argmax_ids.as_arg(),
+                            self.scratch.argmax_out.as_arg(),
+                            self.scratch.barrier_cnt.as_arg(),
+                            KernelArg::from(v as i32),
+                            KernelArg::from(d as i32),
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
             }
             LinearWeight::RowMajorW8a16 { .. }
             | LinearWeight::MarlinW8a16 { .. }

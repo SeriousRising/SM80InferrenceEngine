@@ -76,6 +76,9 @@ OPS_KERNELS: tuple[str, ...] = (
     "nemochonk_w8a16_qkvg_bf16_db_h2_m1",
     "nemochonk_wide_write_read_norm_h2_m1",
     "nemochonk_wide_write_read_dual_norm_h2_m1",
+    "nemochonk_dsa_qkv_idx_fused_m1",
+    "nemochonk_dsa_write_fp8_kv_and_idx_ln",
+    "nemochonk_lm_head_w8a16_argmax_m1",
 )
 
 MXFP4_KERNELS: tuple[str, ...] = (
@@ -86,6 +89,7 @@ MXFP4_KERNELS: tuple[str, ...] = (
     "nemochonk_mxfp4_w2_reduce_gemv",
     "nemochonk_mxfp4_dequant_bf16",
     "nemochonk_moe_group_tokens",
+    "nemochonk_moe_gather_z_fp16",
     "nemochonk_mxfp4_grouped_w1_relu2",
     "nemochonk_mxfp4_grouped_w2_exp",
 )
