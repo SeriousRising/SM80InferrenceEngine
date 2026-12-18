@@ -1,4 +1,4 @@
-//! CUDA module loader for the 66 native SM80 NemoChonk kernels
+//! CUDA module loader for the 76 native SM80 NemoChonk kernels
 //! (`nemochonk_ops.cubin`, `nemochonk_mxfp4.cubin`, `nemochonk_vision.cubin`).
 
 use std::path::Path;
@@ -10,7 +10,7 @@ pub struct NemoChonkKernels<'ctx> {
     _mxfp4_mod: Module<'ctx>,
     _vis_mod: Module<'ctx>,
 
-    // Core ops (38)
+    // Core ops (60)
     pub init_wide_residual_bf16: Function<'ctx>,
     pub scatter_vision_bf16: Function<'ctx>,
     pub wide_read_norm_bf16: Function<'ctx>,
@@ -61,6 +61,16 @@ pub struct NemoChonkKernels<'ctx> {
     pub dsa_qkv_idx_fused_m1: Function<'ctx>,
     pub dsa_write_fp8_kv_and_idx_ln: Function<'ctx>,
     pub lm_head_w8a16_argmax_m1: Function<'ctx>,
+    pub w8a16_qkvg_bf16_db_m2: Function<'ctx>,
+    pub w8a16_qkvg_bf16_db_m3: Function<'ctx>,
+    pub gdp_step_fused_multi: Function<'ctx>,
+    pub dsa_qkv_idx_fused_m2: Function<'ctx>,
+    pub dsa_qkv_idx_fused_m3: Function<'ctx>,
+    pub lm_head_w8a16_argmax_m2: Function<'ctx>,
+    pub lm_head_w8a16_argmax_m3: Function<'ctx>,
+    pub restore_gdp_snapshots_all: Function<'ctx>,
+    pub quantize_bf16_to_w4g32_rowmajor: Function<'ctx>,
+    pub lm_head_w4g32_argmax_m1: Function<'ctx>,
 
     // MXFP4 MoE (10)
     pub mxfp4_w1_relu2_gemv: Function<'ctx>,
@@ -163,6 +173,16 @@ impl<'ctx> NemoChonkKernels<'ctx> {
             dsa_qkv_idx_fused_m1: f_ops("nemochonk_dsa_qkv_idx_fused_m1")?,
             dsa_write_fp8_kv_and_idx_ln: f_ops("nemochonk_dsa_write_fp8_kv_and_idx_ln")?,
             lm_head_w8a16_argmax_m1: f_ops("nemochonk_lm_head_w8a16_argmax_m1")?,
+            w8a16_qkvg_bf16_db_m2: f_ops("nemochonk_w8a16_qkvg_bf16_db_m2")?,
+            w8a16_qkvg_bf16_db_m3: f_ops("nemochonk_w8a16_qkvg_bf16_db_m3")?,
+            gdp_step_fused_multi: f_ops("nemochonk_gdp_step_fused_multi")?,
+            dsa_qkv_idx_fused_m2: f_ops("nemochonk_dsa_qkv_idx_fused_m2")?,
+            dsa_qkv_idx_fused_m3: f_ops("nemochonk_dsa_qkv_idx_fused_m3")?,
+            lm_head_w8a16_argmax_m2: f_ops("nemochonk_lm_head_w8a16_argmax_m2")?,
+            lm_head_w8a16_argmax_m3: f_ops("nemochonk_lm_head_w8a16_argmax_m3")?,
+            restore_gdp_snapshots_all: f_ops("nemochonk_restore_gdp_snapshots_all")?,
+            quantize_bf16_to_w4g32_rowmajor: f_ops("nemochonk_quantize_bf16_to_w4g32_rowmajor")?,
+            lm_head_w4g32_argmax_m1: f_ops("nemochonk_lm_head_w4g32_argmax_m1")?,
 
             mxfp4_w1_relu2_gemv: f_mx("nemochonk_mxfp4_w1_relu2_gemv")?,
             zero_u32: f_mx("nemochonk_zero_u32")?,

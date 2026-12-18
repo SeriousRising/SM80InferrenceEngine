@@ -79,6 +79,16 @@ OPS_KERNELS: tuple[str, ...] = (
     "nemochonk_dsa_qkv_idx_fused_m1",
     "nemochonk_dsa_write_fp8_kv_and_idx_ln",
     "nemochonk_lm_head_w8a16_argmax_m1",
+    "nemochonk_w8a16_qkvg_bf16_db_m2",
+    "nemochonk_w8a16_qkvg_bf16_db_m3",
+    "nemochonk_gdp_step_fused_multi",
+    "nemochonk_dsa_qkv_idx_fused_m2",
+    "nemochonk_dsa_qkv_idx_fused_m3",
+    "nemochonk_lm_head_w8a16_argmax_m2",
+    "nemochonk_lm_head_w8a16_argmax_m3",
+    "nemochonk_restore_gdp_snapshots_all",
+    "nemochonk_quantize_bf16_to_w4g32_rowmajor",
+    "nemochonk_lm_head_w4g32_argmax_m1",
 )
 
 MXFP4_KERNELS: tuple[str, ...] = (

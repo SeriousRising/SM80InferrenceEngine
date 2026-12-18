@@ -115,6 +115,10 @@ enum LinearWeight<'ctx> {
         weight: DeviceBuffer<'ctx, u8>,
         scales: DeviceBuffer<'ctx, f32>,
     },
+    RowMajorW4g32A16 {
+        weight: DeviceBuffer<'ctx, u8>,
+        scales: DeviceBuffer<'ctx, u16>,
+    },
     MarlinW8a16 {
         weight: DeviceBuffer<'ctx, u8>,
         scales: DeviceBuffer<'ctx, u16>,
@@ -342,6 +346,7 @@ pub struct NemoChonkEngine<'ctx> {
     draft_lm_head: Option<LinearWeight<'ctx>>,
     blocks: Vec<BlockWeights<'ctx>>,
     gdp_states: Vec<GdpStateBufs<'ctx>>,
+    gdp_snap_table: Option<DeviceBuffer<'ctx, u64>>,
     dsa_states: Vec<DsaStateBufs<'ctx>>,
     mtp: Option<MtpWeights<'ctx>>,
     mtp_dsa_state: Option<DsaStateBufs<'ctx>>,
@@ -385,6 +390,38 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             .map_err(|e| format!("quantize w8 {tag} [{n},{k}]: {e}"))?;
         stream.synchronize().map_err(|e| e.to_string())?;
         Ok(LinearWeight::RowMajorW8a16 { weight, scales })
+    }
+
+    fn quantize_bf16_to_rowmajor_w4g32(
+        ctx: &'ctx Context,
+        kernels: &NemoChonkKernels<'ctx>,
+        stream: &Stream<'ctx>,
+        bf16_buf: &DeviceBuffer<'ctx, u16>,
+        n: usize,
+        k: usize,
+        tag: &str,
+    ) -> Result<LinearWeight<'ctx>, String> {
+        let weight = ctx
+            .allocate::<u8>(n * (k / 2))
+            .map_err(|e| format!("alloc w4g32 weight {tag}: {e}"))?;
+        let scales = ctx
+            .allocate::<u16>(n * (k / 32))
+            .map_err(|e| format!("alloc w4g32 scales {tag}: {e}"))?;
+        stream
+            .launch(
+                &kernels.quantize_bf16_to_w4g32_rowmajor,
+                LaunchConfig::new([n as u32, 1, 1], [256, 1, 1], 0),
+                &[
+                    bf16_buf.as_arg(),
+                    weight.as_arg(),
+                    scales.as_arg(),
+                    KernelArg::from(n as i32),
+                    KernelArg::from(k as i32),
+                ],
+            )
+            .map_err(|e| format!("quantize w4g32 {tag} [{n},{k}]: {e}"))?;
+        stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(LinearWeight::RowMajorW4g32A16 { weight, scales })
     }
 
     fn convert_linear(
@@ -670,9 +707,24 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         let lm_head_bf16 = upload_bf16("output.weight")?;
         let draft_lm_head = if ecfg.load_mtp
             && cfg.mtp.is_some()
+            && cfg.dim <= 3072
+            && cfg.dim % 32 == 0
+            && cfg.vocab_size >= 592 * 16
+        {
+            // Wave 11 native SM80 W4G32 draft head (0.42 GiB, ~0.27 ms @ 95% HBM2e peak; target verify stays lossless W8A16!)
+            Some(Self::quantize_bf16_to_rowmajor_w4g32(
+                ctx,
+                &kernels,
+                &stream,
+                &lm_head_bf16,
+                cfg.vocab_size,
+                cfg.dim,
+                "draft_lm_head_w4g32",
+            )?)
+        } else if ecfg.load_mtp
+            && cfg.mtp.is_some()
             && ecfg.lm_head_precision == DensePrecision::Bf16
         {
-            // Lossless Row-Major W8A16 draft head (0.48 ms @ 95% HBM2e peak, preserves full acceptance!)
             Some(Self::quantize_bf16_to_rowmajor_w8(
                 ctx,
                 &kernels,
@@ -854,6 +906,32 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 },
             });
         }
+        let gdp_snap_table = if mtp.is_some() && !gdp_states.is_empty() {
+            let mut tbl = Vec::with_capacity(gdp_states.len() * 8);
+            for st in &gdp_states {
+                let sq = st.snap_conv_q.as_ref().unwrap();
+                let sk = st.snap_conv_k.as_ref().unwrap();
+                let sv = st.snap_conv_v.as_ref().unwrap();
+                let ss = st.snap_ssm.as_ref().unwrap();
+                tbl.extend_from_slice(&[
+                    st.conv_q.raw_address(),
+                    sq.raw_address(),
+                    st.conv_k.raw_address(),
+                    sk.raw_address(),
+                    st.conv_v.raw_address(),
+                    sv.raw_address(),
+                    st.ssm.raw_address(),
+                    ss.raw_address(),
+                ]);
+            }
+            let buf = ctx.allocate::<u64>(tbl.len()).map_err(|e| e.to_string())?;
+            stream
+                .copy_from_host_slice_at_async(&tbl, &buf, 0)
+                .map_err(|e| e.to_string())?;
+            Some(buf)
+        } else {
+            None
+        };
 
         let mut dsa_states = Vec::with_capacity(dsa_count);
         for _ in 0..dsa_count {
@@ -999,10 +1077,10 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             logits_f32: ctx.allocate::<f32>(8 * cfg.vocab_size).map_err(|e| e.to_string())?,
             logits_bf16: ctx.allocate::<u16>(8 * cfg.vocab_size).map_err(|e| e.to_string())?,
             argmax_vals: ctx
-                .allocate::<f32>(8 * num_argmax_splits as usize)
+                .allocate::<f32>(8 * (num_argmax_splits as usize).max(592))
                 .map_err(|e| e.to_string())?,
             argmax_ids: ctx
-                .allocate::<i32>(8 * num_argmax_splits as usize)
+                .allocate::<i32>(8 * (num_argmax_splits as usize).max(592))
                 .map_err(|e| e.to_string())?,
             argmax_out: ctx.allocate::<i32>(8).map_err(|e| e.to_string())?,
             d_pos: ctx.allocate::<i32>(1).map_err(|e| e.to_string())?,
@@ -1054,6 +1132,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             draft_lm_head,
             blocks,
             gdp_states,
+            gdp_snap_table,
             dsa_states,
             mtp,
             mtp_dsa_state,
@@ -1080,6 +1159,24 @@ impl<'ctx> NemoChonkEngine<'ctx> {
     /// Zero-replay MTP rollback: restores every GDP layer's conv & SSM state to post-token `slot`
     /// (`slot = accepted` in `0..k`), written directly by the verify pass.
     fn restore_gdp_snapshot_slot(&self, slot: usize) -> Result<(), String> {
+        if let (Some(tbl), Some(st0)) = (&self.gdp_snap_table, self.gdp_states.first()) {
+            return self
+                .stream
+                .launch(
+                    &self.kernels.restore_gdp_snapshots_all,
+                    LaunchConfig::new([self.gdp_states.len() as u32, 16, 1], [256, 1, 1], 0),
+                    &[
+                        tbl.as_arg(),
+                        KernelArg::from(self.gdp_states.len() as i32),
+                        KernelArg::from(slot as i32),
+                        KernelArg::from(st0.conv_q.len() as i32),
+                        KernelArg::from(st0.conv_k.len() as i32),
+                        KernelArg::from(st0.conv_v.len() as i32),
+                        KernelArg::from(st0.ssm.len() as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string());
+        }
         for st in &self.gdp_states {
             if let (Some(sq), Some(sk), Some(sv), Some(ss)) =
                 (&st.snap_conv_q, &st.snap_conv_k, &st.snap_conv_v, &st.snap_ssm)
@@ -1230,6 +1327,9 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     }
                     need_post_relu2 = false;
                 }
+            }
+            LinearWeight::RowMajorW4g32A16 { .. } => {
+                return Err("RowMajorW4g32A16 is only supported for fused M=1 draft lm_head argmax".to_owned());
             }
             LinearWeight::MarlinW8a16 { weight, scales } => {
                 let dense = self.marlin.as_ref().unwrap();
@@ -1427,25 +1527,28 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             None => KernelArg::from(0u64),
         };
 
-        // Wave 9 M=1 3-way fused DSA projections + fused idx_k LN KV write: 6 launches -> 2 launches!
-        let use_fused_m1 = m == 1
+        // Wave 9/11 M=1..3 3-way fused DSA projections + fused idx_k LN KV write: 6 launches -> 2 launches!
+        let use_fused_m123 = (1..=3).contains(&m)
             && st.kv_is_fp8
             && self.cfg.dim <= 3072
             && matches!(&w.w_qkv, LinearWeight::RowMajorW8a16 { .. })
             && matches!(&w.idx_wq_b, LinearWeight::RowMajorW8a16 { .. });
 
-        if use_fused_m1 {
+        if use_fused_m123 {
             if let (
                 LinearWeight::RowMajorW8a16 { weight: qkv_w, scales: qkv_s },
                 LinearWeight::RowMajorW8a16 { weight: iq_w, scales: iq_s },
             ) = (&w.w_qkv, &w.idx_wq_b)
             {
-                let qkv_ctas = qkv_n.div_ceil(16);
+                let (kfn, qkv_ctas, iq_ctas) = match m {
+                    1 => (&self.kernels.dsa_qkv_idx_fused_m1, qkv_n.div_ceil(16), idx_qn.div_ceil(16)),
+                    2 => (&self.kernels.dsa_qkv_idx_fused_m2, qkv_n.div_ceil(8), idx_qn.div_ceil(8)),
+                    _ => (&self.kernels.dsa_qkv_idx_fused_m3, qkv_n.div_ceil(8), idx_qn.div_ceil(8)),
+                };
                 let ikw_ctas = idx_kw_n.div_ceil(4);
-                let iq_ctas = idx_qn.div_ceil(16);
                 self.stream
                     .launch(
-                        &self.kernels.dsa_qkv_idx_fused_m1,
+                        kfn,
                         LaunchConfig::new([qkv_ctas + ikw_ctas + iq_ctas, 1, 1], [128, 1, 1], 0),
                         &[
                             h_in.as_arg(),
@@ -1470,7 +1573,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 self.stream
                     .launch(
                         &self.kernels.dsa_write_fp8_kv_and_idx_ln,
-                        LaunchConfig::new([1, 1, 1], [256, 1, 1], 0),
+                        LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
                         &[
                             self.scratch.dsa_qkv.as_arg_at(qn as usize).map_err(|e| e.to_string())?,
                             self.scratch.dsa_qkv.as_arg_at((qn + kvn) as usize).map_err(|e| e.to_string())?,
@@ -1484,7 +1587,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                             self.scratch.dsa_idx_q_fp8.as_arg(),
                             self.scratch.dsa_idx_w_eff.as_arg(),
                             KernelArg::from(start_pos as i32),
-                            KernelArg::from(1i32),
+                            KernelArg::from(m as i32),
                             pos_arg(),
                             KernelArg::from(qkv_n as i32),
                             KernelArg::from(idx_qn as i32),
@@ -2252,6 +2355,11 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         && self.cfg.gdp.qk_head_dim == 128
                         && self.cfg.gdp.v_head_dim == 64
                         && self.cfg.gdp.num_householder == 3;
+                    let can_fuse_multi = (2..=4).contains(&m)
+                        && self.cfg.gdp.n_v_heads == 24
+                        && self.cfg.gdp.qk_head_dim == 128
+                        && self.cfg.gdp.v_head_dim == 64
+                        && self.cfg.gdp.num_householder == 3;
                     if can_fuse_m1 {
                         // Fused w_qkvg (W8A16) + w_db (BF16) in 1 bit-exact launch (eliminates 32 w_db launches!)
                         if let LinearWeight::RowMajorW8a16 { weight, scales } = &gw.w_qkvg {
@@ -2300,6 +2408,105 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                                     KernelArg::from(self.cfg.gdp.n_v_heads as i32),
                                     KernelArg::from(self.cfg.norm_eps),
                                     KernelArg::from(0i32),
+                                ],
+                            )
+                            .map_err(|e| e.to_string())?;
+                    } else if can_fuse_multi {
+                        // Wave 11 fused M=2/3 w_qkvg + w_db (1 launch) + 3-in-1 register-resident multi-step GDP!
+                        if let (true, LinearWeight::RowMajorW8a16 { weight, scales }) = (m == 2 || m == 3, &gw.w_qkvg) {
+                            let qkvg_ctas = (gdp_qkvg_n as u32).div_ceil(8);
+                            let db_ctas = (gdp_db_n as u32).div_ceil(4);
+                            let kfn = if m == 2 {
+                                &self.kernels.w8a16_qkvg_bf16_db_m2
+                            } else {
+                                &self.kernels.w8a16_qkvg_bf16_db_m3
+                            };
+                            self.stream
+                                .launch(
+                                    kfn,
+                                    LaunchConfig::new([qkvg_ctas + db_ctas, 1, 1], [128, 1, 1], 0),
+                                    &[
+                                        self.scratch.x_mixer.as_arg(),
+                                        weight.as_arg(),
+                                        scales.as_arg(),
+                                        gw.w_db.as_arg(),
+                                        self.scratch.gdp_qkvg.as_arg(),
+                                        self.scratch.gdp_db.as_arg(),
+                                        KernelArg::from(gdp_qkvg_n as i32),
+                                        KernelArg::from(gdp_db_n as i32),
+                                        KernelArg::from(d as i32),
+                                    ],
+                                )
+                                .map_err(|e| e.to_string())?;
+                        } else {
+                            let overlap_db = !overlap_moe;
+                            if overlap_db {
+                                self.stream.record_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
+                                self.aux_stream.wait_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
+                                self.launch_bf16_gemm_on(
+                                    &self.aux_stream,
+                                    &self.scratch.x_mixer,
+                                    &gw.w_db,
+                                    &self.scratch.gdp_db,
+                                    m32,
+                                    gdp_db_n as u32,
+                                    d32,
+                                )?;
+                            }
+                            self.launch_linear(&self.scratch.x_mixer, &gw.w_qkvg, &self.scratch.gdp_qkvg, m32, gdp_qkvg_n as u32, d32)?;
+                            if overlap_db {
+                                self.stream.join_stream(&self.aux_stream, &self.ev_join).map_err(|e| e.to_string())?;
+                            } else {
+                                self.launch_bf16_gemm(&self.scratch.x_mixer, &gw.w_db, &self.scratch.gdp_db, m32, gdp_db_n as u32, d32)?;
+                            }
+                        }
+                        let snap_q_arg = if save_gdp_snaps {
+                            st.snap_conv_q.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
+                        } else {
+                            KernelArg::from(0u64)
+                        };
+                        let snap_k_arg = if save_gdp_snaps {
+                            st.snap_conv_k.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
+                        } else {
+                            KernelArg::from(0u64)
+                        };
+                        let snap_v_arg = if save_gdp_snaps {
+                            st.snap_conv_v.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
+                        } else {
+                            KernelArg::from(0u64)
+                        };
+                        let snap_ssm_arg = if save_gdp_snaps {
+                            st.snap_ssm.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
+                        } else {
+                            KernelArg::from(0u64)
+                        };
+                        self.stream
+                            .launch(
+                                &self.kernels.gdp_step_fused_multi,
+                                LaunchConfig::new([self.cfg.gdp.n_v_heads as u32, 1, 1], [512, 1, 1], 0),
+                                &[
+                                    self.scratch.gdp_qkvg.as_arg(),
+                                    self.scratch.gdp_db.as_arg(),
+                                    gw.q_conv1d.as_arg(),
+                                    gw.k_conv1d.as_arg(),
+                                    gw.v_conv1d.as_arg(),
+                                    st.conv_q.as_arg(),
+                                    st.conv_k.as_arg(),
+                                    st.conv_v.as_arg(),
+                                    gw.a_log.as_arg(),
+                                    gw.dt_bias.as_arg(),
+                                    gw.o_norm.as_arg(),
+                                    st.ssm.as_arg(),
+                                    self.scratch.gdp_o.as_arg(),
+                                    snap_q_arg,
+                                    snap_k_arg,
+                                    snap_v_arg,
+                                    snap_ssm_arg,
+                                    KernelArg::from(m as i32),
+                                    KernelArg::from(self.cfg.gdp.n_v_heads as i32),
+                                    KernelArg::from(gdp_qkvg_n as i32),
+                                    KernelArg::from(gdp_db_n as i32),
+                                    KernelArg::from(self.cfg.norm_eps),
                                 ],
                             )
                             .map_err(|e| e.to_string())?;
@@ -2675,11 +2882,47 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         .map_err(|e| e.to_string())?;
                 }
             }
-            LinearWeight::RowMajorW8a16 { weight, scales } if m_logits == 1 && with_argmax && v >= 592 * 16 => {
-                // Wave 9 fused grid-strided lm_head + register argmax + last-CTA-wins merge (0 logit HBM writes!)
+            LinearWeight::RowMajorW4g32A16 { weight, scales }
+                if with_argmax && m_logits == 1 && v >= 592 * 16 && d <= 3072 && d % 32 == 0 =>
+            {
+                // Wave 11 native SM80 W4G32 draft lm_head + register argmax + last-CTA merge (~0.27 ms!)
                 self.stream
                     .launch(
-                        &self.kernels.lm_head_w8a16_argmax_m1,
+                        &self.kernels.lm_head_w4g32_argmax_m1,
+                        LaunchConfig::new([592, 1, 1], [128, 1, 1], 0),
+                        &[
+                            h_in.as_arg(),
+                            weight.as_arg(),
+                            scales.as_arg(),
+                            self.scratch.argmax_vals.as_arg(),
+                            self.scratch.argmax_ids.as_arg(),
+                            self.scratch.argmax_out.as_arg(),
+                            self.scratch.barrier_cnt.as_arg(),
+                            KernelArg::from(v as i32),
+                            KernelArg::from(d as i32),
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            LinearWeight::RowMajorW4g32A16 { .. } => {
+                return Err("RowMajorW4g32A16 requires with_argmax=true, m_logits=1, d<=3072".to_owned());
+            }
+            LinearWeight::RowMajorW8a16 { weight, scales }
+                if with_argmax
+                    && (1..=3).contains(&m_logits)
+                    && v >= 592 * 16
+                    && d <= 3072 =>
+            {
+                // Wave 9/11 fused grid-strided lm_head + register argmax + last-CTA-wins merge (0 logit HBM writes!)
+                let kfn = match m_logits {
+                    1 => &self.kernels.lm_head_w8a16_argmax_m1,
+                    2 => &self.kernels.lm_head_w8a16_argmax_m2,
+                    _ => &self.kernels.lm_head_w8a16_argmax_m3,
+                };
+                self.stream
+                    .launch(
+                        kfn,
                         LaunchConfig::new([592, 1, 1], [128, 1, 1], 0),
                         &[
                             h_in.as_arg(),
@@ -2808,6 +3051,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 buf
             }
             LinearWeight::RowMajorW8a16 { .. }
+            | LinearWeight::RowMajorW4g32A16 { .. }
             | LinearWeight::MarlinW8a16 { .. }
             | LinearWeight::MarlinW4a16 { .. } => {
                 let mut raw = vec![0u16; m_logits * v];
