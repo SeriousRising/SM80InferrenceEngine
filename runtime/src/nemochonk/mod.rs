@@ -22,4 +22,4 @@ pub use engine::{
     DensePrecision, GenerateRequest, GenerateStats, ImageInput, NemoChonkEngine,
     NemoChonkEngineConfig,
 };
-pub use tekken::{ChatMessage, ReasoningEffort, TekkenTokenizer};
+pub use tekken::{ChatMessage, ReasoningEffort, TekkenTokenizer, ToolCallSpec};

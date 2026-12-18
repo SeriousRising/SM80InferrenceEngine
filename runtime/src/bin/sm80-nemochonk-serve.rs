@@ -23,11 +23,11 @@ use tokio::net::TcpListener;
 
 use sm80_runtime::cuda::Context;
 use sm80_runtime::nemochonk::config::NemoChonkConfig;
-use sm80_runtime::nemochonk::tekken::{TOK_THINK, TOK_THINK_END};
+use sm80_runtime::nemochonk::tekken::{TOK_THINK, TOK_THINK_END, format_python_json};
 use sm80_runtime::nemochonk::vision::pixtral_target_dims;
 use sm80_runtime::nemochonk::{
     ChatMessage, DensePrecision, GenerateRequest, GenerateStats, ImageInput, NemoChonkEngine,
-    NemoChonkEngineConfig, ReasoningEffort, TekkenTokenizer,
+    NemoChonkEngineConfig, ReasoningEffort, TekkenTokenizer, ToolCallSpec,
 };
 
 #[derive(Clone, Debug)]
@@ -158,8 +158,12 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
 #[derive(Deserialize)]
 struct OpenAiChatRequest {
     messages: Vec<Value>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
     #[serde(default = "default_temperature")]
     temperature: f32,
     #[serde(default = "default_top_p")]
@@ -197,9 +201,8 @@ fn default_min_p() -> f32 {
     0.005
 }
 
-fn split_think_and_content(tok: &TekkenTokenizer, ids: &[i32]) -> (String, String) {
-    let mut reasoning_ids = Vec::new();
-    let mut content_ids = Vec::new();
+fn count_reasoning_tokens(ids: &[i32]) -> usize {
+    let mut count = 0usize;
     let mut in_think = false;
     for &id in ids {
         if id == TOK_THINK {
@@ -211,12 +214,125 @@ fn split_think_and_content(tok: &TekkenTokenizer, ids: &[i32]) -> (String, Strin
             continue;
         }
         if in_think {
-            reasoning_ids.push(id);
-        } else {
-            content_ids.push(id);
+            count += 1;
         }
     }
-    (tok.decode(&reasoning_ids, true), tok.decode(&content_ids, true))
+    count
+}
+
+fn parse_openai_tool_calls(raw: Option<&Value>) -> Vec<ToolCallSpec> {
+    let Some(Value::Array(arr)) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let fn_obj = item.get("function").unwrap_or(item);
+        let Some(name) = fn_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let arguments = match fn_obj.get("arguments") {
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    s.clone()
+                }
+            }
+            Some(other) if !other.is_null() => other.to_string(),
+            _ => "{}".to_owned(),
+        };
+        out.push(ToolCallSpec {
+            name: name.to_owned(),
+            arguments,
+        });
+    }
+    out
+}
+
+fn build_sse_response(
+    model_name: &str,
+    reasoning: &str,
+    content: &str,
+    tool_calls: &[ToolCallSpec],
+    finish_reason: &str,
+    usage: &Value,
+) -> String {
+    let mut sse = String::new();
+    if !reasoning.is_empty() {
+        let chunk = json!({
+            "object": "chat.completion.chunk",
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "reasoning_content": reasoning},
+                "finish_reason": Value::Null
+            }]
+        });
+        sse.push_str(&format!("data: {chunk}\n\n"));
+    }
+    if !content.is_empty() {
+        let chunk = json!({
+            "object": "chat.completion.chunk",
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": content},
+                "finish_reason": Value::Null
+            }]
+        });
+        sse.push_str(&format!("data: {chunk}\n\n"));
+    }
+    if !tool_calls.is_empty() {
+        let tc_deltas: Vec<Value> = tool_calls
+            .iter()
+            .enumerate()
+            .map(|(idx, tc)| {
+                json!({
+                    "index": idx,
+                    "id": format!("call{:05}", idx + 1),
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": tc.arguments
+                    }
+                })
+            })
+            .collect();
+        let chunk = json!({
+            "object": "chat.completion.chunk",
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "tool_calls": tc_deltas},
+                "finish_reason": Value::Null
+            }]
+        });
+        sse.push_str(&format!("data: {chunk}\n\n"));
+    }
+    let final_chunk = json!({
+        "object": "chat.completion.chunk",
+        "model": model_name,
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": finish_reason
+        }],
+        "usage": usage
+    });
+    sse.push_str(&format!("data: {final_chunk}\n\ndata: [DONE]\n\n"));
+    sse
+}
+
+#[cfg(test)]
+fn split_think_and_content(tok: &TekkenTokenizer, ids: &[i32]) -> (String, String) {
+    let (r, c, _) = tok.parse_assistant_output(ids);
+    (r, c)
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
@@ -486,19 +602,41 @@ async fn handle_request(
                     }
                     text
                 }
+                Some(other) if !other.is_null() => other.to_string(),
                 _ => String::new(),
             };
+            let reasoning_content = m
+                .get("reasoning_content")
+                .or_else(|| m.get("reasoning"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let tool_calls = parse_openai_tool_calls(m.get("tool_calls"));
             messages.push(ChatMessage {
                 role,
                 content,
                 image_grids,
+                reasoning_content,
+                tool_calls,
             });
         }
-        let prompt_ids = state.tokenizer.format_chat(&messages, effort);
+        let tools_json = chat_req
+            .tools
+            .as_ref()
+            .filter(|t| !t.is_empty())
+            .map(|t| format_python_json(&Value::Array(t.clone())));
+        let prompt_ids =
+            state
+                .tokenizer
+                .format_chat_with_tools(&messages, tools_json.as_deref(), effort);
+        let max_tokens = chat_req
+            .max_completion_tokens
+            .unwrap_or(chat_req.max_tokens)
+            .max(1);
         let gen_req = GenerateRequest {
             prompt_ids,
             images,
-            max_tokens: chat_req.max_tokens.max(1),
+            max_tokens,
             temperature: chat_req.temperature,
             top_p: chat_req.top_p,
             min_p: chat_req.min_p,
@@ -531,28 +669,57 @@ async fn handle_request(
         };
         match result {
             Ok((ids, stats)) => {
-                let (reasoning, content) = split_think_and_content(&state.tokenizer, &ids);
-                if chat_req.stream {
-                    let mut sse = String::new();
-                    if !reasoning.is_empty() {
-                        let chunk = json!({
-                            "object": "chat.completion.chunk",
-                            "model": state.model_name,
-                            "choices": [{"index": 0, "delta": {"reasoning_content": reasoning}, "finish_reason": Value::Null}]
-                        });
-                        sse.push_str(&format!("data: {chunk}\n\n"));
+                let (reasoning, content, tool_calls) = state.tokenizer.parse_assistant_output(&ids);
+                let reasoning_tokens = count_reasoning_tokens(&ids);
+                let finish_reason = if !tool_calls.is_empty() && stats.finish_reason != "length" {
+                    "tool_calls"
+                } else {
+                    stats.finish_reason.as_str()
+                };
+                let usage = json!({
+                    "prompt_tokens": stats.prompt_tokens,
+                    "completion_tokens": stats.generated_tokens,
+                    "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                    "completion_tokens_details": {
+                        "reasoning_tokens": reasoning_tokens
                     }
-                    let chunk = json!({
-                        "object": "chat.completion.chunk",
-                        "model": state.model_name,
-                        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": stats.finish_reason}]
-                    });
-                    sse.push_str(&format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+                });
+                if chat_req.stream {
+                    let sse = build_sse_response(
+                        &state.model_name,
+                        &reasoning,
+                        &content,
+                        &tool_calls,
+                        finish_reason,
+                        &usage,
+                    );
                     return Ok(Response::builder()
                         .status(StatusCode::OK)
                         .header("content-type", "text/event-stream")
                         .body(Full::new(Bytes::from(sse)))
                         .unwrap());
+                }
+                let mut msg_obj = json!({
+                    "role": "assistant",
+                    "reasoning_content": reasoning,
+                    "content": content
+                });
+                if !tool_calls.is_empty() {
+                    let tc_json: Vec<Value> = tool_calls
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, tc)| {
+                            json!({
+                                "id": format!("call{:05}", idx + 1),
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments
+                                }
+                            })
+                        })
+                        .collect();
+                    msg_obj["tool_calls"] = Value::Array(tc_json);
                 }
                 return Ok(json_response(
                     StatusCode::OK,
@@ -561,18 +728,10 @@ async fn handle_request(
                         "model": state.model_name,
                         "choices": [{
                             "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "reasoning_content": reasoning,
-                                "content": content
-                            },
-                            "finish_reason": stats.finish_reason
+                            "message": msg_obj,
+                            "finish_reason": finish_reason
                         }],
-                        "usage": {
-                            "prompt_tokens": stats.prompt_tokens,
-                            "completion_tokens": stats.generated_tokens,
-                            "total_tokens": stats.prompt_tokens + stats.generated_tokens
-                        },
+                        "usage": usage,
                         "timings": {
                             "prefill_ms": stats.prefill_ms,
                             "decode_ms": stats.decode_ms,
@@ -818,5 +977,56 @@ mod tests {
         let raw = decode_base64(b64).unwrap();
         let img2 = decode_ppm_p6(&raw).unwrap();
         assert_eq!((img2.width, img2.height, img2.rgb), (1, 1, vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn openai_request_and_sse_tool_calls_with_usage() {
+        let req_json = json!({
+            "model": "nemochonk-nano-95b-a7b",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "run pwd"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "use bash",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call00001",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": "{\"cmd\":\"pwd\"}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call00001", "content": "/tmp"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "bash", "description": "run", "parameters": {"type": "object"}}
+            }],
+            "max_completion_tokens": 4096,
+            "stream": true
+        });
+        let parsed: OpenAiChatRequest = serde_json::from_value(req_json).unwrap();
+        assert_eq!(parsed.max_completion_tokens, Some(4096));
+        assert_eq!(parsed.tools.as_ref().unwrap().len(), 1);
+        let tcs = parse_openai_tool_calls(parsed.messages[2].get("tool_calls"));
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].name, "bash");
+        assert_eq!(tcs[0].arguments, "{\"cmd\":\"pwd\"}");
+
+        let usage = json!({"prompt_tokens": 120, "completion_tokens": 25, "total_tokens": 145});
+        let sse = build_sse_response(
+            "nemochonk-nano-95b-a7b",
+            "think",
+            "",
+            &tcs,
+            "tool_calls",
+            &usage,
+        );
+        assert!(sse.contains("\"reasoning_content\":\"think\""));
+        assert!(sse.contains("\"tool_calls\""));
+        assert!(sse.contains("\"id\":\"call00001\""));
+        assert!(sse.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(sse.contains("\"prompt_tokens\":120"));
+        assert!(sse.ends_with("data: [DONE]\n\n"));
     }
 }

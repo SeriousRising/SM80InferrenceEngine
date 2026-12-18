@@ -5,6 +5,47 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Deserialize;
+use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
+use tokenizers::{PreTokenizedString, PreTokenizer, SplitDelimiterBehavior};
+
+const DEFAULT_TEKKEN_V15_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Format a `serde_json::Value` identically to Python's `json.dumps(obj, ensure_ascii=False)`
+/// (default separators `(", ", ": ")`), matching `mistral-common`'s `InstructTokenizerV15`.
+pub fn format_python_json(val: &serde_json::Value) -> String {
+    fn write_val(v: &serde_json::Value, out: &mut String) {
+        match v {
+            serde_json::Value::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_val(item, out);
+                }
+                out.push(']');
+            }
+            serde_json::Value::Object(map) => {
+                out.push('{');
+                for (i, (k, item)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                    out.push_str(": ");
+                    write_val(item, out);
+                }
+                out.push('}');
+            }
+            other => {
+                out.push_str(&serde_json::to_string(other).unwrap_or_default());
+            }
+        }
+    }
+    let mut out = String::new();
+    write_val(val, &mut out);
+    out
+}
 
 pub const TOK_BOS: i32 = 1;
 pub const TOK_EOS: i32 = 2;
@@ -20,6 +61,9 @@ pub const TOK_IMG_BREAK: i32 = 12;
 pub const TOK_IMG_END: i32 = 13;
 pub const TOK_SYSTEM: i32 = 17;
 pub const TOK_SYSTEM_END: i32 = 18;
+pub const TOK_TOOL_CONTENT: i32 = 19;
+pub const TOK_ARGS: i32 = 32;
+pub const TOK_CALL_ID: i32 = 33;
 pub const TOK_THINK: i32 = 34;
 pub const TOK_THINK_END: i32 = 35;
 pub const TOK_MODEL_SETTINGS: i32 = 36;
@@ -51,10 +95,20 @@ impl ReasoningEffort {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallSpec {
+    pub name: String,
+    pub arguments: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Optional assistant reasoning text (`[THINK]...[/THINK]`).
+    pub reasoning_content: Option<String>,
+    /// Optional assistant tool calls (`[TOOL_CALLS]name[ARGS]{json}`).
+    pub tool_calls: Vec<ToolCallSpec>,
     /// Optional image grids `(nrows, ncols)` attached to this user turn.
     pub image_grids: Vec<(usize, usize)>,
 }
@@ -63,6 +117,8 @@ pub struct ChatMessage {
 struct TekkenJsonConfig {
     default_num_special_tokens: usize,
     default_vocab_size: usize,
+    #[serde(default)]
+    pattern: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +149,8 @@ pub struct TekkenTokenizer {
     special_id_to_str: HashMap<i32, String>,
     /// Byte-sequence -> rank (0..vocab_len) for BPE merge encoding.
     bytes_to_rank: HashMap<Vec<u8>, usize>,
+    /// Exact Tekken v15 Oniguruma regex pre-tokenizer loaded from `tekken.json`.
+    pre_tokenizer: Split,
 }
 
 impl TekkenTokenizer {
@@ -121,12 +179,24 @@ impl TekkenTokenizer {
             }
         }
 
+        let pattern = parsed
+            .config
+            .pattern
+            .unwrap_or_else(|| DEFAULT_TEKKEN_V15_PATTERN.to_owned());
+        let pre_tokenizer = Split::new(
+            SplitPattern::Regex(pattern),
+            SplitDelimiterBehavior::Isolated,
+            false,
+        )
+        .map_err(|e| format!("failed to compile Tekken regex pattern: {e}"))?;
+
         Ok(Self {
             vocab_size,
             num_special_tokens: num_special,
             id_to_bytes,
             special_id_to_str,
             bytes_to_rank,
+            pre_tokenizer,
         })
     }
 
@@ -146,21 +216,56 @@ impl TekkenTokenizer {
         special_id_to_str.insert(TOK_EOS, "</s>".to_owned());
         special_id_to_str.insert(TOK_INST, "[INST]".to_owned());
         special_id_to_str.insert(TOK_INST_END, "[/INST]".to_owned());
+        special_id_to_str.insert(TOK_AVAILABLE_TOOLS, "[AVAILABLE_TOOLS]".to_owned());
+        special_id_to_str.insert(TOK_AVAILABLE_TOOLS_END, "[/AVAILABLE_TOOLS]".to_owned());
+        special_id_to_str.insert(TOK_TOOL_RESULTS, "[TOOL_RESULTS]".to_owned());
+        special_id_to_str.insert(TOK_TOOL_RESULTS_END, "[/TOOL_RESULTS]".to_owned());
+        special_id_to_str.insert(TOK_TOOL_CALLS, "[TOOL_CALLS]".to_owned());
+        special_id_to_str.insert(TOK_ARGS, "[ARGS]".to_owned());
+        special_id_to_str.insert(TOK_CALL_ID, "[CALL_ID]".to_owned());
         special_id_to_str.insert(TOK_THINK, "[THINK]".to_owned());
         special_id_to_str.insert(TOK_THINK_END, "[/THINK]".to_owned());
+        special_id_to_str.insert(TOK_MODEL_SETTINGS, "[MODEL_SETTINGS]".to_owned());
+        special_id_to_str.insert(TOK_MODEL_SETTINGS_END, "[/MODEL_SETTINGS]".to_owned());
+        let pre_tokenizer = Split::new(
+            SplitPattern::Regex(DEFAULT_TEKKEN_V15_PATTERN.to_owned()),
+            SplitDelimiterBehavior::Isolated,
+            false,
+        )
+        .expect("default Tekken v15 regex must compile");
         Self {
             vocab_size,
             num_special_tokens: num_special,
             id_to_bytes,
             special_id_to_str,
             bytes_to_rank,
+            pre_tokenizer,
         }
     }
 
-    /// Encode plain UTF-8 text using byte-pair rank merges (exact Tiktoken/Tekken BPE).
+    /// Split text into exact Tekken v15 pre-token chunks using the `tekken.json` regex.
+    pub fn pretokenize_chunks(&self, text: &str) -> Vec<String> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut pts = PreTokenizedString::from(text);
+        if self.pre_tokenizer.pre_tokenize(&mut pts).is_ok() {
+            pts.get_splits(
+                tokenizers::OffsetReferential::Original,
+                tokenizers::OffsetType::Byte,
+            )
+            .into_iter()
+            .map(|(s, _, _)| s.to_owned())
+            .collect()
+        } else {
+            vec![text.to_owned()]
+        }
+    }
+
+    /// Encode plain UTF-8 text using exact Tekken v15 regex pre-tokenization + BPE rank merges.
     pub fn encode_text(&self, text: &str) -> Vec<i32> {
         let mut out = Vec::new();
-        for piece in split_pretoken_chunks(text) {
+        for piece in self.pretokenize_chunks(text) {
             self.bpe_encode_bytes(piece.as_bytes(), &mut out);
         }
         out
@@ -238,21 +343,54 @@ impl TekkenTokenizer {
 
     /// Format Mistral 5 v15 chat prompt with optional `reasoning_effort` and Pixtral image grids.
     pub fn format_chat(&self, messages: &[ChatMessage], effort: Option<ReasoningEffort>) -> Vec<i32> {
+        self.format_chat_with_tools(messages, None, effort)
+    }
+
+    /// Format Mistral 5 v15 (`InstructTokenizerV15`) chat prompt with optional tools, reasoning effort,
+    /// assistant thinking/tool_calls, tool results, and Pixtral image grids.
+    pub fn format_chat_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        tools_json: Option<&str>,
+        effort: Option<ReasoningEffort>,
+    ) -> Vec<i32> {
         let mut ids = vec![TOK_BOS];
-        if let Some(eff) = effort {
-            ids.push(TOK_MODEL_SETTINGS);
-            let settings_json = format!(r#"{{"reasoning_effort":"{}"}}"#, eff.as_str());
-            ids.extend(self.encode_text(&settings_json));
-            ids.push(TOK_MODEL_SETTINGS_END);
+        let has_user = messages.iter().any(|m| m.role == "user");
+        let mut emitted_tools_settings = false;
+
+        let emit_tools_settings = |ids: &mut Vec<i32>| {
+            if let Some(tj) = tools_json
+                && !tj.is_empty()
+            {
+                ids.push(TOK_AVAILABLE_TOOLS);
+                ids.extend(self.encode_text(tj));
+                ids.push(TOK_AVAILABLE_TOOLS_END);
+            }
+            if let Some(eff) = effort {
+                ids.push(TOK_MODEL_SETTINGS);
+                let settings_json = format!(r#"{{"reasoning_effort": "{}"}}"#, eff.as_str());
+                ids.extend(self.encode_text(&settings_json));
+                ids.push(TOK_MODEL_SETTINGS_END);
+            }
+        };
+
+        if !has_user {
+            emit_tools_settings(&mut ids);
+            emitted_tools_settings = true;
         }
+
         for msg in messages {
             match msg.role.as_str() {
-                "system" => {
+                "system" | "developer" => {
                     ids.push(TOK_SYSTEM);
                     ids.extend(self.encode_text(&msg.content));
                     ids.push(TOK_SYSTEM_END);
                 }
                 "user" => {
+                    if !emitted_tools_settings {
+                        emit_tools_settings(&mut ids);
+                        emitted_tools_settings = true;
+                    }
                     ids.push(TOK_INST);
                     for &(nrows, ncols) in &msg.image_grids {
                         for r in 0..nrows {
@@ -270,7 +408,25 @@ impl TekkenTokenizer {
                     ids.push(TOK_INST_END);
                 }
                 "assistant" => {
-                    ids.extend(self.encode_text(&msg.content));
+                    if let Some(ref think) = msg.reasoning_content
+                        && !think.is_empty()
+                    {
+                        ids.push(TOK_THINK);
+                        ids.extend(self.encode_text(think));
+                        ids.push(TOK_THINK_END);
+                    }
+                    if !msg.content.is_empty() {
+                        ids.extend(self.encode_text(&msg.content));
+                    }
+                    for tc in &msg.tool_calls {
+                        ids.push(TOK_TOOL_CALLS);
+                        ids.extend(self.encode_text(&tc.name));
+                        ids.push(TOK_ARGS);
+                        let norm_args = serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                            .map(|v| format_python_json(&v))
+                            .unwrap_or_else(|_| tc.arguments.clone());
+                        ids.extend(self.encode_text(&norm_args));
+                    }
                     ids.push(TOK_EOS);
                 }
                 "tool" => {
@@ -287,50 +443,103 @@ impl TekkenTokenizer {
         }
         ids
     }
-}
 
-/// Lightweight whitespace/punctuation/word pre-tokenizer matching Tekken's split boundaries.
-fn split_pretoken_chunks(text: &str) -> Vec<&str> {
-    let mut chunks = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = i;
-        let b = bytes[i];
-        if b == b'\r' || b == b'\n' {
-            i += 1;
-            while i < bytes.len() && (bytes[i] == b'\r' || bytes[i] == b'\n') {
-                i += 1;
+    /// Parse generated Mistral v15 token IDs into `(reasoning_content, content, tool_calls)`.
+    /// Supports native V13/V15 `[TOOL_CALLS]name[ARGS]{json}` (multiple sequential calls),
+    /// optional V11 `[CALL_ID]` skipping, and legacy JSON-array `[TOOL_CALLS][{...}]`.
+    pub fn parse_assistant_output(&self, ids: &[i32]) -> (String, String, Vec<ToolCallSpec>) {
+        let mut reasoning_ids = Vec::new();
+        let mut content_ids = Vec::new();
+        let mut tool_calls = Vec::new();
+
+        let mut in_think = false;
+        let mut i = 0usize;
+        while i < ids.len() {
+            let id = ids[i];
+            if id == TOK_EOS {
+                break;
             }
-        } else if b == b' ' {
-            i += 1;
-            if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            if id == TOK_THINK {
+                in_think = true;
+                i += 1;
+                continue;
+            }
+            if id == TOK_THINK_END {
+                in_think = false;
+                i += 1;
+                continue;
+            }
+            if in_think {
+                reasoning_ids.push(id);
+                i += 1;
+                continue;
+            }
+            if id == TOK_TOOL_CALLS {
+                i += 1;
+                // Collect tokens until next TOK_TOOL_CALLS or TOK_EOS
+                let start = i;
+                while i < ids.len() && ids[i] != TOK_TOOL_CALLS && ids[i] != TOK_EOS {
                     i += 1;
                 }
-            } else if i < bytes.len() && bytes[i] == b' ' {
-                while i < bytes.len() && bytes[i] == b' ' {
-                    i += 1;
+                let seg = &ids[start..i];
+                if let Some(args_pos) = seg.iter().position(|&t| t == TOK_ARGS) {
+                    let name_end = seg[..args_pos]
+                        .iter()
+                        .position(|&t| t == TOK_CALL_ID)
+                        .unwrap_or(args_pos);
+                    let name = self.decode(&seg[..name_end], true).trim().to_owned();
+                    let raw_args = self.decode(&seg[args_pos + 1..], true).trim().to_owned();
+                    let arguments = if raw_args.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        raw_args
+                    };
+                    if !name.is_empty() {
+                        tool_calls.push(ToolCallSpec { name, arguments });
+                    }
+                } else {
+                    // Fallback: legacy JSON array/object following [TOOL_CALLS]
+                    let raw = self.decode(seg, true);
+                    let trimmed = raw.trim();
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                        let items: Vec<&serde_json::Value> = match &val {
+                            serde_json::Value::Array(arr) => arr.iter().collect(),
+                            serde_json::Value::Object(_) => vec![&val],
+                            _ => vec![],
+                        };
+                        for item in items {
+                            let name = item
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let arguments = match item.get("arguments") {
+                                Some(serde_json::Value::String(s)) => s.clone(),
+                                Some(other) => other.to_string(),
+                                None => "{}".to_owned(),
+                            };
+                            tool_calls.push(ToolCallSpec { name, arguments });
+                        }
+                    } else if !trimmed.is_empty() {
+                        content_ids.extend_from_slice(seg);
+                    }
                 }
+                continue;
             }
-        } else if b.is_ascii_alphabetic() {
-            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                i += 1;
-            }
-        } else if b.is_ascii_digit() {
-            let mut cnt = 0;
-            while i < bytes.len() && bytes[i].is_ascii_digit() && cnt < 3 {
-                i += 1;
-                cnt += 1;
-            }
-        } else {
-            // Single UTF-8 char
-            let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            i += ch_len;
+            content_ids.push(id);
+            i += 1;
         }
-        chunks.push(&text[start..i]);
+
+        (
+            self.decode(&reasoning_ids, true),
+            self.decode(&content_ids, true),
+            tool_calls,
+        )
     }
-    chunks
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -370,6 +579,8 @@ mod tests {
             &[ChatMessage {
                 role: "user".to_owned(),
                 content: "Hi".to_owned(),
+                reasoning_content: None,
+                tool_calls: vec![],
                 image_grids: vec![(2, 3)],
             }],
             Some(ReasoningEffort::High),
@@ -380,5 +591,99 @@ mod tests {
         assert_eq!(chat.iter().filter(|&&t| t == TOK_IMG).count(), 6);
         assert_eq!(chat.iter().filter(|&&t| t == TOK_IMG_BREAK).count(), 1);
         assert_eq!(chat.iter().filter(|&&t| t == TOK_IMG_END).count(), 1);
+    }
+
+    #[test]
+    fn v15_tools_format_and_parse_roundtrip() {
+        let tok = TekkenTokenizer::synthetic_ascii();
+        let tools_json = r#"[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}]"#;
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_owned(),
+                content: "You are helpful.".to_owned(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                image_grids: vec![],
+            },
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "Run ls".to_owned(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                image_grids: vec![],
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: String::new(),
+                reasoning_content: Some("Need ls.".to_owned()),
+                tool_calls: vec![ToolCallSpec {
+                    name: "bash".to_owned(),
+                    arguments: r#"{"command":"ls"}"#.to_owned(),
+                }],
+                image_grids: vec![],
+            },
+            ChatMessage {
+                role: "tool".to_owned(),
+                content: "Cargo.toml".to_owned(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                image_grids: vec![],
+            },
+        ];
+        let prompt = tok.format_chat_with_tools(&msgs, Some(tools_json), Some(ReasoningEffort::High));
+        // Order: BOS -> SYSTEM -> AVAILABLE_TOOLS -> MODEL_SETTINGS -> INST -> assistant(THINK+TOOL_CALLS+ARGS+EOS) -> TOOL_RESULTS
+        let pos = |t: i32| prompt.iter().position(|&x| x == t).unwrap();
+        assert_eq!(prompt[0], TOK_BOS);
+        assert!(pos(TOK_SYSTEM) < pos(TOK_AVAILABLE_TOOLS));
+        assert!(pos(TOK_AVAILABLE_TOOLS) < pos(TOK_MODEL_SETTINGS));
+        assert!(pos(TOK_MODEL_SETTINGS) < pos(TOK_INST));
+        assert!(pos(TOK_THINK) < pos(TOK_TOOL_CALLS));
+        assert!(pos(TOK_TOOL_CALLS) < pos(TOK_ARGS));
+        assert!(pos(TOK_ARGS) < pos(TOK_TOOL_RESULTS));
+
+        // Parse multi-call assistant output
+        let mut out_ids = vec![TOK_THINK];
+        out_ids.extend(tok.encode_text("check files"));
+        out_ids.push(TOK_THINK_END);
+        out_ids.push(TOK_TOOL_CALLS);
+        out_ids.extend(tok.encode_text("bash"));
+        out_ids.push(TOK_ARGS);
+        out_ids.extend(tok.encode_text(r#"{"command":"pwd"}"#));
+        out_ids.push(TOK_TOOL_CALLS);
+        out_ids.extend(tok.encode_text("read_file"));
+        out_ids.push(TOK_CALL_ID);
+        out_ids.extend(tok.encode_text("abc123456"));
+        out_ids.push(TOK_ARGS);
+        out_ids.extend(tok.encode_text(r#"{"path":"README.md"}"#));
+        out_ids.push(TOK_EOS);
+        let (r, c, calls) = tok.parse_assistant_output(&out_ids);
+        assert_eq!(r, "check files");
+        assert_eq!(c, "");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments, r#"{"command":"pwd"}"#);
+        assert_eq!(calls[1].name, "read_file");
+        assert_eq!(calls[1].arguments, r#"{"path":"README.md"}"#);
+    }
+
+    #[test]
+    fn exact_v15_pretokenizer_and_python_json_match_mistral_common() {
+        let tok = TekkenTokenizer::synthetic_ascii();
+        assert_eq!(
+            tok.pretokenize_chunks(r#"{"reasoning_effort": "high"}"#),
+            vec!["{\"", "reasoning", "_effort", "\":", " \"", "high", "\"}"]
+        );
+        assert_eq!(
+            tok.pretokenize_chunks("def foo(x: int = 12345) -> bool:\n    return x != 0\n"),
+            vec![
+                "def", " foo", "(x", ":", " int", " =", " ", "12", "345", ")", " ->", " bool",
+                ":\n", "   ", " return", " x", " !=", " ", "0", "\n"
+            ]
+        );
+        let v = serde_json::json!([{"type": "function", "function": {"name": "bash"}}]);
+        assert_eq!(
+            format_python_json(&v),
+            r#"[{"type": "function", "function": {"name": "bash"}}]"#
+        );
     }
 }
