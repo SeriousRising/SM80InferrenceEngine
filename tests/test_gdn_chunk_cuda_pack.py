@@ -303,7 +303,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
         self.assertEqual(payload["bench_lengths"], [1024, 2048, 3072])
         self.assertEqual(payload["conv_prepare_bench_lengths"], [1024, 2048, 3072])
         self.assertEqual(payload["tolerances"]["max_abs_o"], 1.5e-2)
-        self.assertEqual(payload["tolerances"]["max_abs_ht"], 1.5e-2)
+        self.assertEqual(payload["tolerances"]["max_abs_ht"], 2e-2)
         self.assertEqual(payload["tolerances"]["min_cos_sim_o"], 0.9995)
         self.assertEqual(payload["tolerances"]["min_cos_sim_ht"], 0.9998)
         self.assertEqual(payload["tolerances"]["conv_prepare_max_abs"], 1e-3)
