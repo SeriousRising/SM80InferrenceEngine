@@ -8,7 +8,8 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak, mpsc};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -262,6 +263,8 @@ struct ServerState {
     tokenizer: Qwen38Tokenizer,
     default_thinking_answer_reserve: Option<usize>,
     worker_tx: mpsc::Sender<WorkerJob>,
+    /// False while the GPU has not recovered from a failed request, gone once the worker has crashed.
+    gpu_ok: Weak<AtomicBool>,
 }
 
 async fn handle_request(
@@ -272,6 +275,16 @@ async fn handle_request(
     let path = req.uri().path().to_owned();
 
     if method == Method::GET && path == "/health" {
+        if !state.gpu_ok.upgrade().is_some_and(|ok| ok.load(Ordering::Acquire)) {
+            return Ok(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "status": "unhealthy",
+                    "error": "the GPU worker cannot serve, restart the server",
+                    "model": state.model_name,
+                }),
+            ));
+        }
         return Ok(json_response(
             StatusCode::OK,
             json!({
@@ -577,6 +590,8 @@ async fn main() {
     let dev_id = args.device;
     let max_ctx = args.max_context;
     let cuda_graphs_enabled = args.use_cuda_graphs;
+    let worker_gpu_ok = Arc::new(AtomicBool::new(true));
+    let gpu_ok = Arc::downgrade(&worker_gpu_ok);
 
     std::thread::Builder::new()
         .name("qwen38-27b-gpu-worker".to_owned())
@@ -606,8 +621,15 @@ async fn main() {
                 marlin_nvfp4_fused_swiglu: engine.has_marlin_nvfp4_fused_swiglu(),
                 dflash2_marlin_u4_enabled: engine.has_dflash2_marlin_u4(),
             }));
+            // Declared after `engine`, so that a panic drops it before the engine starts to free its memory.
+            let gpu_ok = worker_gpu_ok;
             while let Ok(job) = worker_rx.recv() {
                 let res = engine.generate(&job.req);
+                if let Err(e) = &res {
+                    eprintln!("request failed: {e}");
+                }
+                // Before the reply, so that a client who saw the error can trust /health.
+                gpu_ok.store(res.is_ok() || engine.reset_sequence().is_ok(), Ordering::Release);
                 let _ = job.reply.send(res);
             }
         })
@@ -652,6 +674,7 @@ async fn main() {
         tokenizer,
         default_thinking_answer_reserve: args.default_thinking_answer_reserve,
         worker_tx,
+        gpu_ok,
     });
 
     let listener = TcpListener::bind(args.listen)

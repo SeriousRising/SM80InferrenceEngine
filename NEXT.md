@@ -1,10 +1,12 @@
 # Next steps
 
-## December 25 Muse recovery
+## December 25 recovery after a failed GPU call
 
 | Unit | Evidence and next step | Investigation and review |
 |---|---|---|
-| **Muse after a failed GPU call** | [Fixed and live on VM131](docs/dead-code-2026-12-24.md#muse-recovers-after-a-failed-gpu-call). Qwen 3.8 27B has the same fault, and its `/health` always says ok. Fix it the same way before it runs again. Nothing on VM131 restarts Muse when `/health` answers 503. Cody decides whether something should. | Claude Opus 5.6 max wrote and deployed the fix. Fable 5.2 high reviewed it once and found nothing that had to change. |
+| **Muse after a failed GPU call** | [Fixed and live on VM131](docs/dead-code-2026-12-24.md#muse-recovers-after-a-failed-gpu-call). Nothing on VM131 restarts Muse when `/health` answers 503. Cody decides whether something should. | Claude Opus 5.6 max wrote and deployed the fix. Fable 5.2 high reviewed it once and found nothing that had to change. |
+| **Qwen 3.8 27B after a failed GPU call** | [Fixed and in place on VM131](docs/dead-code-2026-12-24.md#qwen-38-27b-recovers-too), not running there. Checked with a stand-in driver only. When the 27B next runs, compare its speed with the old program. | Claude Opus 5.6 max wrote and deployed the fix. Fable 5.2 high reviewed it once, without blockers. Two of its findings are fixed: a gap in `/health` after a crash and a second overflow. |
+| **NemoChonk's `/health`** | It says ok [while every GPU call fails](docs/dead-code-2026-12-24.md#running-servers). NemoChonk recovers by itself, so only the health check is wrong. Cody decides whether to change the live server. | Claude Opus 5.6 max found it with the live program and the stand-in driver. |
 
 ## December 24 dead code and slow tool calls
 

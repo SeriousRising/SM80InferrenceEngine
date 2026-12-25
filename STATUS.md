@@ -1,5 +1,9 @@
 # Project status
 
+## December 25 Qwen 3.8 27B recovers too
+
+**One failed GPU call or one odd request can no longer stop the Qwen 3.8 27B server until somebody restarts it.** Its `/health` now answers 503 when it cannot serve. The fix held for [3,747 failures and 1,046 odd requests with a stand-in driver](docs/dead-code-2026-12-24.md#qwen-38-27b-recovers-too). It has not run on a real card. The new program has been in place on VM131 since 09:27 PST, but the server is not running there. All 326 Rust and 315 Python tests pass.
+
 ## December 25 Muse recovers after a failed GPU call
 
 **One failed GPU call can no longer block Muse until somebody restarts it.** Muse now cleans up after a failed request, and the next one works. If the GPU stays unusable, `/health` answers 503 instead of ok. The fix held for [2,726 failures with a stand-in driver and 20 on the A100](docs/dead-code-2026-12-24.md#muse-recovers-after-a-failed-gpu-call). It has been live on VM131 since 00:18 PST, with the same replies and speed as before. All 325 Rust and 315 Python tests pass.

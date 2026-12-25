@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::cuda::{
-    Blas, Context, DeviceBuffer, Element, GraphExec, KernelArg, LaunchConfig,
+    Blas, Context, CudaError, DeviceBuffer, Element, GraphExec, KernelArg, LaunchConfig,
     PinnedBuffer, Stream,
 };
 use crate::engine_util::{
@@ -1470,10 +1470,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
     }
 
     pub fn reset_sequence(&mut self) -> Result<(), String> {
-        for st in &self.gdn_states {
-            self.stream.memset_zero(&st.conv_state).map_err(|e| e.to_string())?;
-            self.stream.memset_zero(&st.ssm_state).map_err(|e| e.to_string())?;
-        }
+        clear_states(&self.stream, &self.gdn_states).map_err(|e| e.to_string())?;
         if let Some(df) = &mut self.dflash2 {
             df.ctx_len = 0;
         }
@@ -2957,7 +2954,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
         if req.prompt_ids.is_empty() {
             return Err("prompt_ids must be non-empty".to_owned());
         }
-        if req.prompt_ids.len() + req.max_tokens > self.max_context {
+        if req.prompt_ids.len().saturating_add(req.max_tokens) > self.max_context {
             return Err(format!(
                 "prompt ({}) + max_tokens ({}) exceeds max_context ({})",
                 req.prompt_ids.len(),
@@ -3104,6 +3101,17 @@ impl<'ctx> Qwen38Engine<'ctx> {
     }
 }
 
+/// Waits for the last request's work and zeroes `states`. A failed wait leaves host buffers locked until
+/// another wait succeeds, so without this one a failed request would block every later one.
+fn clear_states<'ctx>(stream: &Stream<'ctx>, states: &[GdnStateBufs<'ctx>]) -> Result<(), CudaError> {
+    stream.synchronize()?;
+    for st in states {
+        stream.memset_zero(&st.conv_state)?;
+        stream.memset_zero(&st.ssm_state)?;
+    }
+    Ok(())
+}
+
 /// Counts exact greedy prefix matches between `drafts[0..7]` and target `verified[0..8]`.
 /// `verified[accepted]` is always the exact bonus/correction token!
 pub fn count_accepted_drafts(
@@ -3124,6 +3132,21 @@ pub fn count_accepted_drafts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cuda::ffi::mock::{self, Operation};
+
+    #[test]
+    fn a_new_sequence_unlocks_the_host_buffer_a_failed_wait_left_locked() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let (tokens, host) = (ctx.allocate::<i32>(1).unwrap(), ctx.allocate_pinned::<i32>(1).unwrap());
+        mock::fail_once(Operation::EventSynchronize);
+        assert!(stream.copy_to_host(&tokens, &host).is_err());
+        assert!(host.as_slice().is_err());
+
+        clear_states(&stream, &[]).unwrap();
+        assert!(host.as_slice().is_ok());
+    }
 
     #[test]
     fn nvfp4_dequant_global_scale_inverts_unsloth_and_preserves_modelopt() {

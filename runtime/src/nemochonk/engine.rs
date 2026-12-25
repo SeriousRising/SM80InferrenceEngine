@@ -4244,7 +4244,7 @@ pub fn resolve_thinking_budget(
     explicit_budget: Option<usize>,
     answer_reserve: Option<usize>,
 ) -> Option<usize> {
-    let reserve_cap = answer_reserve.map(|r| max_tokens.saturating_sub(r + 1).max(1));
+    let reserve_cap = answer_reserve.map(|r| max_tokens.saturating_sub(r.saturating_add(1)).max(1));
     match (explicit_budget, reserve_cap) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
@@ -4461,6 +4461,7 @@ mod tests {
         assert_eq!(resolve_thinking_budget(192, None, Some(80)), Some(111));
         assert_eq!(resolve_thinking_budget(192, Some(150), Some(80)), Some(111));
         assert_eq!(resolve_thinking_budget(192, Some(48), Some(80)), Some(48));
+        assert_eq!(resolve_thinking_budget(192, None, Some(usize::MAX)), Some(1));
     }
 
     #[test]

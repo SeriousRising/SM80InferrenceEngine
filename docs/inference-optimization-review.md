@@ -79,7 +79,7 @@ For a timed candidate, match the control's greedy token IDs, length and finish r
 
 Parked. This separate dense engine supplied the original sliding-window example. Its byte counts apply only to 27B. The associated streaming and sampled verification proposals are also retired.
 
-[Prefill currently copies five hidden layers and commits the drafter's KV state for every chunk](../runtime/src/qwen38_27b/engine.rs#L2973). The [drafter reads a sliding window](../kernels/qwen38_27b_cuda/qwen38_gdn_attn.cu#L2925). After prefill, a complete chunk ending at or before the prompt length minus the window has already been overwritten.
+[Prefill currently copies five hidden layers and commits the drafter's KV state for every chunk](../runtime/src/qwen38_27b/engine.rs#L2970). The [drafter reads a sliding window](../kernels/qwen38_27b_cuda/qwen38_gdn_attn.cu#L2925). After prefill, a complete chunk ending at or before the prompt length minus the window has already been overwritten.
 
 The isolated `qwen38-skip-early-taps.patch` enables this skip with `Q38_SKIP_EARLY_TAPS=1`. It retains every target forward, all recurrent and attention state, absolute positions, the final normalized row and all decode commits. It retains the whole boundary chunk, and falls back to the current behavior for windows smaller than a chunk. The optimization requires active DFlash. The current engine disables it for sampled requests.
 
