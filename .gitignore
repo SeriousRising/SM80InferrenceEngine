@@ -6,3 +6,10 @@ __pycache__/
 runtime/target/
 build/kernels/
 REVISION
+# Benchmark V7 tasks with their answers, see docs/benchmark-v7.md
+tools/v7/coding.py
+tools/v7/review.py
+tools/v7/workflows.py
+tests/test_v7_coding.py
+tests/test_v7_review.py
+tests/test_v7_workflows.py
