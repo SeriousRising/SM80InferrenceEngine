@@ -430,7 +430,7 @@ async fn handle_request(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({
                     "status": "unhealthy",
-                    "error": "gpu worker exited",
+                    "error": "the GPU worker cannot serve, restart the server",
                     "model": state.model_name,
                 }),
                 None,
@@ -887,7 +887,7 @@ fn main() {
             }
         };
         worker_alive_bg.store(true, Ordering::Release);
-        let _alive_guard = AliveGuard(worker_alive_bg);
+        let alive = AliveGuard(worker_alive_bg);
         let _ = ready_tx.send(Ok((
             engine.load_time_s,
             engine.measured_vram_gib,
@@ -895,16 +895,20 @@ fn main() {
             engine.has_vision(),
         )));
         while let Ok(job) = rx.recv() {
+            let res = engine.generate_streaming(&job.req, Some(&job.cancel), |toks| {
+                job.stream_tx
+                    .as_ref()
+                    .is_none_or(|stx| stx.blocking_send(StreamEvent::Tokens(toks.to_vec())).is_ok())
+            });
+            if let Err(e) = &res {
+                eprintln!("request failed: {e}");
+            }
+            // Before the reply, so that a client who saw the error can trust /health.
+            alive.0.store(engine.is_ready(), Ordering::Release);
             if let Some(stx) = job.stream_tx {
-                let res = engine.generate_streaming(&job.req, Some(&job.cancel), |toks| {
-                    stx.blocking_send(StreamEvent::Tokens(toks.to_vec())).is_ok()
-                });
                 let _ = stx.blocking_send(StreamEvent::Done(res));
-            } else {
-                let res = engine.generate_streaming(&job.req, Some(&job.cancel), |_| true);
-                if let Some(reply) = job.reply {
-                    let _ = reply.send(res);
-                }
+            } else if let Some(reply) = job.reply {
+                let _ = reply.send(res);
             }
         }
     });

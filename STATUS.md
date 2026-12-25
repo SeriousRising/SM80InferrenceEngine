@@ -1,5 +1,9 @@
 # Project status
 
+## December 25 Muse recovers after a failed GPU call
+
+**One failed GPU call can no longer block Muse until somebody restarts it.** Muse now cleans up after a failed request, and the next one works. If the GPU stays unusable, `/health` answers 503 instead of ok. The fix held for [2,726 failures with a stand-in driver and 20 on the A100](docs/dead-code-2026-12-24.md#muse-recovers-after-a-failed-gpu-call). It has been live on VM131 since 00:18 PST, with the same replies and speed as before. All 325 Rust and 315 Python tests pass.
+
 ## December 24 dead and duplicate code removed
 
 **About 62,200 lines of unused and copied code are gone, and every check shows the programs doing the same work as before.** 55 of 430 CUDA kernels left the packs, because no program launches them. The other 375 compile to the same machine code for the CMP 170HX and the A100, apart from one with a few instructions in another order and bit-identical results. Three flags of `sm80-serve` that did nothing, the request lifecycle prototype and five unused scripts are gone too. All 324 Rust and 315 Python tests pass. The [22 GPU checks on VM131](docs/dead-code-2026-12-24.md#gpu-checks-on-vm131) found no fault from the clean-up. All four new servers also started there and gave [the same replies as the old ones in 44 chats](docs/dead-code-2026-12-24.md#server-starts-on-vm131), at the same speed. The new servers have been [live on VM131](docs/dead-code-2026-12-24.md#deployment-on-vm131) since 23:10 that evening, with the same replies and speed as before. Never give an old server a new pack, and replace the Muse server together with its pack. See the [full list of changes, open decisions and old problems](docs/dead-code-2026-12-24.md).

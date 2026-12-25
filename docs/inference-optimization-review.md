@@ -41,7 +41,7 @@ The A100 rejected all 180 legacy cuBLASLt entries. Profile the [verification ker
 
 ## Muse draft quality
 
-The saved trial has 16 controls per fixed prompt, one request at a time, greedy decoding, CUDA graphs and prefix reuse disabled. Each response contains 256 tokens. The first comes from prefill. The [decode timer](../runtime/src/muse_glimmer/engine.rs#L4205) counts the other 255.
+The saved trial has 16 controls per fixed prompt, one request at a time, greedy decoding, CUDA graphs and prefix reuse disabled. Each response contains 256 tokens. The first comes from prefill. The [decode timer](../runtime/src/muse_glimmer/engine.rs#L4227) counts the other 255.
 
 | Prompt | Rounds | Delivered per round | Median ms per round (range) | Median tokens/s | Rounds for 5% more tokens/s at fixed round cost |
 |---|---:|---:|---:|---:|---:|
@@ -49,7 +49,7 @@ The saved trial has 16 controls per fixed prompt, one request at a time, greedy 
 | JSON | 56 | 4.55 | 16.27 (15.93 to 16.48) | 279.90 | 53 or fewer |
 | Math | 25 | 10.20 | 16.23 (15.86 to 16.43) | 628.56 | 23 or fewer |
 
-The [acceptance counter](../runtime/src/muse_glimmer/engine.rs#L4270) runs before the output limit. On math, 245 matched proposals plus 25 bonus tokens would make 270 tokens. Only 255 reached the caller. This explains the earlier 10.80 figure. Use emitted tokens per round and total decode time for decisions. At 50 microseconds of added work per round, the code target tightens to 57 rounds. These thresholds are calculations for these prompts.
+The [acceptance counter](../runtime/src/muse_glimmer/engine.rs#L4292) runs before the output limit. On math, 245 matched proposals plus 25 bonus tokens would make 270 tokens. Only 255 reached the caller. This explains the earlier 10.80 figure. Use emitted tokens per round and total decode time for decisions. At 50 microseconds of added work per round, the code target tightens to 57 rounds. These thresholds are calculations for these prompts.
 
 ### Check correctness first
 
@@ -63,11 +63,11 @@ The saved code response digests differ under three histories. The first two sequ
 
 Three extra warm requests reproduced the restored response. Those hashes cover the parsed response text. The isolated comparison also checked token IDs across all 168 timed requests. A separate Wave 7 receipt records different code digests for ordinary and speculative greedy decode, although math matched. A cache fault, arithmetic differences between kernels and other effects remain possible. The evidence does not establish a cause.
 
-Repeat with a fixed prompt, explicit predecessor requests and a reset between sequences. Compare cold, warm after math, exact repeats and a branch after a common prefix. Record input and output token digests, first divergent token, top two target logits, cache hit length and actual prefill chunk sizes. Test ordinary and speculative decode separately. The [short-tail dispatcher](../runtime/src/muse_glimmer/engine.rs#L4086) switches between small Marlin calls and BF16 prefill. The [one-row path](../runtime/src/muse_glimmer/engine.rs#L2836) also uses a different reduction from 16-row verification. Isolate both before attributing the divergence to reuse. A different digest at the same hit length precludes using hit count alone as the control.
+Repeat with a fixed prompt, explicit predecessor requests and a reset between sequences. Compare cold, warm after math, exact repeats and a branch after a common prefix. Record input and output token digests, first divergent token, top two target logits, cache hit length and actual prefill chunk sizes. Test ordinary and speculative decode separately. The [short-tail dispatcher](../runtime/src/muse_glimmer/engine.rs#L4108) switches between small Marlin calls and BF16 prefill. The [one-row path](../runtime/src/muse_glimmer/engine.rs#L2839) also uses a different reduction from 16-row verification. Isolate both before attributing the divergence to reuse. A different digest at the same hit length precludes using hit count alone as the control.
 
 ### Test the ranking without changing the answer
 
-The [draft graph](../runtime/src/muse_glimmer/engine.rs#L3117) retains 16 candidates at each of 15 positions. The [selector](../kernels/muse_glimmer_cuda/muse_ops.cu#L1573) adds a score for the transition from the previous token to each candidate's own logit. A greedy walk chooses one path. The target accepts only its matching prefix.
+The [draft graph](../runtime/src/muse_glimmer/engine.rs#L3120) retains 16 candidates at each of 15 positions. The [selector](../kernels/muse_glimmer_cuda/muse_ops.cu#L1573) adds a score for the transition from the previous token to each candidate's own logit. A greedy walk chooses one path. The target accepts only its matching prefix.
 
 The local `muse-draft-audit.patch` adds a diagnostic gated by `MUSE_DRAFT_AUDIT=1` for greedy DFlash. It copies 17,280 bytes per round from existing candidate buffers. It checks the original path, anchor and emitted bonus token, then compares transition weights 0, 0.75, 1 and 1.25 at the original anchors. Weight 1 reads the original score directly. Alternatives reconstruct the transition contribution from stored float scores. The report contains aggregate gains, losses, the first miss's rank in the unadjusted top 16, and a token digest. Rank zero means absent. No prompt text or token list is logged.
 

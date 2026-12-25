@@ -1,5 +1,11 @@
 # Next steps
 
+## December 25 Muse recovery
+
+| Unit | Evidence and next step | Investigation and review |
+|---|---|---|
+| **Muse after a failed GPU call** | [Fixed and live on VM131](docs/dead-code-2026-12-24.md#muse-recovers-after-a-failed-gpu-call). Qwen 3.8 27B has the same fault, and its `/health` always says ok. Fix it the same way before it runs again. Nothing on VM131 restarts Muse when `/health` answers 503. Cody decides whether something should. | Claude Opus 5.6 max wrote and deployed the fix. Fable 5.2 high reviewed it once and found nothing that had to change. |
+
 ## December 24 dead code and slow tool calls
 
 | Unit | Evidence and next step | Investigation and review |

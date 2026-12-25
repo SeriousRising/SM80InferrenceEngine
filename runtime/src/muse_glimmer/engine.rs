@@ -26,7 +26,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use crate::cuda::{
-    Blas, Context, CublasLtTuning, DeviceBuffer, Element, Function, GraphExec,
+    Blas, Context, CublasLtTuning, CudaError, DeviceBuffer, Element, Function, GraphExec,
     KernelArg, LaunchConfig, PinnedBuffer, Stream, SyncEvent,
 };
 use crate::engine_util::{
@@ -537,6 +537,8 @@ pub struct MuseEngine<'ctx> {
     dflash: Option<DFlashModel<'ctx>>,
     scratch: Scratch<'ctx>,
     prefix: PrefixState,
+    /// A request failed and [`Self::clean_up`] has not succeeded since.
+    needs_clean_up: bool,
     use_cuda_graphs: bool,
     graph_m1: [Option<GraphExec<'ctx>>; 2],         // greedy argmax, top-64
     graph_m16_verify: [Option<GraphExec<'ctx>>; 2], // greedy argmax, top-64
@@ -1348,6 +1350,7 @@ impl<'ctx> MuseEngine<'ctx> {
             dflash,
             scratch,
             prefix: PrefixState::default(),
+            needs_clean_up: false,
             use_cuda_graphs: config.use_cuda_graphs,
             graph_m1: [None, None],
             graph_m16_verify: [None, None],
@@ -3941,11 +3944,30 @@ impl<'ctx> MuseEngine<'ctx> {
     where
         F: FnMut(&[i32]) -> bool,
     {
+        if self.needs_clean_up {
+            self.clean_up()?;
+        }
         let res = self.generate_streaming_inner(req, cancel, &mut on_tokens);
         if res.is_err() {
-            self.prefix.clear();
+            self.needs_clean_up = true;
+            // If this fails too, the next request tries again. The caller gets the first error.
+            let _ = self.clean_up();
         }
         res
+    }
+
+    /// False while the GPU has not recovered from a failed request.
+    pub fn is_ready(&self) -> bool {
+        !self.needs_clean_up
+    }
+
+    /// Clears what a failed request leaves behind: cached tokens, locked host buffers, and a partial sum in
+    /// `d_down_acc`, which only the second of the two `Down` launches sets back to zero.
+    fn clean_up(&mut self) -> Result<(), String> {
+        self.prefix.clear();
+        drain([&self.stream, &self.deq_stream], &self.scratch.d_down_acc).map_err(|e| e.to_string())?;
+        self.needs_clean_up = false;
+        Ok(())
     }
 
     fn generate_streaming_inner<F>(
@@ -4383,6 +4405,14 @@ impl<'ctx> MuseEngine<'ctx> {
     }
 }
 
+/// Waits for all work on `streams`, which unlocks the host buffers it writes to, then zeroes `sum`.
+fn drain<'ctx>(streams: [&Stream<'ctx>; 2], sum: &DeviceBuffer<'ctx, f32>) -> Result<(), CudaError> {
+    for stream in streams {
+        stream.synchronize()?;
+    }
+    streams[0].memset_zero(sum)
+}
+
 /// Builds normalized `(token_id, prob)` target distribution from descending-sorted top-64 logits.
 pub(crate) fn build_top64_probs(
     ids: &[i32],
@@ -4660,6 +4690,26 @@ pub fn sample_topk_topp(
 #[cfg(test)]
 mod sm_scaling_tests {
     use super::*;
+    use crate::cuda::ffi::mock::{self, Operation};
+
+    #[test]
+    fn drain_unlocks_the_host_buffers_a_failed_wait_left_locked() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let streams = [ctx.stream().unwrap(), ctx.stream().unwrap()];
+        let hosts = [(); 2].map(|()| ctx.allocate_pinned::<i32>(1).unwrap());
+        let (tokens, sum) = (ctx.allocate::<i32>(1).unwrap(), ctx.allocate::<f32>(4).unwrap());
+        for (stream, host) in streams.iter().zip(&hosts) {
+            stream.copy_to_host_range_len_async(&tokens, 0, host, 1).unwrap();
+        }
+        mock::fail_once(Operation::StreamSynchronize);
+        assert!(drain(streams.each_ref(), &sum).is_err());
+        assert!(hosts.iter().all(|host| host.as_slice().is_err()));
+
+        drain(streams.each_ref(), &sum).unwrap();
+        assert!(hosts.iter().all(|host| host.as_slice().is_ok()));
+        assert_eq!(mock::calls().last(), Some(&Operation::MemsetD8Async));
+    }
 
     #[test]
     fn muse_persistent_and_gqa_scaling_across_sm_counts() {
